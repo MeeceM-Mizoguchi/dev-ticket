@@ -1172,10 +1172,11 @@ export function FileBoxPage() {
 
       // KAIZEN2611-024 共有ドライブの写し（フォルダ・ファイル）も、行を消す前にゴミ箱へ入れる。
       // Googleのファイルの実体は上の trashGoogleFiles が受け持つので、ここでは触らない。
+      // 元ファイルのまま追加したものは、写しのフォルダに置いたショートカットだけをゴミ箱へ入れる（参照先には触らない。KAIZEN2611-025）。
       // フォルダで「Drive には残す」を選んだときは、中の Googleのファイルをプロジェクトのフォルダへ出してから入れる。
       // 入れられなくても Dev Ticket の削除は続ける（結果はトーストで伝える）
       let mirrorError: string | null = null;
-      if (googleDrive?.mode === "shared_drive" && !isGoogleFile(file)) {
+      if (googleDrive?.mode === "shared_drive" && (!isGoogleFile(file) || file.externalLinked)) {
         try {
           const r = await trashDriveMirror(file.id, !alsoDrive);
           if (r.failed.length > 0) mirrorError = summarize(r.failed.map(f => `${f.name}（${f.reason}）`));
