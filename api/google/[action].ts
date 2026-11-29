@@ -50,10 +50,8 @@ import { googleExportPlan, textFromGoogleExport, saveFileText } from "../_lib/fi
 //   POST /api/google/extract-text     { fileId }                          → { ok, skipped?, error? }（ENHA2-056 高度検索）
 //   POST /api/google/resolve-folder   { folderId }                        → { id, name, driveId }
 //   POST /api/google/test-connection  { folderId }                        → { ok } / 400
-//   POST /api/google/mirror-sync      { projectId, verify? }              → { pending, done, remaining, failed } / { skipped, reason }
-//                                     … KAIZEN2611-024 ファイルボックスの形を共有ドライブに写す（mirrorProject 参照）
-//   POST /api/google/mirror-trash     { fileId, keepGoogle? }             → { trashed, failed }
-//                                     … KAIZEN2611-024 削除の前に Drive の写しをゴミ箱へ入れる
+//   POST /api/google/mirror-cleanup   { projectId, retry? }               → { pending, done, remaining, failed } / { skipped, reason }
+//                                     … KAIZEN2611-027 KAIZEN2611-024・025 で Drive に作った写しを片付ける（cleanupMirror 参照）
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const REVOKE_URL = "https://oauth2.googleapis.com/revoke";
@@ -1010,50 +1008,31 @@ async function recordGrant(sb: SupabaseClient, fileId: string, email: string): P
   );
 }
 
-// ── KAIZEN2611-024 ファイルボックスの形を Drive に写す（共有ドライブ運用のみ） ──────
-// ファイルボックスのフォルダとファイル（PDF・画像・Office文書など）を、Drive の
-// 「指定したフォルダ/プロジェクト名/」の下にも同じ形で入れる。Dev Ticket が元で、Drive は写すだけ（片方向）。
-//   フォルダ      … 同じ名前の Drive のフォルダを作り、名前の変更・移動も合わせる
-//   ファイル      … Storage の最新の版を Drive へ中継して入れる。新しい版ができたら同じ Drive のファイルを
-//                   置き換える（Drive の版の履歴に残る）。Storage の実体は消さない
-//   Googleのファイル … ファイルボックスのフォルダに対応する Drive のフォルダへ移す（元ファイルのまま追加したものは移さない）
-//   元ファイルのまま追加したもの（external_linked。ファイル・フォルダ）… 参照先には触らず、対応する Drive のフォルダに
-//                   参照先を指すショートカットを置く（KAIZEN2611-025）。名前の変更・移動はショートカットに合わせる
-//   限定公開のファイル … 写さない。共有ドライブではメンバー全員が中を見られ、限定公開が効かないため。
-//                   限定公開にしたら写しをゴミ箱へ入れ、公開に戻したら入れ直す
-//
-// ★ 写しは操作のたびではなく「Dev Ticket の今の形と、Drive に入れた形（drive_mirror_* の列）の差」を埋める形で行う
-//   （mirror-sync）。画面は操作のあと・ファイルボックスを開いたとき・タブに戻ったときに呼ぶだけ。
-//   これで、Drive への反映が失敗しても Dev Ticket の操作は止まらず、次に呼ばれたときに入れ直せる。
-//   api/project-files/[action].ts と api/dav-open.ts は変えない（新しい版は drive_mirror_version との比較で拾う）。
-// ★ 削除だけは行が消えると写しの ID も消えるので、画面が削除の「前」に mirror-trash を呼ぶ。
-// ★ スコープは drive.file のまま。触るのは Dev Ticket が作ったフォルダ・ファイルと、Dev Ticket に登録した Googleのファイルだけ。
-// ★ 使うトークンは「組織の管理者 → 操作した本人」の順（mirrorActors）。drive.file では作ったトークンからしか
-//   見えないため、写しは毎回なるべく同じ人（管理者）のトークンで作る。Google を連携していない人の操作も、
-//   管理者のトークンで入れる。連携している管理者がいなければ、未反映のまま残す。
+// ── KAIZEN2611-027 KAIZEN2611-024・025 で Drive に作った写しを片付ける（共有ドライブ運用のみ） ──────
+// 024 では、ファイルボックスのフォルダとファイル（PDF・画像など）を Drive の「指定したフォルダ/プロジェクト名/」の下にも
+// 同じ形で写し、Googleのファイルの原本も写しのフォルダへ移していた。025 では、元ファイルのまま追加したものの
+// ショートカットを写しのフォルダに置いていた。drive.file の権限では Dev Ticket が作ったものは作った人のトークンからしか
+// 見えず、人をまたぐ操作が成り立たないため、写すのをやめて Drive の形を 024 の前に戻す（mirror-cleanup）。
+// 片付けは必ず次の順にする（先にフォルダを消すと、中の Googleのファイルの原本もゴミ箱に入る）。
+//   手順1 … 写しのフォルダへ移した Googleのファイルの原本（drive_mirror_parent）を、プロジェクトのフォルダの直下へ戻す
+//   手順2 … アップロードしたファイルの写し・ショートカット（drive_mirror_id）をゴミ箱へ入れる。
+//           参照先・原本と同じ ID のときは入れない（参照先を消さないため）
+//   手順3 … 中が空になった写しのフォルダをゴミ箱へ入れる。中に何か残っているフォルダは入れない（原本を巻き込まないため）
+// 片付けたものは drive_mirror_* の列を空に戻す。片付けられなかったものは drive_mirror_error に理由を残し、
+// 次にファイルボックスを開いたときにもう一度試す。
+// ★ 使うトークンは「作った人 → 組織の管理者 → 本人」の順（mirrorActors）。
 // テーブル・列は supabase/add_project_files_drive_mirror.sql。未適用のときは何もしない（not_migrated）。
-// ★ KAIZEN2611-025 元ファイルのまま追加した行（external_linked）では、drive_mirror_id にショートカットの ID、
-//   drive_mirror_parent・drive_mirror_name にショートカットを置いたフォルダと名前を書く
-//   （SQL のコメントにある「Googleのファイルは drive_mirror_id を使わない」は、コピーして追加した Googleのファイルのこと）。
-//   参照先（external_id）は移動・改名・ゴミ箱への移動をしない。
 
 const MIRROR_LOCK_TABLE = "google_drive_mirror_locks";
 // 1回の呼び出しで処理する時間の目安。超えたら次の1件には手を付けずに返し、画面が呼び直す。
-// 関数の上限（vercel.json の maxDuration = 300秒）より十分短くし、大きいファイルの途中でも収まるようにする
+// 関数の上限（vercel.json の maxDuration = 300秒）より十分短くする
 const MIRROR_BUDGET_MS = 20_000;
 // 鍵の有効時間。処理の途中で関数が落ちても、この時間が過ぎれば次の人が取り直せる
 const MIRROR_LOCK_MS = 5 * 60 * 1000;
-const NO_MIRROR_ACTOR = "Googleを連携している管理者がいないため、Googleドライブに反映できません";
-
-// 拡張子 → Drive に渡す形式。file_type が空のファイル（古い行・ブラウザが形式を付けなかったもの）用。
-// ここに無いものは形式を指定せず、Drive に中身から判断させる
-const MIRROR_EXT_MIME: Record<string, string> = {
-  pdf: "application/pdf", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
-  webp: "image/webp", svg: "image/svg+xml", bmp: "image/bmp", txt: "text/plain", md: "text/markdown",
-  csv: "text/csv", json: "application/json", xml: "application/xml", zip: "application/zip",
-  ...Object.fromEntries(Object.entries(CONVERTIBLE).map(([ext, v]) => [ext, v.mime])),
-  xlsm: "application/vnd.ms-excel.sheet.macroEnabled.12",
-};
+const NO_MIRROR_ACTOR = "Googleを連携している管理者がいないため、Googleドライブの写しを片付けられません";
+const MIRROR_COLUMNS = ["drive_mirror_id", "drive_mirror_version", "drive_mirror_parent", "drive_mirror_name", "drive_mirror_error"];
+/** 片付けたあとの列（すべて空に戻す） */
+const MIRROR_CLEARED: Record<string, null> = Object.fromEntries(MIRROR_COLUMNS.map(c => [c, null]));
 
 /** project_files の行（select("*")）。drive_mirror_* は SQL を当てるまで無い */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1078,7 +1057,7 @@ async function mirrorColumnsReady(sb: SupabaseClient): Promise<boolean> {
   return !error;
 }
 
-/** 写しの状態を書く。列が無い・書けないときは何もしない（写しは次の呼び出しで入れ直せる） */
+/** 写しの状態を書く。列が無い・書けないときは何もしない（片付けは次の呼び出しでやり直せる） */
 async function writeMirror(sb: SupabaseClient, ids: string[], patch: Record<string, unknown>): Promise<void> {
   if (ids.length === 0) return;
   const { error } = await sb.from("project_files").update(patch).in("id", ids);
@@ -1086,9 +1065,9 @@ async function writeMirror(sb: SupabaseClient, ids: string[], patch: Record<stri
 }
 
 /**
- * 写しに使うトークンを、試す順に持つ。順は「firstId（Googleのファイルの追加者など）→ 組織の管理者 → 本人」。
+ * 片付けに使うトークンを、試す順に持つ。順は「firstId（作った人）→ 組織の管理者 → 本人」。
  * driveActors と同じく 404（このトークンからは見えない）なら次を試し、それ以外の失敗はそのまま投げる。
- * driveActors と違い、本人が未連携でも 428 にしない（管理者のトークンで代わりに入れるため）。
+ * driveActors と違い、本人が未連携でも 428 にしない（管理者のトークンで代わりに片付けるため）。
  */
 async function mirrorActors(sb: SupabaseClient, selfId: string, orgId: string | null) {
   let base: string[] | null = null;
@@ -1148,7 +1127,7 @@ async function mirrorActors(sb: SupabaseClient, selfId: string, orgId: string | 
 }
 type MirrorRun = Awaited<ReturnType<typeof mirrorActors>>;
 
-/** 鍵を取る。取れなければ false（他の人・他のタブが写している） */
+/** 鍵を取る。取れなければ false（他の人・他のタブが片付けている） */
 async function acquireMirrorLock(sb: SupabaseClient, projectId: string): Promise<boolean> {
   const now = new Date();
   await sb.from(MIRROR_LOCK_TABLE).upsert(
@@ -1159,7 +1138,7 @@ async function acquireMirrorLock(sb: SupabaseClient, projectId: string): Promise
   const { data, error } = await sb.from(MIRROR_LOCK_TABLE)
     .update({ locked_until: new Date(now.getTime() + MIRROR_LOCK_MS).toISOString(), updated_at: now.toISOString() })
     .eq("project_id", projectId).lt("locked_until", now.toISOString()).select("project_id");
-  if (error) throw new HttpError(503, `Googleドライブへの反映の準備ができませんでした（${error.message}）`);
+  if (error) throw new HttpError(503, `Googleドライブの片付けの準備ができませんでした（${error.message}）`);
   return (data ?? []).length > 0;
 }
 
@@ -1195,491 +1174,191 @@ async function moveDriveItem(
   });
 }
 
-/**
- * Storage にあるファイルの中身を Drive へ送る。existingId があればそのファイルの新しい版として置き換え
- * （Drive の版の履歴に残る）、無ければ parent に新しく作る。
- * ★ サーバーから送ること（RESUMABLE_URL のコメント参照。ブラウザ直送は CORS で弾かれる）。
- */
-async function uploadMirrorFile(
-  accessToken: string, bytes: Buffer<ArrayBuffer>, contentType: string | null,
-  meta: { name: string; parent: string; existingId?: string | null; fromParent?: string | null },
-): Promise<string> {
-  const params = new URLSearchParams({ uploadType: "resumable", supportsAllDrives: "true", fields: "id" });
-  let url = RESUMABLE_URL;
-  let method = "POST";
-  const body: Record<string, unknown> = { name: meta.name };
-  if (meta.existingId) {
-    url = `${RESUMABLE_URL}/${encodeURIComponent(meta.existingId)}`;
-    method = "PATCH";
-    if (meta.fromParent && meta.fromParent !== meta.parent) {
-      params.set("addParents", meta.parent);
-      params.set("removeParents", meta.fromParent);
-    }
-  } else {
-    body.parents = [meta.parent];
-    if (contentType) body.mimeType = contentType;
-  }
-  const init = await fetch(`${url}?${params}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json; charset=UTF-8",
-      ...(contentType ? { "X-Upload-Content-Type": contentType } : {}),
-      "X-Upload-Content-Length": String(bytes.length),
-    },
-    body: JSON.stringify(body),
-  });
-  if (!init.ok) {
-    const j = await init.json().catch(() => ({}));
-    const reason = j?.error?.errors?.[0]?.reason || "";
-    throw new HttpError(init.status,
-      driveErrorMessage(init.status, reason, j?.error?.message || "Googleドライブへの送信を開始できませんでした"));
-  }
-  const uploadUrl = init.headers.get("location");
-  if (!uploadUrl) throw new HttpError(502, "Googleドライブの送り先を取得できませんでした");
-
-  const put = await fetch(uploadUrl, {
-    method: "PUT",
-    headers: { ...(contentType ? { "Content-Type": contentType } : {}), "Content-Length": String(bytes.length) },
-    body: bytes,
-  });
-  const done = await put.json().catch(() => ({}));
-  if (!put.ok || !done?.id) {
-    const reason = done?.error?.errors?.[0]?.reason || "";
-    throw new HttpError(put.status || 502,
-      driveErrorMessage(put.status, reason, done?.error?.message || "Googleドライブへファイルを入れられませんでした"));
-  }
-  return String(done.id);
-}
-
-/**
- * Drive のファイル・フォルダをゴミ箱へ入れる。もう無い（404）ときは入れたものとして扱う
- * @param firstId 先に試すトークンの持ち主（ショートカットを作った追加者など）
- */
-async function trashDriveItem(run: MirrorRun, id: string, firstId?: string | null): Promise<void> {
-  try {
-    await run(({ accessToken }) =>
-      drive(accessToken, `/files/${encodeURIComponent(id)}?supportsAllDrives=true`, {
-        method: "PATCH", body: { trashed: true },
-      }), firstId);
-  } catch (e) {
-    if (e instanceof HttpError && e.status === 404) return;
-    throw e;
-  }
-}
-
-/** エラーを利用者向けの1行にする（drive() の 404 の文言は写しの文脈に合わないので言い直す） */
+/** エラーを利用者向けの1行にする（drive() の 404 の文言は片付けの文脈に合わないので言い直す） */
 function mirrorErrorText(e: unknown): string {
   if (e instanceof HttpError && e.status === 404) {
-    return "Googleドライブ上の写しを操作できるGoogleアカウントが見つかりません";
+    return "操作できるGoogleアカウントが見つかりません（作った人のGoogle連携が切れている可能性があります。Googleドライブで手でゴミ箱へ入れてください）";
   }
-  return (e instanceof Error ? e.message : "Googleドライブに反映できませんでした").slice(0, 500);
+  return (e instanceof Error ? e.message : "Googleドライブの写しを片付けられませんでした").slice(0, 500);
 }
 
-/**
- * 共有ドライブ運用で、ファイルボックスのフォルダ（parentId）に対応する Drive のフォルダ。
- * まだ写していない・このトークンから見えない・ゴミ箱にあるときは null（呼び出し側はプロジェクトのフォルダに作り、
- * あとで mirror-sync が対応するフォルダへ移す）。
- */
-async function mirroredFolderFor(
-  sb: SupabaseClient, accessToken: string, cfg: OrgConfig, parentId: string | null,
-): Promise<string | null> {
-  if (cfg.mode !== "shared_drive" || !parentId) return null;
-  const { data, error } = await sb.from("project_files").select("*").eq("id", parentId).maybeSingle();
-  const id = !error && data?.drive_mirror_id ? String(data.drive_mirror_id) : "";
-  if (!id) return null;
-  try {
-    const info = await drive(accessToken, `/files/${encodeURIComponent(id)}?supportsAllDrives=true&fields=id,trashed`);
-    return info?.trashed ? null : id;
-  } catch {
-    return null;
+/** 片付けの対象（BUG-01 rows の順＝作成順のまま） */
+function mirrorCleanupPlan(rows: PfRow[]) {
+  const str = (v: unknown) => (v === null || v === undefined || v === "" ? null : String(v));
+  // 手順1：写しのフォルダへ移した Googleのファイルの原本（元ファイルのまま追加したものは 024 でも移していない）
+  const originals = rows.filter(r => !r.is_folder && r.external_provider === "google" && r.external_id
+    && !r.external_linked && str(r.drive_mirror_parent));
+  // 手順2：アップロードしたファイルの写し（同じファイルの全版の行に同じ ID）・元ファイルのまま追加したもののショートカット
+  const copies = new Map<string, PfRow[]>();
+  for (const r of rows) {
+    const id = str(r.drive_mirror_id);
+    if (r.is_folder || !id || (r.external_provider === "google" && !r.external_linked)) continue;
+    const list = copies.get(id);
+    if (list) list.push(r); else copies.set(id, [r]);
   }
+  // 手順3：写しのフォルダ
+  const folders = rows.filter(r => r.is_folder && str(r.drive_mirror_id));
+  // Drive には何も残っていない（失敗の理由・名前だけが残っている）行。Drive を触らずに列を空へ戻す
+  const touched = new Set<PfRow>([...originals, ...[...copies.values()].flat(), ...folders]);
+  const leftovers = rows.filter(r => !touched.has(r) && MIRROR_COLUMNS.some(c => r[c] !== null && r[c] !== undefined));
+  return { originals, copies, folders, leftovers };
 }
 
-/**
- * Googleのファイルを Drive のどのフォルダに作ったかを覚える（mirror-sync が移し直すかの判断に使う）。
- * 共有ドライブ運用のときだけ。列が無い（SQL 未適用）ときは何もしない。
- */
-async function noteMirrorParent(sb: SupabaseClient, cfg: OrgConfig, rowId: unknown, folderId: string): Promise<void> {
-  if (cfg.mode !== "shared_drive" || !rowId) return;
-  await sb.from("project_files").update({ drive_mirror_parent: folderId }).eq("id", String(rowId));
-}
-
-type MirrorResult = {
-  /** この呼び出しを始めたときに、反映が要ったものの件数（フォルダ・ファイル・Googleのファイル） */
+type CleanupResult = {
+  /** この呼び出しを始めたときに、片付けが要ったものの件数 */
   pending: number;
-  /** この呼び出しで反映できた件数 */
+  /** この呼び出しで片付けた件数 */
   done: number;
-  /** まだ反映できていない件数（時間切れ・失敗・親のフォルダがまだ無い） */
+  /** まだ手を付けていない件数（時間切れ）。失敗したものは含めない */
   remaining: number;
   failed: { name: string; reason: string }[];
   skipped: false;
 };
 
 /**
- * プロジェクトのファイルボックスの今の形を、Drive に写す（mirror-sync の本体）。
- * フォルダ（親から順）→ ファイル → Googleのファイル → 元ファイルのまま追加したもの（ショートカット）の順に、
- * 差のあるものだけを直す。
- * @param verify Drive 側で写しが消された・動かされたかも確かめる（ファイルボックスを開いたとき）
+ * KAIZEN2611-027 024・025 で Drive に作った写しを片付ける（mirror-cleanup の本体）。順は上のコメントの手順1〜3。
+ * @param retry 前に片付けられなかったもの（drive_mirror_error）も試し直す（ファイルボックスを開いたときの1回目）。
+ *   2回目以降の呼び直しで試し直すと、直せない失敗（連携が切れているなど）で毎回時間を使ってしまう
  */
-async function mirrorProject(
+async function cleanupMirror(
   sb: SupabaseClient, profile: { id: string }, project: { id: unknown; name: unknown },
-  cfg: OrgConfig, run: MirrorRun, rows: PfRow[], verify: boolean,
-): Promise<MirrorResult> {
+  cfg: OrgConfig, run: MirrorRun, rows: PfRow[], retry: boolean,
+): Promise<CleanupResult> {
   const started = Date.now();
   const overBudget = () => Date.now() - started > MIRROR_BUDGET_MS;
   const failed: { name: string; reason: string }[] = [];
   const str = (v: unknown) => (v === null || v === undefined || v === "" ? null : String(v));
-
-  const root = await run(a => resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id));
-
-  // ── 今の形 ──
-  const folders = rows.filter(r => r.is_folder);
-  const folderById = new Map(folders.map(f => [String(f.id), f]));
-  /** ファイルボックスのフォルダ（null = ルート）に対応する Drive のフォルダ。まだ写していなければ null */
-  const driveFolderOf = (parentId: unknown): string | null =>
-    parentId ? str(folderById.get(String(parentId))?.drive_mirror_id) : root;
-
-  // ファイルは同じフォルダの同名の行が同じファイルの版（api/project-files と同じ見分け方）
-  type Group = {
-    rows: PfRow[]; latest: PfRow;
-    mirrorId: string | null; mirrorVersion: number; mirrorParent: string | null; mirrorName: string | null; error: string | null;
-  };
-  const groups = new Map<string, Group>();
-  for (const r of rows) {
-    if (r.is_folder || r.external_provider === "google" || !r.file_path) continue;
-    const key = `${r.parent_id ?? ""}\u0000${r.file_name}`;
-    const g = groups.get(key);
-    if (!g) {
-      groups.set(key, { rows: [r], latest: r, mirrorId: null, mirrorVersion: 0, mirrorParent: null, mirrorName: null, error: null });
-    } else {
-      g.rows.push(r);
-      if (Number(r.version ?? 0) > Number(g.latest.version ?? 0)) g.latest = r;
-    }
-  }
-  for (const g of groups.values()) {
-    // 新しい版の行にはまだ書いていないので、写しの状態は「写しを持つ行のうち、いちばん新しい版を入れたもの」から読む
-    const mirrored = g.rows.filter(r => r.drive_mirror_id)
-      .sort((a, b) => Number(b.drive_mirror_version ?? 0) - Number(a.drive_mirror_version ?? 0))[0];
-    if (mirrored) {
-      g.mirrorId = String(mirrored.drive_mirror_id);
-      g.mirrorVersion = Number(mirrored.drive_mirror_version ?? 0);
-      g.mirrorParent = str(mirrored.drive_mirror_parent);
-      g.mirrorName = str(mirrored.drive_mirror_name);
-    }
-    g.error = str(g.latest.drive_mirror_error);
-  }
-  // 元ファイルのまま追加したもの（external_linked）は他の人のファイルなので移さない
-  const googleRows = rows.filter(r =>
-    !r.is_folder && r.external_provider === "google" && r.external_id && !r.external_linked);
-  // KAIZEN2611-025 元ファイルのまま追加したもの（ファイル・元のフォルダのまま追加したフォルダ）には、ショートカットを置く
-  const linkedRows = rows.filter(r =>
-    !r.is_folder && r.external_provider === "google" && r.external_id && r.external_linked);
-  /** ショートカットの ID。万一参照先と同じ ID が入っていたら使わない（参照先を動かす・ゴミ箱へ入れることになるため） */
-  const shortcutOf = (r: PfRow): string | null => {
-    const id = str(r.drive_mirror_id);
-    return id && id !== str(r.external_id) ? id : null;
+  const eligible = (list: PfRow[]) => retry || !list.some(r => r.drive_mirror_error);
+  const fail = async (list: PfRow[], name: string, reason: string) => {
+    failed.push({ name, reason });
+    for (const r of list) r.drive_mirror_error = reason;
+    await writeMirror(sb, list.map(r => String(r.id)), { drive_mirror_error: reason });
   };
 
-  // ── Drive 側で消された・動かされた写しを見つける（開いたときだけ） ──
-  // Drive のフォルダごとに中身を一覧し、写しが期待した場所に無ければ1件ずつ確かめる。
-  // 一覧に出ない（作ったトークンが違う）だけのこともあるので、消えたと決めるのは files.get で確かめてから。
-  if (verify) {
-    const listedFolders = new Set<string>();
-    const seen = new Map<string, { name: string; parents: string[] }>();
-    const driveFolderIds = [...new Set([root, ...folders.map(f => str(f.drive_mirror_id)).filter((x): x is string => !!x)])];
-    for (const fid of driveFolderIds) {
-      if (overBudget()) break;
-      try {
-        await run(async ({ accessToken }) => {
-          let pageToken = "";
-          for (let page = 0; page < 20; page++) {
-            const params = new URLSearchParams({
-              q: `'${q(fid)}' in parents and trashed=false`,
-              fields: "nextPageToken,files(id,name,parents)",
-              pageSize: "100", supportsAllDrives: "true", includeItemsFromAllDrives: "true",
-            });
-            if (cfg.sharedDriveId) { params.set("corpora", "drive"); params.set("driveId", cfg.sharedDriveId); }
-            if (pageToken) params.set("pageToken", pageToken);
-            const listed = await drive(accessToken, `/files?${params}`);
-            for (const f of listed?.files ?? []) {
-              seen.set(String(f.id), { name: String(f.name ?? ""), parents: (f.parents ?? []).map(String) });
-            }
-            pageToken = String(listed?.nextPageToken ?? "");
-            if (!pageToken) break;
-          }
-        });
-        listedFolders.add(fid);
-      } catch { /* 見えないフォルダは確かめられない。そこにある写しは消えたと決めない */ }
-    }
+  const plan = mirrorCleanupPlan(rows);
+  await writeMirror(sb, plan.leftovers.map(r => String(r.id)), MIRROR_CLEARED);
 
-    /** 写しの今の姿。消えた（ゴミ箱・どのトークンからも見えない）なら null。確かめられなければ undefined */
-    const actual = async (id: string, expectedParent: string | null, firstId?: string | null) => {
-      const hit = seen.get(id);
-      if (hit) return hit;
-      if (!expectedParent || !listedFolders.has(expectedParent) || overBudget()) return undefined;
-      try {
-        const info = await run(({ accessToken }) =>
-          drive(accessToken, `/files/${encodeURIComponent(id)}?supportsAllDrives=true&fields=id,name,parents,trashed`),
-        firstId);
-        if (info?.trashed) return null;
-        return { name: String(info?.name ?? ""), parents: (info?.parents ?? []).map(String) };
-      } catch (e) {
-        if (e instanceof HttpError && e.status === 404) return null;
-        return undefined;
-      }
-    };
-
-    for (const f of folders) {
-      const id = str(f.drive_mirror_id);
-      if (!id) continue;
-      const a = await actual(id, str(f.drive_mirror_parent));
-      if (a === undefined) continue;
-      if (a === null) {
-        // Drive で消された。作り直す（中の写しも一緒に消えているので、下のファイルの確認で入れ直しになる）
-        f.drive_mirror_id = null; f.drive_mirror_parent = null; f.drive_mirror_name = null;
-        await writeMirror(sb, [String(f.id)], { drive_mirror_id: null, drive_mirror_parent: null, drive_mirror_name: null });
-      } else {
-        f.drive_mirror_parent = a.parents[0] ?? null; f.drive_mirror_name = a.name;
-      }
-    }
-    for (const g of groups.values()) {
-      if (!g.mirrorId) continue;
-      const a = await actual(g.mirrorId, g.mirrorParent);
-      if (a === undefined) continue;
-      if (a === null) {
-        g.mirrorId = null; g.mirrorParent = null; g.mirrorName = null; g.mirrorVersion = 0;
-        await writeMirror(sb, g.rows.map(r => String(r.id)),
-          { drive_mirror_id: null, drive_mirror_version: null, drive_mirror_parent: null, drive_mirror_name: null });
-      } else {
-        g.mirrorParent = a.parents[0] ?? null; g.mirrorName = a.name;
-      }
-    }
-    // ショートカットは追加した人のトークンで作ることが多く、管理者のトークンの一覧には出ないことがある。
-    // 確かめるときも追加した人のトークンから先に試す（見えないだけで「消えた」と決めて作り直すと、二重にできる）
-    for (const r of linkedRows) {
-      const id = shortcutOf(r);
-      if (!id) continue;
-      const a = await actual(id, str(r.drive_mirror_parent), str(r.owner_id));
-      if (a === undefined) continue;
-      if (a === null) {
-        // Drive で消された。作り直す
-        r.drive_mirror_id = null; r.drive_mirror_parent = null; r.drive_mirror_name = null;
-        await writeMirror(sb, [String(r.id)], { drive_mirror_id: null, drive_mirror_parent: null, drive_mirror_name: null });
-      } else {
-        r.drive_mirror_parent = a.parents[0] ?? null; r.drive_mirror_name = a.name;
-      }
-    }
-  }
-
-  // ── 差を見つける ──
-  // 前に失敗したもの（drive_mirror_error）は、開いたとき（verify）だけ試し直す。
-  // 操作のたびに試し直すと、直せない失敗（権限が無いなど）で毎回時間を使ってしまう
-  const retryable = (error: unknown) => verify || !error;
-  const folderPending = (f: PfRow) => retryable(f.drive_mirror_error) && (
-    !f.drive_mirror_id || !!f.drive_mirror_error
-    || str(f.drive_mirror_parent) !== driveFolderOf(f.parent_id) || str(f.drive_mirror_name) !== String(f.file_name));
-  const groupPending = (g: Group) => {
-    if (g.latest.acl_id) return !!g.mirrorId;
-    return retryable(g.error) && (
-      !g.mirrorId || !!g.error || g.mirrorVersion < Number(g.latest.version ?? 0)
-      || g.mirrorParent !== driveFolderOf(g.latest.parent_id) || g.mirrorName !== String(g.latest.file_name));
-  };
-  // 親のフォルダがまだ写していないもの（driveFolderOf が null）も数える。この呼び出しでフォルダを作ったあとに移せるように
-  // （ここで外すと、フォルダを作った回には移されず、次の呼び出しまで残ってしまう）
-  const googlePending = (r: PfRow) => retryable(r.drive_mirror_error)
-    && (!!r.drive_mirror_error || !driveFolderOf(r.parent_id) || str(r.drive_mirror_parent) !== driveFolderOf(r.parent_id));
-  // 元ファイルのまま追加したもの：限定公開ならショートカットがあるときだけ（ゴミ箱へ入れる）。
-  // それ以外は、ショートカットが無い・前に失敗した・置き場所か名前がファイルボックスと違うとき
-  const linkedPending = (r: PfRow) => {
-    if (r.acl_id) return !!shortcutOf(r);
-    return retryable(r.drive_mirror_error) && (
-      !shortcutOf(r) || !!r.drive_mirror_error
-      || str(r.drive_mirror_parent) !== driveFolderOf(r.parent_id) || str(r.drive_mirror_name) !== String(r.file_name));
-  };
-
-  // フォルダは親から順に（親の Drive のフォルダが無いと子を作れない）
+  const originals = plan.originals.filter(r => eligible([r]));
+  const copies = [...plan.copies.entries()].filter(([, list]) => eligible(list));
+  const folderById = new Map(rows.filter(r => r.is_folder).map(f => [String(f.id), f]));
   const depthOf = (f: PfRow): number => {
     let d = 0; let cur = f.parent_id ? folderById.get(String(f.parent_id)) : undefined;
     const guard = new Set<string>();
     while (cur && !guard.has(String(cur.id))) { guard.add(String(cur.id)); d++; cur = cur.parent_id ? folderById.get(String(cur.parent_id)) : undefined; }
     return d;
   };
-  const pendingFolders = folders.filter(folderPending).sort((a, b) => depthOf(a) - depthOf(b));
-  const pendingGroups = [...groups.values()].filter(groupPending);
-  const pendingGoogle = googleRows.filter(googlePending);
-  const pendingLinked = linkedRows.filter(linkedPending);
-  const pending = pendingFolders.length + pendingGroups.length + pendingGoogle.length + pendingLinked.length;
+  // フォルダは深いものから（子のフォルダを先に入れると、親のフォルダが空になる）
+  const folders = plan.folders.filter(f => eligible([f])).sort((a, b) => depthOf(b) - depthOf(a));
+  const pending = originals.length + copies.length + folders.length;
   let done = 0;
+  if (pending === 0) return { pending, done, remaining: 0, failed, skipped: false };
 
-  // ── フォルダ ──
-  for (const f of pendingFolders) {
-    if (overBudget()) break;
-    const parent = driveFolderOf(f.parent_id);
-    if (!parent) continue; // 親のフォルダの写しがまだ無い（親が失敗した）。次の呼び出しで
-    const name = String(f.file_name);
-    try {
-      let id = str(f.drive_mirror_id);
-      if (id) {
-        try {
-          await run(({ accessToken }) => moveDriveItem(accessToken, id as string,
-            { name, toParent: parent, fromParent: str(f.drive_mirror_parent) }));
-        } catch (e) {
-          if (!(e instanceof HttpError && e.status === 404)) throw e;
-          id = null; // どのトークンからも見えない。作り直す
-        }
-      }
-      if (!id) {
-        const created = await run(({ accessToken }) =>
-          drive(accessToken, "/files?supportsAllDrives=true&fields=id", {
-            method: "POST", body: { name, mimeType: FOLDER_MIME, parents: [parent] },
-          }));
-        if (!created?.id) throw new HttpError(502, `Googleドライブに「${name}」フォルダを作成できませんでした`);
-        id = String(created.id);
-      }
-      f.drive_mirror_id = id; f.drive_mirror_parent = parent; f.drive_mirror_name = name; f.drive_mirror_error = null;
-      await writeMirror(sb, [String(f.id)],
-        { drive_mirror_id: id, drive_mirror_parent: parent, drive_mirror_name: name, drive_mirror_error: null });
-      done++;
-    } catch (e) {
-      const reason = mirrorErrorText(e);
-      failed.push({ name, reason });
-      await writeMirror(sb, [String(f.id)], { drive_mirror_error: reason });
-    }
-  }
+  const root = await run(a => resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id));
+  // プロジェクトのフォルダ・指定したフォルダは、何があってもゴミ箱へ入れない
+  const keep = new Set([root, str(cfg.sharedFolderId)].filter((x): x is string => !!x));
+  // Googleのファイルの原本・元ファイルのまま追加したものの参照先。これと同じ ID はゴミ箱へ入れない
+  const protectedIds = new Set(rows
+    .filter(r => r.external_provider === "google" && r.external_id).map(r => String(r.external_id)));
+  const mirrorFolderIds = new Set(plan.folders.map(f => String(f.drive_mirror_id)));
 
-  // ── ファイル ──
-  for (const g of pendingGroups) {
-    if (overBudget()) break;
-    const latest = g.latest;
-    const name = String(latest.file_name);
-    const ids = g.rows.map(r => String(r.id));
-    try {
-      // 限定公開：写さない。写しがあればゴミ箱へ（公開に戻したら、写しが無いので入れ直しになる）
-      if (latest.acl_id) {
-        if (g.mirrorId) await trashDriveItem(run, g.mirrorId);
-        await writeMirror(sb, ids, {
-          drive_mirror_id: null, drive_mirror_version: null, drive_mirror_parent: null,
-          drive_mirror_name: null, drive_mirror_error: null,
-        });
-        done++;
-        continue;
-      }
-      const parent = driveFolderOf(latest.parent_id);
-      if (!parent) continue;
-      const version = Number(latest.version ?? 0);
-      let id = g.mirrorId;
-      if (!id || g.mirrorVersion < version) {
-        const { data: blob, error: dlErr } = await sb.storage.from(STAGING_BUCKET).download(String(latest.file_path));
-        if (dlErr || !blob) throw new HttpError(502, "ファイルボックスのファイルを読み出せませんでした");
-        const bytes = Buffer.from(await blob.arrayBuffer());
-        const type = String(latest.file_type ?? "")
-          || MIRROR_EXT_MIME[splitName(name).ext.replace(/^\./, "").toLowerCase()] || null;
-        if (id) {
-          try {
-            await run(({ accessToken }) => uploadMirrorFile(accessToken, bytes, type,
-              { name, parent, existingId: id, fromParent: g.mirrorParent ?? undefined }));
-          } catch (e) {
-            if (!(e instanceof HttpError && e.status === 404)) throw e;
-            id = null; // どのトークンからも見えない。新しく入れる
-          }
-        }
-        if (!id) id = await run(({ accessToken }) => uploadMirrorFile(accessToken, bytes, type, { name, parent }));
-      } else {
-        try {
-          await run(({ accessToken }) => moveDriveItem(accessToken, id as string,
-            { name, toParent: parent, fromParent: g.mirrorParent }));
-        } catch (e) {
-          if (!(e instanceof HttpError && e.status === 404)) throw e;
-          // 写しが見えなくなった。版を 0 にして、次の呼び出しで新しく入れる
-          await writeMirror(sb, ids, { drive_mirror_id: null, drive_mirror_version: null });
-          throw e;
-        }
-      }
-      await writeMirror(sb, ids, {
-        drive_mirror_id: id, drive_mirror_version: version, drive_mirror_parent: parent,
-        drive_mirror_name: name, drive_mirror_error: null,
-      });
-      done++;
-    } catch (e) {
-      const reason = mirrorErrorText(e);
-      failed.push({ name, reason });
-      await writeMirror(sb, [String(latest.id)], { drive_mirror_error: reason });
-    }
-  }
-
-  // ── Googleのファイル（対応する Drive のフォルダへ移す） ──
-  for (const r of pendingGoogle) {
-    if (overBudget()) break;
-    const parent = driveFolderOf(r.parent_id);
-    if (!parent) continue;
-    try {
-      // 作った人のトークンから先に試す（drive.file では作ったトークンからしか見えないため）
-      await run(({ accessToken }) => moveDriveItem(accessToken, String(r.external_id), { toParent: parent }),
-        str(r.owner_id));
-      await writeMirror(sb, [String(r.id)], { drive_mirror_parent: parent, drive_mirror_error: null });
-      done++;
-    } catch (e) {
-      const reason = e instanceof HttpError && e.status === 404
-        ? "このファイルを移動できるGoogleアカウントが見つかりません（作成者のGoogle連携が切れている可能性があります）"
-        : mirrorErrorText(e);
-      failed.push({ name: String(r.file_name), reason });
-      await writeMirror(sb, [String(r.id)], { drive_mirror_error: reason });
-    }
-  }
-
-  // ── 元ファイルのまま追加したもの（参照先を指すショートカットを置く。参照先には触らない） ──
-  // トークンは「追加した人 → 組織の管理者 → 本人」の順。drive.file では、参照先は Picker で選んだ追加した人に、
-  // 写しのフォルダは作った人（多くは管理者）に見えるため。どのトークンでも作れなければ失敗として残し、開いたときに試し直す
-  for (const r of pendingLinked) {
+  // ── 手順1：Googleのファイルの原本を、プロジェクトのフォルダの直下へ戻す ──
+  for (const r of originals) {
     if (overBudget()) break;
     const name = String(r.file_name);
-    const owner = str(r.owner_id);
-    let id = shortcutOf(r);
     try {
-      // 限定公開：ショートカットを置かない。あればゴミ箱へ（公開に戻したら、ショートカットが無いので作り直しになる）
-      if (r.acl_id) {
-        if (id) await trashDriveItem(run, id, owner);
-        await writeMirror(sb, [String(r.id)], {
-          drive_mirror_id: null, drive_mirror_parent: null, drive_mirror_name: null, drive_mirror_error: null,
-        });
-        done++;
-        continue;
-      }
-      const parent = driveFolderOf(r.parent_id);
-      if (!parent) continue; // 親のフォルダの写しがまだ無い。次の呼び出しで
-      if (id) {
-        try {
-          await run(({ accessToken }) => moveDriveItem(accessToken, id as string,
-            { name, toParent: parent, fromParent: str(r.drive_mirror_parent) }), owner);
-        } catch (e) {
-          if (!(e instanceof HttpError && e.status === 404)) throw e;
-          id = null; // どのトークンからも見えない。作り直す
-        }
-      }
-      if (!id) {
-        const created = await run(({ accessToken }) =>
-          drive(accessToken, "/files?supportsAllDrives=true&fields=id", {
-            method: "POST",
-            body: { name, mimeType: SHORTCUT_MIME, shortcutDetails: { targetId: String(r.external_id) }, parents: [parent] },
-          }), owner);
-        if (!created?.id) throw new HttpError(502, `Googleドライブに「${name}」のショートカットを作成できませんでした`);
-        id = String(created.id);
-      }
-      r.drive_mirror_id = id; r.drive_mirror_parent = parent; r.drive_mirror_name = name; r.drive_mirror_error = null;
-      await writeMirror(sb, [String(r.id)],
-        { drive_mirror_id: id, drive_mirror_parent: parent, drive_mirror_name: name, drive_mirror_error: null });
+      // 作った人のトークンから先に試す（drive.file では作ったトークンからしか見えないため）
+      await run(async ({ accessToken }) => {
+        const gid = encodeURIComponent(String(r.external_id));
+        const info = await drive(accessToken, `/files/${gid}?supportsAllDrives=true&fields=id,parents,trashed`);
+        const parents: string[] = Array.isArray(info?.parents) ? info.parents.map(String) : [];
+        // 写しのフォルダにあるときだけ戻す。直下にある・Drive で別の場所へ動かされた・ゴミ箱にあるものはそのまま
+        const from = parents.filter(p => mirrorFolderIds.has(p) || p === str(r.drive_mirror_parent));
+        if (info?.trashed || parents.includes(root) || from.length === 0 || keep.has(from[0])) return;
+        await moveDriveItem(accessToken, String(r.external_id), { toParent: root, fromParent: from.join(",") });
+      }, str(r.owner_id));
+      r.drive_mirror_parent = null;
+      await writeMirror(sb, [String(r.id)], MIRROR_CLEARED);
       done++;
     } catch (e) {
-      const reason = e instanceof HttpError && e.status === 404
-        ? "ショートカットを作成できるGoogleアカウントが見つかりません（追加した人のGoogle連携が切れているか、参照先・写しのフォルダが見えない可能性があります）"
-        : mirrorErrorText(e);
-      failed.push({ name, reason });
-      await writeMirror(sb, [String(r.id)], { drive_mirror_error: reason });
+      await fail([r], name, e instanceof HttpError && e.status === 404
+        ? "このファイルを移動できるGoogleアカウントが見つかりません（作成者のGoogle連携が切れている可能性があります。Googleドライブで手でプロジェクトのフォルダへ移してください）"
+        : mirrorErrorText(e));
     }
   }
 
-  return { pending, done, remaining: Math.max(0, pending - done), failed: failed.slice(0, 20), skipped: false };
+  // ── 手順2：アップロードしたファイルの写し・ショートカットをゴミ箱へ入れる ──
+  for (const [id, list] of copies) {
+    if (overBudget()) break;
+    const name = String(list[0].file_name);
+    // ショートカットは追加した人のトークンで作ったことがあるので、そちらから先に試す
+    const linked = list.some(r => r.external_provider === "google");
+    try {
+      if (!protectedIds.has(id) && !keep.has(id)) {
+        await run(({ accessToken }) =>
+          drive(accessToken, `/files/${encodeURIComponent(id)}?supportsAllDrives=true&fields=id`, {
+            method: "PATCH", body: { trashed: true },
+          }), linked ? str(list[0].owner_id) : null);
+      }
+      for (const r of list) r.drive_mirror_id = null;
+      await writeMirror(sb, list.map(r => String(r.id)), MIRROR_CLEARED);
+      done++;
+    } catch (e) {
+      await fail(list, name, mirrorErrorText(e));
+    }
+  }
+
+  // ── 手順3：中が空になった写しのフォルダをゴミ箱へ入れる ──
+  // 手順1で戻せなかった原本が入っている写しのフォルダと、その上のフォルダは入れない（原本を巻き込まないため）
+  const holding = new Set<string>();
+  const folderByMirror = new Map(plan.folders.map(f => [String(f.drive_mirror_id), f]));
+  for (const r of plan.originals) {
+    let cur = str(r.drive_mirror_parent) ? folderByMirror.get(String(r.drive_mirror_parent)) : undefined;
+    const guard = new Set<string>();
+    while (cur && !guard.has(String(cur.id))) {
+      guard.add(String(cur.id));
+      if (str(cur.drive_mirror_id)) holding.add(String(cur.drive_mirror_id));
+      cur = cur.parent_id ? folderById.get(String(cur.parent_id)) : undefined;
+    }
+  }
+  for (const f of folders) {
+    if (overBudget()) break;
+    const id = String(f.drive_mirror_id);
+    const name = String(f.file_name);
+    try {
+      if (holding.has(id)) {
+        throw new HttpError(409, "中に Googleのファイルの原本が残っているため、ゴミ箱へ入れていません（原本をプロジェクトのフォルダへ戻せたら入れます）");
+      }
+      if (!keep.has(id)) {
+        await run(async ({ accessToken }) => {
+          const gid = encodeURIComponent(id);
+          const info = await drive(accessToken, `/files/${gid}?supportsAllDrives=true&fields=id,trashed`);
+          if (info?.trashed) return;
+          // 1件でも残っていれば入れない（このトークンから見えるものだけだが、原本は上の holding でも守る）
+          const params = new URLSearchParams({
+            q: `'${q(id)}' in parents and trashed=false`,
+            fields: "files(id)", pageSize: "1", supportsAllDrives: "true", includeItemsFromAllDrives: "true",
+          });
+          if (cfg.sharedDriveId) { params.set("corpora", "drive"); params.set("driveId", cfg.sharedDriveId); }
+          const listed = await drive(accessToken, `/files?${params}`);
+          if ((listed?.files ?? []).length > 0) {
+            throw new HttpError(409, "中にファイルやフォルダが残っているため、ゴミ箱へ入れていません（中を確かめて、Googleドライブで手でゴミ箱へ入れてください）");
+          }
+          await drive(accessToken, `/files/${gid}?supportsAllDrives=true&fields=id`, {
+            method: "PATCH", body: { trashed: true },
+          });
+        });
+      }
+      f.drive_mirror_id = null;
+      await writeMirror(sb, [String(f.id)], MIRROR_CLEARED);
+      done++;
+    } catch (e) {
+      await fail([f], name, mirrorErrorText(e));
+    }
+  }
+
+  return {
+    pending, done, remaining: Math.max(0, pending - done - failed.length), failed: failed.slice(0, 50), skipped: false,
+  };
 }
 
 // ============================================================
@@ -1943,12 +1622,8 @@ export default async function handler(req: any, res: any) {
       if (parentId === false) return res.status(400).json({ error: "保存先のフォルダが見つかりません" });
 
       const run = await driveActors(sb, profile, cfg, project.organization_id ? String(project.organization_id) : null);
-      // KAIZEN2611-024 共有ドライブ運用では、ファイルボックスで開いているフォルダと同じ Drive のフォルダに作る
-      // （まだ写していなければプロジェクトのフォルダに作り、mirror-sync が移す）
-      const { actor, folderId } = await run(async a => {
-        const root = await resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id);
-        return { actor: a, folderId: (await mirroredFolderFor(sb, a.accessToken, cfg, parentId)) ?? root };
-      });
+      const { actor, folderId } = await run(async a =>
+        ({ actor: a, folderId: await resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id) }));
       const accessToken = actor.accessToken;
 
       // DevTicket 側で一意な名前を先に決める。file_name は改名・削除・コメントの
@@ -1995,7 +1670,6 @@ export default async function handler(req: any, res: any) {
           .catch(() => undefined);
         return res.status(500).json({ error: error.message });
       }
-      await noteMirrorParent(sb, cfg, inserted?.id, folderId);
 
       return res.json({
         file: inserted,
@@ -2046,11 +1720,8 @@ export default async function handler(req: any, res: any) {
       const bytes = Buffer.from(await blob.arrayBuffer());
 
       const run = await driveActors(sb, profile, cfg, project.organization_id ? String(project.organization_id) : null);
-      // KAIZEN2611-024 開いているフォルダと同じ Drive のフォルダに作る（create と同じ）
-      const { actor, folderId } = await run(async a => {
-        const root = await resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id);
-        return { actor: a, folderId: (await mirroredFolderFor(sb, a.accessToken, cfg, parentId)) ?? root };
-      });
+      const { actor, folderId } = await run(async a =>
+        ({ actor: a, folderId: await resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id) }));
       const accessToken = actor.accessToken;
 
       // Google形式に拡張子は無いので落とす。DevTicket 側で一意な名前を先に押さえる。
@@ -2085,7 +1756,6 @@ export default async function handler(req: any, res: any) {
           .catch(() => undefined);
         return res.status(500).json({ error: error.message });
       }
-      await noteMirrorParent(sb, cfg, inserted?.id, folderId);
 
       // ここまで来て初めて Storage の実体を片付ける（ファイルは Drive 側の1つだけにする）
       const { error: rmErr } = await sb.storage.from(STAGING_BUCKET).remove([path]);
@@ -2142,12 +1812,8 @@ export default async function handler(req: any, res: any) {
       const bytes = Buffer.from(await blob.arrayBuffer());
 
       const run = await driveActors(sb, profile, cfg, project.organization_id ? String(project.organization_id) : null);
-      // KAIZEN2611-024 元のファイルと同じフォルダに並べるので、Drive でもそのフォルダに対応する場所に作る
-      const srcParentId = src.parent_id ? String(src.parent_id) : null;
-      const { actor, folderId } = await run(async a => {
-        const root = await resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id);
-        return { actor: a, folderId: (await mirroredFolderFor(sb, a.accessToken, cfg, srcParentId)) ?? root };
-      });
+      const { actor, folderId } = await run(async a =>
+        ({ actor: a, folderId: await resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id) }));
       const accessToken = actor.accessToken;
 
       // 名前は拡張子を落としたもの。同名の Googleファイルが既にあれば「(1)」を付ける
@@ -2189,7 +1855,6 @@ export default async function handler(req: any, res: any) {
         if (privateAclId) await sb.from("project_file_acls").delete().eq("id", privateAclId);
         return res.status(500).json({ error: error.message });
       }
-      await noteMirrorParent(sb, cfg, inserted?.id, folderId);
 
       return res.json({
         file: inserted, url: webViewLink, fileName,
@@ -2366,12 +2031,8 @@ export default async function handler(req: any, res: any) {
       const run = await driveActors(sb, profile, cfg, project.organization_id ? String(project.organization_id) : null);
       const self = run.self;
       const accessToken = self.accessToken;
-      // KAIZEN2611-024 コピーは、ファイルボックスで開いているフォルダと同じ Drive のフォルダに作る（create と同じ）。
-      // プロジェクトのフォルダの直下にもともとあるものは、これまでどおりコピーせずに追加する（mirror-sync が対応するフォルダへ移す）
-      const { actor: dest, folderId, rootFolderId } = await run(async a => {
-        const root = await resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id);
-        return { actor: a, rootFolderId: root, folderId: (await mirroredFolderFor(sb, a.accessToken, cfg, parentId)) ?? root };
-      });
+      const { actor: dest, folderId } = await run(async a =>
+        ({ actor: a, folderId: await resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id) }));
       // 保存先が本人のトークンから見えないとき。files.copy は使えず、中身を中継する
       const delegated = dest !== self;
       const people = await projectMemberEmails(sb, project as any);
@@ -2430,8 +2091,7 @@ export default async function handler(req: any, res: any) {
 
           // フォルダの名前が .drawio で終わっていても draw.io の図としては扱わない
           const drawio = !isFolder && isDrawio(src ?? {});
-          const inFolder = Array.isArray(src?.parents)
-            && (src.parents.includes(folderId) || src.parents.includes(rootFolderId));
+          const inFolder = Array.isArray(src?.parents) && src.parents.includes(folderId);
           let fileId = String(src.id);
           let webViewLink = String(src.webViewLink ?? "");
           // Google形式（スプシ・ドキュメント・スライド）だけは拡張子を持たない。
@@ -2565,6 +2225,7 @@ export default async function handler(req: any, res: any) {
       // 保存先フォルダが本人から見えないときは管理者のトークンで見る（driveActors 参照）
       // KAIZEN2611-024 共有ドライブ運用では、Googleのファイルはファイルボックスのフォルダに対応する
       // Drive のフォルダ（写し）の中にもある。プロジェクトのフォルダに加えて、写したフォルダも1つずつ見る
+      // （KAIZEN2611-027 で写すのはやめたが、mirror-cleanup が原本を直下へ戻し終えるまでは写しのフォルダに残っている）
       const folderRows = (cfg.mode === "shared_drive"
         ? (await sb.from("project_files").select("*").eq("project_id", projectId).eq("is_folder", true)
           .order("created_at", { ascending: true }).order("id", { ascending: true })).data
@@ -2768,7 +2429,8 @@ export default async function handler(req: any, res: any) {
       // oldName はクライアントから来るので、それだけを信じると別プロジェクトのフォルダを取り込みうる。
       // このプロジェクトのGoogleファイルが1件でも入っていれば、このプロジェクトのフォルダと見なす。
       // KAIZEN2611-024 で Drive に写したフォルダ・ファイル（drive_mirror_id）も、このプロジェクトのものとして数える
-      // （Googleのファイルをフォルダの写しへ移すと、プロジェクトのフォルダの直下に Googleのファイルが無くなることがあるため）
+      // （Googleのファイルをフォルダの写しへ移すと、プロジェクトのフォルダの直下に Googleのファイルが無くなることがあるため。
+      //   KAIZEN2611-027 の mirror-cleanup が片付け終えるまでは、この状態が残っている）
       const { data: ownFiles } = await sb.from("project_files").select("*").eq("project_id", projectId);
       const ownIds = new Set((ownFiles ?? []).flatMap(r => [
         r.external_provider === "google" ? String(r.external_id ?? "") : "",
@@ -3286,11 +2948,11 @@ export default async function handler(req: any, res: any) {
       return res.json({ ...result, skipped: false });
     }
 
-    // ── KAIZEN2611-024 ファイルボックスの形を Drive に写す ──────────────
-    // 画面が操作のあと・ファイルボックスを開いたとき・タブに戻ったときに呼ぶ（考え方は mirrorProject の上のコメント）。
-    // 1回で時間の許す分だけ進め、remaining が 0 になるまで画面が呼び直す（「Drive に反映中 ◯／◯件」）。
+    // ── KAIZEN2611-027 024・025 で Drive に作った写しを片付ける ──────────────
+    // ファイルボックスを開いたときに画面が呼ぶ（考え方は cleanupMirror の上のコメント）。
+    // 1回で時間の許す分だけ進め、remaining が 0 になるまで画面が呼び直す（「Googleドライブを片付け中 ◯／◯件」）。
     // 共有ドライブ運用でない組織・SQL 未適用のときは何もしない（skipped）。
-    if (action === "mirror-sync") {
+    if (action === "mirror-cleanup") {
       const projectId = String(body.projectId ?? "");
       if (!projectId) return res.status(400).json({ error: "projectId が必要です" });
       if (!(await isMember(sb, projectId, profile))) return res.status(403).json({ error: "Forbidden" });
@@ -3305,6 +2967,14 @@ export default async function handler(req: any, res: any) {
       }
       if (!(await mirrorColumnsReady(sb))) return res.json({ skipped: true, reason: "not_migrated" });
 
+      // 片付けるものが無ければ、トークンも鍵も使わずに返す（片付けが終わったあとの、ほとんどの呼び出し）
+      const rows = await projectRows(sb, projectId);
+      const plan = mirrorCleanupPlan(rows);
+      if (plan.originals.length + plan.copies.size + plan.folders.length === 0) {
+        await writeMirror(sb, plan.leftovers.map(r => String(r.id)), MIRROR_CLEARED);
+        return res.json({ pending: 0, done: 0, remaining: 0, failed: [], skipped: false });
+      }
+
       const run = await mirrorActors(sb, profile.id, orgId);
       if (!(await run.available())) return res.json({ skipped: true, reason: "no_actor", message: NO_MIRROR_ACTOR });
 
@@ -3312,132 +2982,17 @@ export default async function handler(req: any, res: any) {
       try {
         locked = await acquireMirrorLock(sb, projectId);
       } catch {
-        // 鍵のテーブルが無い（SQL が途中までしか当たっていない）など。写さずに返す
+        // 鍵のテーブルが無い（SQL が途中までしか当たっていない）など。片付けずに返す
         return res.json({ skipped: true, reason: "not_migrated" });
       }
       if (!locked) return res.json({ skipped: true, reason: "busy" });
       try {
-        const rows = await projectRows(sb, projectId);
-        return res.json(await mirrorProject(sb, profile, project, cfg, run, rows, body.verify === true));
+        // 鍵を取るまでの間に他の人が片付けを進めていることがあるので、読み直してから進める
+        const fresh = await projectRows(sb, projectId);
+        return res.json(await cleanupMirror(sb, profile, project, cfg, run, fresh, body.retry === true));
       } finally {
         await releaseMirrorLock(sb, projectId);
       }
-    }
-
-    // ── KAIZEN2611-024 削除の前に、Drive の写しをゴミ箱へ入れる ──────────
-    // 行を消すと写しの ID も消えて手が出せなくなるので、画面が api/project-files/delete より「前」に呼ぶ。
-    //   ファイル … 写し（同じファイルの全版で1つ）をゴミ箱へ
-    //   フォルダ … Drive のフォルダをゴミ箱へ（中の写しも一緒に入る）。keepGoogle のときは、中にある
-    //              Googleのファイルを先にプロジェクトのフォルダへ出してから入れる（削除の確認で「Drive には残す」を選んだとき）
-    //   Googleのファイル … 何もしない（Drive の実体は trash が受け持つ）
-    //   元ファイルのまま追加したもの … ショートカットだけをゴミ箱へ。参照先には触らない（KAIZEN2611-025）
-    // 失敗しても画面は削除を続ける（Dev Ticket の操作は止めない）。
-    if (action === "mirror-trash") {
-      const fileId = String(body.fileId ?? "");
-      if (!fileId) return res.status(400).json({ error: "fileId が必要です" });
-      const keepGoogle = body.keepGoogle !== false;
-
-      const { data: origin } = await sb.from("project_files").select("*").eq("id", fileId).maybeSingle();
-      if (!origin) return res.status(404).json({ error: "File not found" });
-      if (!(await isMember(sb, String(origin.project_id), profile))) return res.status(403).json({ error: "Forbidden" });
-      // この後に呼ばれる api/project-files/delete と同じ規則で止める（trash と同じ理由）
-      const blocker = await fileDeleteBlocker(sb, profile, origin as PfRow & { id: string; project_id: string });
-      if (blocker) return res.status(403).json({ error: blocker });
-
-      const none = { trashed: 0, failed: [] as { name: string; reason: string }[] };
-      const linked = origin.external_provider === "google" && !!origin.external_linked;
-      if ((origin.external_provider === "google" && !linked) || !("drive_mirror_id" in origin)) return res.json(none);
-
-      const { data: project } = await sb.from("projects")
-        .select("id, name, organization_id").eq("id", String(origin.project_id)).maybeSingle();
-      if (!project) return res.status(404).json({ error: "プロジェクトが見つかりません" });
-      const orgId = project.organization_id ? String(project.organization_id) : null;
-      const cfg = await orgConfig(sb, orgId);
-      if (cfg.mode !== "shared_drive" || !cfg.sharedFolderId) return res.json(none);
-
-      const run = await mirrorActors(sb, profile.id, orgId);
-      const failed: { name: string; reason: string }[] = [];
-      let trashed = 0;
-
-      // 元ファイルのまま追加したもの：ショートカットだけをゴミ箱へ（作った追加した人のトークンから先に試す）。
-      // 参照先と同じ ID は入れない（参照先をゴミ箱へ入れてしまうため）
-      if (linked) {
-        const shortcut = String(origin.drive_mirror_id ?? "");
-        if (!shortcut || shortcut === String(origin.external_id ?? "")) return res.json(none);
-        try {
-          await trashDriveItem(run, shortcut, origin.owner_id ? String(origin.owner_id) : null);
-          trashed++;
-        } catch (e) {
-          failed.push({ name: String(origin.file_name), reason: mirrorErrorText(e) });
-        }
-        return res.json({ trashed, failed });
-      }
-
-      const rows = await projectRows(sb, String(origin.project_id));
-
-      if (origin.is_folder) {
-        if (!origin.drive_mirror_id) return res.json(none);
-        if (keepGoogle) {
-          // フォルダの中（入れ子の中まで）にある Googleのファイルのうち、写したフォルダの中へ移したもの
-          const byParent = new Map<string, PfRow[]>();
-          for (const r of rows) {
-            const k = String(r.parent_id ?? "");
-            const list = byParent.get(k);
-            if (list) list.push(r); else byParent.set(k, [r]);
-          }
-          const inside: PfRow[] = [];
-          const stack = [String(origin.id)];
-          const visited = new Set<string>();
-          while (stack.length) {
-            const cur = stack.pop() as string;
-            if (visited.has(cur)) continue;
-            visited.add(cur);
-            for (const c of byParent.get(cur) ?? []) {
-              if (c.external_provider === "google" && c.external_id && !c.external_linked && c.drive_mirror_parent) inside.push(c);
-              stack.push(String(c.id));
-            }
-          }
-          if (inside.length > 0) {
-            try {
-              const root = await run(a => resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id));
-              for (const g of inside) {
-                try {
-                  await run(({ accessToken }) =>
-                    moveDriveItem(accessToken, String(g.external_id), { toParent: root }), g.owner_id ? String(g.owner_id) : null);
-                } catch (e) {
-                  failed.push({ name: String(g.file_name), reason: mirrorErrorText(e) });
-                }
-              }
-            } catch (e) {
-              failed.push({ name: String(origin.file_name), reason: mirrorErrorText(e) });
-            }
-          }
-          // 出せなかった Googleのファイルがあるときは、フォルダごとゴミ箱へ入れない（巻き添えで消さない）
-          if (failed.length > 0) return res.json({ trashed: 0, failed });
-        }
-        try {
-          await trashDriveItem(run, String(origin.drive_mirror_id));
-          trashed++;
-        } catch (e) {
-          failed.push({ name: String(origin.file_name), reason: mirrorErrorText(e) });
-        }
-        return res.json({ trashed, failed });
-      }
-
-      // ファイル：同じフォルダの同名の行（＝同じファイルの全版）の写し
-      const ids = [...new Set(rows
-        .filter(r => !r.is_folder && r.external_provider !== "google"
-          && String(r.parent_id ?? "") === String(origin.parent_id ?? "") && r.file_name === origin.file_name)
-        .map(r => String(r.drive_mirror_id ?? "")).filter(Boolean))];
-      for (const id of ids) {
-        try {
-          await trashDriveItem(run, id);
-          trashed++;
-        } catch (e) {
-          failed.push({ name: String(origin.file_name), reason: mirrorErrorText(e) });
-        }
-      }
-      return res.json({ trashed, failed });
     }
 
     return res.status(404).json({ error: "Unknown action" });

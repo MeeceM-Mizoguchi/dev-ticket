@@ -41,8 +41,8 @@ import {
   openGoogleFile, openGoogleFileEnsuringAccess, ensureGoogleAccess, renameGoogleFile, setGoogleLinkShare, syncGoogleNames,
   convertExistingFile, exportGoogleToOffice, startGoogleOAuth, DRAWIO_OPEN_HINT, officeOnDriveHint, trashGoogleFiles,
   syncGoogleFileAcl, requestGoogleTextExtract,
-  requestDriveMirror, setDriveMirrorEnabled, subscribeDriveMirror, trashDriveMirror,
-  type GoogleDriveProjectConfig, type GoogleDriveMode, type TrashResult, type DriveMirrorProgress,
+  requestDriveCleanup, subscribeDriveCleanup,
+  type GoogleDriveProjectConfig, type GoogleDriveMode, type TrashResult, type DriveCleanupProgress,
 } from "@/app/lib/googleDrive";
 import { GoogleAppsButton } from "@/app/components/files/GoogleAppsButton";
 import { useGoogleLinkGate } from "@/app/hooks/useGoogleLinkGate";
@@ -67,11 +67,12 @@ const OFFICE_EXPORT_KIND: Partial<Record<FileKind, GoogleAppKind>> = {
 // Google 側で名前を変える操作はどう急いでもこれより時間がかかるので、取りこぼさない。
 // 画面遷移・リロードのときは間引かず必ず同期する。
 const DRIVE_SYNC_MIN_INTERVAL_MS = 10_000;
-// KAIZEN2611-024 Drive 側で写しが消された・動かされたかを確かめる間隔（Drive のフォルダを1つずつ一覧するので間引く）。
-// 画面遷移・リロードのときは間引かず必ず確かめる。操作のあとの写しは、確かめずに差だけを埋める
-const DRIVE_MIRROR_VERIFY_INTERVAL_MS = 60_000;
-// 「Drive に反映中」を出すまでの待ち。1件だけの写しはすぐ終わるので、一瞬だけ出てチラつかないようにする
-const DRIVE_MIRROR_BANNER_DELAY_MS = 1500;
+// KAIZEN2611-027 タブに戻ったときに Drive の写しの片付けを頼む間隔（画面遷移・リロードのときは間引かない）
+const DRIVE_CLEANUP_INTERVAL_MS = 60_000;
+// 「Googleドライブを片付け中」を出すまでの待ち。すぐ終わる片付けで、一瞬だけ出てチラつかないようにする
+const DRIVE_CLEANUP_BANNER_DELAY_MS = 1500;
+// 片付けられなかったものを、名前と理由で並べる件数（残りは「ほか◯件」）
+const DRIVE_CLEANUP_FAILED_SHOWN = 5;
 // パンくずのドロップ先を表すキー。ルートは folderId が null なので代わりにこれを使う
 const ROOT_CRUMB = "__root__";
 const TOO_MANY_MSG =`一度に扱えるのは ${MAX_UPLOAD_ENTRIES} 件までです。先頭の ${MAX_UPLOAD_ENTRIES} 件だけ取り込みます`;
@@ -298,15 +299,16 @@ function StorageUsageBar({ usage }: { usage: FileBoxUsage | undefined }) {
 }
 
 /**
- * KAIZEN2611-024 Googleドライブ（共有ドライブ）への写しの進み具合。
- * 反映中は「Googleドライブに反映中 ◯／◯件」、終わって反映できなかったものがあれば件数と理由を出す。
- * すぐ終わる写し（操作のあとの1件など）では出さない（DRIVE_MIRROR_BANNER_DELAY_MS）。
+ * KAIZEN2611-027 KAIZEN2611-024・025 で共有ドライブに作った写しの片付けの進み具合。
+ * 片付け中は「Googleドライブを片付け中 ◯／◯件」、終わって片付けられなかったものがあれば件数と名前・理由を出す
+ * （手でゴミ箱へ入れてもらう。次に開いたときにもう一度試す）。片付けが終わったら何も出さない。
+ * すぐ終わる片付けでは出さない（DRIVE_CLEANUP_BANNER_DELAY_MS）。
  */
-function DriveMirrorBanner({ progress }: { progress: DriveMirrorProgress }) {
+function DriveCleanupBanner({ progress }: { progress: DriveCleanupProgress }) {
   const [shown, setShown] = useState(false);
   useEffect(() => {
     if (!progress.running) { setShown(false); return; }
-    const t = setTimeout(() => setShown(true), DRIVE_MIRROR_BANNER_DELAY_MS);
+    const t = setTimeout(() => setShown(true), DRIVE_CLEANUP_BANNER_DELAY_MS);
     return () => clearTimeout(t);
   }, [progress.running]);
 
@@ -315,26 +317,40 @@ function DriveMirrorBanner({ progress }: { progress: DriveMirrorProgress }) {
     borderRadius: 7, fontSize: 11, lineHeight: 1.5,
   };
   if (progress.running) {
-    if (!shown || progress.total === 0) return null;
+    if (!shown || !progress.total) return null;
     return (
       <div role="status" style={{ ...box, background: "#F3F7FE", border: "1px solid #D6E4FB", color: "#2B4C7E" }}>
         <span className="loading-dot" /><span className="loading-dot" /><span className="loading-dot" />
         <span>
-          Googleドライブに反映中{progress.total !== null && ` ${progress.done}／${progress.total}件`}
+          Googleドライブを片付け中 {progress.done}／{progress.total}件
           <span style={{ color: "#6B7FA0" }}>（このまま使えます）</span>
         </span>
       </div>
     );
   }
-  const message = progress.note
-    ?? (progress.failed.length > 0
-      ? `Googleドライブに反映できなかったものがあります（${progress.failed.length}件）。次にファイルボックスを開いたときにもう一度試します`
-      : null);
-  if (!message) return null;
+  if (progress.note) {
+    return (
+      <div role="status" style={{ ...box, background: "#FFF8EB", border: "1px solid #F5DFB3", color: "#7A5A14" }}>
+        <span>{progress.note}</span>
+      </div>
+    );
+  }
+  if (progress.failed.length === 0) return null;
+  const rest = progress.failed.length - DRIVE_CLEANUP_FAILED_SHOWN;
   return (
-    <div role="status" style={{ ...box, background: "#FFF8EB", border: "1px solid #F5DFB3", color: "#7A5A14" }}
-      title={progress.failed.map(f => `${f.name}：${f.reason}`).join("\n") || undefined}>
-      <span>{message}</span>
+    <div role="status" style={{
+      ...box, display: "block", background: "#FFF8EB", border: "1px solid #F5DFB3", color: "#7A5A14",
+    }}>
+      <div>
+        Googleドライブの写しを片付けられなかったものがあります（{progress.failed.length}件）。
+        Googleドライブで手でゴミ箱へ入れてください。次にファイルボックスを開いたときにもう一度試します
+      </div>
+      <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+        {progress.failed.slice(0, DRIVE_CLEANUP_FAILED_SHOWN).map((f, i) => (
+          <li key={i}>{f.name}：{f.reason}</li>
+        ))}
+        {rest > 0 && <li>ほか{rest}件</li>}
+      </ul>
     </div>
   );
 }
@@ -428,15 +444,14 @@ export function FileBoxPage() {
   // 一覧と同じ read で取るので、ボタンだけ遅れて出ることがない（load() 参照）。
   const [googleDrive, setGoogleDrive] = useState<GoogleDriveProjectConfig | null>(null);
 
-  // KAIZEN2611-024 共有ドライブへの写しの進み具合（「Googleドライブに反映中 ◯／◯件」）
-  const [driveMirror, setDriveMirror] = useState<DriveMirrorProgress | null>(null);
-  const lastMirrorVerifyRef = useRef(0);
-  const lastMirrorRequestRef = useRef(0);
-  const mirrorProjectId = project?.id;
+  // KAIZEN2611-027 共有ドライブに作った写しの片付けの進み具合（「Googleドライブを片付け中 ◯／◯件」）
+  const [driveCleanup, setDriveCleanup] = useState<DriveCleanupProgress | null>(null);
+  const lastCleanupRequestRef = useRef(0);
+  const cleanupProjectId = project?.id;
   useEffect(() => {
-    if (!mirrorProjectId) return;
-    return subscribeDriveMirror(mirrorProjectId, setDriveMirror);
-  }, [mirrorProjectId]);
+    if (!cleanupProjectId) return;
+    return subscribeDriveCleanup(cleanupProjectId, setDriveCleanup);
+  }, [cleanupProjectId]);
 
   // Drive 上に見つからなかった Googleファイル（project_files の id）。
   // 行は消さず、一覧に「Driveで削除済み」と出して気づけるようにする。
@@ -502,8 +517,8 @@ export function FileBoxPage() {
   /**
    * @param forceDriveSync Drive 側の変更の取り込みを間引かずに行う。
    *   画面遷移・リロードのときは true。タブ復帰のときは false（短時間の往復で叩かない）。
-   * @param fromFocus タブ復帰からの読み直し。KAIZEN2611-024 の Drive への写しを間引くのに使う
-   *   （操作のあとの読み直しは間引かない。操作の反映が遅れるため）
+   * @param fromFocus タブ復帰からの読み直し。KAIZEN2611-027 の Drive の写しの片付けを間引いて頼むのに使う
+   *   （操作のあとの読み直しでは頼まない）
    */
   const load = useCallback(async (forceDriveSync = false, fromFocus = false) => {
     if (!isSupabaseEnabled || !projectSlug) { setLoading(false); return; }
@@ -548,17 +563,12 @@ export function FileBoxPage() {
       folderName: orgResult.data?.google_shared_drive_name ?? null,
     });
 
-    // KAIZEN2611-024 共有ドライブ運用なら、ファイルボックスの今の形を Drive に写す（結果は待たない）。
-    // load は開いたとき・タブに戻ったとき・各操作のあとに通るので、ここで頼めば操作の反映と入れ直しの両方になる。
-    // Drive 側で写しが消されたかを確かめるのは、開いたときと、前に確かめてから時間が経ったときだけ
-    // タブ復帰（fromFocus）は短い間の往復で何度も呼ばないよう、Drive の同期と同じ間隔で間引く
-    const mirrorOn = driveMode === "shared_drive";
-    setDriveMirrorEnabled(p.id, mirrorOn);
-    if (mirrorOn && !(fromFocus && Date.now() - lastMirrorRequestRef.current < DRIVE_SYNC_MIN_INTERVAL_MS)) {
-      const verify = forceDriveSync || Date.now() - lastMirrorVerifyRef.current >= DRIVE_MIRROR_VERIFY_INTERVAL_MS;
-      if (verify) lastMirrorVerifyRef.current = Date.now();
-      lastMirrorRequestRef.current = Date.now();
-      requestDriveMirror(p.id, verify);
+    // KAIZEN2611-027 共有ドライブ運用なら、KAIZEN2611-024・025 で Drive に作った写しを片付ける（結果は待たない）。
+    // 開いたとき（forceDriveSync）と、タブに戻ったとき（間引く）だけ頼む。片付けが終わったら googleDrive.ts 側で呼ばなくなる
+    if (driveMode === "shared_drive" && (forceDriveSync
+      || (fromFocus && Date.now() - lastCleanupRequestRef.current >= DRIVE_CLEANUP_INTERVAL_MS))) {
+      lastCleanupRequestRef.current = Date.now();
+      requestDriveCleanup(p.id);
     }
 
     if (isAdminRole) {
@@ -1170,21 +1180,6 @@ export function FileBoxPage() {
         }
       }
 
-      // KAIZEN2611-024 共有ドライブの写し（フォルダ・ファイル）も、行を消す前にゴミ箱へ入れる。
-      // Googleのファイルの実体は上の trashGoogleFiles が受け持つので、ここでは触らない。
-      // 元ファイルのまま追加したものは、写しのフォルダに置いたショートカットだけをゴミ箱へ入れる（参照先には触らない。KAIZEN2611-025）。
-      // フォルダで「Drive には残す」を選んだときは、中の Googleのファイルをプロジェクトのフォルダへ出してから入れる。
-      // 入れられなくても Dev Ticket の削除は続ける（結果はトーストで伝える）
-      let mirrorError: string | null = null;
-      if (googleDrive?.mode === "shared_drive" && (!isGoogleFile(file) || file.externalLinked)) {
-        try {
-          const r = await trashDriveMirror(file.id, !alsoDrive);
-          if (r.failed.length > 0) mirrorError = summarize(r.failed.map(f => `${f.name}（${f.reason}）`));
-        } catch (e) {
-          mirrorError = e instanceof Error ? e.message : "Googleドライブの写しをゴミ箱へ入れられませんでした";
-        }
-      }
-
       try {
         await deleteProjectFile(file.id);
       } catch (e) {
@@ -1195,9 +1190,6 @@ export function FileBoxPage() {
       toast(!alsoDrive && (googleCount > 0 || file.externalLinked)
         ? `「${file.fileName}」をファイルボックスから削除しました。Googleドライブ上のファイルは残っています`
         : `「${file.fileName}」を削除しました`);
-      if (mirrorError) {
-        toast(`Googleドライブの写しをゴミ箱へ入れられませんでした：${mirrorError}。Googleドライブには残っています`, "error");
-      }
 
       // Drive 側の結果は別のトーストで伝える。消せなかったものに必ず気づけるようにする
       if (alsoDrive) {
@@ -1229,7 +1221,7 @@ export function FileBoxPage() {
     } finally {
       deletingRef.current = false;
     }
-  }, [toast, files, googleDrive]);
+  }, [toast, files]);
 
   // 保存や差し替えのたびに版が増えるので、一覧は同名ファイルの最新版だけを見せる。
   // (files は created_at 降順で取得済み。同じフォルダの同名なら version が大きい方を残す)
@@ -1416,7 +1408,7 @@ export function FileBoxPage() {
 
         {/* 容量（組織全体の使用量 / プランの上限） */}
         {usage !== null && <StorageUsageBar usage={usage} />}
-        {googleDrive?.mode === "shared_drive" && driveMirror && <DriveMirrorBanner progress={driveMirror} />}
+        {googleDrive?.mode === "shared_drive" && driveCleanup && <DriveCleanupBanner progress={driveCleanup} />}
 
         {/* アップロード */}
         <div ref={uploadAreaRef}
