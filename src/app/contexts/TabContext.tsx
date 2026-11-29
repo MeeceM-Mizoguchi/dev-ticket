@@ -31,8 +31,10 @@ type TabContextValue = {
   openTab: (path: string) => void;
   /** 同じ画面のタブがあればそこへ切り替え、無ければ新しいタブで開く */
   openOrFocus: (path: string) => OpenResult;
-  /** タブを閉じる(最後の1枚は閉じない) */
+  /** タブを閉じる */
   closeTab: (id: string) => void;
+  /** タブをまとめて閉じる。全部閉じたらダッシュボードのタブを1枚開く */
+  closeTabs: (ids: string[]) => void;
   /** 指定タブをアクティブ化する */
   activateTab: (id: string) => void;
   /** アクティブタブの中で遷移する(共有 navigate を呼ぶ) */
@@ -279,19 +281,30 @@ export function TabProvider({ children }: { children: ReactNode }) {
     return "opened";
   }, [openTab, setTabs, showTab]);
 
-  const closeTab = useCallback((id: string) => {
+  const closeTabs = useCallback((ids: string[]) => {
     const prev = tabsRef.current;
-    if (prev.length <= 1) return; // 最後の1枚は閉じない
-    const idx = prev.findIndex((t) => t.id === id);
-    if (idx === -1) return;
-    const next = prev.filter((t) => t.id !== id);
-    setTabs(next);
-    // 閉じたのがアクティブタブなら、隣(右優先、なければ左)へ移す
-    if (activeIdRef.current === id) {
-      const neighbor = next[idx] ?? next[idx - 1] ?? next[0];
-      showTab(neighbor.id);
+    const closing = new Set(ids);
+    const next = prev.filter((t) => !closing.has(t.id));
+    if (next.length === prev.length) return;
+    // 全部閉じたときは、ダッシュボードのタブを1枚だけ開く
+    if (next.length === 0) {
+      const tab = makeTab("/dashboard");
+      setTabs([tab]);
+      showTab(tab.id);
+      return;
     }
-  }, [setTabs, showTab]);
+    setTabs(next);
+    // 閉じたのがアクティブタブなら、すぐ右(無ければ左)の残るタブへ移す
+    const active = activeIdRef.current;
+    if (closing.has(active)) {
+      const idx = prev.findIndex((t) => t.id === active);
+      const right = prev.slice(idx + 1).find((t) => !closing.has(t.id));
+      const left = prev.slice(0, idx).reverse().find((t) => !closing.has(t.id));
+      showTab((right ?? left ?? next[0]).id);
+    }
+  }, [makeTab, setTabs, showTab]);
+
+  const closeTab = useCallback((id: string) => closeTabs([id]), [closeTabs]);
 
   const activateTab = useCallback((id: string) => {
     if (id === activeIdRef.current) return;
@@ -416,6 +429,7 @@ export function TabProvider({ children }: { children: ReactNode }) {
     openTab,
     openOrFocus,
     closeTab,
+    closeTabs,
     activateTab,
     navigateActive,
     setTabMeta,
