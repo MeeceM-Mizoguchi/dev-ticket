@@ -29,13 +29,14 @@ const MARGIN = 8;
 
 export type TipAnchor = { top: number; bottom: number; left: number };
 
+type Placed = { top: number; left: number; arrowLeft: number; below: boolean };
+
 /**
- * ツールチップの見た目そのもの。位置は実寸を測ってから決める
- * （測る前は visibility:hidden にして、左上でのちらつきを防ぐ）。
+ * 実寸を測ってから置き場所を決める（測る前は visibility:hidden にして、左上でのちらつきを防ぐ）。
+ * Tip と InteractiveTip で共通。
  */
-export function Tip({ anchor, text }: { anchor: TipAnchor; text: string }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [placed, setPlaced] = useState<{ top: number; left: number; arrowLeft: number; below: boolean } | null>(null);
+function useTipPlacement(ref: React.RefObject<HTMLDivElement | null>, anchor: TipAnchor): Placed | null {
+  const [placed, setPlaced] = useState<Placed | null>(null);
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -55,50 +56,249 @@ export function Tip({ anchor, text }: { anchor: TipAnchor; text: string }) {
     const arrowLeft = Math.min(Math.max(anchor.left + 14 - left, 10), Math.max(10, width - 16));
 
     setPlaced({ top, left, arrowLeft, below });
-  }, [anchor]);
+  }, [ref, anchor]);
+
+  return placed;
+}
+
+function TipArrow({ placed }: { placed: Placed }) {
+  return (
+    <div
+      style={{
+        position: "absolute",
+        width: 0,
+        height: 0,
+        left: placed.arrowLeft,
+        borderLeft: "5px solid transparent",
+        borderRight: "5px solid transparent",
+        ...(placed.below
+          ? { bottom: "100%", borderBottom: "6px solid #1A1714" }
+          : { top: "100%", borderTop: "6px solid #1A1714" }),
+      }}
+    />
+  );
+}
+
+const TIP_BOX_STYLE: React.CSSProperties = {
+  position: "fixed",
+  maxWidth: TIP_MAX_WIDTH,
+  background: "#1A1714",
+  color: "#fff",
+  fontSize: 11,
+  fontWeight: 600,
+  lineHeight: 1.5,
+  padding: "5px 10px",
+  borderRadius: 7,
+  // 長い文章が目的なので折り返す。URL のような切れ目のない文字列も折る
+  whiteSpace: "pre-wrap",
+  overflowWrap: "anywhere",
+  zIndex: 10000,
+  boxShadow: "0 4px 12px rgba(0,0,0,0.25)",
+};
+
+/**
+ * ツールチップの見た目そのもの。位置は実寸を測ってから決める
+ * （測る前は visibility:hidden にして、左上でのちらつきを防ぐ）。
+ */
+export function Tip({ anchor, text }: { anchor: TipAnchor; text: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const placed = useTipPlacement(ref, anchor);
 
   return (
     <div
       ref={ref}
       style={{
-        position: "fixed",
+        ...TIP_BOX_STYLE,
         top: placed?.top ?? 0,
         left: placed?.left ?? 0,
         visibility: placed ? "visible" : "hidden",
-        maxWidth: TIP_MAX_WIDTH,
-        background: "#1A1714",
-        color: "#fff",
-        fontSize: 11,
-        fontWeight: 600,
-        lineHeight: 1.5,
-        padding: "5px 10px",
-        borderRadius: 7,
-        // 長い文章が目的なので折り返す。URL のような切れ目のない文字列も折る
-        whiteSpace: "pre-wrap",
-        overflowWrap: "anywhere",
         pointerEvents: "none",
-        zIndex: 10000,
-        boxShadow: "0 4px 12px rgba(0,0,0,0.25)",
       }}
     >
       {text}
-      {placed && (
-        <div
-          style={{
-            position: "absolute",
-            width: 0,
-            height: 0,
-            left: placed.arrowLeft,
-            borderLeft: "5px solid transparent",
-            borderRight: "5px solid transparent",
-            ...(placed.below
-              ? { bottom: "100%", borderBottom: "6px solid #1A1714" }
-              : { top: "100%", borderTop: "6px solid #1A1714" }),
-          }}
-        />
-      )}
+      {placed && <TipArrow placed={placed} />}
     </div>
   );
+}
+
+/** 対象からツールチップへ移る間に閉じないための猶予 */
+const CLOSE_GRACE_MS = 200;
+
+/**
+ * マウスを乗せられて、中の文字を選択・コピーできるツールチップ（KAIZEN2611-028）。
+ * 見た目は Tip と同じ。開閉は useInteractiveTip が持つ。
+ *
+ * React のイベントはポータル越しでも React の親へ伝わるので、中での押下・クリックは
+ * ここで止める（親の行に onClick が付いていても開閉させない）。
+ */
+export function InteractiveTip({ anchor, children, onMouseEnter, onMouseLeave, onMouseDown, tipRef }: {
+  anchor: TipAnchor;
+  children: React.ReactNode;
+  onMouseEnter?: () => void;
+  onMouseLeave?: () => void;
+  onMouseDown?: () => void;
+  tipRef?: React.RefObject<HTMLDivElement | null>;
+}) {
+  const ownRef = useRef<HTMLDivElement>(null);
+  const ref = tipRef ?? ownRef;
+  const placed = useTipPlacement(ref, anchor);
+
+  return (
+    <div
+      ref={ref}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      onMouseDown={e => { e.stopPropagation(); onMouseDown?.(); }}
+      onClick={e => e.stopPropagation()}
+      onDoubleClick={e => e.stopPropagation()}
+      style={{
+        ...TIP_BOX_STYLE,
+        top: placed?.top ?? 0,
+        left: placed?.left ?? 0,
+        visibility: placed ? "visible" : "hidden",
+        // 中身が長くても画面からはみ出さない（はみ出す分は中でスクロール）
+        maxHeight: `calc(100vh - ${MARGIN * 2 + GAP}px)`,
+        overflowY: "auto",
+        padding: "8px 12px",
+        userSelect: "text",
+        WebkitUserSelect: "text",
+        cursor: "text",
+      }}
+    >
+      {children}
+      {placed && <TipArrow placed={placed} />}
+    </div>
+  );
+}
+
+/**
+ * InteractiveTip の開閉。一覧で1つだけ持ち、行ごとに bind(key) を対象要素へ渡す。
+ *
+ *   const tip = useInteractiveTip<string>();
+ *   <div {...tip.bind(sprint.id)}>…</div>
+ *   {tip.shownKey && tip.render(<中身/>)}
+ *
+ *   ・乗せて OPEN_DELAY_MS 後に出る
+ *   ・対象とツールチップのどちらかに乗っている間は出たまま（移る間は CLOSE_GRACE_MS の猶予）
+ *   ・ツールチップ内で文字を選択している最中は、外へ出ても閉じない（離したときに判定する）
+ *   ・選択した文字が残っている間は、離れても閉じない（閉じると選択が消えてコピーできない）。
+ *     外を押すと閉じる
+ *   ・Esc／スクロール（ツールチップ内のスクロールを除く）／対象の押下で閉じる
+ */
+export function useInteractiveTip<K extends string | number>(): {
+  bind: (key: K) => { onMouseEnter: (e: React.MouseEvent<HTMLElement>) => void; onMouseLeave: () => void; onMouseDown: () => void };
+  shownKey: K | null;
+  render: (content: React.ReactNode) => React.ReactNode;
+} {
+  const [shown, setShown] = useState<{ key: K; anchor: TipAnchor } | null>(null);
+  const openTimer = useRef<number | null>(null);
+  const closeTimer = useRef<number | null>(null);
+  const tipRef = useRef<HTMLDivElement | null>(null);
+  /** ツールチップ内で押したまま（文字の選択中） */
+  const selecting = useRef(false);
+  /** マウスが対象かツールチップの上にある */
+  const hovering = useRef(false);
+  /** ツールチップ内の文字が選択されている */
+  const hasSelection = () => {
+    const sel = window.getSelection();
+    const tip = tipRef.current;
+    return !!sel && !sel.isCollapsed && !!tip && !!sel.anchorNode && tip.contains(sel.anchorNode);
+  };
+
+  const clearOpen = () => { if (openTimer.current !== null) { window.clearTimeout(openTimer.current); openTimer.current = null; } };
+  const clearClose = () => { if (closeTimer.current !== null) { window.clearTimeout(closeTimer.current); closeTimer.current = null; } };
+
+  const close = useCallback(() => {
+    clearOpen();
+    clearClose();
+    selecting.current = false;
+    hovering.current = false;
+    setShown(null);
+  }, []);
+
+  const scheduleClose = useCallback(() => {
+    hovering.current = false;
+    clearOpen();
+    clearClose();
+    if (selecting.current) return;   // 選択し終わったとき（mouseup）に判定する
+    closeTimer.current = window.setTimeout(() => {
+      closeTimer.current = null;
+      if (!hovering.current && !selecting.current && !hasSelection()) setShown(null);
+    }, CLOSE_GRACE_MS);
+  }, []);
+
+  const keepOpen = useCallback(() => {
+    hovering.current = true;
+    clearClose();
+  }, []);
+
+  useEffect(() => () => { clearOpen(); clearClose(); }, []);
+
+  useEffect(() => {
+    if (!shown) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    const onUp = () => {
+      if (!selecting.current) return;
+      selecting.current = false;
+      if (!hovering.current) scheduleClose();
+    };
+    // 選択を残して離れたあとは、外を押したときに閉じる
+    const onDown = (e: MouseEvent) => {
+      if (e.target instanceof Node && tipRef.current?.contains(e.target)) return;
+      if (!hovering.current) close();
+    };
+    const onScroll = (e: Event) => {
+      if (e.target instanceof Node && tipRef.current?.contains(e.target)) return;
+      close();
+    };
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("mouseup", onUp);
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", close);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("mouseup", onUp);
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", close);
+    };
+  }, [shown, close, scheduleClose]);
+
+  const bind = (key: K) => ({
+    onMouseEnter: (e: React.MouseEvent<HTMLElement>) => {
+      keepOpen();
+      if (shown?.key === key) return;
+      clearOpen();
+      const el = e.currentTarget;
+      openTimer.current = window.setTimeout(() => {
+        openTimer.current = null;
+        if (!el.isConnected) return;
+        const r = el.getBoundingClientRect();
+        setShown({ key, anchor: { top: r.top, bottom: r.bottom, left: r.left } });
+      }, OPEN_DELAY_MS);
+    },
+    onMouseLeave: scheduleClose,
+    // 行を押して開閉したときは、用が済んだとみなす
+    onMouseDown: close,
+  });
+
+  const render = (content: React.ReactNode) => shown
+    ? createPortal(
+        <InteractiveTip
+          anchor={shown.anchor}
+          tipRef={tipRef}
+          onMouseEnter={keepOpen}
+          onMouseLeave={scheduleClose}
+          onMouseDown={() => { selecting.current = true; }}
+        >
+          {content}
+        </InteractiveTip>,
+        document.body,
+      )
+    : null;
+
+  return { bind, shownKey: shown?.key ?? null, render };
 }
 
 /** 自前でツールチップを出している要素（data-tip / TruncatedText）。この内側では title 側は黙る */
