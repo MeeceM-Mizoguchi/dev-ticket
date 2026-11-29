@@ -1,27 +1,17 @@
 import { useEffect, useRef } from "react";
-import { useLocation } from "react-router";
 import { Topbar } from "./Topbar";
 import { ProtectedRoutes } from "./AppRoutes";
-import { useTabs, type Tab } from "@/app/contexts/TabContext";
+import type { Tab } from "@/app/contexts/TabContext";
 import { useRefresh } from "@/app/contexts/RefreshContext";
-
-// アクティブタブ専用。実ルーターの現在地を TabContext へ報告し、
-// タブ見出し・復元パスを最新化する(非アクティブタブは固定パスのため不要)。
-function ActiveLocationReporter({ tabId }: { tabId: string }) {
-  const location = useLocation();
-  const tabs = useTabs();
-  useEffect(() => {
-    tabs?.setTabMeta(tabId, { path: location.pathname + location.search });
-  }, [tabId, location.pathname, location.search, tabs]);
-  return null;
-}
 
 // 1タブ分のペイン。全タブを常時マウント(keep-alive)し、
 // 非アクティブは visibility/inert で隠してスクロール位置・入力中フォーム・
 // Handsontable のグリッド状態などを保持する。
-// アクティブタブは実ルーターの現在地、非アクティブタブは固定パスで描画する。
+// 実ルーターの現在地を描くのは live のタブだけ（TabContext.resolveLocation が決める）。
+// ほかのタブは固定パスで描画する。表のタブでも、別の画面へ移る移動を見分けている間は
+// live にならず元の URL のまま描く（いったん移り先を描くと、元のタブの画面が消えてしまう）。
 // 親(TabbedShell)は position:relative のコンテナを用意する前提。
-export function TabPane({ tab, active }: { tab: Tab; active: boolean }) {
+export function TabPane({ tab, active, live }: { tab: Tab; active: boolean; live: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const { refreshNonce } = useRefresh();
 
@@ -49,14 +39,13 @@ export function TabPane({ tab, active }: { tab: Tab; active: boolean }) {
         zIndex: active ? 1 : 0,
       }}
     >
-      {active && <ActiveLocationReporter tabId={tab.id} />}
       <Topbar />
       {/* scrollbarGutter については AppShell の <main> と同じ（位置ずれ防止） */}
       <main style={{ flex: 1, overflow: "auto", scrollbarGutter: "stable" }}>
-        {/* アクティブは location 未指定(=実ルーター現在地)、非アクティブは固定。
+        {/* live は location 未指定(=実ルーター現在地)、それ以外は固定。
             refreshNonce を key にしてソフト更新時に再マウント→各ページの初期fetchを再実行する。 */}
         <div key={refreshNonce} style={{ display: "contents" }}>
-          <ProtectedRoutes location={active ? undefined : tab.path} />
+          <ProtectedRoutes location={live ? undefined : tab.path} />
         </div>
       </main>
     </div>

@@ -1,6 +1,9 @@
 import { createContext, useContext, useState, useRef, useCallback, useEffect, type ReactNode } from "react";
+import type { Location, NavigationType } from "react-router";
+import { useToast } from "@/app/contexts/ToastContext";
+import { screenKeyForPath, isScreenEntry, PROJECT_SCREENS } from "@/app/lib/tabScreenKey";
 
-// アプリ内タブ(Mac/iPad版のみ)の状態管理。
+// アプリ内タブ(Mac/iPad版・PCのブラウザ)の状態管理。
 //
 // react-router 7 は Router の入れ子を禁止するため、タブごとに MemoryRouter は
 // 作れない。代わりに単一の BrowserRouter を使い、
@@ -8,17 +11,26 @@ import { createContext, useContext, useState, useRef, useCallback, useEffect, ty
 //   - 非アクティブタブ … <Routes location> でパスを固定して keep-alive(状態保持)
 // とする。タブ切替時は「アクティブタブの保存パス」へ実ルーターを navigate する。
 // よってナビゲーションは TabPane ごとではなく、単一の navigate を共有する。
+//
+// ENHA2-059 別の画面へ移る移動（PUSH で画面の種類が変わるもの）は、新しいタブで開く。
+// 各画面の navigate・リンクは書き換えず、実ルーターの移動をここで1回ずつ見分ける
+// （resolveLocation / commitLocation）。画面の種類は lib/tabScreenKey.ts。
 
 export type Tab = { id: string; title: string; path: string };
 
-type NavFn = (path: string) => void;
+type NavFn = (path: string, opts?: { replace?: boolean }) => void;
+
+/** openOrFocus の結果。full = タブが上限のため開けなかった */
+export type OpenResult = "opened" | "focused" | "full";
 
 type TabContextValue = {
   tabs: Tab[];
   activeId: string;
   activePath: string;
-  /** 新規タブを開いてアクティブ化する */
+  /** 新規タブを開いてアクティブ化する（Ctrl＋クリック等）。上限なら今のタブの中で開く */
   openTab: (path: string) => void;
+  /** 同じ画面のタブがあればそこへ切り替え、無ければ新しいタブで開く */
+  openOrFocus: (path: string) => OpenResult;
   /** タブを閉じる(最後の1枚は閉じない) */
   closeTab: (id: string) => void;
   /** 指定タブをアクティブ化する */
@@ -29,11 +41,18 @@ type TabContextValue = {
   setTabMeta: (id: string, meta: { path: string }) => void;
   /** TabbedShell が単一 BrowserRouter の navigate を登録する */
   setNavigate: (fn: NavFn) => void;
+  /**
+   * 実ルーターの今の場所を、どのタブが描くか（描画中に呼ぶ）。null = どのタブも描かない
+   * （新しいタブを開く・切り替えの移動を待っている間。元のタブは元の URL のまま描く）。
+   */
+  resolveLocation: (location: Location, navigationType: NavigationType) => string | null;
+  /** resolveLocation で決めたことを実行する（effect で呼ぶ。1つの移動につき1回だけ） */
+  commitLocation: (location: Location) => void;
 };
 
 const TabContext = createContext<TabContextValue | null>(null);
 
-// Web/iPhone では Provider が存在しないため null を返す。
+// スマホ（タブなし）では Provider が存在しないため null を返す。
 // Sidebar 等は戻り値が null かどうかでタブモードを判定する。
 export function useTabs(): TabContextValue | null {
   return useContext(TabContext);
@@ -82,6 +101,7 @@ const PAGE_TITLES: Record<string, string> = {
   "/dashboard": "ダッシュ",
   "/projects": "PJ一覧",
   "/my-actions": "アクション",
+  "/tasks": "タスク",
   "/release-notes": "リリースノート",
   "/reports": "レポート管理",
   "/clients": "クライアント",
@@ -94,28 +114,82 @@ const PAGE_TITLES: Record<string, string> = {
   "/bug-reports": "バグ報告",
 };
 
-// パスから人間可読なタブ見出しを算出する。
+/** タブが上限のときに、別の画面へ移ったときのお知らせ */
+const TABS_FULL_MESSAGE = `タブが${MAX_TABS}枚のため、このタブの中で開きました`;
+
+// パスから人間可読なタブ見出しを算出する（「プロジェクト / 画面名」）。
 export function titleForPath(path: string): string {
-  const clean = (path.split("?")[0] || "/").replace(/\/+$/, "") || "/";
+  const clean = (path.split(/[?#]/)[0] || "/").replace(/\/+$/, "") || "/";
   if (clean === "/" || clean === "") return "ダッシュ";
   if (PAGE_TITLES[clean]) return PAGE_TITLES[clean];
-  const seg = clean.split("/").filter(Boolean);
-  const slug = seg[0];
-  if (seg.length >= 2) {
-    const sub = seg[1];
-    if (sub === "backlog") return `${slug} / バックログ`;
-    if (sub === "wiki") return `${slug} / Wiki`;
-    if (sub === "minutes") return `${slug} / 議事録`;
-    if (sub === "github") return `${slug} / GitHub`;
-    if (sub === "release-notes") return `${slug} / リリースノート`;
-    return `${slug} / ${sub}`;
-  }
-  return slug;
+  const seg = clean.split("/").filter(Boolean).map(s => { try { return decodeURIComponent(s); } catch { return s; } });
+  const [slug, sub, , fourth] = seg;
+  if (slug === "clients" && seg[2] === "notes") return "クライアント / メモ";
+  if (PAGE_TITLES[`/${slug}`]) return PAGE_TITLES[`/${slug}`];
+  if (!sub) return `${slug} / スプリント`;
+  if (sub === "wbs" && fourth === "master") return `${slug} / マスタースケジュール`;
+  if (PROJECT_SCREENS[sub]) return `${slug} / ${PROJECT_SCREENS[sub]}`;
+  // /:slug/<チケットのWBS・スプリント識別子>（例「BRU / BRU4-016」）
+  return `${slug} / ${sub}`;
 }
 
+/** 再読み込みしても開いていたタブを戻すための保存先（ブラウザのタブごと） */
+const STORAGE_KEY = "dt_app_tabs_v1";
+
+type StoredTabs = { tabs: { id: string; path: string }[]; activeId: string; counter: number };
+
+function loadStoredTabs(): StoredTabs | null {
+  try {
+    const raw = sessionStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const v = JSON.parse(raw) as StoredTabs;
+    if (!Array.isArray(v.tabs) || v.tabs.length === 0 || typeof v.activeId !== "string") return null;
+    return v;
+  } catch {
+    return null;
+  }
+}
+
+function currentUrlPath(): string {
+  return window.location.pathname + window.location.search;
+}
+
+/** 移動ごとに決めたこと */
+type Decision =
+  /** tabId のタブが、この場所を描く（そのタブの中で移る） */
+  | { kind: "live"; tabId: string; toast?: string }
+  /** 新しいタブで開く */
+  | { kind: "open"; path: string }
+  /** もう開いている同じ画面のタブへ切り替える。keep = そのタブの中身を残す（画面の入口の URL で来た） */
+  | { kind: "focus"; tabId: string; path: string; keep: boolean };
+
+/** 覚えておく移動の数（古いものから捨てる） */
+const MAX_DECISIONS = 200;
+
 export function TabProvider({ children }: { children: ReactNode }) {
-  const idCounter = useRef(0);
+  const { toast } = useToast();
   const navRef = useRef<NavFn | null>(null);
+
+  // 最初のタブは今の URL から始める。再読み込みのときは開いていたタブを戻し、
+  // 選んでいたタブは今の URL で開く
+  const initial = useRef<{ tabs: Tab[]; activeId: string; counter: number } | null>(null);
+  if (initial.current === null) {
+    const url = currentUrlPath();
+    const stored = loadStoredTabs();
+    if (stored && stored.tabs.some(t => t.id === stored.activeId)) {
+      initial.current = {
+        tabs: stored.tabs.slice(0, MAX_TABS).map(t => {
+          const path = t.id === stored.activeId ? url : t.path;
+          return { id: t.id, path, title: titleForPath(path) };
+        }),
+        activeId: stored.activeId,
+        counter: stored.counter,
+      };
+    } else {
+      initial.current = { tabs: [{ id: "tab-1", path: url, title: titleForPath(url) }], activeId: "tab-1", counter: 1 };
+    }
+  }
+  const idCounter = useRef(initial.current.counter);
 
   const makeTab = useCallback((path: string): Tab => {
     idCounter.current += 1;
@@ -123,69 +197,183 @@ export function TabProvider({ children }: { children: ReactNode }) {
     return { id, title: titleForPath(path), path };
   }, []);
 
-  const initial = useRef<Tab | null>(null);
-  if (initial.current === null) initial.current = makeTab("/dashboard");
+  const [tabs, setTabsState] = useState<Tab[]>(initial.current.tabs);
+  const [activeId, setActiveIdState] = useState<string>(initial.current.activeId);
 
-  const [tabs, setTabs] = useState<Tab[]>([initial.current]);
-  const [activeId, setActiveId] = useState<string>(initial.current.id);
-
-  // 最新の tabs を effect から参照するための ref。
+  // 最新の tabs / activeId を、イベントや描画中の判定から参照するための ref。
+  // 更新はここを通して ref も同時に進める（同じイベントの中で続けて読んでも古くならない）
   const tabsRef = useRef<Tab[]>(tabs);
-  tabsRef.current = tabs;
+  const activeIdRef = useRef(activeId);
+  const setTabs = useCallback((next: Tab[]) => { tabsRef.current = next; setTabsState(next); }, []);
+  const setActiveId = useCallback((id: string) => { activeIdRef.current = id; setActiveIdState(id); }, []);
+
+  /** location.key → 決めたこと。同じ移動を2回扱わない */
+  const decisions = useRef(new Map<string, Decision>());
+  const committed = useRef(new Set<string>());
+  /** 実ルーターの今の場所（描画中の resolveLocation で最新化） */
+  const currentLoc = useRef<{ key: string; path: string } | null>(null);
+  /**
+   * タブを切り替えたときの実ルーターの移動待ち。fromKey 以外の場所が届いたら、それが切り替えの移動。
+   * 届くまでは画面の種類の見分けをしない（切り替えの移動を「別の画面への移動」と取り違えるため）
+   */
+  const syncRef = useRef<{ fromKey: string } | null>(null);
 
   const setNavigate = useCallback((fn: NavFn) => {
     navRef.current = fn;
   }, []);
 
+  /** 表に出すタブを替え、実ルーターをそのタブの URL へ移す（もう居れば移さない） */
+  const showTab = useCallback((id: string, opts?: { replace?: boolean }) => {
+    const t = tabsRef.current.find(x => x.id === id);
+    if (!t) return;
+    setActiveId(id);
+    const cur = currentLoc.current;
+    if (cur && cur.path === t.path) {
+      decisions.current.set(cur.key, { kind: "live", tabId: id });
+      return;
+    }
+    if (cur) syncRef.current = { fromKey: cur.key };
+    navRef.current?.(t.path, opts);
+  }, [setActiveId]);
+
   const openTab = useCallback((path: string) => {
-    setTabs((prev) => {
-      if (prev.length >= MAX_TABS) return prev; // 上限超過時は開かない
-      const tab = makeTab(path);
-      setActiveId(tab.id); // activeId 変化 → 同期 effect が navigate(path) する
-      return [...prev, tab];
-    });
-  }, [makeTab]);
+    if (tabsRef.current.length >= MAX_TABS) {
+      // 上限のときは今のタブの中で開く（移動の見分けの側でお知らせを出す）
+      navRef.current?.(path);
+      return;
+    }
+    const tab = makeTab(path);
+    setTabs([...tabsRef.current, tab]);
+    showTab(tab.id);
+  }, [makeTab, setTabs, showTab]);
+
+  const openOrFocus = useCallback((path: string): OpenResult => {
+    const key = screenKeyForPath(path);
+    const target = tabsRef.current.find(t => t.id !== activeIdRef.current && screenKeyForPath(t.path) === key);
+    if (target) {
+      if (!isScreenEntry(path) && target.path !== path) {
+        setTabs(tabsRef.current.map(t => t.id === target.id ? { ...t, path, title: titleForPath(path) } : t));
+      }
+      showTab(target.id);
+      return "focused";
+    }
+    if (tabsRef.current.length >= MAX_TABS) return "full";
+    openTab(path);
+    return "opened";
+  }, [openTab, setTabs, showTab]);
 
   const closeTab = useCallback((id: string) => {
-    setTabs((prev) => {
-      if (prev.length <= 1) return prev; // 最後の1枚は閉じない
-      const idx = prev.findIndex((t) => t.id === id);
-      if (idx === -1) return prev;
-      const next = prev.filter((t) => t.id !== id);
-      // 閉じたのがアクティブタブなら、隣(右優先、なければ左)へ移す
-      setActiveId((curActive) => {
-        if (curActive !== id) return curActive;
-        const neighbor = next[idx] ?? next[idx - 1] ?? next[0];
-        return neighbor.id;
-      });
-      return next;
-    });
-  }, []);
+    const prev = tabsRef.current;
+    if (prev.length <= 1) return; // 最後の1枚は閉じない
+    const idx = prev.findIndex((t) => t.id === id);
+    if (idx === -1) return;
+    const next = prev.filter((t) => t.id !== id);
+    setTabs(next);
+    // 閉じたのがアクティブタブなら、隣(右優先、なければ左)へ移す
+    if (activeIdRef.current === id) {
+      const neighbor = next[idx] ?? next[idx - 1] ?? next[0];
+      showTab(neighbor.id);
+    }
+  }, [setTabs, showTab]);
 
   const activateTab = useCallback((id: string) => {
-    setActiveId(id);
-  }, []);
+    if (id === activeIdRef.current) return;
+    showTab(id);
+  }, [showTab]);
 
   const navigateActive = useCallback((path: string) => {
     navRef.current?.(path);
   }, []);
 
   const setTabMeta = useCallback((id: string, meta: { path: string }) => {
-    setTabs((prev) => {
-      const t = prev.find((x) => x.id === id);
-      if (!t || t.path === meta.path) return prev; // 変化なしなら据え置き
-      return prev.map((x) =>
-        x.id === id ? { ...x, path: meta.path, title: titleForPath(meta.path) } : x,
-      );
-    });
+    const prev = tabsRef.current;
+    const t = prev.find((x) => x.id === id);
+    if (!t || t.path === meta.path) return; // 変化なしなら据え置き
+    setTabs(prev.map((x) =>
+      x.id === id ? { ...x, path: meta.path, title: titleForPath(meta.path) } : x,
+    ));
+  }, [setTabs]);
+
+  /** 実ルーターの移動を見て、どうするかを決める（純粋な判定。実行は commitLocation） */
+  const decide = useCallback((location: Location, navigationType: NavigationType): Decision => {
+    const path = location.pathname + location.search;
+    const list = tabsRef.current;
+    const active = list.find(t => t.id === activeIdRef.current) ?? list[0];
+
+    // タブの切り替えで実ルーターを移した、その移動が届いた
+    if (syncRef.current && syncRef.current.fromKey !== location.key) {
+      syncRef.current = null;
+      return { kind: "live", tabId: active.id };
+    }
+    // 最初の場所・ブラウザの「戻る／進む」・画面が自分で URL を置き換える移動は、今のタブの中
+    if (decisions.current.size === 0 || navigationType !== "PUSH") return { kind: "live", tabId: active.id };
+
+    const from = screenKeyForPath(active.path);
+    const to = screenKeyForPath(path);
+    if (from === to) return { kind: "live", tabId: active.id };
+    // プロジェクト一覧から移るときは、そのタブの中で開く（新しいタブは Ctrl＋クリック）
+    if (from === "projects") return { kind: "live", tabId: active.id };
+
+    const target = list.find(t => t.id !== active.id && screenKeyForPath(t.path) === to);
+    if (target) return { kind: "focus", tabId: target.id, path, keep: isScreenEntry(path) && target.path !== path };
+    if (list.length >= MAX_TABS) return { kind: "live", tabId: active.id, toast: TABS_FULL_MESSAGE };
+    return { kind: "open", path };
   }, []);
 
-  // アクティブタブが変わったら、そのタブの保存パスへ実ルーターを移動する。
-  // (在タブ内の遷移は activeId を変えないのでここは発火せず、二重 navigate しない)
+  const resolveLocation = useCallback((location: Location, navigationType: NavigationType): string | null => {
+    currentLoc.current = { key: location.key, path: location.pathname + location.search };
+    let d = decisions.current.get(location.key);
+    if (!d) {
+      // 切り替えの移動を待っている間に、元の場所で描き直されただけ
+      if (syncRef.current?.fromKey === location.key) return null;
+      d = decide(location, navigationType);
+      decisions.current.set(location.key, d);
+      if (decisions.current.size > MAX_DECISIONS) {
+        const oldest = decisions.current.keys().next().value;
+        if (oldest !== undefined) { decisions.current.delete(oldest); committed.current.delete(oldest); }
+      }
+    }
+    return d.kind === "live" && d.tabId === activeIdRef.current ? d.tabId : null;
+  }, [decide]);
+
+  const commitLocation = useCallback((location: Location) => {
+    const key = location.key;
+    const d = decisions.current.get(key);
+    if (!d || committed.current.has(key)) return;
+    committed.current.add(key);
+    const path = location.pathname + location.search;
+
+    if (d.kind === "live") {
+      setTabMeta(d.tabId, { path });
+      if (d.toast) toast(d.toast, "info");
+      return;
+    }
+    if (d.kind === "open") {
+      // 実ルーターはもう移り先にいるので、移り終わりを待たずにそのまま描く
+      const tab = makeTab(d.path);
+      setTabs([...tabsRef.current, tab]);
+      setActiveId(tab.id);
+      decisions.current.set(key, { kind: "live", tabId: tab.id });
+      return;
+    }
+    // focus
+    if (d.keep) {
+      // 画面の入口で来た … そのタブの中身を残し、実ルーターをそのタブの URL へ置き換える
+      showTab(d.tabId, { replace: true });
+      return;
+    }
+    setTabs(tabsRef.current.map(t => t.id === d.tabId ? { ...t, path, title: titleForPath(path) } : t));
+    setActiveId(d.tabId);
+    decisions.current.set(key, { kind: "live", tabId: d.tabId });
+  }, [makeTab, setActiveId, setTabMeta, setTabs, showTab, toast]);
+
+  // 再読み込みしても戻せるよう、開いているタブを保存する
   useEffect(() => {
-    const t = tabsRef.current.find((x) => x.id === activeId);
-    if (t) navRef.current?.(t.path);
-  }, [activeId]);
+    try {
+      const v: StoredTabs = { tabs: tabs.map(t => ({ id: t.id, path: t.path })), activeId, counter: idCounter.current };
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(v));
+    } catch { /* 保存できない環境では戻せないだけ */ }
+  }, [tabs, activeId]);
 
   const activePath = tabs.find((t) => t.id === activeId)?.path ?? "/dashboard";
 
@@ -209,11 +397,14 @@ export function TabProvider({ children }: { children: ReactNode }) {
     activeId,
     activePath,
     openTab,
+    openOrFocus,
     closeTab,
     activateTab,
     navigateActive,
     setTabMeta,
     setNavigate,
+    resolveLocation,
+    commitLocation,
   };
 
   return <TabContext.Provider value={value}>{children}</TabContext.Provider>;

@@ -1,11 +1,11 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Navigate, Outlet, useLocation } from "react-router";
 import { Sidebar } from "./Sidebar";
 import { Topbar } from "./Topbar";
 import { TabbedShell } from "./TabbedShell";
 import { usePushNotifications } from "@/app/hooks/usePushNotifications";
 import { useAutoLogout } from "@/app/hooks/useAutoLogout";
-import { isNativeTabletApp } from "@/app/lib/platform";
+import { isNativeTabletApp, isWebTabShell } from "@/app/lib/platform";
 import { CallProvider } from "@/app/contexts/CallContext";
 import { RefreshProvider, useRefresh } from "@/app/contexts/RefreshContext";
 import { CallLayer } from "@/app/components/call/CallLayer";
@@ -83,6 +83,8 @@ export function ProtectedShell() {
   // ログイン後にそのURLへ戻れるよう退避しておく。isLoggedIn は sessionStorage＝タブ単位なので、
   // 「リンクを新しいタブで開く」は必ずここを通る。
   const location = useLocation();
+  // シェルは最初の1回だけ決める（幅を変えたときに切り替えると、開いていた画面がすべて作り直される）
+  const [tabShell] = useState(() => isNativeTabletApp() || isWebTabShell());
   const loggedIn = sessionStorage.getItem("isLoggedIn") === "true";
   useEffect(() => { if (loggedIn) clearRedirect(); }, [loggedIn]);
 
@@ -93,7 +95,8 @@ export function ProtectedShell() {
   return (
     <CallProvider>
       <RefreshProvider>
-        {isNativeTabletApp() ? <TabbedShell /> : <AppShell />}
+        {/* ENHA2-059 PCのブラウザ（幅768px以上）でもタブを出す。スマホは今のまま */}
+        {tabShell ? <TabbedShell /> : <AppShell />}
       </RefreshProvider>
       <CallLayer />
       {/* ENHA2-034 学習の初回セットアップ。ログイン直後・どの画面にいても走る。

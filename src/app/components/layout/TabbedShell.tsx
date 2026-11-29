@@ -1,10 +1,11 @@
 import { useEffect, useRef } from "react";
-import { useNavigate } from "react-router";
+import { useLocation, useNavigate, useNavigationType } from "react-router";
 import { Sidebar } from "./Sidebar";
 import { TabBar } from "./TabBar";
 import { TabPane } from "./TabPane";
 import { usePushNotifications } from "@/app/hooks/usePushNotifications";
 import { TabProvider, useTabs } from "@/app/contexts/TabContext";
+import { isNativeTabletApp } from "@/app/lib/platform";
 
 export function TabbedShell() {
   return (
@@ -19,6 +20,8 @@ function TabbedShellInner() {
   usePushNotifications();
   const tabs = useTabs()!;
   const navigate = useNavigate();
+  const location = useLocation();
+  const navigationType = useNavigationType();
   const tabbedOuterRef = useRef<HTMLDivElement>(null);
 
   // 🌟 鉄壁の画面ブレ防止（TabbedShell版）:
@@ -43,10 +46,21 @@ function TabbedShellInner() {
   }, []);
 
   useEffect(() => {
-    tabs.setNavigate((path) => navigate(path));
+    tabs.setNavigate((path, opts) => navigate(path, opts));
   }, [navigate, tabs]);
 
+  // ENHA2-059 実ルーターの今の場所を、どのタブが描くか。別の画面へ移る移動なら
+  // どのタブも描かず（元のタブは元の URL のまま）、effect で新しいタブを開く
+  const liveTabId = tabs.resolveLocation(location, navigationType);
   useEffect(() => {
+    tabs.commitLocation(location);
+    // 1つの移動につき1回（location.key で見分ける）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.key, tabs.commitLocation]);
+
+  useEffect(() => {
+    // Web ではブラウザが先に受け取るので、Ctrl+T・Ctrl+W・Ctrl+数字 はアプリのタブに使わない
+    if (!isNativeTabletApp()) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
       if (e.key === "t" || e.key === "T") {
@@ -90,7 +104,7 @@ function TabbedShellInner() {
         <TabBar />
         <div style={{ flex: 1, position: "relative", overflow: "hidden" }}>
           {tabs.tabs.map((t) => (
-            <TabPane key={t.id} tab={t} active={t.id === tabs.activeId} />
+            <TabPane key={t.id} tab={t} active={t.id === tabs.activeId} live={t.id === liveTabId} />
           ))}
         </div>
       </div>
