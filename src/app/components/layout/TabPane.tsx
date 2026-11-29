@@ -106,7 +106,9 @@ export function TabPane({ tab, active, live }: { tab: Tab; active: boolean; live
         overflow: "hidden",
         visibility: active ? "visible" : "hidden",
         pointerEvents: active ? "auto" : "none",
-        zIndex: active ? 1 : 0,
+        // ENHA2-059-5 zIndex は付けない。付けると枠が重なりの単位になり、中のモーダル（300以上）も
+        // 枠ごと上の帯（Topbar の 250）より下に描かれて、上の帯だけ暗くならない。
+        // 裏のタブは visibility:hidden と inert で隠しているので、重なり順は要らない
       }}
     >
       {/* scrollbarGutter については AppShell の <main> と同じ（位置ずれ防止） */}

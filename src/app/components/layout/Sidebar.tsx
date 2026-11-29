@@ -162,8 +162,9 @@ export function Sidebar() {
           </button>
           {hoveredNav === "logout" && <TooltipEl label="ログアウト" />}
         </div>
+        {/* ENHA2-059-5 上の帯（zIndex 250）より上に出し、上の帯も含めて画面全体を暗くする（ほかのモーダルと同じ 300） */}
         {showLogoutConfirm && (
-          <div style={{ position: "fixed", inset: 0, background: "rgba(26,23,20,0.45)", zIndex: 200, display: "flex", alignItems: "center", justifyContent: "center" }}
+          <div style={{ position: "fixed", inset: 0, background: "rgba(26,23,20,0.45)", zIndex: 300, display: "flex", alignItems: "center", justifyContent: "center" }}
             onClick={() => setShowLogoutConfirm(false)}>
             <div style={{ background: "#FFFFFF", borderRadius: 20, padding: "28px 28px 24px", width: 340, boxShadow: "0 24px 64px rgba(0,0,0,0.18)" }}
               onClick={e => e.stopPropagation()}>
