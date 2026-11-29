@@ -15,6 +15,7 @@ import { useAuth } from "@/app/contexts/AuthContext";
 import { usePlan } from "@/app/contexts/PlanContext";
 import { PlanTooltip } from "@/app/components/shared/PlanTooltip";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
+import { useInteractiveTip } from "@/app/components/shared/HoverTip";
 import { downloadSprintCsv } from "@/app/lib/csvExport";
 import { useAlert } from "@/app/contexts/AlertContext";
 import { CreateTicketMenu, useCreateTicketMenu, buildCreateTicketDisabled, type BulkCreateMode } from "@/app/components/sprints/CreateTicketMenu";
@@ -121,6 +122,33 @@ function SkeletonSprintCard({ index }: { index: number }) {
   );
 }
 
+/** KAIZEN2611-028 見出し行のツールチップの中身。空の項目は「未設定」 */
+function SprintInfoTip({ sprint }: { sprint: Sprint }) {
+  const fullDate = (d: string) => (d ? d.replace(/-/g, "/") : "");
+  const status = getSprintStatusMeta(computeSprintStatus(sprint)).label;
+  const rows: Array<[string, string]> = [
+    ["スプリント名", sprint.name],
+    ["識別子", sprint.identifier],
+    ["ゴール", sprint.goal],
+    ["開始日", fullDate(sprint.startDate)],
+    ["終了日", fullDate(sprint.endDate)],
+    ["ステータス", `${status}（${sprint.isManualStatus ? "手動で設定" : "自動で設定"}）`],
+  ];
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "auto 1fr", columnGap: 12, rowGap: 3, minWidth: 220 }}>
+      {rows.map(([label, value]) => {
+        const empty = !value?.trim();
+        return (
+          <div key={label} style={{ display: "contents" }}>
+            <span style={{ color: "rgba(255,255,255,0.55)", fontWeight: 500, whiteSpace: "nowrap" }}>{label}</span>
+            <span style={{ color: empty ? "rgba(255,255,255,0.45)" : "#fff" }}>{empty ? "未設定" : value}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint, onSelectTicket, onCreateTicket, onBulkCreate, onApiIntegration, targetTicketWbs, targetSprintId, highlightWbsList, onMoved, stickyTop, onUpdated, projectMembers, projectSlug, projectName, prLinkedTicketIds = null, canAiImplement = false }: {
   sprints: Sprint[];
   loading?: boolean;
@@ -188,6 +216,8 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
   const [highlightedTicketIds, setHighlightedTicketIds] = useState<Set<string>>(new Set());
 
   const createMenu = useCreateTicketMenu();
+  // KAIZEN2611-028 見出し行に乗せたときの、スプリントの全項目（文字を選択してコピーできる）
+  const sprintTip = useInteractiveTip<string>();
   // 一括作成の直後に強調表示するWBS。毎レンダーで作り直さないよう memo 化する（点滅防止）
   const bulkHighlight = useMemo(() => new Set(highlightWbsList ?? []), [highlightWbsList]);
 
@@ -605,6 +635,11 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
   return (
     <div>
       {openCol && <div style={{ position: "fixed", inset: 0, zIndex: 9 }} onClick={closeCol} />}
+      {/* 見出し行の外に描く（ポータルでも React のイベントは親へ伝わるため、行の開閉に届かせない） */}
+      {(() => {
+        const sprint = sprints.find(s => s.id === sprintTip.shownKey);
+        return sprint ? sprintTip.render(<SprintInfoTip sprint={sprint} />) : null;
+      })()}
 
       <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         {sprints.map(sprint => {
@@ -631,10 +666,11 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                   style={{ display: "flex", alignItems: "center", gap: 10, padding: "13px 16px", background: "#F9F8F6", cursor: "pointer", borderBottom: isExp ? "1px solid rgba(26,23,20,0.06)" : "none", borderRadius: isExp ? "12px 12px 0 0" : 12 }}
                   onClick={() => toggle(sprint.id)}>
                   <ChevronDown style={{ width: 13, height: 13, color: "#B0A9A4", transform: isExp ? "rotate(0deg)" : "rotate(-90deg)", transition: "transform 0.2s", flexShrink: 0 }} />
-                  <div style={{ flex: 1, minWidth: 0 }}>
+                  {/* KAIZEN2611-028 ボタンの上で出ると邪魔なので、名前・ゴール・進捗バーの左ブロックだけで反応させる */}
+                  <div style={{ flex: 1, minWidth: 0 }} {...sprintTip.bind(sprint.id)}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 2, minWidth: 0, overflow: "hidden" }}>
-                      <TruncatedText text={sprint.name}
-                        style={{ fontSize: 14, fontWeight: 700, color: "#1A1714", fontFamily: "var(--font-heading)" }} />
+                      {/* 全文は上のツールチップで出すので、見切れツールチップ（TruncatedText）は重ねない */}
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 14, fontWeight: 700, color: "#1A1714", fontFamily: "var(--font-heading)" }}>{sprint.name}</span>
                       <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 20, background: sm.bg, color: sm.color }}>{sm.label}</span>
                       {sprint.isManualStatus && (
                         <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 20, background: "#FFFBEB", color: "#D97706", border: "1px solid rgba(217,119,6,0.25)", whiteSpace: "nowrap" }}>手動</span>
