@@ -111,7 +111,7 @@ function withProjectArchiveGuard(r: { path: string; element: ReactElement }): { 
   return { path: r.path, element: <ProjectArchiveGuard>{r.element}</ProjectArchiveGuard> };
 }
 
-export function ProtectedRoutes({ location }: { location?: string }) {
+export function ProtectedRoutes({ location, live }: { location?: string; live?: boolean }) {
   const current = useLocation();
   // アクティブタブは location 未指定(=実ルーター現在地)。境界リセット用のキーは実際に描画を
   // 駆動している経路にそろえる（固定 location があればそれ、無ければ現在地）。
@@ -127,7 +127,7 @@ export function ProtectedRoutes({ location }: { location?: string }) {
       </Routes>
       {/* ENHA2-055 高度検索の出典から移ってきたとき、根拠の文を目立たせる。
           非アクティブのタブ（location 固定）では動かさない */}
-      {!location && <ResearchQuoteHighlighter />}
+      {(live ?? !location) && <ResearchQuoteHighlighter />}
     </ErrorBoundary>
   );
 }

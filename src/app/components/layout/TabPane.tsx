@@ -1,29 +1,89 @@
-import { useEffect, useRef } from "react";
-import { useLocation } from "react-router";
-import { Topbar } from "./Topbar";
+import { memo, useContext, useEffect, useRef, useState } from "react";
+import { UNSAFE_LocationContext, UNSAFE_RouteContext, parsePath } from "react-router";
 import { ProtectedRoutes } from "./AppRoutes";
 import { useTabs, type Tab } from "@/app/contexts/TabContext";
 import { useRefresh } from "@/app/contexts/RefreshContext";
+import { PageLoader } from "@/app/components/shared/PageLoader";
 
-// アクティブタブ専用。実ルーターの現在地を TabContext へ報告し、
-// タブ見出し・復元パスを最新化する(非アクティブタブは固定パスのため不要)。
-function ActiveLocationReporter({ tabId }: { tabId: string }) {
-  const location = useLocation();
-  const tabs = useTabs();
-  useEffect(() => {
-    tabs?.setTabMeta(tabId, { path: location.pathname + location.search });
-  }, [tabId, location.pathname, location.search, tabs]);
-  return null;
+type LocationCtx = React.ContextType<typeof UNSAFE_LocationContext>;
+type RouteCtx = React.ContextType<typeof UNSAFE_RouteContext>;
+
+function pathOf(ctx: LocationCtx): string {
+  return ctx.location.pathname + ctx.location.search;
 }
+
+/** 固定パスで描くタブ用の、URL の情報 */
+function frozenLocation(path: string): LocationCtx {
+  const { pathname = "/", search = "", hash = "" } = parsePath(path);
+  return { location: { pathname, search, hash, state: null, key: `tab:${path}` }, navigationType: "POP" as LocationCtx["navigationType"] };
+}
+
+/**
+ * ENHA2-059-2 タブの中身。memo で包み、裏のタブには変わらない値だけを渡す。
+ *
+ * react-router の Routes は location を渡していても、中で useLocation を読んでいるため、
+ * 実際の URL が変わるたびに描き直される（裏のタブの画面も全部）。そこでタブごとに
+ * URL の情報（LocationContext）を包んで渡し、Routes には location を渡さない。
+ * 中身の形がいつも同じになるので、タブを切り替えても画面は作り直されない。
+ * react-router を更新したときは、この動きが変わっていないか確かめること。
+ */
+const TabContent = memo(function TabContent({ locationCtx, routeCtx, refreshNonce, live }: {
+  locationCtx: LocationCtx;
+  routeCtx: RouteCtx;
+  refreshNonce: number;
+  live: boolean;
+}) {
+  return (
+    <UNSAFE_RouteContext.Provider value={routeCtx}>
+      <UNSAFE_LocationContext.Provider value={locationCtx}>
+        {/* refreshNonce を key にしてソフト更新時に再マウント→各ページの初期fetchを再実行する。 */}
+        <div key={refreshNonce} style={{ display: "contents" }}>
+          <ProtectedRoutes live={live} />
+        </div>
+      </UNSAFE_LocationContext.Provider>
+    </UNSAFE_RouteContext.Provider>
+  );
+});
 
 // 1タブ分のペイン。全タブを常時マウント(keep-alive)し、
 // 非アクティブは visibility/inert で隠してスクロール位置・入力中フォーム・
 // Handsontable のグリッド状態などを保持する。
-// アクティブタブは実ルーターの現在地、非アクティブタブは固定パスで描画する。
+// 実ルーターの現在地を描くのは live のタブだけ（TabContext.resolveLocation が決める）。
+// ほかのタブは固定パスで描画する。表のタブでも、別の画面へ移る移動を見分けている間は
+// live にならず元の URL のまま描く（いったん移り先を描くと、元のタブの画面が消えてしまう）。
 // 親(TabbedShell)は position:relative のコンテナを用意する前提。
-export function TabPane({ tab, active }: { tab: Tab; active: boolean }) {
+export function TabPane({ tab, active, live }: { tab: Tab; active: boolean; live: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const { refreshNonce } = useRefresh();
+  const { isBootTab, setTabLoading } = useTabs()!;
+  const realLocation = useContext(UNSAFE_LocationContext);
+  // 外側の RouteContext はパスを持たないレイアウトの経路の値なので、最初の値を使い続けてよい
+  // （実際の URL が変わるたびに作り直される値なので、そのまま渡すと裏のタブが描き直される）
+  const outerRouteCtx = useContext(UNSAFE_RouteContext);
+  const [stableRouteCtx] = useState(outerRouteCtx);
+
+  // 裏のタブに渡す URL の情報。表で描いていた最後の値をそのまま使い、memo を効かせる。
+  // タブの URL が外から変わったとき（切り替え先に指定された等）だけ作り直す
+  const frozenRef = useRef<LocationCtx | null>(null);
+  if (live) frozenRef.current = realLocation;
+  else if (!frozenRef.current || pathOf(frozenRef.current) !== tab.path) frozenRef.current = frozenLocation(tab.path);
+  const locationCtx = live ? realLocation : frozenRef.current;
+
+  // はじめて表に出たときに組み立てる（再読み込みで戻したタブ・新しく開いたタブ）。
+  // 先に読み込み中の表示を1度描いてから（requestAnimationFrame を2回待って）画面を組み立て、
+  // 押してすぐタブが出て、待っていることが分かるようにする
+  const [mounted, setMounted] = useState(() => isBootTab(tab.id));
+  useEffect(() => {
+    if (!active || mounted) return;
+    setTabLoading(tab.id, true);
+    let r2 = 0;
+    const r1 = requestAnimationFrame(() => { r2 = requestAnimationFrame(() => setMounted(true)); });
+    return () => { cancelAnimationFrame(r1); cancelAnimationFrame(r2); };
+  }, [active, mounted, tab.id, setTabLoading]);
+  // 画面ができたら、見出しのくるくるを消す
+  useEffect(() => {
+    if (mounted) setTabLoading(tab.id, false);
+  }, [mounted, tab.id, setTabLoading]);
 
   // 非アクティブペインは inert にして、誤フォーカス・ESC/モーダルの
   // 誤発火を防ぐ(visibility:hidden でも操作不可)。
@@ -46,18 +106,16 @@ export function TabPane({ tab, active }: { tab: Tab; active: boolean }) {
         overflow: "hidden",
         visibility: active ? "visible" : "hidden",
         pointerEvents: active ? "auto" : "none",
-        zIndex: active ? 1 : 0,
+        // ENHA2-059-5 zIndex は付けない。付けると枠が重なりの単位になり、中のモーダル（300以上）も
+        // 枠ごと上の帯（Topbar の 250）より下に描かれて、上の帯だけ暗くならない。
+        // 裏のタブは visibility:hidden と inert で隠しているので、重なり順は要らない
       }}
     >
-      {active && <ActiveLocationReporter tabId={tab.id} />}
-      <Topbar />
       {/* scrollbarGutter については AppShell の <main> と同じ（位置ずれ防止） */}
       <main style={{ flex: 1, overflow: "auto", scrollbarGutter: "stable" }}>
-        {/* アクティブは location 未指定(=実ルーター現在地)、非アクティブは固定。
-            refreshNonce を key にしてソフト更新時に再マウント→各ページの初期fetchを再実行する。 */}
-        <div key={refreshNonce} style={{ display: "contents" }}>
-          <ProtectedRoutes location={active ? undefined : tab.path} />
-        </div>
+        {mounted
+          ? <TabContent locationCtx={locationCtx} routeCtx={stableRouteCtx} refreshNonce={refreshNonce} live={live} />
+          : <PageLoader />}
       </main>
     </div>
   );
