@@ -143,7 +143,12 @@ export function titleForPath(path: string): string {
 /** 再読み込みしても開いていたタブを戻すための保存先（ブラウザのタブごと） */
 const STORAGE_KEY = "dt_app_tabs_v1";
 
-type StoredTabs = { tabs: { id: string; path: string }[]; activeId: string; counter: number };
+/** userId … ログアウトして別の人が同じブラウザのタブでログインしたときに、前の人のタブを戻さない */
+type StoredTabs = { tabs: { id: string; path: string }[]; activeId: string; counter: number; userId: string };
+
+function currentUserId(): string {
+  return sessionStorage.getItem("userId") ?? "";
+}
 
 function loadStoredTabs(): StoredTabs | null {
   try {
@@ -151,6 +156,7 @@ function loadStoredTabs(): StoredTabs | null {
     if (!raw) return null;
     const v = JSON.parse(raw) as StoredTabs;
     if (!Array.isArray(v.tabs) || v.tabs.length === 0 || typeof v.activeId !== "string") return null;
+    if (v.userId !== currentUserId()) return null;
     return v;
   } catch {
     return null;
@@ -161,14 +167,37 @@ function currentUrlPath(): string {
   return window.location.pathname + window.location.search;
 }
 
+/**
+ * ENHA2-059-4 新しいタブを開いた（同じ画面のタブへ切り替えた）移動。ブラウザの履歴の目印
+ * （移る前の location.key と、移った先の location.key）といっしょに覚え、
+ * 「戻る」でそのタブを閉じて元のタブを選び、「進む」で戻す。
+ */
+type HistoryRecord = {
+  fromKey: string;
+  toKey: string;
+  fromTabId: string;
+  toTabId: string;
+  /** true = 新しく開いたタブ（「戻る」で閉じる）。false = もうあったタブへ切り替えた（閉じない） */
+  opened: boolean;
+};
+type PendingRecord = Omit<HistoryRecord, "toKey">;
+
+/** 覚えておく、タブを開いた移動の数 */
+const MAX_HISTORY_RECORDS = 50;
+
 /** 移動ごとに決めたこと */
 type Decision =
   /** tabId のタブが、この場所を描く（そのタブの中で移る） */
   | { kind: "live"; tabId: string; toast?: string }
   /** 新しいタブで開く */
-  | { kind: "open"; path: string }
+  | { kind: "open"; path: string; from: PendingFrom }
   /** もう開いている同じ画面のタブへ切り替える。keep = そのタブの中身を残す（画面の入口の URL で来た） */
-  | { kind: "focus"; tabId: string; path: string; keep: boolean };
+  | { kind: "focus"; tabId: string; path: string; keep: boolean; from: PendingFrom }
+  /** ブラウザの「戻る／進む」が、タブを開いた移動をまたいだ */
+  | { kind: "history"; dir: "back" | "forward"; record: HistoryRecord };
+
+/** 移る前の場所（履歴の記録用）。key が無い = 最初の場所 */
+type PendingFrom = { key: string | null; tabId: string };
 
 /** 覚えておく移動の数（古いものから捨てる） */
 const MAX_DECISIONS = 200;
@@ -236,13 +265,23 @@ export function TabProvider({ children }: { children: ReactNode }) {
    * 届くまでは画面の種類の見分けをしない（切り替えの移動を「別の画面への移動」と取り違えるため）
    */
   const syncRef = useRef<{ fromKey: string } | null>(null);
+  /** タブを開いた移動の記録（ENHA2-059-4） */
+  const records = useRef<HistoryRecord[]>([]);
+  /** 切り替えの移動が届いたら記録する分（届くまで toKey が分からない） */
+  const pendingRecord = useRef<PendingRecord | null>(null);
+
+  const addRecord = useCallback((r: HistoryRecord) => {
+    records.current.push(r);
+    if (records.current.length > MAX_HISTORY_RECORDS) records.current.shift();
+  }, []);
 
   const setNavigate = useCallback((fn: NavFn) => {
     navRef.current = fn;
   }, []);
 
   /** 表に出すタブを替え、実ルーターをそのタブの URL へ移す（もう居れば移さない） */
-  const showTab = useCallback((id: string, opts?: { replace?: boolean }) => {
+  /** record … この切り替えを「タブを開いた移動」として記録する（「戻る」で元のタブへ戻す） */
+  const showTab = useCallback((id: string, opts?: { replace?: boolean; record?: PendingRecord }) => {
     const t = tabsRef.current.find(x => x.id === id);
     if (!t) return;
     setActiveId(id);
@@ -252,7 +291,8 @@ export function TabProvider({ children }: { children: ReactNode }) {
       return;
     }
     if (cur) syncRef.current = { fromKey: cur.key };
-    navRef.current?.(t.path, opts);
+    pendingRecord.current = opts?.record ?? null;
+    navRef.current?.(t.path, { replace: opts?.replace });
   }, [setActiveId]);
 
   const openTab = useCallback((path: string) => {
@@ -261,9 +301,11 @@ export function TabProvider({ children }: { children: ReactNode }) {
       navRef.current?.(path);
       return;
     }
+    const from = activeIdRef.current;
+    const fromKey = currentLoc.current?.key;
     const tab = makeTab(path);
     setTabs([...tabsRef.current, tab]);
-    showTab(tab.id);
+    showTab(tab.id, { record: fromKey ? { fromKey, fromTabId: from, toTabId: tab.id, opened: true } : undefined });
   }, [makeTab, setTabs, showTab]);
 
   const openOrFocus = useCallback((path: string): OpenResult => {
@@ -273,7 +315,8 @@ export function TabProvider({ children }: { children: ReactNode }) {
       if (!isScreenEntry(path) && target.path !== path) {
         setTabs(tabsRef.current.map(t => t.id === target.id ? { ...t, path, title: titleForPath(path) } : t));
       }
-      showTab(target.id);
+      const fromKey = currentLoc.current?.key;
+      showTab(target.id, { record: fromKey ? { fromKey, fromTabId: activeIdRef.current, toTabId: target.id, opened: false } : undefined });
       return "focused";
     }
     if (tabsRef.current.length >= MAX_TABS) return "full";
@@ -325,7 +368,7 @@ export function TabProvider({ children }: { children: ReactNode }) {
   }, [setTabs]);
 
   /** 実ルーターの移動を見て、どうするかを決める（純粋な判定。実行は commitLocation） */
-  const decide = useCallback((location: Location, navigationType: NavigationType): Decision => {
+  const decide = useCallback((location: Location, navigationType: NavigationType, prevKey: string | null): Decision => {
     const path = location.pathname + location.search;
     const list = tabsRef.current;
     const active = list.find(t => t.id === activeIdRef.current) ?? list[0];
@@ -333,10 +376,24 @@ export function TabProvider({ children }: { children: ReactNode }) {
     // タブの切り替えで実ルーターを移した、その移動が届いた
     if (syncRef.current && syncRef.current.fromKey !== location.key) {
       syncRef.current = null;
+      const pending = pendingRecord.current;
+      pendingRecord.current = null;
+      if (pending && navigationType !== "POP") addRecord({ ...pending, toKey: location.key });
       return { kind: "live", tabId: active.id };
     }
-    // 最初の場所・ブラウザの「戻る／進む」・画面が自分で URL を置き換える移動は、今のタブの中
-    if (decisions.current.size === 0 || navigationType !== "PUSH") return { kind: "live", tabId: active.id };
+    // 最初の場所
+    if (prevKey === null) return { kind: "live", tabId: active.id };
+
+    // ENHA2-059-4 ブラウザの「戻る／進む」が、タブを開いた移動をまたいだか。
+    // 新しいタブの中でさらに移っていたときは当たらないので、まずそのタブの中で戻る
+    if (navigationType === "POP") {
+      const back = records.current.find(r => r.toKey === prevKey && r.fromKey === location.key);
+      if (back) return { kind: "history", dir: "back", record: back };
+      const forward = records.current.find(r => r.fromKey === prevKey && r.toKey === location.key);
+      if (forward) return { kind: "history", dir: "forward", record: forward };
+    }
+    // ブラウザの「戻る／進む」・画面が自分で URL を置き換える移動は、今のタブの中
+    if (navigationType !== "PUSH") return { kind: "live", tabId: active.id };
 
     const from = screenKeyForPath(active.path);
     const to = screenKeyForPath(path);
@@ -345,24 +402,29 @@ export function TabProvider({ children }: { children: ReactNode }) {
     if (from === "projects") return { kind: "live", tabId: active.id };
 
     const target = list.find(t => t.id !== active.id && screenKeyForPath(t.path) === to);
-    if (target) return { kind: "focus", tabId: target.id, path, keep: isScreenEntry(path) && target.path !== path };
+    const origin = { key: prevKey, tabId: active.id };
+    if (target) return { kind: "focus", tabId: target.id, path, keep: isScreenEntry(path) && target.path !== path, from: origin };
     if (list.length >= MAX_TABS) return { kind: "live", tabId: active.id, toast: TABS_FULL_MESSAGE };
-    return { kind: "open", path };
-  }, []);
+    return { kind: "open", path, from: origin };
+  }, [addRecord]);
 
   const resolveLocation = useCallback((location: Location, navigationType: NavigationType): string | null => {
-    currentLoc.current = { key: location.key, path: location.pathname + location.search };
+    const prev = currentLoc.current;
+    // 場所が変わった（「戻る」で前に居た場所へ来たときも、来るたびに決め直す）。
+    // 同じ場所で描き直されただけなら、決めたことをそのまま使う
+    const arrived = !prev || prev.key !== location.key;
     let d = decisions.current.get(location.key);
-    if (!d) {
-      // 切り替えの移動を待っている間に、元の場所で描き直されただけ
-      if (syncRef.current?.fromKey === location.key) return null;
-      d = decide(location, navigationType);
+    if (arrived || !d) {
+      d = decide(location, navigationType, prev?.key ?? null);
+      decisions.current.delete(location.key);
       decisions.current.set(location.key, d);
+      committed.current.delete(location.key);
       if (decisions.current.size > MAX_DECISIONS) {
         const oldest = decisions.current.keys().next().value;
         if (oldest !== undefined) { decisions.current.delete(oldest); committed.current.delete(oldest); }
       }
     }
+    currentLoc.current = { key: location.key, path: location.pathname + location.search };
     return d.kind === "live" && d.tabId === activeIdRef.current ? d.tabId : null;
   }, [decide]);
 
@@ -384,23 +446,74 @@ export function TabProvider({ children }: { children: ReactNode }) {
       setTabs([...tabsRef.current, tab]);
       setActiveId(tab.id);
       decisions.current.set(key, { kind: "live", tabId: tab.id });
+      if (d.from.key) addRecord({ fromKey: d.from.key, toKey: key, fromTabId: d.from.tabId, toTabId: tab.id, opened: true });
       return;
     }
-    // focus
-    if (d.keep) {
-      // 画面の入口で来た … そのタブの中身を残し、実ルーターをそのタブの URL へ置き換える
-      showTab(d.tabId, { replace: true });
+    if (d.kind === "focus") {
+      if (d.keep) {
+        // 画面の入口で来た … そのタブの中身を残し、実ルーターをそのタブの URL へ置き換える
+        // （置き換えた先の目印が「戻る」の相手になるので、届いたときに記録する）
+        showTab(d.tabId, {
+          replace: true,
+          record: d.from.key ? { fromKey: d.from.key, fromTabId: d.from.tabId, toTabId: d.tabId, opened: false } : undefined,
+        });
+        return;
+      }
+      setTabs(tabsRef.current.map(t => t.id === d.tabId ? { ...t, path, title: titleForPath(path) } : t));
+      setActiveId(d.tabId);
+      decisions.current.set(key, { kind: "live", tabId: d.tabId });
+      if (d.from.key) addRecord({ fromKey: d.from.key, toKey: key, fromTabId: d.from.tabId, toTabId: d.tabId, opened: false });
       return;
     }
-    setTabs(tabsRef.current.map(t => t.id === d.tabId ? { ...t, path, title: titleForPath(path) } : t));
-    setActiveId(d.tabId);
-    decisions.current.set(key, { kind: "live", tabId: d.tabId });
-  }, [makeTab, setActiveId, setTabMeta, setTabs, showTab, toast]);
+
+    // ENHA2-059-4 history … 実ルーターはもう戻った（進んだ）先にいるので、タブだけを合わせる
+    const { record } = d;
+    let list = tabsRef.current;
+    let showId: string;
+    if (d.dir === "back") {
+      // 開いたタブを閉じ（切り替えただけのタブは閉じない）、開く前のタブを選ぶ
+      if (record.opened) list = list.filter(t => t.id !== record.toTabId);
+      const from = list.find(t => t.id === record.fromTabId);
+      if (from) {
+        showId = from.id;
+      } else {
+        // 開く前のタブを閉じていたときは、元の画面を新しいタブで出す
+        const tab = makeTab(path);
+        list = [...list, tab];
+        record.fromTabId = tab.id;
+        showId = tab.id;
+      }
+    } else {
+      const to = list.find(t => t.id === record.toTabId);
+      if (to) {
+        showId = to.id;
+      } else if (list.length >= MAX_TABS) {
+        showId = activeIdRef.current;
+        toast(TABS_FULL_MESSAGE, "info");
+      } else {
+        // 閉じたタブを、元のタブのすぐ右に戻す（画面は作り直しになる）
+        const tab = makeTab(path);
+        const idx = list.findIndex(t => t.id === record.fromTabId);
+        list = idx === -1 ? [...list, tab] : [...list.slice(0, idx + 1), tab, ...list.slice(idx + 1)];
+        record.toTabId = tab.id;
+        showId = tab.id;
+      }
+    }
+    if (list.length === 0) {
+      const tab = makeTab(path);
+      list = [tab];
+      showId = tab.id;
+    }
+    list = list.map(t => t.id === showId && t.path !== path ? { ...t, path, title: titleForPath(path) } : t);
+    setTabs(list);
+    setActiveId(showId);
+    decisions.current.set(key, { kind: "live", tabId: showId });
+  }, [addRecord, makeTab, setActiveId, setTabMeta, setTabs, showTab, toast]);
 
   // 再読み込みしても戻せるよう、開いているタブを保存する
   useEffect(() => {
     try {
-      const v: StoredTabs = { tabs: tabs.map(t => ({ id: t.id, path: t.path })), activeId, counter: idCounter.current };
+      const v: StoredTabs = { tabs: tabs.map(t => ({ id: t.id, path: t.path })), activeId, counter: idCounter.current, userId: currentUserId() };
       sessionStorage.setItem(STORAGE_KEY, JSON.stringify(v));
     } catch { /* 保存できない環境では戻せないだけ */ }
   }, [tabs, activeId]);
