@@ -41,6 +41,11 @@ type TabContextValue = {
   setTabMeta: (id: string, meta: { path: string }) => void;
   /** TabbedShell が単一 BrowserRouter の navigate を登録する */
   setNavigate: (fn: NavFn) => void;
+  /** 画面を組み立てている途中のタブ（見出しにくるくるを出す） */
+  loadingIds: ReadonlySet<string>;
+  setTabLoading: (id: string, loading: boolean) => void;
+  /** アプリを開いたときに表に出ていたタブ。これだけは読み込み中の表示を挟まずにすぐ組み立てる */
+  isBootTab: (id: string) => boolean;
   /**
    * 実ルーターの今の場所を、どのタブが描くか（描画中に呼ぶ）。null = どのタブも描かない
    * （新しいタブを開く・切り替えの移動を待っている間。元のタブは元の URL のまま描く）。
@@ -199,6 +204,18 @@ export function TabProvider({ children }: { children: ReactNode }) {
 
   const [tabs, setTabsState] = useState<Tab[]>(initial.current.tabs);
   const [activeId, setActiveIdState] = useState<string>(initial.current.activeId);
+  const [loadingIds, setLoadingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const bootTabId = useRef(initial.current.activeId);
+
+  const isBootTab = useCallback((id: string) => id === bootTabId.current, []);
+  const setTabLoading = useCallback((id: string, loading: boolean) => {
+    setLoadingIds(prev => {
+      if (prev.has(id) === loading) return prev;
+      const next = new Set(prev);
+      if (loading) next.add(id); else next.delete(id);
+      return next;
+    });
+  }, []);
 
   // 最新の tabs / activeId を、イベントや描画中の判定から参照するための ref。
   // 更新はここを通して ref も同時に進める（同じイベントの中で続けて読んでも古くならない）
@@ -403,6 +420,9 @@ export function TabProvider({ children }: { children: ReactNode }) {
     navigateActive,
     setTabMeta,
     setNavigate,
+    loadingIds,
+    setTabLoading,
+    isBootTab,
     resolveLocation,
     commitLocation,
   };

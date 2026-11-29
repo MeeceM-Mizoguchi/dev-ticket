@@ -3,6 +3,7 @@ import { useLocation, useNavigate, useNavigationType } from "react-router";
 import { Sidebar } from "./Sidebar";
 import { TabBar } from "./TabBar";
 import { TabPane } from "./TabPane";
+import { Topbar } from "./Topbar";
 import { usePushNotifications } from "@/app/hooks/usePushNotifications";
 import { TabProvider, useTabs } from "@/app/contexts/TabContext";
 import { isNativeTabletApp } from "@/app/lib/platform";
@@ -102,6 +103,9 @@ function TabbedShellInner() {
       <Sidebar />
       <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden", position: "relative" }}>
         <TabBar />
+        {/* ENHA2-059-2 上の帯（検索・通知）はタブの外に1つだけ置く。タブを開くたびに作り直すと
+            通知・お知らせを読み込み直し、30秒ごとの通知の読み込みもタブの枚数分走るため */}
+        <Topbar />
         <div style={{ flex: 1, position: "relative", overflow: "hidden" }}>
           {tabs.tabs.map((t) => (
             <TabPane key={t.id} tab={t} active={t.id === tabs.activeId} live={t.id === liveTabId} />

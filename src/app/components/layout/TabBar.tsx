@@ -7,7 +7,7 @@ export function TabBar() {
   const tabs = useTabs();
   if (!tabs) return null;
 
-  const { tabs: list, activeId, activateTab, closeTab, openTab } = tabs;
+  const { tabs: list, activeId, activateTab, closeTab, openTab, loadingIds } = tabs;
   const canClose = list.length > 1;
   const canAdd = list.length < MAX_TABS;
 
@@ -63,6 +63,13 @@ export function TabBar() {
               if (!active) (e.currentTarget as HTMLElement).style.background = "transparent";
             }}
           >
+            {/* ENHA2-059-2 画面を組み立てている間は、見出しに小さなくるくるを出す */}
+            {loadingIds.has(t.id) && (
+              <span
+                aria-label="読み込み中"
+                style={{ width: 11, height: 11, flexShrink: 0, border: "2px solid rgba(5,150,105,0.18)", borderTop: "2px solid #059669", borderRadius: "50%", animation: "pageloader-spin 0.75s linear infinite" }}
+              />
+            )}
             <TruncatedText
               text={t.title}
               style={{
@@ -105,6 +112,7 @@ export function TabBar() {
           </div>
         );
       })}
+      {loadingIds.size > 0 && <style>{`@keyframes pageloader-spin { to { transform: rotate(360deg); } }`}</style>}
       {canAdd && (
         <button
           onClick={() => openTab("/dashboard")}
