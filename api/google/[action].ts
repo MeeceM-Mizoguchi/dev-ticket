@@ -1979,6 +1979,10 @@ export default async function handler(req: any, res: any) {
           continue;
         }
         if (!liveName) continue;
+        // 元ファイルのまま追加した行は、Googleドライブ側の名前を追いかけない（KAIZEN202612-002）。
+        // DevTicket の画面上だけで付けた名前を、開くたびに元ファイルの名前で上書きしないため。
+        // ゴミ箱に入ったかどうかの確認（上の「削除済み」）は今までどおり行う。
+        if (row.external_linked) continue;
         // draw.io の図は DevTicket 側では必ず .drawio を付けて持つ（Drive 側で外されても付け直す）
         const current = row.file_type === DRAWIO_MIME ? withDrawioExt(liveName) : liveName;
         if (current === row.file_name) continue;

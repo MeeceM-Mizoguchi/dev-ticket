@@ -202,6 +202,11 @@ function isSameFile(a: ProjectFile, b: ProjectFile): boolean {
   return a.fileName === b.fileName && (a.parentId ?? null) === (b.parentId ?? null);
 }
 
+/** 名前に拡張子を持たない行（フォルダと、元のまま追加した Googleドライブのフォルダ）。改名で名前の全体を編集させる */
+function hasNoExt(f: ProjectFile): boolean {
+  return f.isFolder || getFileKind(f.fileName, f.fileType) === "gfolder";
+}
+
 /**
  * フォルダ配下（入れ子のフォルダの中まで）の行を集める。
  * 削除の確認ダイアログの件数と、削除後の一覧の整理に使う。
@@ -772,15 +777,16 @@ export function FileBoxPage() {
   }, [project, newFolderName, currentFolderId, userName, toast, load]);
 
   // 改名ダイアログを開く。ファイルは拡張子を触らせないので、編集対象は拡張子を除いた部分だけ。
+  // 元のまま追加した Googleドライブのフォルダ（KAIZEN2611-007）も拡張子を持たないので、名前の全体を編集させる。
   const openRename = useCallback((f: ProjectFile) => {
     setRenameTarget(f);
-    setRenameName(f.isFolder ? f.fileName : splitFileName(f.fileName).base);
+    setRenameName(hasNoExt(f) ? f.fileName : splitFileName(f.fileName).base);
   }, []);
 
   const handleRename = useCallback(async () => {
     if (!project || !renameTarget || !renameName.trim()) return;
     const isFolder = renameTarget.isFolder;
-    const inputName = isFolder ? renameName.trim() : `${renameName.trim()}${splitFileName(renameTarget.fileName).ext}`;
+    const inputName = hasNoExt(renameTarget) ? renameName.trim() : `${renameName.trim()}${splitFileName(renameTarget.fileName).ext}`;
     if (inputName === renameTarget.fileName) { setRenameTarget(null); setRenameName(""); return; }
     setRenaming(true);
     try {
@@ -825,7 +831,8 @@ export function FileBoxPage() {
         // Drive 側の名前も合わせる。片方だけ変わると、DevTicketとDriveで
         // 同じファイルが別名に見えて追えなくなる。
         // (api/ 配下のルートファイル同士は import し合わない方針のため2回に分けて呼ぶ)
-        if (isGoogleFile(renameTarget)) {
+        // 元ファイルのまま追加したものは、Googleドライブの元ファイルの名前を変えない（KAIZEN202612-002）
+        if (isGoogleFile(renameTarget) && !renameTarget.externalLinked) {
           try {
             await renameGoogleFile(renameTarget.id, finalName);
           } catch (e) {
@@ -837,9 +844,9 @@ export function FileBoxPage() {
       }
 
       if (finalName !== inputName) {
-        toast(`同名の${isFolder ? "フォルダ" : "ファイル"}があるため名前を変更しました：「${inputName}」→「${finalName}」`);
+        toast(`同名の${hasNoExt(renameTarget) ? "フォルダ" : "ファイル"}があるため名前を変更しました：「${inputName}」→「${finalName}」`);
       }
-      toast(`${isFolder ? "フォルダ名" : "ファイル名"}を「${finalName}」に変更しました`);
+      toast(`${hasNoExt(renameTarget) ? "フォルダ名" : "ファイル名"}を「${finalName}」に変更しました`);
       setRenameTarget(null);
       setRenameName("");
       if (!isFolder) emitLinkItemsChanged(project.id, "file"); // 他タブの %サジェストへ即時反映
@@ -1573,13 +1580,11 @@ export function FileBoxPage() {
                     style={{ background: "none", border: "none", cursor: "pointer", color: "#C9C4BB", padding: 5, display: "flex", alignItems: "center", flexShrink: 0 }}>
                     <FolderInput style={{ width: 13, height: 13 }} />
                   </button>
-                  {/* 元ファイルのまま追加したものの名前は Googleドライブ側で変える（変更は一覧に取り込まれる） */}
-                  {!f.externalLinked && (
-                    <button onClick={e => { e.stopPropagation(); openRename(f); }} title="名前を変更"
-                      style={{ background: "none", border: "none", cursor: "pointer", color: "#C9C4BB", padding: 5, display: "flex", alignItems: "center", flexShrink: 0 }}>
-                      <Pencil style={{ width: 13, height: 13 }} />
-                    </button>
-                  )}
+                  {/* 元ファイルのまま追加したものは、DevTicket での表示名だけを変える（Googleドライブの元ファイルの名前は変えない。KAIZEN202612-002） */}
+                  <button onClick={e => { e.stopPropagation(); openRename(f); }} title="名前を変更"
+                    style={{ background: "none", border: "none", cursor: "pointer", color: "#C9C4BB", padding: 5, display: "flex", alignItems: "center", flexShrink: 0 }}>
+                    <Pencil style={{ width: 13, height: 13 }} />
+                  </button>
                   {/* 削除できるのは 所有者 / オーナー / 「ファイルの削除」権限を持つ人 */}
                   {(canDeleteAny || isMine) && (
                     <button onClick={e => { e.stopPropagation(); setDeleteTarget(f); }} title="削除"
@@ -1813,8 +1818,9 @@ export function FileBoxPage() {
       )}
       {renameTarget && (() => {
         // 拡張子はビューアの種別判定・アプリ起動の要なので、入力欄の外に固定表示して触らせない
-        const renameExt = renameTarget.isFolder ? "" : splitFileName(renameTarget.fileName).ext;
-        const label = renameTarget.isFolder ? "フォルダ名" : "ファイル名";
+        const renameExt = hasNoExt(renameTarget) ? "" : splitFileName(renameTarget.fileName).ext;
+        const isDriveFolder = getFileKind(renameTarget.fileName, renameTarget.fileType) === "gfolder";
+        const label = renameTarget.isFolder || isDriveFolder ? "フォルダ名" : "ファイル名";
         const disabled = renaming || !renameName.trim();
         return (
           <DialogShell title={`${label}の変更`} onClose={() => setRenameTarget(null)} size="sm"
@@ -1845,9 +1851,11 @@ export function FileBoxPage() {
                 )}
               </div>
               <p style={{ margin: "8px 0 0", fontSize: 11, color: "#B0A9A4", lineHeight: 1.6 }}>
-                {renameExt
-                  ? `拡張子（${renameExt}）は変更できません。過去バージョンとコメントも一緒に新しい名前へ引き継がれます。`
-                  : "フォルダの中身はそのまま引き継がれます。"}
+                {renameTarget.externalLinked
+                  ? `DevTicket での表示名だけが変わり、Googleドライブ上の元${renameTarget.isFolder || isDriveFolder ? "フォルダ" : "ファイル"}の名前は変わりません。${renameExt ? `拡張子（${renameExt}）は変更できません。` : ""}`
+                  : renameExt
+                    ? `拡張子（${renameExt}）は変更できません。過去バージョンとコメントも一緒に新しい名前へ引き継がれます。`
+                    : "フォルダの中身はそのまま引き継がれます。"}
               </p>
             </div>
           </DialogShell>
