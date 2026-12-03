@@ -726,9 +726,11 @@ export async function loadWbsProposal(id: string): Promise<WbsProposal | null> {
 /**
  * 案を反映する／取り消す。押した人の権限で、DB が版の番号を比べてから反映する。
  * conflict … 案のあとに WBS が変わった（反映していない）
+ * ops … KAIZEN202612-005 比べる画面で直した値を重ねた操作。渡したときは、案の ops の代わりにこれを反映する
  */
-export async function decideWbsProposal(id: string, action: "apply" | "reject"): Promise<{ ok: true } | { ok: false; error: string; code?: string }> {
-  const r = await postWbsApi(action === "apply" ? "proposal-apply" : "proposal-reject", { proposalId: id });
+export async function decideWbsProposal(id: string, action: "apply" | "reject", ops?: WbsDiffOp[]): Promise<{ ok: true } | { ok: false; error: string; code?: string }> {
+  const body = action === "apply" && ops ? { proposalId: id, ops } : { proposalId: id };
+  const r = await postWbsApi(action === "apply" ? "proposal-apply" : "proposal-reject", body);
   return r.ok ? { ok: true } : { ok: false, error: r.error, code: r.code };
 }
 

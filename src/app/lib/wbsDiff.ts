@@ -35,6 +35,82 @@ export interface WbsDiffRow {
   /** 親・並び順が変わる行 */
   moved: boolean;
   cells: Record<WbsDiffField, WbsDiffCell>;
+  /** 変えたあとの行の中身（KAIZEN202612-005 比べる画面で値を直すときの元の値） */
+  item: WbsItem;
+}
+
+/** KAIZEN202612-005 比べる画面で直せる項目 */
+export type WbsDiffEditField = "name" | "assignee" | "startDate" | "endDate" | "progress" | "statusId" | "note";
+export type WbsDiffEditPatch = Partial<Pick<WbsItem, WbsDiffEditField>>;
+/** 行の id → 直した値 */
+export type WbsDiffEdits = Record<string, WbsDiffEditPatch>;
+
+/** 直せる項目 → wbs_api_apply の列の名前 */
+const EDIT_COLUMN: Record<WbsDiffEditField, string> = {
+  name: "name", assignee: "assignee", startDate: "start_date", endDate: "end_date", progress: "progress", statusId: "status_id", note: "note",
+};
+
+/** 直した値を、wbs_api_apply に渡す値にする（日付の空は null） */
+function editColumnValue(f: WbsDiffEditField, v: unknown): unknown {
+  if (f === "startDate" || f === "endDate") return normDate(v) || null;
+  if (f === "progress") return Number(v ?? 0);
+  if (f === "statusId") return (v as string | null) || null;
+  return String(v ?? "");
+}
+
+/** 今の行の値と同じか（日付は形をそろえて比べる） */
+function sameAsItem(it: WbsItem, f: WbsDiffEditField, v: unknown): boolean {
+  if (f === "startDate" || f === "endDate") return normDate(it[f]) === normDate(v);
+  if (f === "progress") return Number(it.progress ?? 0) === Number(v ?? 0);
+  if (f === "statusId") return (it.statusId || null) === ((v as string | null) || null);
+  return String(it[f] ?? "") === String(v ?? "");
+}
+
+/**
+ * KAIZEN202612-005 比べる画面で直した値を、AI の操作（ops）に重ねる。元の ops は書き換えない。
+ *   ・AI が足す行 … insert の値を、直した値に書き換える
+ *   ・今ある行   … 直した項目を update から外し、今の値と違うときだけ update に入れ直す
+ *                   （今の値と同じに戻すと、その項目の AI の変更も無くなる）。中身が空になった update は送らない
+ */
+export function applyWbsDiffEdits(items: WbsItem[], ops: WbsDiffOp[], edits: WbsDiffEdits): WbsDiffOp[] {
+  const ids = Object.keys(edits).filter(id => Object.keys(edits[id] ?? {}).length > 0);
+  if (ids.length === 0) return ops;
+  const current = new Map(items.map(i => [i.id, i]));
+  const handled = new Set<string>();
+  const out: WbsDiffOp[] = [];
+  for (const op of ops) {
+    if (op.t === "insert" && edits[op.id]) {
+      const next = { ...op } as Record<string, unknown>;
+      for (const [f, v] of Object.entries(edits[op.id]) as [WbsDiffEditField, unknown][]) next[EDIT_COLUMN[f]] = editColumnValue(f, v);
+      out.push(next as WbsDiffOp);
+      handled.add(op.id);
+      continue;
+    }
+    if (op.t === "update" && edits[op.id] && current.has(op.id)) {
+      const it = current.get(op.id)!;
+      const set = { ...(op.set ?? {}) };
+      for (const [f, v] of Object.entries(edits[op.id]) as [WbsDiffEditField, unknown][]) {
+        delete set[EDIT_COLUMN[f]];
+        if (!sameAsItem(it, f, v)) set[EDIT_COLUMN[f]] = editColumnValue(f, v);
+      }
+      handled.add(op.id);
+      if (Object.keys(set).length > 0) out.push({ t: "update", id: op.id, set });
+      continue;
+    }
+    out.push(op);
+  }
+  // AI が触っていない今ある行を直したとき
+  for (const id of ids) {
+    if (handled.has(id)) continue;
+    const it = current.get(id);
+    if (!it) continue;
+    const set: Record<string, unknown> = {};
+    for (const [f, v] of Object.entries(edits[id]) as [WbsDiffEditField, unknown][]) {
+      if (!sameAsItem(it, f, v)) set[EDIT_COLUMN[f]] = editColumnValue(f, v);
+    }
+    if (Object.keys(set).length > 0) out.push({ t: "update", id, set });
+  }
+  return out;
 }
 
 export interface WbsDiffModel {
@@ -144,7 +220,7 @@ export function buildWbsDiff(input: {
     const isMoved = !isNew && moved.has(it.id);
     const kind: WbsDiffRow["kind"] = isNew ? "added" : (anyChanged || isMoved) ? "changed" : "same";
     if (kind === "changed") changedCount++;
-    return { id: it.id, parentId: it.parentId, no: r.no, level: it.level, isLeaf: r.isLeafLevel, kind, moved: isMoved, cells };
+    return { id: it.id, parentId: it.parentId, no: r.no, level: it.level, isLeaf: r.isLeafLevel, kind, moved: isMoved, cells, item: it };
   });
 
   return { rows, changedCount, addedCount: added.size };

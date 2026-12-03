@@ -9,7 +9,8 @@
 //   POST /api/wbs/purge         {projectId, sheetId}         … 削除したWBSの、Storage に残ったファイルを消す
 //   POST /api/wbs/delete        {sheetId}                    … WBSを削除する（論理削除。中身とバックアップを Storage へ。KAIZEN2611-022）
 //   POST /api/wbs/undelete      {sheetId}                    … 削除したWBSを元に戻す（KAIZEN2611-022）
-//   POST /api/wbs/proposal-apply  {proposalId}               … AI からの更新の案を反映する（KAIZEN2611-015）
+//   POST /api/wbs/proposal-apply  {proposalId, ops?}         … AI からの更新の案を反映する（KAIZEN2611-015）
+//                                  ops は比べる画面で値を直したときの操作（KAIZEN202612-005）。無ければ案のまま
 //   POST /api/wbs/proposal-reject {proposalId}               … AI からの更新の案を取り消す（KAIZEN2611-015）
 //   POST /api/wbs/apply-ops {sheetId, expectedVersion, ops}  … インポートの「変わったところだけ反映する」（KAIZEN2611-016）
 //
@@ -311,6 +312,7 @@ async function handlePurge(sb: SupabaseClient, userId: string, body: any, res: a
 async function handleProposalDecide(sb: SupabaseClient, userId: string, body: any, res: any, action: "apply" | "reject") {
   const proposalId = typeof body?.proposalId === "string" ? body.proposalId.trim() : "";
   if (!/^[0-9a-f-]{36}$/i.test(proposalId)) return res.status(400).json({ error: "proposalId は必須です" });
+  if (action === "apply" && body?.ops !== undefined) return handleProposalApplyEdited(sb, userId, proposalId, body.ops, res);
   const { data: result, error } = await sb.rpc("wbs_proposal_decide", { p_user_id: userId, p_proposal_id: proposalId, p_action: action });
   if (error) {
     if (error.code === "PGRST202" || error.code === "42883" || /wbs_proposal_decide/.test(error.message ?? "")) {
@@ -334,6 +336,53 @@ async function handleProposalDecide(sb: SupabaseClient, userId: string, body: an
     const f = failure(result);
     return res.status(f.status).json(f.body);
   }
+  return res.status(200).json({ ok: true, version: result.version ?? null });
+}
+
+// ── POST /api/wbs/proposal-apply に ops があるとき（KAIZEN202612-005） ──
+// 比べる画面で値を直したときは、直した値を案に重ねた操作（ops）を、案を作ったときの版の番号で反映する。
+// 権限・ロック・アーカイブ・版の番号の確認と、反映前のバックアップは wbs_api_apply が行う。
+// 案を「反映済み」にする更新が失敗しても、WBS の版の番号が変わっているので、同じ案をもう一度反映しようとすると conflict で止まる
+async function handleProposalApplyEdited(sb: SupabaseClient, userId: string, proposalId: string, ops: unknown, res: any) {
+  if (!Array.isArray(ops) || ops.length === 0) return res.status(400).json({ error: "反映する変更がありません" });
+  if (ops.length > MAX_APPLY_OPS) return res.status(400).json({ error: `一度に反映できる変更は ${MAX_APPLY_OPS} 件までです` });
+
+  const { data: pr, error: prErr } = await sb.from("wbs_proposals")
+    .select("id, wbs_sheet_id, status, base_version").eq("id", proposalId).maybeSingle();
+  if (prErr) return res.status(500).json({ error: `案を読めませんでした: ${prErr.message}` });
+  // 見られない WBS の案も「見つからない」と返す（存在を探れないようにする）
+  if (!pr || !(await canView(sb, userId, String(pr.wbs_sheet_id)))) return res.status(404).json({ error: "案が見つかりません", code: "not_found" });
+  if (pr.status !== "pending") {
+    return res.status(409).json({ error: pr.status === "applied" ? "この案はすでに反映されています" : "この案はすでに取り消されています", code: "decided" });
+  }
+
+  const { data: result, error } = await sb.rpc("wbs_api_apply", {
+    p_user_id: userId, p_sheet_id: pr.wbs_sheet_id, p_expected_version: Number(pr.base_version), p_ops: ops,
+  });
+  if (error) {
+    if (error.code === "PGRST202" || error.code === "42883") {
+      return res.status(503).json({ error: "反映の仕組み（supabase/add_wbs_api_KAIZEN2611-013.sql）が、まだデータベースに作られていません。管理者に SQL の適用を依頼してください" });
+    }
+    return res.status(500).json({ error: `反映に失敗しました: ${error.message}` });
+  }
+  if (!result?.ok) {
+    const reason = String(result?.reason ?? "");
+    if (reason === "conflict") {
+      return res.status(409).json({
+        error: "案のあとに WBS が変わったため反映できません", code: reason,
+        editedByName: result?.editedByName ?? "", editedAt: result?.editedAt ?? null,
+      });
+    }
+    if (reason === "invalid") return res.status(422).json({ error: `反映できない変更がありました（${String(result?.detail ?? "")}）。WBS は何も変えていません`, code: reason });
+    const f = failure(result);
+    return res.status(f.status).json(f.body);
+  }
+
+  const { data: me } = await sb.from("profiles").select("name").eq("id", userId).maybeSingle();
+  const { error: updErr } = await sb.from("wbs_proposals")
+    .update({ status: "applied", decided_by: userId, decided_by_name: String(me?.name ?? ""), decided_at: new Date().toISOString() })
+    .eq("id", proposalId).eq("status", "pending");
+  if (updErr) console.warn("[wbs proposal-apply] 案を反映済みにできませんでした:", updErr.message);
   return res.status(200).json({ ok: true, version: result.version ?? null });
 }
 
