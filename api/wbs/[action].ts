@@ -13,6 +13,8 @@
 //                                  ops は比べる画面で値を直したときの操作（KAIZEN202612-005）。無ければ案のまま
 //   POST /api/wbs/proposal-reject {proposalId}               … AI からの更新の案を取り消す（KAIZEN2611-015）
 //   POST /api/wbs/apply-ops {sheetId, expectedVersion, ops}  … インポートの「変わったところだけ反映する」（KAIZEN2611-016）
+//   POST /api/wbs/proposal-share {proposalId, snapshot}      … 案の見るだけのリンクを発行する（KAIZEN202612-006）
+//   GET  /api/wbs/proposal-shared?token=…                    … 見るだけのリンクの表を読む（ログイン不要。KAIZEN202612-006）
 //
 // 画面からの呼び出しの認証は、ログイン中の人の Supabase のアクセストークンだけ（APIキーは受けない）。
 // service_role で動くので RLS は効かない。権限（見られるか・編集可か・ロック中でないか）は
@@ -425,6 +427,92 @@ async function handleApplyOps(sb: SupabaseClient, userId: string, body: any, res
   return res.status(200).json({ ok: true, version: result.version ?? null });
 }
 
+// ── POST /api/wbs/proposal-share（KAIZEN202612-006） ──────────
+// 案の見るだけのリンクを発行する。発行できるのは、その WBS を編集できる人だけ。反映・取り消しのあとは発行できない。
+// 合言葉は randomBytes(24) を base64url にしたもの。DB には SHA-256 にした値だけを保存する。有効期限は発行から24時間
+const SHARE_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SHARE_SNAPSHOT_BYTES = 4 * 1024 * 1024;
+const SHARES_MISSING = "見るだけのリンクの仕組み（supabase/add_wbs_proposal_shares.sql）が、まだデータベースに作られていません。管理者に SQL の適用を依頼してください";
+
+function hashShareToken(token: string): string {
+  return crypto.createHash("sha256").update(token, "utf8").digest("hex");
+}
+
+function isMissingTable(error: { code?: string; message?: string } | null): boolean {
+  return !!error && (error.code === "42P01" || error.code === "PGRST205" || /wbs_proposal_shares/.test(error.message ?? ""));
+}
+
+async function handleProposalShare(sb: SupabaseClient, userId: string, body: any, res: any) {
+  const proposalId = typeof body?.proposalId === "string" ? body.proposalId.trim() : "";
+  const snapshot = body?.snapshot;
+  if (!/^[0-9a-f-]{36}$/i.test(proposalId)) return res.status(400).json({ error: "proposalId は必須です" });
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return res.status(400).json({ error: "snapshot は必須です" });
+  if (Buffer.byteLength(JSON.stringify(snapshot), "utf8") > MAX_SHARE_SNAPSHOT_BYTES) {
+    return res.status(413).json({ error: "表が大きすぎるため、リンクを発行できません。PDFで保存をお使いください", code: "too_large" });
+  }
+
+  const { data: pr, error: prErr } = await sb.from("wbs_proposals").select("id, wbs_sheet_id, status").eq("id", proposalId).maybeSingle();
+  if (prErr) return res.status(500).json({ error: `案を読めませんでした: ${prErr.message}` });
+  if (!pr || !(await canView(sb, userId, String(pr.wbs_sheet_id)))) return res.status(404).json({ error: "案が見つかりません", code: "not_found" });
+  const { data: canEdit, error: editErr } = await sb.rpc("wbs_user_can_edit", { p_user_id: userId, p_sheet_id: pr.wbs_sheet_id });
+  if (editErr) return res.status(500).json({ error: `権限の判定に失敗しました: ${editErr.message}` });
+  if (canEdit !== true) return res.status(403).json({ error: "この WBS を編集する権限が無いため、リンクは発行できません", code: "forbidden" });
+  if (pr.status !== "pending") {
+    return res.status(409).json({ error: pr.status === "applied" ? "この案はすでに反映されています" : "この案はすでに取り消されています", code: "decided" });
+  }
+
+  const token = crypto.randomBytes(24).toString("base64url");
+  const expiresAt = new Date(Date.now() + SHARE_TTL_MS).toISOString();
+  const { data: me } = await sb.from("profiles").select("name").eq("id", userId).maybeSingle();
+  const { error } = await sb.from("wbs_proposal_shares").insert({
+    proposal_id: proposalId, token_hash: hashShareToken(token), snapshot,
+    created_by: userId, created_by_name: String(me?.name ?? ""), expires_at: expiresAt,
+  });
+  if (error) {
+    if (isMissingTable(error)) return res.status(503).json({ error: SHARES_MISSING, code: "missing" });
+    return res.status(500).json({ error: `リンクを発行できませんでした: ${error.message}` });
+  }
+  return res.status(200).json({ ok: true, token, expiresAt });
+}
+
+// ── GET /api/wbs/proposal-shared（KAIZEN202612-006） ─────────
+// 見るだけのリンクの表を返す。ログイン不要で、読むことしか受け付けない。
+//   無い・WBS が削除された → 404、期限切れ・反映済み・取り消し済み → 410（code: expired / applied / rejected）
+async function handleProposalShared(sb: SupabaseClient, req: any, res: any) {
+  const token = String(req.query?.token ?? "").trim();
+  const notFound = () => res.status(404).json({ error: "リンクが見つかりません", code: "not_found" });
+  if (!/^[A-Za-z0-9_-]{20,64}$/.test(token)) return notFound();
+
+  const { data: share, error } = await sb.from("wbs_proposal_shares")
+    .select("proposal_id, snapshot, created_by_name, created_at, expires_at").eq("token_hash", hashShareToken(token)).maybeSingle();
+  if (error) {
+    if (isMissingTable(error)) return res.status(503).json({ error: SHARES_MISSING, code: "missing" });
+    return res.status(500).json({ error: error.message });
+  }
+  if (!share) return notFound();
+
+  const { data: pr, error: prErr } = await sb.from("wbs_proposals").select("wbs_sheet_id, project_id, status").eq("id", share.proposal_id).maybeSingle();
+  if (prErr) return res.status(500).json({ error: prErr.message });
+  if (!pr) return notFound();
+  const { data: sheet, error: sheetErr } = await sb.from("wbs_sheets").select("*").eq("id", pr.wbs_sheet_id).maybeSingle();
+  if (sheetErr) return res.status(500).json({ error: sheetErr.message });
+  // 論理削除（KAIZEN2611-022）した WBS も「見つからない」とする
+  if (!sheet || (sheet as any).deleted_at) return notFound();
+
+  if (new Date(String(share.expires_at)).getTime() <= Date.now()) {
+    return res.status(410).json({ error: "このリンクの有効期限（発行から24時間）が切れています", code: "expired" });
+  }
+  if (pr.status === "applied") return res.status(410).json({ error: "この案はすでに反映されたため、見られません", code: "applied" });
+  if (pr.status === "rejected") return res.status(410).json({ error: "この案は取り消されたため、見られません", code: "rejected" });
+
+  const { data: project } = await sb.from("projects").select("name").eq("id", pr.project_id).maybeSingle();
+  return res.status(200).json({
+    ok: true, snapshot: share.snapshot,
+    projectName: String(project?.name ?? ""), sheetName: String((sheet as any).name ?? ""),
+    createdByName: String(share.created_by_name ?? ""), createdAt: share.created_at, expiresAt: share.expires_at,
+  });
+}
+
 // ── GET /api/wbs/cron-backup ────────────────────────────────
 async function runCronBackup(sb: SupabaseClient, res: any) {
   const started = Date.now();
@@ -504,11 +592,23 @@ export default async function handler(req: any, res: any) {
     }
   }
 
+  // KAIZEN202612-006 見るだけのリンクはログイン不要。読むことしか受け付けない
+  if (action === "proposal-shared") {
+    if (req.method !== "GET") return res.status(405).json({ error: "Method Not Allowed" });
+    try {
+      return await handleProposalShared(sb, req, res);
+    } catch (e: any) {
+      console.error("[wbs proposal-shared]", e?.message);
+      return res.status(500).json({ error: e?.message ?? "サーバーでエラーが起きました" });
+    }
+  }
+
   const handlers: Record<string, (sb: SupabaseClient, userId: string, body: any, res: any) => Promise<any>> = {
     snapshot: handleSnapshot, restore: handleRestore, archive: handleArchive, unarchive: handleUnarchive, purge: handlePurge,
     "proposal-apply": (s, u, b, r) => handleProposalDecide(s, u, b, r, "apply"),
     "proposal-reject": (s, u, b, r) => handleProposalDecide(s, u, b, r, "reject"),
     "apply-ops": handleApplyOps,
+    "proposal-share": handleProposalShare,
     delete: handleDelete, undelete: handleUndelete,
   };
   const run = handlers[action];

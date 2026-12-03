@@ -6,7 +6,7 @@
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { mapWbsHoliday, mapWbsItem, mapWbsSheet, mapWbsSnapshotMeta, mapWbsStatus } from "@/app/lib/mappers";
 import type { WbsImportItem } from "@/app/lib/wbsImport";
-import type { WbsDiffOp } from "@/app/lib/wbsDiff";
+import type { WbsDiffEdits, WbsDiffModel, WbsDiffOp } from "@/app/lib/wbsDiff";
 import type {
   AccessLevel, UserPermissions, WbsHoliday, WbsItem, WbsLevels, WbsSheet, WbsSnapshotContent, WbsSnapshotMeta, WbsStatus, WbsVisibility,
 } from "@/app/types";
@@ -578,7 +578,7 @@ type WbsApiResult<T> = { ok: true; data: T } | { ok: false; error: string; code?
  * `api/wbs/[action]` を呼ぶ。認証はログイン中ユーザーのアクセストークン。
  * Vite の開発サーバーは api/ を実行しないため、`npm run dev` ではHTMLが返る（その旨を伝える）。
  */
-async function postWbsApi<T>(action: "snapshot" | "restore" | "archive" | "unarchive" | "purge" | "proposal-apply" | "proposal-reject" | "apply-ops" | "delete" | "undelete", body: unknown): Promise<WbsApiResult<T>> {
+async function postWbsApi<T>(action: "snapshot" | "restore" | "archive" | "unarchive" | "purge" | "proposal-apply" | "proposal-reject" | "apply-ops" | "delete" | "undelete" | "proposal-share", body: unknown): Promise<WbsApiResult<T>> {
   if (!isSupabaseEnabled) return { ok: false, error: "Supabase が設定されていません" };
   const { data: { session } } = await supabase!.auth.getSession();
   if (!session?.access_token) return { ok: false, error: "ログインが必要です" };
@@ -741,4 +741,64 @@ export async function decideWbsProposal(id: string, action: "apply" | "reject", 
 export async function applyWbsOps(sheetId: string, expectedVersion: number, ops: WbsDiffOp[]): Promise<{ ok: true } | { ok: false; error: string; code?: string }> {
   const r = await postWbsApi("apply-ops", { sheetId, expectedVersion, ops });
   return r.ok ? { ok: true } : { ok: false, error: r.error, code: r.code };
+}
+
+// ── KAIZEN202612-006 案の見るだけのリンク ───────────────────────
+
+/** リンクに保存する、発行した時点の比べる画面の表 */
+export interface WbsProposalShareSnapshot {
+  format: 1;
+  model: WbsDiffModel;
+  /** 画面で直していた値（「手で修正」の印に使う） */
+  edits: WbsDiffEdits;
+  warnings: string[];
+  /** 案を受け取った日時（ISO） */
+  receivedAt: string;
+  /** 送った API 連携とキーの発行者 */
+  source: string;
+}
+
+/** 見るだけのリンクを発行する（この WBS を編集できる人だけ。有効期限は発行から24時間） */
+export async function shareWbsProposal(proposalId: string, snapshot: WbsProposalShareSnapshot): Promise<
+  { ok: true; token: string; expiresAt: string } | { ok: false; error: string }
+> {
+  const r = await postWbsApi<{ token: string; expiresAt: string }>("proposal-share", { proposalId, snapshot });
+  return r.ok ? { ok: true, token: r.data.token, expiresAt: r.data.expiresAt } : { ok: false, error: r.error };
+}
+
+export interface SharedWbsProposal {
+  snapshot: WbsProposalShareSnapshot;
+  projectName: string;
+  sheetName: string;
+  createdByName: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+/**
+ * 見るだけのリンクの表を読む（ログイン不要）。
+ * code: expired（期限切れ）/ applied（反映済み）/ rejected（取り消し済み）/ not_found（リンクが違う・WBS が削除された）
+ */
+export async function loadSharedWbsProposal(token: string): Promise<{ ok: true; data: SharedWbsProposal } | { ok: false; code: string; error: string }> {
+  let res: Response;
+  try {
+    res = await fetch(`/api/wbs/proposal-shared?token=${encodeURIComponent(token)}`);
+  } catch {
+    return { ok: false, code: "network", error: "サーバーに接続できませんでした" };
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let json: any = null;
+  try { json = await res.json(); } catch { /* HTML が返った */ }
+  if (json === null) {
+    return { ok: false, code: "network", error: "APIサーバーが応答しませんでした。ローカルの開発サーバー（npm run dev）ではAPIが動かないため、デプロイした環境で開いてください" };
+  }
+  if (!res.ok) return { ok: false, code: String(json?.code ?? ""), error: String(json?.error ?? "読み込みに失敗しました") };
+  return {
+    ok: true,
+    data: {
+      snapshot: json.snapshot as WbsProposalShareSnapshot,
+      projectName: String(json.projectName ?? ""), sheetName: String(json.sheetName ?? ""),
+      createdByName: String(json.createdByName ?? ""), createdAt: String(json.createdAt ?? ""), expiresAt: String(json.expiresAt ?? ""),
+    },
+  };
 }

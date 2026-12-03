@@ -8,19 +8,22 @@
 //   ・「変わる行だけ表示」… 最初からオン。変わる行・足す行と、その上の段の行（薄く）だけを出す
 //   ・値を直す（KAIZEN202612-005）… edit を渡したときだけ。小項目は項目名・担当者・日付・進捗率・ステータス・備考、
 //     大項目・中項目は項目名だけを直せる。直したセルには「手で修正」の印を付ける。渡さなければ表示だけ
+//   ・「PDFで保存」「リンク発行」（KAIZEN202612-006）… printInfo・share を渡したときだけ出す。
+//     readOnly のとき（見るだけのリンクの画面）は、反映・取り消し・閉じるを出さない
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
 import { Sparkles, AlertTriangle } from "lucide-react";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
 import { DatePicker } from "@/app/components/shared/DatePicker";
 import { WbsCellSelect } from "@/app/components/wbs/WbsCellSelect";
+import { WbsDiffPrint } from "@/app/components/wbs/WbsDiffPrint";
 import { WBS_COLORS, wbsToolBtn, wbsToolBtnDisabled } from "@/app/components/wbs/wbsStyles";
 import { WBS_LEVEL_LABELS } from "@/app/lib/wbsService";
 import { textColorOn } from "@/app/lib/wbsCalc";
 import { submitOnEnter, submitOnModEnter } from "@/app/lib/submitKey";
 import type { WbsStatus } from "@/app/types";
 import {
-  wbsDiffDateText, type WbsDiffEditField, type WbsDiffEditPatch, type WbsDiffEdits, type WbsDiffField, type WbsDiffModel, type WbsDiffRow,
+  wbsDiffCellText, type WbsDiffEditField, type WbsDiffEditPatch, type WbsDiffEdits, type WbsDiffField, type WbsDiffModel, type WbsDiffRow,
 } from "@/app/lib/wbsDiff";
 
 /** KAIZEN202612-005 値を直すための材料。渡されないときは表示だけ */
@@ -55,14 +58,11 @@ const COLUMNS: { field: WbsDiffField | "no"; label: string; width: number | stri
   { field: "note", label: "備考", width: "minmax(140px, 1.4fr)" },
 ];
 
-function display(field: WbsDiffField, v: string): string {
-  if (field === "startDate" || field === "endDate") return wbsDiffDateText(v);
-  if (field === "progress") return v === "" ? "" : `${v}%`;
-  return v;
-}
+const display = wbsDiffCellText;
 
 export function WbsDiffView({
   title, meta, model, warnings, notice, canApply, disabledReason, busy, onApply, onReject, onClose, applyLabel = "この内容で反映", edit,
+  printInfo, share, readOnly, marks: marksProp,
 }: {
   title: string;
   /** 受け取った日時・送った人など、帯の2行目に出すもの */
@@ -82,9 +82,18 @@ export function WbsDiffView({
   applyLabel?: string;
   /** KAIZEN202612-005 値を直せるようにするときに渡す */
   edit?: WbsDiffEditProps;
+  /** KAIZEN202612-006 渡すと「PDFで保存」を出す。docTitle は PDF の名前、heading は印刷の見出し、lines は見出しの下の行 */
+  printInfo?: { docTitle: string; heading: string; lines: string[] };
+  /** KAIZEN202612-006 渡すと「リンク発行」を出す。disabledReason があれば押せない（マウスを乗せると理由を出す） */
+  share?: { onShare: () => void; disabledReason?: string; busy?: boolean };
+  /** KAIZEN202612-006 見るだけ。反映・取り消し・閉じるを出さない */
+  readOnly?: boolean;
+  /** 「手で修正」の印を付ける値（edit を渡さないとき。見るだけのリンクの画面） */
+  marks?: WbsDiffEdits;
 }) {
   const [onlyChanged, setOnlyChanged] = useState(true);
-  const edits = edit?.edits;
+  const [printing, setPrinting] = useState(false);
+  const edits = edit?.edits ?? marksProp;
 
   // 変わる行・足す行と、その上の段の行（どこの行か分かるように薄く出す）
   const visible = useMemo(() => {
@@ -126,6 +135,21 @@ export function WbsDiffView({
           変わる行だけ表示
         </label>
         <div style={{ flex: 1 }} />
+        {printInfo && (
+          <button type="button" onClick={() => setPrinting(true)} disabled={printing}
+            title="ブラウザの印刷の画面で、保存先に「PDF に保存」を選ぶと PDF になります" style={printing ? wbsToolBtnDisabled : wbsToolBtn}>
+            PDFで保存
+          </button>
+        )}
+        {share && (
+          <span title={share.disabledReason} style={{ display: "inline-flex" }}>
+            <button type="button" onClick={share.onShare} disabled={!!share.disabledReason || share.busy}
+              style={share.disabledReason || share.busy ? { ...wbsToolBtnDisabled, pointerEvents: "none" } : wbsToolBtn}>
+              {share.busy ? "発行中…" : "リンク発行"}
+            </button>
+          </span>
+        )}
+        {!readOnly && (<>
         {/* 押せないボタンにはマウスを乗せても説明が出ないブラウザがあるので、外側の span に持たせる */}
         <span title={applyDisabled && disabledReason ? disabledReason : undefined} style={{ display: "inline-flex" }}>
           <button type="button" onClick={onApply} disabled={applyDisabled}
@@ -142,7 +166,14 @@ export function WbsDiffView({
           </span>
         )}
         <button type="button" onClick={onClose} disabled={busy} style={busy ? wbsToolBtnDisabled : wbsToolBtn}>閉じる</button>
+        </>)}
       </div>
+
+      {printing && printInfo && (
+        <WbsDiffPrint docTitle={printInfo.docTitle} heading={printInfo.heading} lines={printInfo.lines}
+          counts={{ changed: model.changedCount, added: model.addedCount }} warnings={warnings}
+          rows={visible} marks={edits} onDone={() => setPrinting(false)} />
+      )}
 
       {notice && (
         <div style={{ flexShrink: 0, padding: "7px 12px", background: WBS_COLORS.delayBg, color: WBS_COLORS.delayText, borderRadius: 8, fontSize: 12, fontWeight: 600 }}>
@@ -173,7 +204,7 @@ export function WbsDiffView({
               {nothing ? "変わるところはありません" : "表示する行がありません"}
             </div>
           ) : visible.map(({ row, context }) => (
-            <DiffRow key={row.id} row={row} context={context} edit={edit} />
+            <DiffRow key={row.id} row={row} context={context} edit={edit} marks={edits} />
           ))}
         </div>
       </div>
@@ -181,7 +212,7 @@ export function WbsDiffView({
   );
 }
 
-function DiffRow({ row, context, edit }: { row: WbsDiffRow; context: boolean; edit?: WbsDiffEditProps }) {
+function DiffRow({ row, context, edit, marks }: { row: WbsDiffRow; context: boolean; edit?: WbsDiffEditProps; marks?: WbsDiffEdits }) {
   const isAdded = row.kind === "added";
   const bg = isAdded ? GREEN_BG : "#FFFFFF";
   const cellBase = {
@@ -189,7 +220,7 @@ function DiffRow({ row, context, edit }: { row: WbsDiffRow; context: boolean; ed
     background: bg, opacity: context ? 0.45 : 1, minWidth: 0, display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" as const,
   };
   const levelLabel = WBS_LEVEL_LABELS[Math.min(Math.max(row.level, 1), 3) - 1];
-  const rowEdits = edit?.edits[row.id];
+  const rowEdits = marks?.[row.id];
   return (
     <>
       <div style={{ ...cellBase, color: WBS_COLORS.subText, fontFamily: "var(--font-mono)" }}>{row.no}</div>
@@ -199,7 +230,7 @@ function DiffRow({ row, context, edit }: { row: WbsDiffRow; context: boolean; ed
         if (!row.isLeaf && f !== "name") return <div key={f} style={cellBase} />;
         const cell = row.cells[f];
         // KAIZEN202612-005 直せるセル（チケットの列は直せない）
-        const ef = edit ? EDIT_FIELD[f] : undefined;
+        const ef = EDIT_FIELD[f];
         const manual = !!(ef && rowEdits && ef in rowEdits);
         const editor = ef && edit ? <CellEditor field={ef} row={row} edit={edit} highlight={cell.changed} /> : null;
         const mark = manual && (
