@@ -686,7 +686,7 @@ export function WbsPage() {
           {/* KAIZEN2611-015 案を開いているときは、表の代わりに比べる画面を出す */}
           {!currentAway && !viewing && proposalId && current && (
             <WbsProposalPanel key={proposalId} sheet={current} proposalId={proposalId} canEdit={canEdit}
-              tickets={tickets} onDecided={handleProposalDecided} onClose={closeProposal} />
+              tickets={tickets} members={project?.members ?? []} onDecided={handleProposalDecided} onClose={closeProposal} />
           )}
 
           {/* 表とガントの領域。画面の残りの高さいっぱいを使う */}

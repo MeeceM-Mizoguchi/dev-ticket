@@ -3,12 +3,16 @@
 // 案（wbs_proposals）と今の WBS の中身を読み、wbsDiff.ts で新旧を組み立てて WbsDiffView に渡す。
 // 「この内容で反映」「取り消す」は、押した人の権限で api/wbs の proposal-apply / proposal-reject を呼ぶ。
 // 版の番号（案を作ったときの edit_version）が今と違えば、DB が反映を止める。
+//
+// KAIZEN202612-005 反映する前に、比べる画面でセルの値を直せる。直した値はこの画面の中だけに持ち（保存しない）、
+// 「この内容で反映」で AI の案（ops）に重ねて一緒に反映する（wbsDiff.ts の applyWbsDiffEdits）。
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useToast } from "@/app/contexts/ToastContext";
 import type { WbsItem, WbsSheet, WbsStatus } from "@/app/types";
 import type { WbsTicketRef } from "@/app/components/wbs/WbsTicketLinkDialog";
 import { WbsDiffView } from "@/app/components/wbs/WbsDiffView";
-import { buildWbsDiff } from "@/app/lib/wbsDiff";
+import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
+import { applyWbsDiffEdits, buildWbsDiff, type WbsDiffEditPatch, type WbsDiffEdits } from "@/app/lib/wbsDiff";
 import {
   decideWbsProposal, loadWbsEditVersion, loadWbsItemTickets, loadWbsItems, loadWbsProposal, loadWbsStatuses, type WbsProposal,
 } from "@/app/lib/wbsService";
@@ -19,11 +23,13 @@ function receivedAtText(iso: string): string {
   return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, onDecided, onClose }: {
+export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, members, onDecided, onClose }: {
   sheet: WbsSheet;
   proposalId: string;
   canEdit: boolean;
   tickets: WbsTicketRef[];
+  /** 担当者の選択肢（プロジェクトのメンバー。KAIZEN202612-005） */
+  members: string[];
   /** 反映した（applied = true）・取り消した（false）あと。いつもの表に戻す */
   onDecided: (applied: boolean) => void;
   onClose: () => void;
@@ -36,10 +42,14 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, onDecide
   const [busy, setBusy] = useState(false);
   // BUG-05 反映・取り消しは await を含むので ref で二重送信を止める
   const busyRef = useRef(false);
+  /** KAIZEN202612-005 直した値（行の id → 直した値）。保存せず、反映のときに AI の案へ重ねる */
+  const [edits, setEdits] = useState<WbsDiffEdits>({});
+  /** 直した値があるまま「閉じる」「取り消す」を押したときの確認 */
+  const [confirming, setConfirming] = useState<"close" | "reject" | null>(null);
 
   useEffect(() => {
     let alive = true;
-    setProposal(null); setData(null); setLoadError(null); setNotice(null);
+    setProposal(null); setData(null); setLoadError(null); setNotice(null); setEdits({});
     (async () => {
       // 版の番号は画面が持っている値だと古いことがあるので、開いたときに読み直す
       const [p, items, statuses, links, version] = await Promise.all([
@@ -54,9 +64,32 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, onDecide
   }, [proposalId, sheet.id]);
 
   const ticketWbs = useMemo(() => new Map(tickets.map(t => [t.ticket.id, t.ticket.wbs])), [tickets]);
+  const hasEdits = Object.keys(edits).length > 0;
+  // 直した値を重ねた操作。直していなければ AI の案のまま
+  const ops = useMemo(() => (proposal && data ? applyWbsDiffEdits(data.items, proposal.ops, edits) : []), [proposal, data, edits]);
   const model = useMemo(() => (proposal && data
-    ? buildWbsDiff({ items: data.items, statuses: data.statuses, levels: sheet.levels, links: data.links, ticketWbs, ops: proposal.ops })
-    : null), [proposal, data, sheet.levels, ticketWbs]);
+    ? buildWbsDiff({ items: data.items, statuses: data.statuses, levels: sheet.levels, links: data.links, ticketWbs, ops })
+    : null), [proposal, data, sheet.levels, ticketWbs, ops]);
+  // AI の案だけのときの値。直した値が AI の案と同じに戻ったら、直した印を外すのに使う
+  const aiAfter = useMemo(() => (proposal && data
+    ? new Map(buildWbsDiff({ items: data.items, statuses: data.statuses, levels: sheet.levels, links: data.links, ticketWbs, ops: proposal.ops }).rows.map(r => [r.id, r.item]))
+    : new Map()), [proposal, data, sheet.levels, ticketWbs]);
+
+  const handleEdit = (rowId: string, patch: WbsDiffEditPatch) => {
+    setEdits(prev => {
+      const base = aiAfter.get(rowId);
+      const next: WbsDiffEditPatch = { ...(prev[rowId] ?? {}) };
+      for (const [k, v] of Object.entries(patch) as [keyof WbsDiffEditPatch, unknown][]) {
+        const ai = base ? (base as Record<string, unknown>)[k] : undefined;
+        const same = k === "statusId" ? ((ai as string | null) || null) === ((v as string | null) || null) : String(ai ?? "") === String(v ?? "");
+        if (base && same) delete next[k];
+        else (next as Record<string, unknown>)[k] = v;
+      }
+      const out = { ...prev };
+      if (Object.keys(next).length > 0) out[rowId] = next; else delete out[rowId];
+      return out;
+    });
+  };
 
   const decide = async (action: "apply" | "reject") => {
     if (!proposal || busyRef.current) return;
@@ -64,9 +97,14 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, onDecide
     setBusy(true);
     setNotice(null);
     try {
-      const r = await decideWbsProposal(proposal.id, action);
+      const edited = action === "apply" && hasEdits;
+      const r = await decideWbsProposal(proposal.id, action, edited ? ops : undefined);
       if (r.ok) {
-        toast(action === "apply" ? "案の内容で WBS を反映しました（反映の前の状態はバックアップに残っています）" : "案を取り消しました");
+        toast(action === "apply"
+          ? (edited
+            ? "直した値と一緒に、案の内容で WBS を反映しました（反映の前の状態はバックアップに残っています）"
+            : "案の内容で WBS を反映しました（反映の前の状態はバックアップに残っています）")
+          : "案を取り消しました");
         onDecided(action === "apply");
         return;
       }
@@ -96,7 +134,9 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, onDecide
   const source = [proposal.apiKeyName && `API連携「${proposal.apiKeyName}」`, proposal.createdByName && `キーの発行者：${proposal.createdByName}`]
     .filter(Boolean).join("・");
 
+  const editable = canEdit && !decided;
   return (
+    <>
     <WbsDiffView
       title={decided ? `AIからの更新の案（${proposal.status === "applied" ? "反映済み" : "取り消し済み"}）` : "AIからの更新の案"}
       meta={<>受け取った日時：{receivedAtText(proposal.createdAt)}{source ? `　${source}` : ""}</>}
@@ -109,8 +149,19 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, onDecide
       disabledReason={disabledReason}
       busy={busy}
       onApply={() => { void decide("apply"); }}
-      onReject={() => { void decide("reject"); }}
-      onClose={onClose}
+      onReject={() => { if (hasEdits) setConfirming("reject"); else void decide("reject"); }}
+      onClose={() => { if (hasEdits) setConfirming("close"); else onClose(); }}
+      edit={editable ? { statuses: data?.statuses ?? [], members, edits, onEdit: handleEdit } : undefined}
     />
+    {confirming && (
+      <ConfirmDialog
+        title={confirming === "close" ? "閉じる確認" : "取り消す確認"}
+        message="直した値は保存されていないため、消えます。よろしいですか？"
+        confirmLabel={confirming === "close" ? "閉じる" : "取り消す"}
+        hasWarningText={false}
+        onConfirm={() => { if (confirming === "close") onClose(); else void decide("reject"); }}
+        onClose={() => setConfirming(null)} />
+    )}
+    </>
   );
 }
