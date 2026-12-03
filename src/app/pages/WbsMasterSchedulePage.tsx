@@ -3,7 +3,7 @@
 // WBS画面の「マスタースケジュール」ボタンから開く。大項目だけを並べ、期間を矢羽根で表示する。
 // 見るだけの画面。見られる人はWBS画面と同じ（WBSの権限と、そのWBSの公開設定）。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router";
+import { useLocation, useNavigate, useParams } from "react-router";
 import { FolderKanban, ChevronRight, ArrowLeft } from "lucide-react";
 import { isSupabaseEnabled } from "@/lib/supabase";
 import { useAuth } from "@/app/contexts/AuthContext";
@@ -28,6 +28,7 @@ const SCALES: { value: WbsMasterScale; label: string }[] = [
 export function WbsMasterSchedulePage() {
   const { projectSlug, wbsId } = useParams<{ projectSlug: string; wbsId: string }>();
   const navigate = useNavigate();
+  const location = useLocation();
   const { userId, userName, userRole, userOrgId } = useAuth();
 
   const [project, setProject] = useState<Project | null>(null);
@@ -45,34 +46,57 @@ export function WbsMasterSchedulePage() {
 
   const isAdminRole = userRole === "owner" || userRole === "admin";
 
-  const load = useCallback(async () => {
-    if (!isSupabaseEnabled || !projectSlug || !wbsId) { setLoading(false); return; }
-    setNotFound(false);
-    const found = await findProjectBySlug(projectSlug);
-    if (!found) { setNotFound(true); setLoading(false); return; }
-    const p = found.row;
-    setAliasCanonicalSlug(found.viaAlias ? found.canonicalSlug : null);
-    setProject(mapProject(p));
+  // KAIZEN202612-003 続けて読み込みが走ったときは、後から始めた方の結果だけを使う（古い結果で上書きしない）
+  const loadSeqRef = useRef(0);
 
-    const [level, list] = await Promise.all([loadWbsPermission(p.id, userId, isAdminRole), loadWbsSheets(p.id)]);
-    setPerm(level);
-    // KAIZEN2611-004 アーカイブしたWBSは中身が無いので出さない（WBS画面へ寄せる）
-    // KAIZEN2611-022 削除済み（論理削除）のWBSも中身が無いので出さない
-    const target = list.find(s => s.id === wbsId && !s.archivedAt && !s.deletedAt) ?? null;
-    setSheet(target);
-    if (target) {
-      const [its, hols, sts] = await Promise.all([loadWbsItems(target.id), loadWbsHolidays(p.id, target.id), loadWbsStatuses(target.id)]);
-      setItems(its);
-      setHolidays(hols);
-      setStatuses(sts);
+  const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const stale = () => seq !== loadSeqRef.current;
+    if (!isSupabaseEnabled || !projectSlug || !wbsId) { setLoading(false); return; }
+    try {
+      const found = await findProjectBySlug(projectSlug);
+      if (stale()) return;
+      if (!found) { setNotFound(true); setLoading(false); return; }
+      const p = found.row;
+
+      const [level, list] = await Promise.all([loadWbsPermission(p.id, userId, isAdminRole), loadWbsSheets(p.id)]);
+      if (stale()) return;
+      // KAIZEN2611-004 アーカイブしたWBSは中身が無いので出さない（WBS画面へ寄せる）
+      // KAIZEN2611-022 削除済み（論理削除）のWBSも中身が無いので出さない
+      const target = list.find(s => s.id === wbsId && !s.archivedAt && !s.deletedAt) ?? null;
+      const detail = target
+        ? await Promise.all([loadWbsItems(target.id), loadWbsHolidays(p.id, target.id), loadWbsStatuses(target.id)])
+        : null;
+      if (stale()) return;
+
+      // 読み終えてからまとめて入れ替える（2回目以降は表を出したまま中身だけが変わる）
+      setNotFound(false);
+      setAliasCanonicalSlug(found.viaAlias ? found.canonicalSlug : null);
+      setProject(mapProject(p));
+      setPerm(level);
+      setSheet(target);
+      if (detail) {
+        const [its, hols, sts] = detail;
+        setItems(its);
+        setHolidays(hols);
+        setStatuses(sts);
+      }
+      initializedRef.current = true;
+      setLoading(false);
+    } catch {
+      if (stale()) return;
+      setNotFound(true);
+      setLoading(false);
     }
-    initializedRef.current = true;
-    setLoading(false);
   }, [projectSlug, wbsId, userId, isAdminRole]);
 
+  // KAIZEN202612-003 画面のタブ（ENHA2-059）では、この画面は裏に回っても閉じずに残る。
+  // 「マスタースケジュール」ボタンや上のタブで表に出るたびに location.key が変わるので、
+  // そのたびに最新の内容を読み込み直す（裏に回っている間は location.key が変わらない：TabPane の frozenRef）。
+  // 2回目以降は loading を true に戻さないので、くるくるで表を隠さない（BUG-02／03）
   useEffect(() => {
-    load().catch(() => { setNotFound(true); setLoading(false); });
-  }, [load]);
+    load();
+  }, [load, location.key]);
 
   useCanonicalSlugRedirect(projectSlug, aliasCanonicalSlug);
 
