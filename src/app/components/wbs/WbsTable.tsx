@@ -24,7 +24,8 @@
 //     絞り込み中は、行の境目の追加ボタンとドラッグでの並べ替えを止める（隠れた行との位置関係が見えないため）。
 //   ・列の見出しをドラッグすると、列の順番を入れ替えられる（BRU20-011。チェックボックスの列は動かさない）。
 //     並びは WbsWorkspace がWBSごと・利用者ごとにブラウザへ保存する。
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Check, ChevronDown, ChevronRight, GripVertical, Minus, Plus } from "lucide-react";
 import { ColumnFilter } from "@/app/components/shared/ColumnFilter";
 import { DatePicker } from "@/app/components/shared/DatePicker";
@@ -203,6 +204,11 @@ interface WbsTableProps {
  * 名前・備考。押すとその場で入力欄になる。Enter か欄の外を押すと確定、Esc で取り消し。
  * keepOpenOnEnter: Enter で確定しても入力欄を閉じず、空にして次の入力を待つ
  *   （空の行で、Enter を押すたびに続けて行を足していけるようにする）。
+ *
+ * KAIZEN202612-007 入力欄は複数行（textarea）にして、長い文でも全文を見ながら直せるようにする。
+ *   ・セルの幅で折り返し、文の長さに合わせて下に伸びる（下の行の上に重なる。行の高さは変えない）
+ *   ・モーダルやスクロールする枠に切られないよう body の直下に出し、セルの位置から position: fixed で置く
+ *   ・改行は入れない（Shift+Enter・貼り付けた改行は空白にする）
  */
 function InlineText({ value, editing, canEdit, placeholder, textStyle, title, keepOpenOnEnter, onStart, onCommit, onCancel }: {
   value: string; editing: boolean; canEdit: boolean; placeholder: string; textStyle?: CSSProperties;
@@ -219,14 +225,13 @@ function InlineText({ value, editing, canEdit, placeholder, textStyle, title, ke
     const commit = () => { if (doneRef.current) return; doneRef.current = true; onCommit(draft.trim()); };
     const cancel = () => { if (doneRef.current) return; doneRef.current = true; onCancel(); };
     return (
-      <input autoFocus value={draft} onChange={e => setDraft(e.target.value)} maxLength={200}
+      <FloatingTextarea value={draft} onChange={v => setDraft(v.replace(/\r?\n/g, " "))}
+        fontWeight={textStyle?.fontWeight}
         onBlur={commit}
         onKeyDown={submitOnEnter(() => {
           if (keepOpenOnEnter && draft.trim()) { onCommit(draft.trim(), true); setDraft(""); return; }
           commit();
-        }, { onCancel: cancel })}
-        onMouseDown={e => e.stopPropagation()}
-        style={{ width: "100%", height: 22, padding: "0 4px", fontSize: 12, color: WBS_COLORS.text, background: "#FFFFFF", border: "1px solid #059669", borderRadius: 4, outline: "none", boxSizing: "border-box" }} />
+        }, { onCancel: cancel })} />
     );
   }
   // 「…」で切る要素そのものを TruncatedText にする（内側でさらに切ると、外から見て収まっている扱いになり
@@ -240,6 +245,87 @@ function InlineText({ value, editing, canEdit, placeholder, textStyle, title, ke
         {value || (canEdit ? placeholder : "")}
       </TruncatedText>
     </div>
+  );
+}
+
+/** 入力欄の重なりの順。モーダル（DialogShell は 300〜）より上、トースト（9999）より下 */
+const FLOATING_INPUT_Z = 9000;
+
+/**
+ * KAIZEN202612-007 セルの位置に重ねて出す複数行の入力欄。
+ * セルの中には高さ 22px の「置き場」だけを残し、入力欄そのものは body の直下に出す。
+ * 置き場の位置（getBoundingClientRect）を毎フレーム読み、画面のスクロール・大きさの変更・行の追加で
+ * セルが動いても、入力欄がずれないようにする。下に入らない長さのときは、画面に収まるよう上へずらす。
+ */
+function FloatingTextarea({ value, onChange, onBlur, onKeyDown, fontWeight }: {
+  value: string;
+  onChange: (v: string) => void;
+  onBlur: () => void;
+  onKeyDown: (e: ReactKeyboardEvent<HTMLTextAreaElement>) => void;
+  fontWeight?: CSSProperties["fontWeight"];
+}) {
+  const anchorRef = useRef<HTMLDivElement>(null);
+  const areaRef = useRef<HTMLTextAreaElement>(null);
+  const [rect, setRect] = useState<{ top: number; left: number; width: number } | null>(null);
+  const [height, setHeight] = useState(22);
+
+  // セルの位置を追う。値が変わったときだけ描き直す
+  useLayoutEffect(() => {
+    let raf = 0;
+    const read = () => {
+      const r = anchorRef.current?.getBoundingClientRect();
+      if (r) {
+        setRect(prev => (prev && prev.top === r.top && prev.left === r.left && prev.width === r.width ? prev : { top: r.top, left: r.left, width: r.width }));
+      }
+      raf = requestAnimationFrame(read);
+    };
+    read();
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  // 中身に合わせて高さを伸ばす
+  useLayoutEffect(() => {
+    const el = areaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    setHeight(el.scrollHeight);
+    el.style.height = `${el.scrollHeight}px`;
+  }, [value, rect?.width]);
+
+  // 初めて出たときに、カーソルを文の最後へ置く
+  useEffect(() => {
+    const el = areaRef.current;
+    if (!el) return;
+    el.focus();
+    const n = el.value.length;
+    el.setSelectionRange(n, n);
+  }, [rect !== null]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const margin = 8;
+  const maxH = typeof window !== "undefined" ? window.innerHeight - margin * 2 : 400;
+  const shownH = Math.min(height, maxH);
+  // 下に入らなければ、画面に収まる位置まで上へずらす
+  const top = rect ? Math.max(margin, Math.min(rect.top, (typeof window !== "undefined" ? window.innerHeight : 800) - margin - shownH)) : 0;
+
+  return (
+    <>
+      <div ref={anchorRef} style={{ width: "100%", height: 22 }} />
+      {rect && createPortal(
+        <textarea ref={areaRef} rows={1} value={value} maxLength={200}
+          onChange={e => onChange(e.target.value)}
+          onBlur={onBlur}
+          onKeyDown={onKeyDown}
+          onMouseDown={e => e.stopPropagation()}
+          style={{
+            position: "fixed", top, left: rect.left, width: rect.width, maxHeight: maxH, zIndex: FLOATING_INPUT_Z,
+            minHeight: 22, padding: "2px 4px", fontSize: 12, lineHeight: "16px", fontFamily: "inherit", fontWeight,
+            color: WBS_COLORS.text, background: "#FFFFFF", border: "1px solid #059669", borderRadius: 4, outline: "none",
+            boxSizing: "border-box", resize: "none", overflowY: height > maxH ? "auto" : "hidden",
+            whiteSpace: "pre-wrap", wordBreak: "break-word", boxShadow: "0 6px 18px rgba(30,41,58,0.16)",
+          }} />,
+        document.body,
+      )}
+    </>
   );
 }
 
