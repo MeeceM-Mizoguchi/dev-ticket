@@ -132,6 +132,13 @@ export function wbsDiffDateText(s: string): string {
   return s ? s.replace(/-/g, "/") : "";
 }
 
+/** セルに出す文字（日付は「2026/12/05」、進捗率は「50%」） */
+export function wbsDiffCellText(field: WbsDiffField, v: string): string {
+  if (field === "startDate" || field === "endDate") return wbsDiffDateText(v);
+  if (field === "progress") return v === "" ? "" : `${v}%`;
+  return v;
+}
+
 export function buildWbsDiff(input: {
   items: WbsItem[];
   statuses: WbsStatus[];

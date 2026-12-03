@@ -23,6 +23,7 @@ import { PrivacyPolicyPage } from "@/app/pages/lp/PrivacyPolicyPage";
 import { TermsOfServicePage } from "@/app/pages/lp/TermsOfServicePage";
 import { NewsListPage } from "@/app/pages/lp/news/NewsListPage";
 import { NewsArticlePage } from "@/app/pages/lp/news/NewsArticlePage";
+import { WbsSharePage } from "@/app/pages/WbsSharePage";
 import { OrgProvider } from "@/app/contexts/OrgContext";
 import { PlanProvider } from "@/app/contexts/PlanContext";
 import { useVersionCheck } from "@/app/hooks/useVersionCheck";
@@ -92,6 +93,8 @@ export default function App() {
             <Route path="/news/:slug" element={<NewsArticlePage />} />
             <Route path="/login" element={<LoginPage />} />
             <Route path="/accept-invite" element={<AcceptInvitePage />} />
+            {/* KAIZEN202612-006 AI からの更新の案の、見るだけのリンク（ログイン不要） */}
+            <Route path="/wbs-share/:token" element={<WbsSharePage />} />
             <Route element={<OrgProvider><PlanProvider><ProtectedShell /></PlanProvider></OrgProvider>}>
               {PROTECTED_ROUTES.map((r) => (
                 <Route key={r.path} path={r.path} element={r.element} />
