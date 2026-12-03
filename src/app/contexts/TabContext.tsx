@@ -55,6 +55,10 @@ type TabContextValue = {
   resolveLocation: (location: Location, navigationType: NavigationType) => string | null;
   /** resolveLocation で決めたことを実行する（effect で呼ぶ。1つの移動につき1回だけ） */
   commitLocation: (location: Location) => void;
+  /** KAIZEN202612-008 閉じているプロジェクトのまとまり（プロジェクトの slug） */
+  collapsedGroups: ReadonlySet<string>;
+  /** KAIZEN202612-008 プロジェクトのまとまりを閉じる／開く */
+  toggleGroup: (project: string) => void;
 };
 
 const TabContext = createContext<TabContextValue | null>(null);
@@ -124,24 +128,49 @@ const PAGE_TITLES: Record<string, string> = {
 /** タブが上限のときに、別の画面へ移ったときのお知らせ */
 const TABS_FULL_MESSAGE = `タブが${MAX_TABS}枚のため、このタブの中で開きました`;
 
-// パスから人間可読なタブ見出しを算出する（「プロジェクト / 画面名」）。
-export function titleForPath(path: string): string {
+/**
+ * KAIZEN202612-008 パスを「プロジェクト」と「画面名」に分ける（タブをプロジェクトごとにまとめるため）。
+ * project が null の画面（ダッシュボード・組織管理・クライアントなど）は、まとまりに入れない。
+ */
+export function tabTitleParts(path: string): { project: string | null; screen: string } {
   const clean = (path.split(/[?#]/)[0] || "/").replace(/\/+$/, "") || "/";
-  if (clean === "/" || clean === "") return "ダッシュ";
-  if (PAGE_TITLES[clean]) return PAGE_TITLES[clean];
+  if (clean === "/" || clean === "") return { project: null, screen: "ダッシュ" };
+  if (PAGE_TITLES[clean]) return { project: null, screen: PAGE_TITLES[clean] };
   const seg = clean.split("/").filter(Boolean).map(s => { try { return decodeURIComponent(s); } catch { return s; } });
   const [slug, sub, , fourth] = seg;
-  if (slug === "clients" && seg[2] === "notes") return "クライアント / メモ";
-  if (PAGE_TITLES[`/${slug}`]) return PAGE_TITLES[`/${slug}`];
-  if (!sub) return `${slug} / スプリント`;
-  if (sub === "wbs" && fourth === "master") return `${slug} / マスタースケジュール`;
-  if (PROJECT_SCREENS[sub]) return `${slug} / ${PROJECT_SCREENS[sub]}`;
+  if (slug === "clients" && seg[2] === "notes") return { project: null, screen: "クライアント / メモ" };
+  if (PAGE_TITLES[`/${slug}`]) return { project: null, screen: PAGE_TITLES[`/${slug}`] };
+  if (!sub) return { project: slug, screen: "スプリント" };
+  if (sub === "wbs" && fourth === "master") return { project: slug, screen: "マスタースケジュール" };
+  if (PROJECT_SCREENS[sub]) return { project: slug, screen: PROJECT_SCREENS[sub] };
   // /:slug/<チケットのWBS・スプリント識別子>（例「BRU / BRU4-016」）
-  return `${slug} / ${sub}`;
+  return { project: slug, screen: sub };
+}
+
+// パスから人間可読なタブ見出しを算出する（「プロジェクト / 画面名」）。
+export function titleForPath(path: string): string {
+  const { project, screen } = tabTitleParts(path);
+  return project ? `${project} / ${screen}` : screen;
 }
 
 /** 再読み込みしても開いていたタブを戻すための保存先（ブラウザのタブごと） */
 const STORAGE_KEY = "dt_app_tabs_v1";
+
+/** KAIZEN202612-008 プロジェクトのまとまりの開閉の保存先（ブラウザのタブごと。タブの保存とは分ける） */
+const GROUPS_STORAGE_KEY = "dt_app_tab_groups_v1";
+type StoredGroups = { collapsed: string[]; userId: string };
+
+function loadCollapsedGroups(): Set<string> {
+  try {
+    const raw = sessionStorage.getItem(GROUPS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const v = JSON.parse(raw) as StoredGroups;
+    if (!Array.isArray(v.collapsed) || v.userId !== currentUserId()) return new Set();
+    return new Set(v.collapsed.map(String));
+  } catch {
+    return new Set();
+  }
+}
 
 /** userId … ログアウトして別の人が同じブラウザのタブでログインしたときに、前の人のタブを戻さない */
 type StoredTabs = { tabs: { id: string; path: string }[]; activeId: string; counter: number; userId: string };
@@ -518,6 +547,29 @@ export function TabProvider({ children }: { children: ReactNode }) {
     } catch { /* 保存できない環境では戻せないだけ */ }
   }, [tabs, activeId]);
 
+  // KAIZEN202612-008 プロジェクトのまとまりの開閉。再読み込みしても残す
+  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(loadCollapsedGroups);
+  const toggleGroup = useCallback((project: string) => {
+    setCollapsedGroups(prev => {
+      const next = new Set(prev);
+      if (next.has(project)) next.delete(project); else next.add(project);
+      return next;
+    });
+  }, []);
+  // タブが無くなったまとまりの印は外す（あとで同じプロジェクトを開いたときに、閉じたまま出さない）
+  useEffect(() => {
+    const open = new Set(tabs.map(t => tabTitleParts(t.path).project).filter((p): p is string => !!p));
+    if ([...collapsedGroups].some(p => !open.has(p))) {
+      setCollapsedGroups(prev => new Set([...prev].filter(p => open.has(p))));
+    }
+  }, [tabs, collapsedGroups]);
+  useEffect(() => {
+    try {
+      const v: StoredGroups = { collapsed: [...collapsedGroups], userId: currentUserId() };
+      sessionStorage.setItem(GROUPS_STORAGE_KEY, JSON.stringify(v));
+    } catch { /* 保存できない環境では戻せないだけ */ }
+  }, [collapsedGroups]);
+
   const activePath = tabs.find((t) => t.id === activeId)?.path ?? "/dashboard";
 
   // TabProvider 外のグローバル UI(LinkPreviewPanel 等)から参照できるよう
@@ -552,6 +604,8 @@ export function TabProvider({ children }: { children: ReactNode }) {
     isBootTab,
     resolveLocation,
     commitLocation,
+    collapsedGroups,
+    toggleGroup,
   };
 
   return <TabContext.Provider value={value}>{children}</TabContext.Provider>;
