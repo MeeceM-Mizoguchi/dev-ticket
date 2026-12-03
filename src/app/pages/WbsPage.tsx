@@ -699,6 +699,8 @@ export function WbsPage() {
                 tickets={tickets} onOpenTicket={handleOpenTicket}
                 highlightIds={highlightIds} onHighlightChange={setHighlightIds}
                 focusItemId={focusItemId}
+                // KAIZEN202612-004 画面のタブで同じWBSの画面が残っていても、来るたびに強調し直すための目印
+                focusKey={focusItemId ? location.key : null}
                 fullscreen={hideChrome} onFullscreenChange={setFullscreen}
                 openDialog={workspaceDialog}
                 onOpenSettings={canEdit ? () => setSettingsOpen(true) : undefined}

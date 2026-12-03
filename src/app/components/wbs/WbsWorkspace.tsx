@@ -58,7 +58,7 @@ function readColOrder(userId: string, sheetId: string): WbsColKey[] {
   return [];
 }
 
-export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, highlightIds, onHighlightChange, focusItemId = null, onFocusDone, onExternalChange, snapshot = null, fullscreen = false, onFullscreenChange, openDialog = null, onOpenSettings }: {
+export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, highlightIds, onHighlightChange, focusItemId = null, focusKey = null, onFocusDone, onExternalChange, snapshot = null, fullscreen = false, onFullscreenChange, openDialog = null, onOpenSettings }: {
   sheet: WbsSheet;
   /**
    * KAIZEN2611-019 全画面（上の見出し・タブ・WBSの操作の列を隠して、表の領域を広げる）か。
@@ -86,6 +86,8 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
   onHighlightChange: (ids: string[]) => void;
   /** マスタースケジュールの行を押して来たときの行。最初の読み込みのあと、その行へ移動して強調する */
   focusItemId?: string | null;
+  /** KAIZEN202612-004 focusItemId を渡した移動の目印（location.key）。新しくなるたびに強調し直す */
+  focusKey?: string | null;
   /** focusItemId の行を強調し終えたとき */
   onFocusDone?: () => void;
   /** KAIZEN2611-013 画面に戻ったときに、ほかの人や API での更新を見つけて読み直したとき */
@@ -292,22 +294,44 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
     flashTimerRef.current = window.setTimeout(() => { flashTimerRef.current = null; setFlashId(null); }, 6000);
   };
 
-  // マスタースケジュールの行を押して来たとき。最初の読み込みのあと1回だけ、その大項目まで表を送り、
-  // 大項目から下の行のまとまり全体を黄色く光らせる（約3秒で消える）。消された行なら何もしない
+  // マスタースケジュールの行を押して来たとき。その大項目まで表を送り、
+  // 大項目から下の行のまとまり全体を黄色く光らせる（約3秒で消える）。消された行なら何もしない。
+  // KAIZEN202612-004 画面のタブ（ENHA2-059）でこの画面は閉じずに残るので、「画面ができてから1回だけ」ではなく、
+  // 移動の目印（focusKey）が新しくなるたびに光らせる。強調したあとの置き換えの移動では focusItemId が無いので光らせない
   const [focusGroupId, setFocusGroupId] = useState<string | null>(null);
-  const focusDoneRef = useRef(false);
+  const lastFocusKeyRef = useRef<string | null>(null);
   const focusTimerRef = useRef<number | null>(null);
-  useEffect(() => () => { if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current); }, []);
+  const focusFrameRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+    if (focusFrameRef.current !== null) cancelAnimationFrame(focusFrameRef.current);
+  }, []);
   useEffect(() => {
-    if (!initializedRef.current || focusDoneRef.current || !focusItemId) return;
-    focusDoneRef.current = true;
+    if (!initializedRef.current || !focusItemId || !focusKey || lastFocusKeyRef.current === focusKey) return;
+    lastFocusKeyRef.current = focusKey;
     if (items.some(i => i.id === focusItemId)) {
-      setFocusGroupId(focusItemId);
-      setScrollTo({ id: focusItemId, nonce: Date.now() });
-      focusTimerRef.current = window.setTimeout(() => { focusTimerRef.current = null; setFocusGroupId(null); }, FOCUS_PULSE_MS);
+      const pulse = () => {
+        setFocusGroupId(focusItemId);
+        setScrollTo({ id: focusItemId, nonce: Date.now() });
+        focusTimerRef.current = window.setTimeout(() => { focusTimerRef.current = null; setFocusGroupId(null); }, FOCUS_PULSE_MS);
+      };
+      if (focusFrameRef.current !== null) { cancelAnimationFrame(focusFrameRef.current); focusFrameRef.current = null; }
+      if (focusTimerRef.current !== null) {
+        // 前の光りが残っている。いったん外して描き直してから付け直す
+        // （同じ光りの枠のままだと、光りのアニメーションが最初から動き直さない）。
+        // 外した状態を1度描かせるため、requestAnimationFrame を2回待つ（TabPane と同じ）
+        window.clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
+        setFocusGroupId(null);
+        focusFrameRef.current = requestAnimationFrame(() => {
+          focusFrameRef.current = requestAnimationFrame(() => { focusFrameRef.current = null; pulse(); });
+        });
+      } else {
+        pulse();
+      }
     }
     onFocusDone?.();
-  }, [items, focusItemId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [items, focusItemId, focusKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const changeFreeze = (key: WbsColKey) => {
     setFreezeKey(key);
