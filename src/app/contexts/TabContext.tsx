@@ -541,6 +541,8 @@ export function TabProvider({ children }: { children: ReactNode }) {
 
   // 再読み込みしても戻せるよう、開いているタブを保存する
   useEffect(() => {
+    // KAIZEN202612-009 誰がログインしているか分からないあいだは、前に保存したタブを上書きしない
+    if (!currentUserId()) return;
     try {
       const v: StoredTabs = { tabs: tabs.map(t => ({ id: t.id, path: t.path })), activeId, counter: idCounter.current, userId: currentUserId() };
       sessionStorage.setItem(STORAGE_KEY, JSON.stringify(v));
@@ -564,6 +566,8 @@ export function TabProvider({ children }: { children: ReactNode }) {
     }
   }, [tabs, collapsedGroups]);
   useEffect(() => {
+    // KAIZEN202612-009 誰がログインしているか分からないあいだは、前に保存した開閉を上書きしない
+    if (!currentUserId()) return;
     try {
       const v: StoredGroups = { collapsed: [...collapsedGroups], userId: currentUserId() };
       sessionStorage.setItem(GROUPS_STORAGE_KEY, JSON.stringify(v));

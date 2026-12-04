@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useNavigationType } from "react-router";
 import { Sidebar } from "./Sidebar";
 import { TabBar } from "./TabBar";
@@ -6,9 +6,38 @@ import { TabPane } from "./TabPane";
 import { Topbar } from "./Topbar";
 import { usePushNotifications } from "@/app/hooks/usePushNotifications";
 import { TabProvider, useTabs } from "@/app/contexts/TabContext";
+import { useAuth } from "@/app/contexts/AuthContext";
+import { PageLoader } from "@/app/components/shared/PageLoader";
 import { isNativeTabletApp } from "@/app/lib/platform";
 
+/**
+ * KAIZEN202612-009 ログインし直した直後に、ログインした人が分からないまま待てる長さ。
+ * プロフィールの取得が失敗し続けたときに、画面が出ないままにならないための保険。
+ */
+const USER_WAIT_TIMEOUT_MS = 15000;
+
 export function TabbedShell() {
+  // KAIZEN202612-009 開いていたタブは、保存したときの人（userId）と同じ人のときだけ戻す。
+  // ログインし直した直後（Mac／iPad アプリ・起動の待ちが打ち切られたブラウザ）は、
+  // userId がまだ sessionStorage に入っておらず、組み立てると保存したタブが捨てられる。
+  // そのため userId が分かるまでタブの部分を組み立てずに待つ（一度組み立てたら待ちに戻さない）
+  const { userId } = useAuth();
+  const knowsUser = !!(userId || sessionStorage.getItem("userId"));
+  const [ready, setReady] = useState(knowsUser);
+  useEffect(() => {
+    if (ready) return;
+    if (knowsUser) { setReady(true); return; }
+    const t = setTimeout(() => setReady(true), USER_WAIT_TIMEOUT_MS);
+    return () => clearTimeout(t);
+  }, [ready, knowsUser]);
+
+  if (!ready && !knowsUser) {
+    return (
+      <div style={{ height: "100vh", width: "100vw", background: "#F5F6F8", paddingTop: "var(--app-safe-top, env(safe-area-inset-top))" }}>
+        <PageLoader />
+      </div>
+    );
+  }
   return (
     <TabProvider>
       <TabbedShellInner />
