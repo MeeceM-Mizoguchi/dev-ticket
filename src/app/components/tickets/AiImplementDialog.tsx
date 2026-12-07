@@ -17,9 +17,12 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Sparkles, Copy, AlertTriangle, Loader2, ChevronRight, ChevronDown, Terminal, KeyRound, Lock } from "lucide-react";
-import { supabase, isSupabaseEnabled } from "@/lib/supabase";
+import { isSupabaseEnabled } from "@/lib/supabase";
 import { copyText as copyToClipboard } from "@/lib/clipboard";
 import { escStack } from "@/app/lib/escStack";
+import { fetchProjectRepos, mainRepoOf } from "@/app/lib/githubRepos";
+import { RepoSelect } from "@/app/components/github/RepoSelect";
+import type { ProjectGithubRepo } from "@/app/types";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
 import {
@@ -82,8 +85,15 @@ export function AiImplementPanel({
   // どのキーの復号を済ませた（または実行中）か。発行直後のキーは平文が手元にあるので復号を省く
   const revealedForRef = useRef("");
 
-  const [repo, setRepo] = useState<string | null>(null);
-  const [defaultBranch, setDefaultBranch] = useState<string | null>(null);
+  /**
+   * プロジェクトに登録したリポジトリと、反映するリポジトリ（KAIZEN202612-013）。
+   * 最初はメイン。手順書のリポジトリ・既定ブランチ・API の repo は、選んだリポジトリのものになる
+   */
+  const [projectRepos, setProjectRepos] = useState<ProjectGithubRepo[]>([]);
+  const [repoSel, setRepoSel] = useState("");
+  const selectedRepo = projectRepos.find(r => r.repoFullName === repoSel) ?? mainRepoOf(projectRepos);
+  const repo = selectedRepo?.repoFullName ?? null;
+  const defaultBranch = selectedRepo?.defaultBranch ?? null;
 
   const [issuing, setIssuing] = useState(false);
   const issuingRef = useRef(false);
@@ -113,11 +123,11 @@ export function AiImplementPanel({
     if (!isSupabaseEnabled || !projectId) { setLoading(false); return; }
     let cancelled = false;
     void (async () => {
-      const [rows, { data: project }] = await Promise.all([
+      const [rows, repoList] = await Promise.all([
         listApiKeys(projectId),
-        // GitHub連携の列（add_github_integration.sql）が無い環境ではエラーになるが、
-        // その場合はリポジトリ未登録として手順書を作るだけなので握りつぶしてよい
-        supabase!.from("projects").select("github_repo_full_name, github_default_branch").eq("id", projectId).maybeSingle(),
+        // リポジトリの表（add_project_github_repos.sql）が無い環境では projects の列からメインの1本を作る。
+        // GitHub連携の列も無い環境ではエラーになるが、その場合はリポジトリ未登録として手順書を作るだけなので握りつぶしてよい
+        fetchProjectRepos(projectId).catch(() => [] as ProjectGithubRepo[]),
       ]);
       if (cancelled) return;
       const active = rows.filter(isActiveKey);
@@ -126,8 +136,9 @@ export function AiImplementPanel({
       // 読み直したときは、選んでいたキーがまだ使えるならそのままにする
       const first = active.find(canUpdateStatus) ?? active.find(canReadTickets);
       setSelectedKeyId(prev => (prev && active.some(k => k.id === prev && canReadTickets(k)) ? prev : (first?.id ?? "")));
-      setRepo((project?.github_repo_full_name as string | null) || null);
-      setDefaultBranch((project?.github_default_branch as string | null) || null);
+      setProjectRepos(repoList);
+      // 読み直したときは、選んでいたリポジトリがまだ登録されていればそのままにする（無ければメインに戻す）
+      setRepoSel(prev => (prev && repoList.some(r => r.repoFullName === prev) ? prev : (mainRepoOf(repoList)?.repoFullName ?? "")));
       setLoading(false);
     })();
     return () => { cancelled = true; };
@@ -351,6 +362,24 @@ export function AiImplementPanel({
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {/*
+          反映するリポジトリ（KAIZEN202612-013）。最初はメイン。
+          登録が1本だけのときも欄は出し、その1本を選んだ状態で変えられない（RepoSelect が非活性にする）。
+          リポジトリが未登録のプロジェクトでは出さない（今までどおり、開いているリポジトリで進める手順書になる）
+        */}
+        {projectRepos.length > 0 && (
+          <div>
+            <p style={sectionTitle}>反映するリポジトリ{bulk ? "（選んだチケットは、すべてこのリポジトリに入れます）" : ""}</p>
+            <RepoSelect repos={projectRepos} value={repo ?? ""} onChange={setRepoSel}
+              style={{ width: "100%", maxWidth: 420, fontSize: 12 }} />
+            <p style={{ fontSize: 10.5, color: "#9E9690", marginTop: 4, lineHeight: 1.6 }}>
+              既定ブランチ：{defaultBranch
+                ? <code style={{ fontFamily: "var(--font-mono)" }}>{defaultBranch}</code>
+                : "未設定（GitHub のリポジトリの既定ブランチを使います）"}
+            </p>
           </div>
         )}
 

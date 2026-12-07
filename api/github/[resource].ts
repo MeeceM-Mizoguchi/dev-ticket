@@ -19,8 +19,9 @@
 //   POST /api/github/comment   { projectId, number, body }
 //   POST /api/github/link      { projectId, ticketId, kind, number }
 //   POST /api/github/unlink    { projectId, id }
-//   POST /api/github/ticket-pull-create { wbs, head, title, body?, base? } … APIキーで bot 名義のPRを作り、チケットへ紐づける
-//   POST /api/github/ticket-merge       { wbs, number }                   … APIキーで、チケットに紐づいたPRを bot 名義で Squash マージする
+//   POST /api/github/ticket-pull-create { wbs, head, title, body?, base?, repo? } … APIキーで bot 名義のPRを作り、チケットへ紐づける
+//   POST /api/github/ticket-merge       { wbs, number, repo? }                   … APIキーで、チケットに紐づいたPRを bot 名義で Squash マージする
+//     repo（"owner/name"）を省略したらメインのリポジトリ。登録していないリポジトリは 400（KAIZEN202612-013）
 //
 // 認証は「ログイン中ユーザーの Supabase アクセストークン」。
 //   Authorization: Bearer <supabase access_token>
@@ -4806,8 +4807,9 @@ async function handleApiKeyAction(sb: SupabaseClient, resource: string, req: any
 }
 
 /**
- * POST /api/github/ticket-pull-create { wbs, head, title, body?, base? }
+ * POST /api/github/ticket-pull-create { wbs, head, title, body?, base?, repo? }
  *
+ * repo … PRを作るリポジトリ。省略したらメイン。登録していなければ 400（KAIZEN202612-013）。
  * bot 名義でPRを作り、そのままチケットへ紐づける。
  * ブランチ名にチケット番号が無いものは作らない。番号が無いと Webhook・リリース反映の
  * 自動紐づけから外れ、どのチケットのPRかを後から辿れなくなるため。
@@ -4822,7 +4824,7 @@ async function handleTicketPullCreate(
     throw new HttpError(400, `ブランチ名「${head}」にチケット番号「${ticket.wbs}」が入っていないため、PRを作成しません。ブランチ名に ${ticket.wbs} を含めてください。`);
   }
 
-  const ctx = await projectContext(sb, caller, key.project_id, "create-pull");
+  const ctx = await projectContext(sb, caller, key.project_id, "create-pull", { repo: body.repo });
   const r = await createPull(sb, ctx, caller, {
     head, title: body.title, body: body.body, base: body.base,
   });
@@ -4870,8 +4872,9 @@ async function handleTicketPullCreate(
 }
 
 /**
- * POST /api/github/ticket-merge { wbs, number }
+ * POST /api/github/ticket-merge { wbs, number, repo? }
  *
+ * repo … PRのリポジトリ。省略したらメイン。登録していなければ 400（KAIZEN202612-013）。
  * そのチケットに紐づいたPRだけを、bot 名義で Squash マージする。
  * 確認（権限・衝突・CI・層A）は画面からのマージと同じ mergePull を通す。
  * 層Aが reason のときは、押し切る理由を書くのは人なので、APIではマージせずに止める。
@@ -4883,7 +4886,7 @@ async function handleTicketMerge(
   const number = Number(body.number ?? 0);
   if (!Number.isInteger(number) || number <= 0) throw new HttpError(400, "number（プルリクエストの番号）は正の整数で指定してください。");
 
-  const ctx = await projectContext(sb, caller, key.project_id, "merge");
+  const ctx = await projectContext(sb, caller, key.project_id, "merge", { repo: body.repo });
 
   // repo と番号の組で、チケットに紐付いたPRを特定する（KAIZEN202612-013）
   let linkQ = sb

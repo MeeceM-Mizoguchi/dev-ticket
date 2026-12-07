@@ -237,9 +237,12 @@ export interface ImplementPromptContext {
   title: string;
   target: ImplementTarget;
   selection: ImplementSelection;
-  /** プロジェクトに紐づけてある GitHub リポジトリ（"owner/name"）。未接続なら null */
+  /**
+   * 反映するリポジトリ（"owner/name"）。ダイアログで選んだもの（最初はメイン）。未接続なら null。
+   * 手順書の確認（git remote -v）・PRの作成とマージの API の repo に入る（KAIZEN202612-013）
+   */
   repo?: string | null;
-  /** プロジェクト設定の既定ブランチ。未設定なら null */
+  /** 選んだリポジトリの既定ブランチ。未設定なら null */
   defaultBranch?: string | null;
   /** 復号できた場合のみ平文キーを渡す。無ければプレースホルダが入る */
   plainKey?: string;
@@ -344,6 +347,11 @@ function pullApiSpec(
   sel: ImplementSelection, ex: { wbs: string; title: string; wbsNote: string },
 ): string[] {
   const repo = ctx.repo ?? "<owner>/<repo>";
+  // 選んだリポジトリを API に送る（KAIZEN202612-013）。未登録なら送らない（サーバーがメインを使う）
+  const repoField = ctx.repo ? `, "repo": "${ctx.repo}"` : "";
+  const repoNote = ctx.repo
+    ? [`- ${c("repo")} … PRのリポジトリ。この手順書では ${c(ctx.repo)} を送る（ほかの値にしない）。省略するとプロジェクトのメインのリポジトリになり、プロジェクトに登録していないリポジトリは 400 になる。`]
+    : [];
   return [
     "## PRの作成・マージの仕様",
     "",
@@ -357,12 +365,13 @@ function pullApiSpec(
     "Authorization: Bearer <APIキー>",
     "Content-Type: application/json",
     "",
-    `{ "wbs": "${ex.wbs}", "head": "feature/${ex.wbs}", "title": "${ex.wbs} ${ex.title.replace(/"/g, '\\"')}", "body": "<本文（Markdown）>" }`,
+    `{ "wbs": "${ex.wbs}", "head": "feature/${ex.wbs}", "title": "${ex.wbs} ${ex.title.replace(/"/g, '\\"')}", "body": "<本文（Markdown）>"${repoField} }`,
     FENCE,
     "",
     `- ${c("wbs")} … ${ex.wbsNote}`,
     `- ${c("head")} … push したブランチ名。**チケット番号が入っていないと、PRは作られずに 400 になる。**`,
-    `- ${c("base")} … マージ先。省略すると ${ctx.defaultBranch ? c(ctx.defaultBranch) : "プロジェクトの既定ブランチ"} になる。`,
+    `- ${c("base")} … マージ先。省略すると ${ctx.defaultBranch ? c(ctx.defaultBranch) : "リポジトリの既定ブランチ"} になる。`,
+    ...repoNote,
     "- 本文の末尾には「Dev Ticket の（キーを発行した人）が作成（APIキー経由）」が自動で付く。",
     "- 作ったPRは、その場で " + c("wbs") + " のチケットへ紐づく（紐づけのAPIを別に呼ぶ必要はない）。",
     "",
@@ -382,10 +391,11 @@ function pullApiSpec(
       "Authorization: Bearer <APIキー>",
       "Content-Type: application/json",
       "",
-      `{ "wbs": "${ex.wbs}", "number": 123 }`,
+      `{ "wbs": "${ex.wbs}", "number": 123${repoField} }`,
       FENCE,
       "",
       "- " + c("number") + " … ticket-pull-create で作ったPRの番号。**" + c("wbs") + " のチケットに紐づいていないPRは、マージされずに 400 になる。**",
+      ...(ctx.repo ? ["- " + c("repo") + " … PRを作ったときと同じ " + c(ctx.repo) + " を送る。番号はリポジトリと組で見分ける。"] : []),
       "- マージ方法は Squash で固定。マージの前に、画面からのマージと同じ確認（コンフリクト・CI・必須のレビュー承認）が行われる。",
       "",
       "応答:",
@@ -399,7 +409,7 @@ function pullApiSpec(
     "",
     "| status | 意味 |",
     "|---|---|",
-    "| 400 | 入力の誤り（ブランチ名にチケット番号が無い" + (sel.merge ? "／チケットに紐づいていないPRの番号" : "") + " など） |",
+    "| 400 | 入力の誤り（ブランチ名にチケット番号が無い" + (sel.merge ? "／チケットに紐づいていないPRの番号" : "") + "／プロジェクトに登録していないリポジトリ など） |",
     "| 401 | APIキーが無効 |",
     "| 403 | APIキーの権限が「すべて」でない／キーを発行した人に GitHub のPR作成" + (sel.merge ? "・マージ" : "") + "の権限が無い |",
     "| 404 | チケットが無い |",
@@ -937,7 +947,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
   add(
     "## 最初に1回だけ：作業する場所を確かめる",
     "",
-    "- " + c("git remote -v") + " で、いまのディレクトリが対象のリポジトリ" + (ctx.repo ? `（${c(ctx.repo)}）` : "") + "であることを確かめる。違っていたら止まって利用者に伝える。",
+    "- " + c("git remote -v") + " で、いまのディレクトリが対象のリポジトリ" + (ctx.repo ? `（${c(ctx.repo)}）` : "") + "であることを確かめる。違っていたら止まって利用者に伝える。" + (ctx.repo ? "まとめて実装するチケットは、すべてこのリポジトリに入れる（1回の実行で扱うリポジトリは1つ）。" : ""),
     "- " + c("git status") + " で、コミットされていない変更が無いことを確かめる。**残っていたら止まって利用者に確認する**（他の作業の変更を巻き込まないため）。",
     "- リポジトリの決まりごと（" + c("CLAUDE.md") + " / " + c("AGENTS.md") + " / " + c("README") + " / " + c("CONTRIBUTING") + " など）を読み、ブランチ名・コミットメッセージ・検証コマンドの規約があれば、この手順書の例よりそちらを優先する。",
     "",
