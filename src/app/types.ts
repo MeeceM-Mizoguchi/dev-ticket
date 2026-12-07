@@ -396,6 +396,28 @@ export interface Project {
   /** アーカイブした人の表示名 */
   archivedBy?: string | null;
 }
+/**
+ * プロジェクトに登録した GitHub のリポジトリ（KAIZEN202612-013。表は project_github_repos）。
+ * 1プロジェクトに何本でも登録でき、1本に「メイン」の印を付ける（指定が無いときに使うリポジトリ）。
+ * 表が無い環境（add_project_github_repos.sql 未適用）では、projects.github_repo_full_name から
+ * メインの1本だけを組み立てる（id は null）。
+ */
+export interface ProjectGithubRepo {
+  /** 表の行の id。表が無い・まだ保存していない行は null */
+  id: number | null;
+  projectId: string;
+  /** "owner/name" */
+  repoFullName: string;
+  defaultBranch: string | null;
+  /** 例：フロント・基幹・インフラ。空ならリポジトリ名で表示する */
+  displayName: string | null;
+  sortOrder: number;
+  isMain: boolean;
+  deployCheckUrl: string | null;
+  deployCheckKey: string | null;
+  deployCheckMode: GithubDeployCheckMode;
+  linksBackfilledAt: string | null;
+}
 export interface Client {
   id: string; name: string; industry: string; email: string;
   phone: string; status: "active" | "inactive";
