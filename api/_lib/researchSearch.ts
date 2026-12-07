@@ -93,6 +93,14 @@ const MAX_TERMS = 5;
 const TICKET_ID_CHUNK = 150;
 /** PostgREST が1回に返す行の上限（既定 1000）に合わせて、ページを分けて引く */
 const PAGE = 1000;
+/** ファイルボックスのファイルを置いている storage のバケット（api/project-files/[action].ts と同じ） */
+const FILES_BUCKET = "project-files";
+/**
+ * file-text で返すダウンロード用の URL の有効時間（秒）。KAIZEN202612-010
+ * ファイルボックスの画面（60秒）より長く、AI が file-text を呼んでから、ほかのファイルを読んだり
+ * 文字を確かめたりしたあとにダウンロードしても切れない長さにする。
+ */
+const DOWNLOAD_URL_TTL_SEC = 60 * 60;
 
 export const BACKLOG_STATUS_LABEL: Record<string, string> = {
   open: "未対応", "in-progress": "対応中", converted: "チケット化済", archived: "アーカイブ",
@@ -623,6 +631,21 @@ export function createDocHandlers(deps: DocApiDeps) {
       .eq("file_id", latest.id).maybeSingle();
     if (error) return res.status(503).json({ error: FILE_TEXTS_MISSING });
     const body = String(t?.text ?? "");
+
+    // 元のファイルのダウンロード用の URL（KAIZEN202612-010）。storage にあるファイルだけ作る。
+    // Google のファイルは本体が Google ドライブにあるため作らない（取り出した文字だけを返す）
+    let downloadUrl: string | null = null;
+    if (latest.external_provider !== "google") {
+      const { data: fileRow } = await sb.from("project_files").select("file_path").eq("id", latest.id).maybeSingle();
+      const path = String(fileRow?.file_path ?? "");
+      if (path) {
+        const { data: signed, error: signError } = await sb.storage.from(FILES_BUCKET)
+          .createSignedUrl(path, DOWNLOAD_URL_TTL_SEC, { download: latest.file_name });
+        if (signError) console.warn("[api/v1] file-text signed url:", signError.message);
+        downloadUrl = signed?.signedUrl ?? null;
+      }
+    }
+
     return res.status(200).json({
       id: latest.id, fileName: latest.file_name, folder: fileFolderPath(files.byId, latest.parent_id),
       version: latest.version ?? null, updatedAt: latest.created_at ?? null,
@@ -634,6 +657,8 @@ export function createDocHandlers(deps: DocApiDeps) {
         ? "まだ文字を取り出していません（Googleのファイルは、ファイルボックスで誰かが開いたときに取り出します）"
         : "まだ文字を取り出していません"),
       text: body.slice(0, MAX_BODY_CHARS), truncated: body.length > MAX_BODY_CHARS,
+      // 元のファイルをログインなしで取得できる URL（期限つき）。Google のファイル・作れなかったときは null
+      downloadUrl, downloadUrlExpiresIn: downloadUrl ? DOWNLOAD_URL_TTL_SEC : null,
     });
   }
 

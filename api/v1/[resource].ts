@@ -55,8 +55,8 @@
 // ============================================================
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { authenticateApiKey, SCOPE_LABEL, type ApiKeyRow } from "../_lib/apiKeyAuth.js";
-import { handleResearchStart, handleResearchResult, handleResearchFail } from "../_lib/research.js";
-import { createDocHandlers } from "../_lib/researchSearch.js";
+import { handleResearchStart, handleResearchResult, handleResearchFail, resolveKeyOwner } from "../_lib/research.js";
+import { createDocHandlers, loadVisibleFiles, fileFolderPath } from "../_lib/researchSearch.js";
 import { createWbsHandlers } from "../_lib/wbsApi.js";
 import { htmlToText, decodeEntities, attrOf } from "../_lib/htmlText.js";
 // 検証用に、これまでどおりここからも export する
@@ -901,6 +901,40 @@ export function extractLinkedWbs(html: string, projectSlug: string, appOrigins: 
   return out;
 }
 
+// ── 本文・コメントに貼ったファイルボックスのファイル（KAIZEN202612-010） ──
+// 拾うのは、貼り付けたファイルボックスのURL（/プロジェクトのslug/files?file=<ID>。&comment= などが付いたものも含む）と、
+// 「%」から候補を選んだリンク（span class="file-mention" の data-id）の2つ。フォルダのリンク（?folder=）は拾わない
+// （関係のないファイルも入っていることがあり、AI が読む量が増えすぎるため）。
+/** 返すファイルの上限 */
+const MAX_LINKED_FILES = 10;
+/** ファイルの ID（project_files.id は uuid） */
+const FILE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** HTML から、ファイルボックスのファイルとして参照されている ID を出てきた順に拾う（extractLinkedWbs と同じ拾い方） */
+export function extractLinkedFileIds(html: string, projectSlug: string, appOrigins: string[]): string[] {
+  const out: string[] = [];
+  if (!html) return out;
+  const re = /<span\b([^>]*)>|https?:\/\/[^\s"'<>]+/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) !== null) {
+    if (m[1] !== undefined) {
+      const attrs = m[1];
+      if (!attrOf(attrs, "class").split(/\s+/).includes("file-mention")) continue;
+      const id = attrOf(attrs, "data-id").trim().replace(/^file:/, "");
+      if (id) out.push(id);
+      continue;
+    }
+    let url: URL;
+    try { url = new URL(decodeEntities(m[0])); } catch { continue; }
+    if (!appOrigins.includes(url.origin.toLowerCase())) continue;
+    const seg = url.pathname.split("/").filter(Boolean).map(s => { try { return decodeURIComponent(s); } catch { return s; } });
+    if (seg.length !== 2 || !projectSlug || seg[0].toLowerCase() !== projectSlug.toLowerCase() || seg[1] !== "files") continue;
+    const id = (url.searchParams.get("file") ?? "").trim();
+    if (id) out.push(id);
+  }
+  return out;
+}
+
 async function handleTicketDetail(sb: SupabaseClient, key: ApiKeyRow, query: any, res: any) {
   const str = (v: unknown) => (typeof v === "string" ? v.trim() : Array.isArray(v) ? String(v[0] ?? "").trim() : "");
   const found = await lookupTicket(sb, key, { wbs: str(query?.wbs), id: str(query?.id) }, DETAIL_COLS);
@@ -996,6 +1030,25 @@ async function handleTicketDetail(sb: SupabaseClient, key: ApiKeyRow, query: any
   const linkedLoadError = await loadCommentsAndAttachments(linkedRows.map(t => t.id as string));
   if (linkedLoadError) return res.status(500).json({ error: linkedLoadError });
 
+  // ファイルボックスのファイル（KAIZEN202612-010）。応答に入るチケット（自分・親・子）の本文とコメントから拾う。
+  // 関連チケットの中のリンクはたどらない（関連チケットと同じく1段まで）
+  const fileCandidates: string[] = [];
+  {
+    const seenFile = new Set<string>();
+    for (const t of all) {
+      const htmls = [String(t.description ?? ""), ...(commentsByTicket.get(t.id) ?? []).map(c => String(c.content ?? ""))];
+      for (const html of htmls) {
+        for (const id of extractLinkedFileIds(html, slug, appOrigins)) {
+          const k = id.toLowerCase();
+          if (seenFile.has(k)) continue;
+          seenFile.add(k);
+          fileCandidates.push(id);
+        }
+      }
+    }
+  }
+  const linkedFiles = await resolveLinkedFiles(sb, key, slug, fileCandidates.slice(0, MAX_LINKED_CANDIDATES));
+
   const sprintNameById = new Map(found.sprints.map(s => [s.id, s.name]));
   const categoryNameById = new Map(((categoryRows ?? []) as any[]).map(c => [c.id as string, c.name as string]));
   const wbsById = new Map([...all, ...linkedRows].map(t => [t.id as string, t.wbs as string]));
@@ -1083,7 +1136,61 @@ async function handleTicketDetail(sb: SupabaseClient, key: ApiKeyRow, query: any
     linkedTickets: linkedRows.map(toView),
     // 参照されているが、このプロジェクトに見つからなかった WBS
     linkedTicketsMissing: linkedMissing,
+    // 本文・コメントに貼られたファイルボックスのファイル。中身は GET /api/v1/file-text?id=… で読む（KAIZEN202612-010）
+    linkedFiles: linkedFiles.files,
+    // 見つからない・キーを発行した人が見られない限定公開のファイルの ID（ファイル名は返さない）
+    linkedFilesMissing: linkedFiles.missing,
   });
+}
+
+/**
+ * リンクで参照されているファイルの ID を、キーを発行した人が見てよい「最新の版」のファイルに読み替える。
+ * 古い版の ID は、同じファイルの最新の版に読み替える（GET /api/v1/file-text と同じ）。
+ * 同じファイルを指すリンクは1件にまとめ、MAX_LINKED_FILES 件までにする。
+ * 見つからないもの・フォルダ・見てよくない限定公開のものは missing に入れる（有るか無いかも明かさない）。
+ * ファイルの読み込みに失敗しても、チケットの読み取りごと失敗させずに missing として返す。
+ */
+async function resolveLinkedFiles(
+  sb: SupabaseClient, key: ApiKeyRow, slug: string, ids: string[],
+): Promise<{ files: { id: string; fileName: string; folder: string | null; url: string | null; google: boolean }[]; missing: string[] }> {
+  if (ids.length === 0) return { files: [], missing: [] };
+  const valid = ids.filter(id => FILE_ID_RE.test(id));
+  const allMissing = { files: [], missing: ids };
+  if (valid.length === 0) return allMissing;
+
+  const ownerRes = await resolveKeyOwner(sb, key);
+  if (!ownerRes.ok) { console.warn("[api/v1] linkedFiles owner:", ownerRes.error); return allMissing; }
+  const { data: baseRows, error: baseError } = await sb.from("project_files")
+    .select("id, parent_id, file_name, is_folder").eq("project_id", key.project_id)
+    .in("id", valid.map(id => id.toLowerCase()))
+    .order("id", { ascending: true }); // BUG-01
+  if (baseError) { console.warn("[api/v1] linkedFiles:", baseError.message); return allMissing; }
+  const baseById = new Map(((baseRows ?? []) as any[]).map(r => [String(r.id).toLowerCase(), r]));
+  const files = await loadVisibleFiles(sb, key.project_id, ownerRes.owner);
+  if (files.error) { console.warn("[api/v1] linkedFiles:", files.error); return allMissing; }
+
+  const origin = appPublicOrigin();
+  const out: { id: string; fileName: string; folder: string | null; url: string | null; google: boolean }[] = [];
+  const missing: string[] = [];
+  const seenLatest = new Set<string>();
+  for (const id of ids) {
+    const base = FILE_ID_RE.test(id) ? baseById.get(id.toLowerCase()) : undefined;
+    const latest = base && !base.is_folder
+      ? files.latest.find(f => f.file_name === base.file_name && (f.parent_id ?? null) === (base.parent_id ?? null))
+      : undefined;
+    if (!latest) { missing.push(id); continue; }
+    const latestId = String(latest.id);
+    if (seenLatest.has(latestId) || out.length >= MAX_LINKED_FILES) continue;
+    seenLatest.add(latestId);
+    out.push({
+      id: latestId,
+      fileName: latest.file_name,
+      folder: fileFolderPath(files.byId, latest.parent_id),
+      url: origin && slug ? `${origin}/${encodeURIComponent(slug)}/files?file=${encodeURIComponent(latestId)}` : null,
+      google: latest.external_provider === "google",
+    });
+  }
+  return { files: out, missing };
 }
 
 // ── POST /api/v1/ticket-status ───────────────────────────────
