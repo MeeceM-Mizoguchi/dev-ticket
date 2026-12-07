@@ -120,7 +120,9 @@ export function syncReleasedTickets(orgId?: string | null) {
  * light を付けると CI・レビュー・マージ可否を引かない軽い応答になる。
  * 番号とタイトルだけあればよい用途（チケット詳細の紐付け候補）で使う
  */
-export function fetchPulls(projectId: string, opts?: { light?: boolean }) {
+// KAIZEN202612-013: 1つのプロジェクトに複数のリポジトリを登録できる。
+// 各関数の repo（"owner/name"）を省略すると、サーバーはメインのリポジトリを使う。
+export function fetchPulls(projectId: string, opts?: { light?: boolean; repo?: string }) {
   return call<{
     pulls: GithubPull[];
     level: GithubAccessLevel;
@@ -132,24 +134,24 @@ export function fetchPulls(projectId: string, opts?: { light?: boolean }) {
     requireChecksMode?: GithubRequireChecksMode;
     /** 操作ごとの権限（BRU13-054）。SQL未適用のサーバーからは返らない */
     perms?: GithubPerms;
-  }>("pulls", { query: { projectId, light: opts?.light ? 1 : undefined } });
+  }>("pulls", { query: { projectId, light: opts?.light ? 1 : undefined, repo: opts?.repo } });
 }
 
-export function fetchPull(projectId: string, number: number) {
-  return call<{ pull: GithubPull; level: GithubAccessLevel }>("pull", { query: { projectId, number } });
+export function fetchPull(projectId: string, number: number, repo?: string) {
+  return call<{ pull: GithubPull; level: GithubAccessLevel }>("pull", { query: { projectId, number, repo } });
 }
 
-export function fetchIssues(projectId: string) {
-  return call<{ issues: GithubIssue[]; level: GithubAccessLevel; repo: string }>("issues", { query: { projectId } });
+export function fetchIssues(projectId: string, repo?: string) {
+  return call<{ issues: GithubIssue[]; level: GithubAccessLevel; repo: string }>("issues", { query: { projectId, repo } });
 }
 
-export function fetchCommits(projectId: string, branch?: string) {
-  return call<{ commits: GithubCommit[]; branch: string; repo: string }>("commits", { query: { projectId, branch } });
+export function fetchCommits(projectId: string, branch?: string, repo?: string) {
+  return call<{ commits: GithubCommit[]; branch: string; repo: string }>("commits", { query: { projectId, branch, repo } });
 }
 
-export function fetchBranches(projectId: string) {
+export function fetchBranches(projectId: string, repo?: string) {
   return call<{ branches: GithubBranch[]; defaultBranch: string; repo: string; perms?: GithubPerms }>(
-    "branches", { query: { projectId } },
+    "branches", { query: { projectId, repo } },
   );
 }
 
@@ -161,11 +163,11 @@ export function fetchBranches(projectId: string) {
  * ticketId も一緒に渡すこと。Dev Ticket から作ったブランチは名前を自由に決められるので、
  * 名前に WBS 番号が入っていないものは wbs だけでは絞り込みから漏れる（BRU13-054）。
  */
-export function fetchPendingBranches(projectId: string, wbs?: string, ticketId?: string) {
+export function fetchPendingBranches(projectId: string, wbs?: string, ticketId?: string, repo?: string) {
   return call<{
     branches: GithubPendingBranch[]; defaultBranch: string; repo: string;
     level: GithubAccessLevel; perms?: GithubPerms;
-  }>("pending-branches", { query: { projectId, wbs, ticketId } });
+  }>("pending-branches", { query: { projectId, wbs, ticketId, repo } });
 }
 
 /**
@@ -238,6 +240,8 @@ export async function fetchRunProgress(runId: string): Promise<GithubRunProgress
  */
 export function createPull(projectId: string, input: {
   head: string; base: string; title: string; body: string; draft: boolean;
+  /** PRを作るリポジトリ。省略したらメイン */
+  repo?: string;
 }, projectSlug?: string) {
   return call<{ ok: true; number: number | null; url: string | null; title: string }>(
     "create-pull", {
@@ -258,7 +262,7 @@ export function createPull(projectId: string, input: {
  *
  * 実行の記録（runId）は付けない。数百ミリ秒で終わるうえ、失敗しても作り直せるため。
  */
-export function createBranch(projectId: string, input: { name: string; base: string; ticketId?: string }) {
+export function createBranch(projectId: string, input: { name: string; base: string; ticketId?: string; repo?: string }) {
   return call<{ ok: true; name: string; base: string; url: string; linked: boolean }>(
     "create-branch", { body: { projectId, ...input } },
   );
@@ -270,8 +274,8 @@ export function createBranch(projectId: string, input: { name: string; base: str
  * 1件でも通らなければ1件もマージしない、を画面から先に確かめるためのもの。
  * まとめてマージでも1件のマージでも、必ずこれを通してから実行する（BRU13-038）
  */
-export function precheckMerge(projectId: string, numbers: number[]) {
-  return call<GithubMergePrecheckResult>("merge-precheck", { body: { projectId, numbers } });
+export function precheckMerge(projectId: string, numbers: number[], repo?: string) {
+  return call<GithubMergePrecheckResult>("merge-precheck", { body: { projectId, numbers, repo } });
 }
 
 /**
@@ -280,10 +284,10 @@ export function precheckMerge(projectId: string, numbers: number[]) {
  * 書かれた理由は監査ログ（github_action_logs）に残る。
  */
 export function mergePull(
-  projectId: string, number: number, method: GithubMergeMethod, reason?: string, projectSlug?: string,
+  projectId: string, number: number, method: GithubMergeMethod, reason?: string, projectSlug?: string, repo?: string,
 ) {
   return call<{ ok: true; sha: string | null }>("merge", {
-    body: { projectId, number, method, reason, ...runFields(`#${number} をマージ`, projectSlug) },
+    body: { projectId, number, method, reason, repo, ...runFields(`#${number} をマージ`, projectSlug) },
   });
 }
 
@@ -296,26 +300,26 @@ export function mergePull(
  */
 export function mergePullsBulk(
   projectId: string, numbers: number[], method: GithubMergeMethod, reason?: string,
-  projectSlug?: string, runId?: string,
+  projectSlug?: string, runId?: string, repo?: string,
 ) {
   return call<GithubBulkMergeResult>("merge-bulk", {
     body: {
-      projectId, numbers, method, reason,
+      projectId, numbers, method, reason, repo,
       ...runFields(`${numbers.length}件をまとめてマージ`, projectSlug, runId),
     },
   });
 }
 
-export function reviewPull(projectId: string, number: number, event: "APPROVE" | "REQUEST_CHANGES", body: string) {
-  return call<{ ok: true }>("review", { body: { projectId, number, event, body } });
+export function reviewPull(projectId: string, number: number, event: "APPROVE" | "REQUEST_CHANGES", body: string, repo?: string) {
+  return call<{ ok: true }>("review", { body: { projectId, number, event, body, repo } });
 }
 
-export function commentOnPull(projectId: string, number: number, body: string) {
-  return call<{ ok: true }>("comment", { body: { projectId, number, body } });
+export function commentOnPull(projectId: string, number: number, body: string, repo?: string) {
+  return call<{ ok: true }>("comment", { body: { projectId, number, body, repo } });
 }
 
-export function linkTicket(projectId: string, ticketId: string, kind: "pull" | "issue", number: number) {
-  return call<{ link: TicketGithubLink | null }>("link", { body: { projectId, ticketId, kind, number } });
+export function linkTicket(projectId: string, ticketId: string, kind: "pull" | "issue", number: number, repo?: string) {
+  return call<{ link: TicketGithubLink | null }>("link", { body: { projectId, ticketId, kind, number, repo } });
 }
 
 export function unlinkTicket(projectId: string, id: number) {
@@ -326,16 +330,16 @@ export function unlinkTicket(projectId: string, id: number) {
  * 大文字小文字違いで割れていた候補から1件を選んで確定する。
  * 選ばれなかったPRの自動紐付けは外れ、以後この候補は出てこない。
  */
-export function resolveLinkCandidate(projectId: string, ticketId: string, number: number) {
-  return call<{ ok: true; number: number }>("resolve-candidate", { body: { projectId, ticketId, number } });
+export function resolveLinkCandidate(projectId: string, ticketId: string, number: number, repo?: string | null) {
+  return call<{ ok: true; number: number }>("resolve-candidate", { body: { projectId, ticketId, number, repo: repo ?? undefined } });
 }
 
 /**
  * リポジトリを紐付けた直後に、過去のPRを1回だけ遡って紐付ける。
  * 同じリポジトリで2回目以降は skipped:true が返るだけで、GitHub は叩かない。
  */
-export function backfillGithubLinks(projectId: string) {
-  return call<{ ok: true; skipped: boolean; scanned: number }>("backfill-links", { body: { projectId } });
+export function backfillGithubLinks(projectId: string, repo?: string) {
+  return call<{ ok: true; skipped: boolean; scanned: number }>("backfill-links", { body: { projectId, repo } });
 }
 
 // ── 本番反映の確認（docs/deploy-verification-design.md） ──────
@@ -348,16 +352,19 @@ export function backfillGithubLinks(projectId: string) {
  * 観測結果はサーバー側に保存されていて、古ければ取得のついでに取り直される。
  * fresh を付けると必ず取り直す。
  */
-export function fetchDeployStatus(projectId: string, opts?: { fresh?: boolean }) {
+export function fetchDeployStatus(projectId: string, opts?: { fresh?: boolean; repo?: string }) {
   return call<{ deploy: GithubDeployStatus; level: GithubAccessLevel }>(
-    "deploy-status", { query: { projectId, fresh: opts?.fresh ? 1 : undefined } },
+    "deploy-status", { query: { projectId, fresh: opts?.fresh ? 1 : undefined, repo: opts?.repo || undefined } },
   );
 }
 
-/** 「今すぐ確認する」。本番へ問い合わせて観測をやり直す */
-export function runDeployCheck(projectId: string) {
+/**
+ * 「今すぐ確認する」。本番へ問い合わせて観測をやり直す。
+ * repo … どのリポジトリの確認か（省略したらメイン。KAIZEN202612-013-4）
+ */
+export function runDeployCheck(projectId: string, repo?: string) {
   return call<{ deploy: GithubDeployStatus; level: GithubAccessLevel }>(
-    "deploy-check", { body: { projectId } },
+    "deploy-check", { body: { projectId, repo: repo || undefined } },
   );
 }
 

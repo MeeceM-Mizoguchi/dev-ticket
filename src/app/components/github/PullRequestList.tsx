@@ -11,7 +11,17 @@ import { ExternalLink, ChevronDown, ChevronUp, GitPullRequest, Link2 } from "luc
 import { copyText } from "@/lib/clipboard";
 import { useToast } from "@/app/contexts/ToastContext";
 import { fetchPull, mergeBlockReason, isAwaitingChecks, relativeTime, GithubApiError } from "@/app/lib/github";
-import type { GithubPull, GithubAccessLevel, TicketGithubLink } from "@/app/types";
+import { RepoChip } from "@/app/components/github/RepoSelect";
+import type { GithubPull, GithubAccessLevel, TicketGithubLink, ProjectGithubRepo } from "@/app/types";
+
+/**
+ * 紐付けがこのPRのものか。別のリポジトリの同じ番号を取り違えないよう repo も見る（KAIZEN202612-013）。
+ * repo を持たない紐付け（DB の更新前）・PR は番号だけで見る
+ */
+export function linkMatchesPull(l: TicketGithubLink, p: GithubPull): boolean {
+  if (l.kind !== "pull" || l.number !== p.number) return false;
+  return !l.repo || !p.repo || l.repo.toLowerCase() === p.repo.toLowerCase();
+}
 
 const BLACK = "#1F2328";
 
@@ -20,11 +30,14 @@ const CI_WATCH_POLL_MS = 15_000;
 /** 引き直しをやめるまでの時間。止まったままのチェックで延々と GitHub を叩かない */
 const CI_WATCH_MAX_MS = 15 * 60_000;
 
-export function PullRequestList({ projectId, projectSlug, repo, pulls, level, links, selected, onToggleSelect, onMergeClick, onLinkClick, onDetailLoaded, writeBlocked, refreshedAt }: {
+export function PullRequestList({ projectId, projectSlug, repo, repos, pulls, level, links, selected, onToggleSelect, onMergeClick, onLinkClick, onDetailLoaded, writeBlocked, refreshedAt }: {
   projectId: string;
   /** 紐付いたチケットへ飛ばすために使う */
   projectSlug: string;
+  /** PR が repo を持たないときのリポジトリ */
   repo: string;
+  /** プロジェクトに登録したリポジトリ。2本以上なら、各行にリポジトリの表示名を出す（KAIZEN202612-013） */
+  repos?: ProjectGithubRepo[];
   pulls: GithubPull[];
   level: GithubAccessLevel;
   links: TicketGithubLink[];
@@ -58,8 +71,8 @@ export function PullRequestList({ projectId, projectSlug, repo, pulls, level, li
   return (
     <div style={{ display: "flex", flexDirection: "column" as const, gap: 8 }}>
       {pulls.map(p => (
-        <PullRow key={p.number} projectId={projectId} projectSlug={projectSlug} repo={repo} pull={p} level={level}
-          linked={links.filter(l => l.kind === "pull" && l.number === p.number)}
+        <PullRow key={`${p.repo ?? ""}#${p.number}`} projectId={projectId} projectSlug={projectSlug} repo={repo} repos={repos} pull={p} level={level}
+          linked={links.filter(l => linkMatchesPull(l, p))}
           checked={selected?.has(p.number) ?? false}
           onToggleSelect={onToggleSelect} writeBlocked={writeBlocked} refreshedAt={refreshedAt}
           onMergeClick={onMergeClick} onLinkClick={onLinkClick} onDetailLoaded={onDetailLoaded} />
@@ -68,10 +81,11 @@ export function PullRequestList({ projectId, projectSlug, repo, pulls, level, li
   );
 }
 
-function PullRow({ projectId, projectSlug, repo, pull, level, linked, checked, onToggleSelect, onMergeClick, onLinkClick, onDetailLoaded, writeBlocked, refreshedAt }: {
+function PullRow({ projectId, projectSlug, repo, repos, pull, level, linked, checked, onToggleSelect, onMergeClick, onLinkClick, onDetailLoaded, writeBlocked, refreshedAt }: {
   projectId: string;
   projectSlug: string;
   repo: string;
+  repos?: ProjectGithubRepo[];
   pull: GithubPull;
   level: GithubAccessLevel;
   linked: TicketGithubLink[];
@@ -126,18 +140,19 @@ function PullRow({ projectId, projectSlug, repo, pull, level, linked, checked, o
     if (!open || detail || loadingDetail) return;
     const at = detailAt;
     setLoadingDetail(true);
-    fetchPull(projectId, pull.number)
+    fetchPull(projectId, pull.number, pull.repo)
       .then(r => {
         if (detailAtRef.current !== at) return;
-        setDetail(r.pull);
+        const d = { ...r.pull, repo: pull.repo };
+        setDetail(d);
         // 引き直した可否は一覧側の判断（まとめてマージの母数）にも反映させる
-        onDetailLoadedRef.current?.(r.pull);
+        onDetailLoadedRef.current?.(d);
       })
       .catch(e => {
         if (detailAtRef.current === at) setDetailError(e instanceof GithubApiError ? e.message : "詳細を取得できませんでした");
       })
       .finally(() => setLoadingDetail(false));
-  }, [open, detail, loadingDetail, detailAt, projectId, pull.number]);
+  }, [open, detail, loadingDetail, detailAt, projectId, pull.number, pull.repo]);
 
   // CIが走っている行は、終わるまでこの行だけ引き直す（BRU17-022）。
   // 画面は自動では取り直さないため、放っておくと CI が終わっても「CI 実行中」のまま
@@ -153,17 +168,18 @@ function PullRow({ projectId, projectSlug, repo, pull, level, linked, checked, o
       if (Date.now() - startedAt > CI_WATCH_MAX_MS) { window.clearInterval(timer); return; }
       if (inFlight) return;
       inFlight = true;
-      fetchPull(projectId, pull.number)
+      fetchPull(projectId, pull.number, pull.repo)
         .then(r => {
           if (detailAtRef.current !== at) return;
-          setDetail(r.pull);
-          onDetailLoadedRef.current?.(r.pull);
+          const d = { ...r.pull, repo: pull.repo };
+          setDetail(d);
+          onDetailLoadedRef.current?.(d);
         })
         .catch(() => { /* 次の回で取り直す */ })
         .finally(() => { inFlight = false; });
     }, CI_WATCH_POLL_MS);
     return () => window.clearInterval(timer);
-  }, [awaitingChecks, detailAt, projectId, pull.number]);
+  }, [awaitingChecks, detailAt, projectId, pull.number, pull.repo]);
 
   return (
     <div style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.09)", borderRadius: 12, overflow: "hidden" }}>
@@ -181,6 +197,7 @@ function PullRow({ projectId, projectSlug, repo, pull, level, linked, checked, o
           <GitPullRequest style={{ width: 15, height: 15, color: pull.draft ? "#8A837B" : "#059669", flexShrink: 0, marginTop: 2 }} />
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" as const }}>
+              {repos && repos.length > 1 && <RepoChip repo={pull.repo} repos={repos} />}
               <span style={{ fontSize: 12, fontWeight: 700, color: "#8A837B", fontFamily: "var(--font-mono)" }}>#{pull.number}</span>
               <a href={pull.url} target="_blank" rel="noopener noreferrer"
                 style={{ fontSize: 14, fontWeight: 700, color: "#1A1714", textDecoration: "none", wordBreak: "break-word" as const }}>
@@ -304,7 +321,7 @@ function PullRow({ projectId, projectSlug, repo, pull, level, linked, checked, o
                 </div>
               )}
 
-              <p style={{ fontSize: 10, color: "#B0A9A4" }}>{repo}</p>
+              <p style={{ fontSize: 10, color: "#B0A9A4" }}>{pull.repo ?? repo}</p>
             </div>
           )}
         </div>

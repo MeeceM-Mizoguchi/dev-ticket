@@ -4,7 +4,7 @@
 // 離れる前に「何が起きるか」を必ず出す。そして今どこまで終わっているかを常に見せる。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
-import { AlertTriangle, ExternalLink, Plus, RefreshCw, Search } from "lucide-react";
+import { AlertTriangle, ExternalLink, Plus, RefreshCw, Search, Star, Trash2 } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { copyText } from "@/lib/clipboard";
 import { useToast } from "@/app/contexts/ToastContext";
@@ -18,6 +18,7 @@ import {
 import { GithubSetupSteps, GithubSetupDone, type SetupStepState } from "@/app/components/github/GithubSetupSteps";
 import { invalidateGithubAccessCache } from "@/app/hooks/useGithubAccess";
 import { githubPermsFrom, toLegacyGithubLevel } from "@/app/lib/githubPerms";
+import { fetchReposForProjects, saveProjectRepos, validateRepoDrafts, type ProjectRepoDraft } from "@/app/lib/githubRepos";
 import type {
   GithubStatus, GithubRepo, GithubAccessLevel, GithubReleaseSyncResult, GithubDeployOverview,
   GithubDeployOverviewRow, GithubInstallation,
@@ -31,16 +32,37 @@ const GITHUB_MARK = (
   </svg>
 );
 
+/** 設定画面で編集するリポジトリの1行（KAIZEN202612-013） */
+interface RepoEditRow {
+  /** 画面の中だけで使う key */
+  key: string;
+  repo: string;          // "" = まだ選んでいない
+  branch: string;
+  displayName: string;
+  isMain: boolean;
+}
+
 interface ProjectRow {
   id: string;
   name: string;
-  repo: string;          // "" = 未設定
-  branch: string;
   enabled: boolean;
-  /** 保存前の値。差分だけ更新するために持つ */
-  savedRepo: string;
-  savedBranch: string;
+  /** 登録するリポジトリ（並び順は配列の順） */
+  repos: RepoEditRow[];
+  /** 保存した時点の repos。差分だけ保存するために持つ */
+  savedKey: string;
+  /** 保存済みのリポジトリの本数 */
+  savedCount: number;
 }
+
+let repoRowSeq = 0;
+const newRepoKey = () => `r${++repoRowSeq}`;
+
+/** 差分を見るための文字列（画面の key は含めない） */
+const reposKey = (repos: RepoEditRow[]) =>
+  JSON.stringify(repos.map(r => [r.repo.trim(), r.branch.trim(), r.displayName.trim(), r.isMain]));
+
+const toDrafts = (repos: RepoEditRow[]): ProjectRepoDraft[] =>
+  repos.map(r => ({ repoFullName: r.repo, defaultBranch: r.branch, displayName: r.displayName, isMain: r.isMain }));
 
 interface Props {
   isAdmin: boolean;
@@ -60,6 +82,10 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
   /** リポジトリ一覧を取れなかった接続アカウント（他のアカウントの一覧は出している） */
   const [unavailableAccounts, setUnavailableAccounts] = useState<string[]>([]);
   const [rows, setRows] = useState<ProjectRow[]>([]);
+  /** project_github_repos があるか（false なら SQL 未適用。2本以上は保存できない） */
+  const [repoTableReady, setRepoTableReady] = useState(true);
+  /** await を挟む保存の二重実行よけ（BUG-05）。saving は表示用 */
+  const savingRef = useRef(false);
   const [search, setSearch] = useState("");
   const [saving, setSaving] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -112,19 +138,39 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
     if (!isSupabaseEnabled) return;
     let q = supabase!
       .from("projects")
-      .select("id, name, github_repo_full_name, github_default_branch, github_enabled")
-      .order("name");
+      .select("id, name, github_repo_full_name, github_default_branch, github_enabled, deploy_check_url, deploy_check_key, deploy_check_mode")
+      .order("name")
+      .order("id");
     if (orgId) q = q.eq("organization_id", orgId);
     const { data } = await q;
-    setRows((data ?? []).map((p: any) => ({
+    const projects = (data ?? []) as any[];
+    // リポジトリは project_github_repos から読む。表が無い・行が無いときは projects の列から1本を作る
+    const { byProject, tableReady } = await fetchReposForProjects(projects.map(p => ({
       id: p.id,
-      name: p.name,
-      repo: p.github_repo_full_name ?? "",
-      branch: p.github_default_branch ?? "",
-      enabled: p.github_enabled ?? false,
-      savedRepo: p.github_repo_full_name ?? "",
-      savedBranch: p.github_default_branch ?? "",
+      githubRepoFullName: p.github_repo_full_name,
+      githubDefaultBranch: p.github_default_branch,
+      deployCheckUrl: p.deploy_check_url,
+      deployCheckKey: p.deploy_check_key,
+      deployCheckMode: p.deploy_check_mode,
     })));
+    setRepoTableReady(tableReady);
+    setRows(projects.map(p => {
+      const repos: RepoEditRow[] = (byProject.get(p.id) ?? []).map(r => ({
+        key: newRepoKey(),
+        repo: r.repoFullName,
+        branch: r.defaultBranch ?? "",
+        displayName: r.displayName ?? "",
+        isMain: r.isMain,
+      }));
+      return {
+        id: p.id,
+        name: p.name,
+        enabled: p.github_enabled ?? false,
+        repos,
+        savedKey: reposKey(repos),
+        savedCount: repos.length,
+      };
+    }));
   }, [orgId]);
 
   /**
@@ -263,7 +309,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
     }];
   }, [status]);
 
-  const linkedCount = rows.filter(r => r.savedRepo).length;
+  const linkedCount = rows.filter(r => r.savedCount > 0).length;
   const grantedCount = (grantCounts?.merge ?? 0) + (grantCounts?.view ?? 0);
   const steps: SetupStepState = {
     installed: !!status?.installed && !status.revoked,
@@ -271,12 +317,12 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
     granted: grantedCount > 0,
   };
   const allDone = steps.installed && steps.linked && steps.granted;
-  const dirty = rows.some(r => r.repo !== r.savedRepo || r.branch !== r.savedBranch);
+  const dirty = rows.some(r => reposKey(r.repos) !== r.savedKey);
 
-  const repoOptions = useMemo(() => [
-    { value: "", label: "未設定" },
-    ...repos.map(r => ({ value: r.fullName, label: r.fullName })),
-  ], [repos]);
+  const repoOptions = useMemo(() => repos.map(r => ({ value: r.fullName, label: r.fullName })), [repos]);
+  /** 登録済みでも、GitHub から取れた一覧に無いリポジトリ（取れなかったアカウントのもの）はそのまま出す */
+  const optionsFor = (current: string) =>
+    current && !repoOptions.some(o => o.value === current) ? [{ value: current, label: current }, ...repoOptions] : repoOptions;
 
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -286,7 +332,9 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
   /** 同じリポジトリを複数プロジェクトで使ってよい。エラーにせず件数だけ出す */
   const repoUsage = useMemo(() => {
     const m = new Map<string, number>();
-    for (const r of rows) if (r.repo) m.set(r.repo, (m.get(r.repo) ?? 0) + 1);
+    for (const r of rows) {
+      for (const repo of new Set<string>(r.repos.map((x: RepoEditRow) => x.repo).filter(Boolean))) m.set(repo, (m.get(repo) ?? 0) + 1);
+    }
     return m;
   }, [rows]);
 
@@ -317,56 +365,88 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
     }
   };
 
-  const handleRepoChange = (id: string, repo: string) => {
-    setRows(prev => prev.map(r => {
-      if (r.id !== id) return r;
+  // ── リポジトリの一覧の編集（KAIZEN202612-013）──────────────
+  const updateRepos = (projectId: string, fn: (list: RepoEditRow[]) => RepoEditRow[]) => {
+    setRows(prev => prev.map(r => (r.id === projectId ? { ...r, repos: fn(r.repos) } : r)));
+  };
+
+  const handleRepoChange = (projectId: string, key: string, repo: string) => {
+    updateRepos(projectId, list => list.map(x => {
+      if (x.key !== key) return x;
       // リポジトリを選んだら既定ブランチを GitHub から拾って入れる
-      const def = repos.find(x => x.fullName === repo)?.defaultBranch ?? "";
-      return { ...r, repo, branch: repo ? (r.repo === repo ? r.branch : def) : "" };
+      const def = repos.find(g => g.fullName === repo)?.defaultBranch ?? "";
+      return { ...x, repo, branch: repo ? (x.repo === repo ? x.branch : def) : "" };
     }));
   };
 
+  const handleAddRepo = (projectId: string) => {
+    // 1本目はメインにする
+    updateRepos(projectId, list => [...list, { key: newRepoKey(), repo: "", branch: "", displayName: "", isMain: list.length === 0 }]);
+  };
+
+  const handleRemoveRepo = (projectId: string, key: string) => {
+    updateRepos(projectId, list => {
+      const target = list.find(x => x.key === key);
+      const rest = list.filter(x => x.key !== key);
+      // メインを消すときは、残りの1本目をメインにしてから消す
+      if (target?.isMain && rest.length) return rest.map((x, i) => ({ ...x, isMain: i === 0 }));
+      return rest;
+    });
+  };
+
+  const handleSetMain = (projectId: string, key: string) => {
+    updateRepos(projectId, list => list.map(x => ({ ...x, isMain: x.key === key })));
+  };
+
   const handleSave = async () => {
-    if (!isSupabaseEnabled) return;
-    setSaving(true);
-    const changed = rows.filter(r => r.repo !== r.savedRepo || r.branch !== r.savedBranch);
-    let failed = 0;
-    const linked: string[] = [];
+    if (!isSupabaseEnabled || savingRef.current) return;
+    const changed = rows.filter(r => reposKey(r.repos) !== r.savedKey);
+    // 同じリポジトリの2回登録などは、どのプロジェクトも保存せずに理由を出す
     for (const r of changed) {
-      const { error: e } = await supabase!.from("projects").update({
-        github_repo_full_name: r.repo || null,
-        github_default_branch: r.repo ? (r.branch || null) : null,
-        github_enabled: !!r.repo,
-      }).eq("id", r.id);
-      if (e) failed++;
-      else if (r.repo) linked.push(r.id);
+      const invalid = validateRepoDrafts(toDrafts(r.repos));
+      if (invalid) { toast(`${r.name}: ${invalid}`, "error"); return; }
     }
 
-    // 紐付けたリポジトリの過去PRを1回だけ遡って埋める。
-    // リポジトリを紐付ける前にマージ・クローズされたPRは、Webhook でもPR一覧でも拾えないため。
-    // 同じリポジトリで2回目以降はサーバー側が何もせずに返す
-    let backfilled = 0;
-    for (const id of linked) {
-      try {
-        const b = await backfillGithubLinks(id);
-        if (!b.skipped) backfilled += b.scanned;
-      } catch {
-        // 穴埋めに失敗しても紐付けの保存自体は済んでいる。以後は Webhook で追従できる
+    savingRef.current = true;
+    setSaving(true);
+    const failures: string[] = [];
+    const added: { projectId: string; repos: string[] }[] = [];
+    try {
+      for (const r of changed) {
+        try {
+          const res = await saveProjectRepos(r.id, toDrafts(r.repos), repoTableReady);
+          if (res.added.length) added.push({ projectId: r.id, repos: res.added });
+        } catch (e) {
+          failures.push(`${r.name}: ${e instanceof Error ? e.message : "保存できませんでした"}`);
+        }
       }
-    }
 
-    setSaving(false);
-    if (failed) { toast("一部のプロジェクトを保存できませんでした", "error"); }
-    else if (backfilled) { toast(`過去のプルリクエスト ${backfilled}件を確認して紐付けました`, "success"); }
-    setRows(prev => prev.map(r => ({ ...r, savedRepo: r.repo, savedBranch: r.branch, enabled: !!r.repo })));
-    // GitHubタブの表示可否はキャッシュしているので、紐付けを変えたら捨てる
-    invalidateGithubAccessCache();
+      // 新しく登録したリポジトリの過去PRを1回だけ遡って埋める。
+      // リポジトリを紐付ける前にマージ・クローズされたPRは、Webhook でもPR一覧でも拾えないため。
+      // 同じリポジトリで2回目以降はサーバー側が何もせずに返す
+      let backfilled = 0;
+      for (const a of added) {
+        for (const repo of a.repos) {
+          try {
+            const b = await backfillGithubLinks(a.projectId, repoTableReady ? repo : undefined);
+            if (!b.skipped) backfilled += b.scanned;
+          } catch {
+            // 穴埋めに失敗しても紐付けの保存自体は済んでいる。以後は Webhook で追従できる
+          }
+        }
+      }
 
-    const first = changed.find(r => r.repo);
-    if (first && !failed) {
-      toast(`${first.name} に ${first.repo} を紐付けました`, "success");
-    } else if (!failed) {
-      toast("紐付けを保存しました", "success");
+      if (failures.length) toast(`保存できなかったプロジェクトがあります。${failures.join(" / ")}`, "error");
+      else if (backfilled) toast(`過去のプルリクエスト ${backfilled}件を確認して紐付けました`, "success");
+      else toast("紐付けを保存しました", "success");
+
+      // 実際に DB に入った内容で出し直す（成功したように見せない）
+      await loadProjects();
+      // GitHubタブの表示可否はキャッシュしているので、紐付けを変えたら捨てる
+      invalidateGithubAccessCache();
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   };
 
@@ -418,19 +498,21 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
     }
   };
 
-  /** 1プロジェクトだけ本番反映を確認し直す */
+  /** 1行（＝1リポジトリ）だけ本番反映を確認し直す（KAIZEN202612-013-4） */
   const handleRecheckDeploy = async (row: GithubDeployOverviewRow) => {
-    setRecheckingId(row.projectId);
+    const key = deployRowKey(row);
+    setRecheckingId(key);
     try {
-      const r = await runDeployCheck(row.projectId);
+      const r = await runDeployCheck(row.projectId, row.repo);
       setOverview(prev => prev && ({
         ...prev,
-        rows: prev.rows.map(x => (x.projectId === row.projectId ? { ...x, deploy: r.deploy } : x)),
+        rows: prev.rows.map(x => (deployRowKey(x) === key ? { ...x, deploy: r.deploy } : x)),
       }));
+      const name = row.repoLabel ? `${row.projectName}（${row.repoLabel}）` : row.projectName;
       toast(
-        r.deploy.state === "in-sync" ? `${row.projectName}: 本番は最新です`
-          : r.deploy.state === "behind" ? `${row.projectName}: ${r.deploy.behindBy}コミット未反映です`
-            : `${row.projectName}: ${r.deploy.message ?? "確認できませんでした"}`,
+        r.deploy.state === "in-sync" ? `${name}: 本番は最新です`
+          : r.deploy.state === "behind" ? `${name}: ${r.deploy.behindBy}コミット未反映です`
+            : `${name}: ${r.deploy.message ?? "確認できませんでした"}`,
         r.deploy.state === "in-sync" ? "success" : "error",
       );
     } catch (e) {
@@ -732,10 +814,18 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
           {/* ② リポジトリの紐付け */}
           <section ref={linkRef} style={cardStyle}>
             <SectionTitle no="②" title="プロジェクトとリポジトリの紐付け" />
-            <p style={{ fontSize: 12, color: "#6B6458", marginBottom: 12 }}>
-              どのプロジェクトでどのリポジトリを表示するかを設定します。
+            <p style={{ fontSize: 12, color: "#6B6458", marginBottom: 12, lineHeight: 1.7 }}>
+              どのプロジェクトでどのリポジトリを扱うかを設定します。1つのプロジェクトに、リポジトリを何本でも登録できます
+              （例：フロント・基幹・インフラ）。
               {installations.length > 1 && "接続しているアカウントすべてのリポジトリが並びます。"}
+              <br />
+              <Star style={{ width: 11, height: 11, color: "#D97706", fill: "#D97706", verticalAlign: "-1px" }} /> ＝メイン（リポジトリの指定が無いときに使うリポジトリ）。
             </p>
+            {!repoTableReady && (
+              <p style={{ fontSize: 11, color: "#B45309", marginBottom: 10, lineHeight: 1.7 }}>
+                DB の更新（add_project_github_repos.sql）がまだのため、1つのプロジェクトに登録できるリポジトリは1本だけです。
+              </p>
+            )}
 
             {/* 一部のアカウントだけ取れなかったことを黙って隠さない。
                 隠すと「そのリポジトリはもう無い」と読まれてしまう */}
@@ -758,24 +848,64 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
               <p style={{ fontSize: 12, color: "#B0A9A4", padding: "16px 0", textAlign: "center" as const }}>プロジェクトがありません。</p>
             ) : (
               <div style={{ border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10, overflow: "visible" }}>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 260px 150px 46px", gap: 10, padding: "8px 12px", background: "#F9F8F6", borderBottom: "1px solid rgba(26,23,20,0.07)", fontSize: 10, fontWeight: 700, color: "#8A837B", letterSpacing: "0.06em" }}>
-                  <span>プロジェクト</span><span>リポジトリ</span><span>既定ブランチ</span><span style={{ textAlign: "center" as const }}>状態</span>
-                </div>
                 {filteredRows.map((r, i) => {
-                  const dup = r.repo ? (repoUsage.get(r.repo) ?? 0) - 1 : 0;
+                  const invalid = validateRepoDrafts(toDrafts(r.repos));
+                  const canAdd = repoTableReady || r.repos.length === 0;
                   return (
-                    <div key={r.id} style={{ display: "grid", gridTemplateColumns: "1fr 260px 150px 46px", gap: 10, padding: "9px 12px", alignItems: "center", borderBottom: i < filteredRows.length - 1 ? "1px solid rgba(26,23,20,0.05)" : "none" }}>
-                      <div style={{ minWidth: 0 }}>
-                        <p style={{ fontSize: 13, fontWeight: 600, color: "#1A1714", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{r.name}</p>
-                        {dup > 0 && <p style={{ fontSize: 10, color: "#A09790", marginTop: 1 }}>他{dup}プロジェクトでも使用中</p>}
+                    <div key={r.id} style={{ padding: "10px 12px", borderBottom: i < filteredRows.length - 1 ? "1px solid rgba(26,23,20,0.07)" : "none" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: r.repos.length ? 8 : 4 }}>
+                        <span style={{ fontSize: 13, color: r.savedCount ? "#059669" : "#C9C4BB", width: 14, textAlign: "center" as const }}>
+                          {r.savedCount ? "✔" : "○"}
+                        </span>
+                        <p style={{ flex: 1, minWidth: 0, fontSize: 13, fontWeight: 700, color: "#1A1714", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{r.name}</p>
+                        {r.savedCount > 0 && <span style={{ fontSize: 10.5, color: "#A09790", flexShrink: 0 }}>{r.savedCount}本</span>}
                       </div>
-                      <CustomSelect value={r.repo} options={repoOptions} onChange={v => handleRepoChange(r.id, v)} placeholder="未設定" />
-                      <input value={r.branch} onChange={e => setRows(prev => prev.map(x => x.id === r.id ? { ...x, branch: e.target.value } : x))}
-                        disabled={!r.repo} placeholder={r.repo ? "main" : "—"}
-                        style={{ width: "100%", boxSizing: "border-box" as const, padding: "7px 10px", fontSize: 12, borderRadius: 8, border: "1px solid rgba(26,23,20,0.12)", background: r.repo ? "#F9F8F6" : "#F4F5F6", color: r.repo ? "#1A1714" : "#C9C4BB", outline: "none" }} />
-                      <span style={{ textAlign: "center" as const, fontSize: 13, color: r.savedRepo ? "#059669" : "#C9C4BB" }}>
-                        {r.savedRepo ? "✔" : "○"}
-                      </span>
+
+                      {r.repos.length > 0 && (
+                        <div style={{ display: "grid", gridTemplateColumns: "28px 130px 1fr 130px 32px", gap: 8, padding: "0 0 4px 22px", fontSize: 10, fontWeight: 700, color: "#8A837B", letterSpacing: "0.06em" }}>
+                          <span style={{ textAlign: "center" as const }}>メイン</span><span>表示名</span><span>リポジトリ</span><span>既定ブランチ</span><span />
+                        </div>
+                      )}
+                      {r.repos.map(x => {
+                        const dup = x.repo ? (repoUsage.get(x.repo) ?? 0) - 1 : 0;
+                        return (
+                          <div key={x.key} style={{ padding: "3px 0 3px 22px" }}>
+                            <div style={{ display: "grid", gridTemplateColumns: "28px 130px 1fr 130px 32px", gap: 8, alignItems: "center" }}>
+                              <button type="button" onClick={() => handleSetMain(r.id, x.key)}
+                                title={x.isMain ? "メイン（リポジトリの指定が無いときに使う）" : "メインにする"}
+                                aria-pressed={x.isMain}
+                                style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 28, height: 28, borderRadius: 7, border: "none", background: "transparent", cursor: "pointer" }}>
+                                <Star style={{ width: 15, height: 15, color: x.isMain ? "#D97706" : "#C9C4BB", fill: x.isMain ? "#D97706" : "none" }} />
+                              </button>
+                              <input value={x.displayName} placeholder="例: フロント"
+                                onChange={e => updateRepos(r.id, list => list.map(y => (y.key === x.key ? { ...y, displayName: e.target.value } : y)))}
+                                style={{ width: "100%", boxSizing: "border-box" as const, padding: "7px 10px", fontSize: 12, borderRadius: 8, border: "1px solid rgba(26,23,20,0.12)", background: "#F9F8F6", color: "#1A1714", outline: "none" }} />
+                              <CustomSelect value={x.repo} options={optionsFor(x.repo)} onChange={v => handleRepoChange(r.id, x.key, v)} placeholder="リポジトリを選ぶ" />
+                              <input value={x.branch}
+                                onChange={e => updateRepos(r.id, list => list.map(y => (y.key === x.key ? { ...y, branch: e.target.value } : y)))}
+                                disabled={!x.repo} placeholder={x.repo ? "main" : "—"}
+                                style={{ width: "100%", boxSizing: "border-box" as const, padding: "7px 10px", fontSize: 12, borderRadius: 8, border: "1px solid rgba(26,23,20,0.12)", background: x.repo ? "#F9F8F6" : "#F4F5F6", color: x.repo ? "#1A1714" : "#C9C4BB", outline: "none" }} />
+                              <button type="button" onClick={() => handleRemoveRepo(r.id, x.key)} title="削除"
+                                style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 30, height: 30, borderRadius: 7, border: "1px solid rgba(26,23,20,0.10)", background: "#FFF", color: "#9E9690", cursor: "pointer" }}>
+                                <Trash2 style={{ width: 13, height: 13 }} />
+                              </button>
+                            </div>
+                            {dup > 0 && <p style={{ fontSize: 10, color: "#A09790", margin: "2px 0 0 36px" }}>他{dup}プロジェクトでも使用中</p>}
+                          </div>
+                        );
+                      })}
+
+                      {invalid && (
+                        <p style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, color: "#DC2626", margin: "4px 0 0 22px" }}>
+                          <AlertTriangle style={{ width: 11, height: 11, flexShrink: 0 }} />{invalid}
+                        </p>
+                      )}
+
+                      <button type="button" onClick={() => handleAddRepo(r.id)} disabled={!canAdd}
+                        title={canAdd ? undefined : "DB の更新（add_project_github_repos.sql）のあとに、2本目を登録できます"}
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4, margin: "6px 0 0 22px", padding: "5px 10px", fontSize: 11.5, fontWeight: 600, borderRadius: 7, border: "1px dashed rgba(26,23,20,0.20)", background: "#FFF", color: canAdd ? "#4B4540" : "#C9C4BB", cursor: canAdd ? "pointer" : "default" }}>
+                        <Plus style={{ width: 11, height: 11 }} />リポジトリを追加
+                      </button>
                     </div>
                   );
                 })}
@@ -795,7 +925,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
               そのリポジトリが別のGitHubアカウント（自分のアカウントや他の Organization）にある場合は、
               ①の「GitHubアカウントを追加」でそのアカウントを接続してください。
               <br />
-              紐付けを「未設定」に戻すと GitHub タブは消えますが、チケットとPRの紐付けデータは保持されます。
+              リポジトリをすべて削除すると GitHub タブは消えますが、チケットとPRの紐付けデータは保持されます。
             </p>
           </section>
 
@@ -944,10 +1074,10 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
                 </div>
                 {overview.rows.map((r, i) => (
                   <DeployOverviewRow
-                    key={r.projectId}
+                    key={deployRowKey(r)}
                     row={r}
                     last={i === overview.rows.length - 1}
-                    rechecking={recheckingId === r.projectId}
+                    rechecking={recheckingId === deployRowKey(r)}
                     onRecheck={() => handleRecheckDeploy(r)}
                   />
                 ))}
@@ -984,6 +1114,11 @@ const cardStyle = { background: "#FFF", border: "1px solid #E5E7EB", borderRadiu
 const DEPLOY_GRACE_LABEL = "30分";
 const DEPLOY_SLACK_LABEL = "2時間";
 
+/** 診断の行の目印。1行＝1リポジトリなので、プロジェクトとリポジトリの組で見分ける（KAIZEN202612-013-4） */
+function deployRowKey(row: Pick<GithubDeployOverviewRow, "projectId" | "repo">): string {
+  return `${row.projectId}|${String(row.repo ?? "").toLowerCase()}`;
+}
+
 /** 診断の1行。状態は「良い／注意／悪い／確認できていない」の4つに落として出す */
 function DeployOverviewRow({ row, last, rechecking, onRecheck }: {
   row: GithubDeployOverviewRow;
@@ -1011,7 +1146,15 @@ function DeployOverviewRow({ row, last, rechecking, onRecheck }: {
   return (
     <div style={{ display: "grid", gridTemplateColumns: "1.2fr 110px 1fr 92px", gap: 10, padding: "9px 12px", alignItems: "center", borderBottom: last ? "none" : "1px solid rgba(26,23,20,0.05)" }}>
       <div style={{ minWidth: 0 }}>
-        <p style={{ fontSize: 13, fontWeight: 600, color: "#1A1714", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{row.projectName}</p>
+        <p style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, fontSize: 13, fontWeight: 600, color: "#1A1714" }}>
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{row.projectName}</span>
+          {/* リポジトリが2本以上のプロジェクトは、どのリポジトリの行かを表示名で出す */}
+          {row.repoLabel && (
+            <span style={{ fontSize: 10, fontWeight: 700, padding: "1px 7px", borderRadius: 10, background: "#EEF2FF", color: "#4338CA", whiteSpace: "nowrap" as const, flexShrink: 0 }}>
+              {row.isMain ? `★ ${row.repoLabel}` : row.repoLabel}
+            </span>
+          )}
+        </p>
         <p style={{ fontSize: 10, color: "#A09790", fontFamily: "var(--font-mono)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{row.repo}</p>
       </div>
 

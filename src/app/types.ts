@@ -396,6 +396,28 @@ export interface Project {
   /** アーカイブした人の表示名 */
   archivedBy?: string | null;
 }
+/**
+ * プロジェクトに登録した GitHub のリポジトリ（KAIZEN202612-013。表は project_github_repos）。
+ * 1プロジェクトに何本でも登録でき、1本に「メイン」の印を付ける（指定が無いときに使うリポジトリ）。
+ * 表が無い環境（add_project_github_repos.sql 未適用）では、projects.github_repo_full_name から
+ * メインの1本だけを組み立てる（id は null）。
+ */
+export interface ProjectGithubRepo {
+  /** 表の行の id。表が無い・まだ保存していない行は null */
+  id: number | null;
+  projectId: string;
+  /** "owner/name" */
+  repoFullName: string;
+  defaultBranch: string | null;
+  /** 例：フロント・基幹・インフラ。空ならリポジトリ名で表示する */
+  displayName: string | null;
+  sortOrder: number;
+  isMain: boolean;
+  deployCheckUrl: string | null;
+  deployCheckKey: string | null;
+  deployCheckMode: GithubDeployCheckMode;
+  linksBackfilledAt: string | null;
+}
 export interface Client {
   id: string; name: string; industry: string; email: string;
   phone: string; status: "active" | "inactive";
@@ -933,6 +955,8 @@ export interface GithubPull {
   detectedSpellings?: Record<string, string>;
   /** 自動検出の根拠（ブランチ名 / タイトル） */
   autoReason?: string | null;
+  /** どのリポジトリのPRか（KAIZEN202612-013。GitHub の画面で「すべて」を表示するときに画面側で付ける） */
+  repo?: string;
 }
 
 export interface GithubIssue {
@@ -944,6 +968,8 @@ export interface GithubIssue {
   createdAt: string;
   labels: string[];
   comments: number;
+  /** どのリポジトリか（「すべて」を表示するときに画面側で付ける） */
+  repo?: string;
 }
 
 export interface GithubCommit {
@@ -954,6 +980,8 @@ export interface GithubCommit {
   authorLogin: string | null;
   avatarUrl: string | null;
   date: string;
+  /** どのリポジトリか（「すべて」を表示するときに画面側で付ける） */
+  repo?: string;
 }
 
 export interface GithubBranch {
@@ -961,6 +989,8 @@ export interface GithubBranch {
   protected: boolean;
   isDefault: boolean;
   lastCommitSha: string;
+  /** どのリポジトリか（「すべて」を表示するときに画面側で付ける） */
+  repo?: string;
 }
 
 /** まだプルリクエストが作られていないブランチ */
@@ -1019,6 +1049,8 @@ export interface TicketGithubLink {
   /** 表示用。内部IDではなくWBS番号を出すためにサーバーで引き直したもの */
   ticketWbs?: string | null;
   ticketTitle?: string | null;
+  /** どのリポジトリのPRか（KAIZEN202612-013）。DB の更新前・移行前の行は null */
+  repo?: string | null;
 }
 
 /**
@@ -1038,6 +1070,8 @@ export interface TicketGithubLinkCandidate {
   state: string | null;
   url: string | null;
   autoReason: string | null;
+  /** どのリポジトリのPRか（KAIZEN202612-013） */
+  repo?: string | null;
 }
 
 export type GithubMergeMethod = "merge" | "squash" | "rebase";
@@ -1202,13 +1236,21 @@ export interface GithubDeployStatus {
   error: string | null;
   repo: string | null;
   defaultBranch: string | null;
+  /** どのリポジトリの結果か（表示名。KAIZEN202612-013-4）。古いサーバーでは返らない */
+  repoLabel?: string | null;
+  /** メインのリポジトリの結果か */
+  isMain?: boolean;
 }
 
-/** 外部連携画面の診断（組織のプロジェクトを横に並べる） */
+/** 外部連携画面の診断（組織のプロジェクトを横に並べる）。1行＝1リポジトリ（KAIZEN202612-013-4） */
 export interface GithubDeployOverviewRow {
   projectId: string;
   projectName: string;
   repo: string;
+  /** リポジトリの表示名。プロジェクトのリポジトリが1本なら null */
+  repoLabel?: string | null;
+  /** メインのリポジトリの行か */
+  isMain?: boolean;
   defaultBranch: string | null;
   /** 既定ブランチにブランチ保護が掛かっているか。判定できなければ null */
   branchProtected: boolean | null;

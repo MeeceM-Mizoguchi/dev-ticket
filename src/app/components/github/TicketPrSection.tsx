@@ -37,14 +37,16 @@ import { NO_GITHUB_PERMS } from "@/app/lib/githubPerms";
 import { CreatePullDialog } from "@/app/components/github/CreatePullDialog";
 import { CreateBranchDialog, suggestBranchName } from "@/app/components/github/CreateBranchDialog";
 import { CreatePullPrepDialog, type PrepState } from "@/app/components/github/CreatePullPrepDialog";
-import { LinkPullDialog } from "@/app/components/github/LinkPullDialog";
+import { LinkPullDialog, pullKey } from "@/app/components/github/LinkPullDialog";
+import { RepoChip, RepoSelect } from "@/app/components/github/RepoSelect";
+import { fetchProjectRepos, mainRepoOf } from "@/app/lib/githubRepos";
 import { MergeConfirmDialog } from "@/app/components/github/MergeConfirmDialog";
 import { BulkMergeDialog } from "@/app/components/github/BulkMergeDialog";
 import { BulkMergePromptDialog } from "@/app/components/github/BulkMergePromptDialog";
 import { MergePrepDialog } from "@/app/components/github/MergePrepDialog";
 import type {
   TicketGithubLink, TicketGithubLinkCandidate, TicketGithubBranch, GithubPull, GithubBranch,
-  GithubAccessLevel, GithubMergeMethod, GithubPerms, TicketStatus,
+  GithubAccessLevel, GithubMergeMethod, GithubPerms, TicketStatus, ProjectGithubRepo,
 } from "@/app/types";
 
 const BLACK = "#1F2328";
@@ -58,6 +60,11 @@ const MERGE_CI_WAIT_MS = 3 * 60 * 1000;
 const MERGE_CI_POLL_MS = 5000;
 /** CIが通ってから GitHub の判定が clean に変わるまでを待つ回数 */
 const MERGE_CI_SETTLE_POLLS = 3;
+
+/** 同じリポジトリか。どちらかが空（repo 列が無い・SQL 未適用）なら、今までどおり番号だけで同じとみなす */
+function sameRepo(a: string | null | undefined, b: string | null | undefined): boolean {
+  return !a || !b || a.toLowerCase() === b.toLowerCase();
+}
 
 /** 親（チケット詳細）へ渡す状態。リリースノート追加後の案内と離脱確認の判断に使う */
 export interface TicketPrState {
@@ -119,10 +126,17 @@ export function TicketPrSection({
   /** サーバーが返した操作ごとの権限（BRU13-054）。受け取るまでは hook の解決結果を使う */
   const [apiPerms, setApiPerms] = useState<GithubPerms | null>(null);
   const [repo, setRepo] = useState("");
+  /**
+   * プロジェクトに登録したリポジトリ（KAIZEN202612-013）。
+   * 2本以上なら、PRの行にリポジトリの表示名を付け、紐付け・PR作成で全リポジトリを扱う
+   */
+  const [projectRepos, setProjectRepos] = useState<ProjectGithubRepo[]>([]);
+  /** PRを作るリポジトリ。空ならチケットのブランチのリポジトリ、無ければメイン（pullRepo） */
+  const [createRepoSel, setCreateRepoSel] = useState("");
   const [defaultBranch, setDefaultBranch] = useState("");
   /** Dev Ticket から作った、このチケットのブランチ */
   const [ticketBranches, setTicketBranches] = useState<TicketGithubBranch[]>([]);
-  const [branchTarget, setBranchTarget] = useState<{ branches: GithubBranch[]; defaultBranch: string } | null>(null);
+  const [branchTarget, setBranchTarget] = useState<{ branches: GithubBranch[]; defaultBranch: string; repo: string } | null>(null);
   const [preparingBranch, setPreparingBranch] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [available, setAvailable] = useState<GithubPull[] | null>(null);
@@ -130,16 +144,17 @@ export function TicketPrSection({
   const [busy, setBusy] = useState(false);
   // 紐付け処理中のPR番号。押した行そのものに進捗を出すために持つ（BRU13-017）。
   // 候補の行を押してから完了までは通信2往復（紐付け＋取り直し）あって数秒かかるため、
-  // 何も出ないと固まったように見える
-  const [linking, setLinking] = useState<number | null>(null);
+  // 何も出ないと固まったように見える。
+  // 別のリポジトリに同じ番号のPRがあるので、リポジトリと番号の組（pullKey）で持つ（KAIZEN202612-013）
+  const [linking, setLinking] = useState<string | null>(null);
 
-  const [createTarget, setCreateTarget] = useState<{ branches: GithubBranch[]; defaultBranch: string; head?: string } | null>(null);
+  const [createTarget, setCreateTarget] = useState<{ branches: GithubBranch[]; defaultBranch: string; head?: string; repo: string } | null>(null);
   /** PR作成の準備（ブランチ取得＋このチケットのブランチ探し）の進捗。null なら準備していない */
   const [prep, setPrep] = useState<PrepState | null>(null);
   /** 準備の実行回。キャンセル・チケット切り替えのあとに返ってきた結果を捨てる目印 */
   const prepRunRef = useRef(0);
-  /** マージ確認を開くために詳細を引いている最中のPR番号 */
-  const [preparingMerge, setPreparingMerge] = useState<number | null>(null);
+  /** マージ確認を開くために詳細を引いている最中のPR（番号と、行を見分ける pullKey） */
+  const [preparingMerge, setPreparingMerge] = useState<{ number: number; key: string } | null>(null);
   /**
    * 準備中の二重実行よけ（BUG-05）。
    * state だけだと、同じレンダーのハンドラが2回走ったときに両方すり抜ける
@@ -159,6 +174,18 @@ export function TicketPrSection({
   const [bulkTargets, setBulkTargets] = useState<GithubPull[] | null>(null);
 
   const pullLinks = useMemo(() => links.filter(l => l.kind === "pull"), [links]);
+  /** メインのリポジトリ。表が無い環境・読めなかったときは、サーバーが返したリポジトリ */
+  const mainRepo = mainRepoOf(projectRepos)?.repoFullName || repo;
+  const multiRepo = projectRepos.length > 1;
+  /** PRを作るリポジトリ。選んでいなければ、このチケットで最後に作ったブランチのリポジトリ、無ければメイン */
+  const pullRepo = useMemo(() => {
+    if (createRepoSel) return createRepoSel;
+    const registered = (r: string) => projectRepos.some(p => p.repoFullName.toLowerCase() === r.toLowerCase());
+    const latest = [...ticketBranches]
+      .filter(b => b.repo && registered(b.repo))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id - a.id)[0];
+    return latest?.repo || mainRepo;
+  }, [createRepoSel, ticketBranches, projectRepos, mainRepo]);
   const canMergeHere = (apiPerms ?? access.perms)?.merge === "write"
     && !!ticketStatus && isPrLinkAlertStatus(ticketStatus);
 
@@ -177,10 +204,13 @@ export function TicketPrSection({
     try {
       // ブランチの紐付けも links と同じくDBだけで返るので、並べても待ち時間はほぼ増えない。
       // 紐付けが取れなくても関連PRの表示は成立するので、失敗しても空で続ける（BRU13-054）
-      const [r, branchRes] = await Promise.all([
+      // 登録したリポジトリも DB だけで返る。読めなければメインの1本として扱う（今までと同じ表示）
+      const [r, branchRes, repoList] = await Promise.all([
         fetchTicketLinks(projectId, ticketId),
         fetchTicketBranches(projectId, ticketId).catch(() => null),
+        fetchProjectRepos(projectId).catch(() => [] as ProjectGithubRepo[]),
       ]);
+      setProjectRepos(repoList);
       setLinks(r.links);
       setLinkCandidates(r.candidates ?? []);
       setLevel(r.level);
@@ -213,6 +243,8 @@ export function TicketPrSection({
     setLinkCandidates([]);
     setLevel("none");
     setTicketBranches([]);
+    setProjectRepos([]);
+    setCreateRepoSel("");
     setAvailable(null);
     setPicking(false);
     // マージの確認も前のチケットのPRを指しているので閉じる。
@@ -244,19 +276,35 @@ export function TicketPrSection({
     if (available) return;
     const key = currentKeyRef.current;
     try {
-      // CI・レビューの状態はこの一覧では使わないので軽い方を叩く
-      const r = await fetchPulls(projectId, { light: true });
-      if (currentKeyRef.current !== key) return; // 別チケットに切り替わっていたら捨てる
+      // CI・レビューの状態はこの一覧では使わないので軽い方を叩く。
+      // リポジトリが2本以上なら全リポジトリ分を引いて1つに並べる（KAIZEN202612-013）。
+      // 1本だけ取れなかったときは、取れた分だけを出して知らせる
+      let pulls: GithubPull[];
+      if (multiRepo) {
+        const results = await Promise.all(projectRepos.map(rp =>
+          fetchPulls(projectId, { light: true, repo: rp.repoFullName })
+            .then(r => r.pulls.map(p => ({ ...p, repo: rp.repoFullName })))
+            .catch((e: unknown) => e)));
+        if (currentKeyRef.current !== key) return; // 別チケットに切り替わっていたら捨てる
+        const failed = results.filter(r => !Array.isArray(r));
+        if (failed.length === results.length) throw failed[0];
+        if (failed.length) toast(`${failed.length} 本のリポジトリのPRを取得できませんでした`, "error");
+        pulls = results.filter((r): r is GithubPull[] => Array.isArray(r)).flat();
+      } else {
+        const r = await fetchPulls(projectId, { light: true });
+        if (currentKeyRef.current !== key) return; // 別チケットに切り替わっていたら捨てる
+        pulls = r.pulls.map(p => ({ ...p, repo: p.repo || r.repo }));
+      }
       // WBSが一致するPRを先頭に持ってくる
       setAvailable(wbsKey
-        ? [...r.pulls].sort((a, b) => Number(b.detectedWbs.includes(wbsKey)) - Number(a.detectedWbs.includes(wbsKey)))
-        : r.pulls);
+        ? [...pulls].sort((a, b) => Number(b.detectedWbs.includes(wbsKey)) - Number(a.detectedWbs.includes(wbsKey)))
+        : pulls);
     } catch (e) {
       if (currentKeyRef.current !== key) return;
       toast(e instanceof GithubApiError ? e.message : "PRを取得できませんでした", "error");
       setPicking(false);
     }
-  }, [available, projectId, wbsKey, toast]);
+  }, [available, projectId, wbsKey, toast, multiRepo, projectRepos]);
 
   // コピーできたことをその場で返す。行ごとに出し分けたいので対象のリンクIDを持つ
   const [copiedId, setCopiedId] = useState<number | null>(null);
@@ -270,11 +318,12 @@ export function TicketPrSection({
     copiedTimer.current = window.setTimeout(() => setCopiedId(null), 1600);
   };
 
-  const handleLink = async (number: number) => {
+  const handleLink = async (pull: GithubPull) => {
+    const { number } = pull;
     setBusy(true);
-    setLinking(number);
+    setLinking(pullKey(pull.repo, number));
     try {
-      await linkTicket(projectId, ticketId, "pull", number);
+      await linkTicket(projectId, ticketId, "pull", number, pull.repo || undefined);
       await load();
       setPicking(false);
       onLinked?.();
@@ -289,11 +338,12 @@ export function TicketPrSection({
 
   // 大文字小文字違いで割れていた候補から1件を選ぶ。
   // 選ばれなかったPRの自動紐付けはサーバー側で外れ、この候補は二度と出てこない
-  const handleChooseCandidate = async (number: number) => {
+  const handleChooseCandidate = async (c: TicketGithubLinkCandidate) => {
+    const { number } = c;
     setBusy(true);
-    setLinking(number);
+    setLinking(pullKey(c.repo, number));
     try {
-      await resolveLinkCandidate(projectId, ticketId, number);
+      await resolveLinkCandidate(projectId, ticketId, number, c.repo);
       await load();
       onLinked?.();
       toast(`#${number} を紐付けました`, "success");
@@ -334,9 +384,11 @@ export function TicketPrSection({
     if (prep) return;
     const run = ++prepRunRef.current;
     const alive = () => prepRunRef.current === run;
+    // 選んだリポジトリに作る（KAIZEN202612-013）。1本だけならメインのまま、指定を送らない
+    const target = multiRepo ? pullRepo : "";
     setPrep({ branches: "running", candidates: wbs ? "running" : "skipped" });
 
-    const branchesP = fetchBranches(projectId).then(
+    const branchesP = fetchBranches(projectId, target || undefined).then(
       r => { if (alive()) setPrep(p => p && { ...p, branches: "done" }); return r; },
       e => { if (alive()) setPrep(p => p && { ...p, branches: "failed" }); throw e; },
     );
@@ -344,7 +396,7 @@ export function TicketPrSection({
     // ticketId も渡す。Dev Ticket から作ったブランチは名前が自由なので、
     // WBS 番号を含まないものは wbs だけでは見つからない（BRU13-054）
     const headP: Promise<string | undefined> = wbs
-      ? fetchPendingBranches(projectId, wbs, ticketId).then(
+      ? fetchPendingBranches(projectId, wbs, ticketId, target || undefined).then(
         r => {
           const upper = wbs.toUpperCase();
           // 紐付けで判明したブランチを優先する。名前に番号が入っていなくても選べるように
@@ -361,7 +413,7 @@ export function TicketPrSection({
       const [r, head] = await Promise.all([branchesP, headP]);
       if (!alive()) return;
       if (!r.branches.length) { toast("ブランチを取得できませんでした", "error"); return; }
-      setCreateTarget({ branches: r.branches, defaultBranch: r.defaultBranch || "main", head });
+      setCreateTarget({ branches: r.branches, defaultBranch: r.defaultBranch || "main", head, repo: r.repo || target || repo });
     } catch (e) {
       if (!alive()) return;
       toast(e instanceof GithubApiError ? e.message : "ブランチを取得できませんでした", "error");
@@ -381,9 +433,10 @@ export function TicketPrSection({
     const key = currentKeyRef.current;
     setPreparingBranch(true);
     try {
+      // 最初はメインのリポジトリを開く。ダイアログでリポジトリを選び直すと、そのリポジトリのブランチを引き直す
       const r = await fetchBranches(projectId);
       if (currentKeyRef.current !== key) return;
-      setBranchTarget({ branches: r.branches, defaultBranch: r.defaultBranch || defaultBranch || "main" });
+      setBranchTarget({ branches: r.branches, defaultBranch: r.defaultBranch || defaultBranch || "main", repo: r.repo || mainRepo });
     } catch (e) {
       if (currentKeyRef.current !== key) return;
       toast(e instanceof GithubApiError ? e.message : "ブランチを取得できませんでした", "error");
@@ -394,10 +447,10 @@ export function TicketPrSection({
 
   // 作成したPRはこのチケットのものと分かっているので、その場で紐付ける。
   // 一覧の取り直し（PR一覧経由の自動検出）を待たせない
-  const handleCreated = async (created: { number: number | null; url: string | null }) => {
+  const handleCreated = async (created: { number: number | null; url: string | null }, createdRepo?: string) => {
     if (created.number != null) {
       try {
-        await linkTicket(projectId, ticketId, "pull", created.number);
+        await linkTicket(projectId, ticketId, "pull", created.number, createdRepo || undefined);
       } catch {
         // 紐付けに失敗しても作成は済んでいる。取り直しで自動検出に拾わせる
       }
@@ -421,18 +474,22 @@ export function TicketPrSection({
    * 一覧が取れなかった場合は、これまでどおり単体のマージ確認へそのまま進む
    * （溜まっているPRの案内が出ないだけで、マージそのものは行える）。
    */
-  const openMerge = async (number: number) => {
+  const openMerge = async (link: TicketGithubLink) => {
     if (preparingMergeRef.current) return;
     preparingMergeRef.current = true;
+    const { number } = link;
+    // その PR のリポジトリに対して行う（KAIZEN202612-013）。repo が空の行（SQL 未適用）はメイン
+    const prRepo = link.repo || undefined;
+    const tag = (p: GithubPull, r: string | undefined): GithubPull => ({ ...p, repo: p.repo || r || prRepo || repo });
     const key = currentKeyRef.current;
     const run = ++mergeRunRef.current;
     // 別チケットへの切り替え・キャンセルのあとに返ってきた結果は捨てる
     const alive = () => currentKeyRef.current === key && mergeRunRef.current === run;
-    setPreparingMerge(number);
+    setPreparingMerge({ number, key: pullKey(link.repo, number) });
     try {
       let [detail, list] = await Promise.all([
-        fetchPull(projectId, number),
-        fetchPulls(projectId).catch(() => null),
+        fetchPull(projectId, number, prRepo),
+        fetchPulls(projectId, { repo: prRepo }).catch(() => null),
       ]);
       if (!alive()) return;
 
@@ -453,20 +510,22 @@ export function TicketPrSection({
           setMergeWaitNote(p.checkState === "pending" && p.checkSummary ? p.checkSummary : "CIの開始待ち");
           await new Promise(r => setTimeout(r, MERGE_CI_POLL_MS));
           if (!alive()) return;
-          detail = await fetchPull(projectId, number);
+          detail = await fetchPull(projectId, number, prRepo);
           if (!alive()) return;
         }
         setMergeWaitNote(null);
         // 待っている間に他のPRの状態も変わっている（先にマージされた等）ので引き直す
-        list = await fetchPulls(projectId).catch(() => list);
+        list = await fetchPulls(projectId, { repo: prRepo }).catch(() => list);
         if (!alive()) return;
       }
 
-      const others = (list?.pulls ?? []).filter(p => p.number !== number);
-      if (!others.length) { setMergeTarget(detail.pull); return; }
+      // まとめてマージの相手は同じリポジトリのPRだけ（一覧はそのリポジトリのものを引いている）
+      const target = tag(detail.pull, list?.repo);
+      const others = (list?.pulls ?? []).filter(p => p.number !== number).map(p => tag(p, list?.repo));
+      if (!others.length) { setMergeTarget(target); return; }
       // 押したPRは一覧側にも入っているが、そちらは可否やCIが省かれていることがある
       //（一覧が実データを引くのは上位15件だけ）。確実に揃っている詳細の方を使う
-      setMergePrompt({ target: detail.pull, pulls: [detail.pull, ...others] });
+      setMergePrompt({ target, pulls: [target, ...others] });
     } catch (e) {
       if (!alive()) return;
       toast(e instanceof GithubApiError ? e.message : "PRの詳細を取得できませんでした", "error");
@@ -494,7 +553,7 @@ export function TicketPrSection({
   // reason は「失敗チェックのまま続ける理由」（層A / docs/deploy-verification-design.md）
   const handleMerge = async (method: GithubMergeMethod, onMerged: () => void, reason: string) => {
     if (!mergeTarget) return;
-    await mergePull(projectId, mergeTarget.number, method, reason, projectSlug);
+    await mergePull(projectId, mergeTarget.number, method, reason, projectSlug, mergeTarget.repo || undefined);
     onMerged();
     // 完了の知らせはダイアログが全画面で出す（MergeCelebration）。ここでトーストは重ねない
     await load();
@@ -561,6 +620,12 @@ export function TicketPrSection({
                 {preparingBranch ? "準備中..." : "ブランチを作成"}
               </button>
             )}
+            {/* PRを作るリポジトリ（KAIZEN202612-013）。登録が2本以上のときだけ出す */}
+            {canCreatePull && multiRepo && (
+              <RepoSelect repos={projectRepos} value={pullRepo} onChange={setCreateRepoSel}
+                disabled={!loaded || busy || !!prep}
+                style={{ padding: "3px 6px", fontSize: 11, borderRadius: 7, maxWidth: 200 }} />
+            )}
             {canCreatePull && (
               <button onClick={() => void openCreate()} disabled={!loaded || busy || !!prep}
                 style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "4px 10px", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", background: prep ? "#9CA3AF" : BLACK, color: "#FFF", cursor: !loaded || busy || prep ? "default" : "pointer" }}>
@@ -622,9 +687,11 @@ export function TicketPrSection({
           </p>
           <div style={{ display: "flex", flexDirection: "column" as const, gap: 6 }}>
             {group.map(c => {
-              const already = links.some(l => l.kind === c.kind && l.number === c.number);
+              const already = links.some(l => l.kind === c.kind && l.number === c.number && sameRepo(l.repo, c.repo));
+              const linkingThis = linking === pullKey(c.repo, c.number);
               return (
                 <div key={c.id} style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" as const, background: "#FFF", border: "1px solid rgba(26,23,20,0.07)", borderRadius: 8, padding: "8px 10px" }}>
+                  {multiRepo && <RepoChip repo={c.repo} repos={projectRepos} />}
                   <span style={{ fontSize: 11, fontWeight: 700, color: "#8A837B", fontFamily: "var(--font-mono)", flexShrink: 0 }}>#{c.number}</span>
                   <a href={c.url ?? undefined} target="_blank" rel="noopener noreferrer"
                     style={{ flex: 1, minWidth: 140, fontSize: 12, fontWeight: 600, color: "#1A1714", textDecoration: "none", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>
@@ -638,10 +705,10 @@ export function TicketPrSection({
                   </span>
                   {already && <span style={{ fontSize: 10, color: "#A09790", flexShrink: 0 }}>紐付け済み</span>}
                   {canEditLinks && (
-                    <button onClick={() => handleChooseCandidate(c.number)} disabled={busy}
+                    <button onClick={() => handleChooseCandidate(c)} disabled={busy}
                       style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 12px", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", background: busy ? "#9CA3AF" : BLACK, color: "#FFF", cursor: busy ? "default" : "pointer", whiteSpace: "nowrap" as const, flexShrink: 0 }}>
-                      {linking === c.number && <Loader2 style={{ width: 11, height: 11, animation: "tpr-spin 1s linear infinite" }} />}
-                      {linking === c.number ? "紐付け中..." : "これを紐付ける"}
+                      {linkingThis && <Loader2 style={{ width: 11, height: 11, animation: "tpr-spin 1s linear infinite" }} />}
+                      {linkingThis ? "紐付け中..." : "これを紐付ける"}
                     </button>
                   )}
                 </div>
@@ -666,7 +733,8 @@ export function TicketPrSection({
             {ticketBranches.map(b => (
               <div key={b.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 10px", background: "#F9FAFB", border: "1px solid rgba(26,23,20,0.06)", borderRadius: 8, flexWrap: "wrap" as const }}>
                 <GitBranch style={{ width: 11, height: 11, color: "#6B6458", flexShrink: 0 }} />
-                <a href={repo ? `https://github.com/${repo}/tree/${b.branchName.split("/").map(encodeURIComponent).join("/")}` : undefined}
+                {multiRepo && <RepoChip repo={b.repo} repos={projectRepos} />}
+                <a href={(b.repo || repo) ? `https://github.com/${b.repo || repo}/tree/${b.branchName.split("/").map(encodeURIComponent).join("/")}` : undefined}
                   target="_blank" rel="noopener noreferrer"
                   style={{ flex: 1, minWidth: 120, fontSize: 12, fontWeight: 600, color: "#1A1714", fontFamily: "var(--font-mono)", textDecoration: "none", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>
                   {b.branchName}
@@ -700,6 +768,8 @@ export function TicketPrSection({
                 <span style={{ fontSize: 12, color: l.state === "merged" ? "#7C3AED" : l.state === "closed" ? "#DC2626" : "#059669", flexShrink: 0 }}>
                   {l.state === "merged" ? "✔" : l.state === "closed" ? "✕" : "●"}
                 </span>
+                {/* どのリポジトリのPRか（例「フロント #12」）。登録が2本以上のときだけ付ける（KAIZEN202612-013） */}
+                {multiRepo && <RepoChip repo={l.repo || mainRepo} repos={projectRepos} />}
                 <span style={{ fontSize: 11, fontWeight: 700, color: "#8A837B", fontFamily: "var(--font-mono)", flexShrink: 0 }}>#{l.number}</span>
                 <a href={l.url ?? undefined} target="_blank" rel="noopener noreferrer"
                   style={{ flex: 1, minWidth: 120, fontSize: 12, fontWeight: 600, color: "#1A1714", textDecoration: "none", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>
@@ -724,11 +794,11 @@ export function TicketPrSection({
                 )}
                 {/* マージはリリース待ち以降だけ。レビュー前に誤って入れられないようにする */}
                 {mergeable && (
-                  <button onClick={() => openMerge(l.number)} disabled={busy || preparingMerge !== null}
+                  <button onClick={() => openMerge(l)} disabled={busy || preparingMerge !== null}
                     style={{ padding: "4px 12px", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", background: busy || preparingMerge !== null ? "#9CA3AF" : BLACK, color: "#FFF", cursor: busy || preparingMerge !== null ? "default" : "pointer", whiteSpace: "nowrap" as const, flexShrink: 0 }}>
                     {/* 詳細に加えてオープンなPR全件も引くので数秒かかる。
                         「確認中」だけだと何を待っているのか分からない（BRU14-007） */}
-                    {preparingMerge === l.number
+                    {preparingMerge?.key === pullKey(l.repo, l.number)
                       ? mergeWaitNote ? `CI完了待ち（${mergeWaitNote}）...` : "他のPRを確認中..."
                       : "マージする"}
                   </button>
@@ -769,7 +839,7 @@ export function TicketPrSection({
       */}
       {preparingMerge !== null && createPortal(
         <div style={{ position: "relative", zIndex: 340 }}>
-          <MergePrepDialog number={preparingMerge} waitNote={mergeWaitNote} onCancel={cancelMerge} />
+          <MergePrepDialog number={preparingMerge.number} waitNote={mergeWaitNote} onCancel={cancelMerge} />
         </div>, document.body)}
 
       {/* 紐付け候補の選択（BRU20-006）。以前は枠の一番下に一覧を出していて、押しても変化が見えなかった */}
@@ -778,10 +848,11 @@ export function TicketPrSection({
           <LinkPullDialog
             pulls={available}
             wbsKey={wbsKey}
-            isLinked={n => links.some(l => l.kind === "pull" && l.number === n)}
+            repos={projectRepos}
+            isLinked={p => links.some(l => l.kind === "pull" && l.number === p.number && sameRepo(l.repo, p.repo))}
             linking={linking}
             busy={busy}
-            onLink={n => void handleLink(n)}
+            onLink={p => void handleLink(p)}
             onClose={() => setPicking(false)}
           />
         </div>, document.body)}
@@ -795,7 +866,8 @@ export function TicketPrSection({
         <div style={{ position: "relative", zIndex: 340 }}>
           <CreateBranchDialog
             projectId={projectId}
-            repo={repo}
+            repo={branchTarget.repo}
+            repos={projectRepos}
             branches={branchTarget.branches}
             defaultBranch={branchTarget.defaultBranch}
             // 初期値はこれまでの運用どおり「プロジェクト識別子/WBS番号」。書き換え自由
@@ -815,13 +887,13 @@ export function TicketPrSection({
           <CreatePullDialog
             projectId={projectId}
             projectSlug={projectSlug ?? ""}
-            repo={repo}
+            repo={createTarget.repo}
             branches={createTarget.branches}
             defaultBranch={createTarget.defaultBranch}
             initialHead={createTarget.head}
             ticketWbs={wbs}
             onClose={() => setCreateTarget(null)}
-            onCreated={handleCreated}
+            onCreated={created => handleCreated(created, multiRepo ? createTarget.repo : undefined)}
           />
         </div>, document.body)}
 
@@ -832,7 +904,7 @@ export function TicketPrSection({
           <BulkMergePromptDialog
             target={mergePrompt.target}
             pulls={mergePrompt.pulls}
-            repo={repo}
+            repo={mergePrompt.target.repo || repo}
             onClose={() => setMergePrompt(null)}
             onSingle={() => { setMergeTarget(mergePrompt.target); setMergePrompt(null); }}
             onProceed={targets => {
@@ -857,12 +929,12 @@ export function TicketPrSection({
         <div style={{ position: "relative", zIndex: 340 }}>
           <BulkMergeDialog
             pulls={bulkTargets}
-            repo={repo}
+            repo={bulkTargets[0].repo || repo}
             actorName={userName}
             onClose={() => setBulkTargets(null)}
-            onPrecheck={numbers => precheckMerge(projectId, numbers)}
+            onPrecheck={numbers => precheckMerge(projectId, numbers, bulkTargets[0].repo || undefined)}
             onMerge={(numbers, method, reason, runId) =>
-              mergePullsBulk(projectId, numbers, method, reason, projectSlug, runId)}
+              mergePullsBulk(projectId, numbers, method, reason, projectSlug, runId, bulkTargets[0].repo || undefined)}
             onDone={async () => {
               await load();
               onLinked?.();
@@ -874,10 +946,10 @@ export function TicketPrSection({
         <div style={{ position: "relative", zIndex: 340 }}>
           <MergeConfirmDialog
             pull={mergeTarget}
-            repo={repo}
+            repo={mergeTarget.repo || repo}
             actorName={userName}
             onClose={() => setMergeTarget(null)}
-            onPrecheck={n => precheckMerge(projectId, [n])}
+            onPrecheck={n => precheckMerge(projectId, [n], mergeTarget.repo || undefined)}
             onMerge={handleMerge}
           />
         </div>, document.body)}

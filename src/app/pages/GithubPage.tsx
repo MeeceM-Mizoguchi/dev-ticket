@@ -35,10 +35,12 @@ import {
   runDeployCheck, GithubApiError,
 } from "@/app/lib/github";
 import { NO_GITHUB_PERMS } from "@/app/lib/githubPerms";
+import { fetchProjectRepos, mainRepoOf } from "@/app/lib/githubRepos";
+import { RepoSelect, RepoChip, ALL_REPOS } from "@/app/components/github/RepoSelect";
 import type {
   Project, GithubPull, GithubIssue, GithubCommit, GithubBranch, GithubPendingBranch, TicketGithubLink,
   GithubAccessLevel, GithubMergeMethod, GithubPermissionBlock, GithubDeployStatus, GithubPerms,
-  TicketGithubBranch,
+  TicketGithubBranch, ProjectGithubRepo,
 } from "@/app/types";
 
 const BLACK = "#1F2328";
@@ -93,6 +95,12 @@ export function GithubPage() {
    */
   const [apiPerms, setApiPerms] = useState<GithubPerms | null>(null);
   const [repo, setRepo] = useState("");
+  /** プロジェクトに登録したリポジトリ（KAIZEN202612-013） */
+  const [projectRepos, setProjectRepos] = useState<ProjectGithubRepo[]>([]);
+  /** 見ているリポジトリ。ALL_REPOS なら全リポジトリ。"" はまだ決まっていない（サーバーがメインを使う） */
+  const [repoSel, setRepoSel] = useState("");
+  const isAllRepos = repoSel === ALL_REPOS;
+  const mainRepo = mainRepoOf(projectRepos)?.repoFullName ?? "";
   const [pulls, setPulls] = useState<GithubPull[]>([]);
   const [links, setLinks] = useState<TicketGithubLink[]>([]);
   const [issues, setIssues] = useState<GithubIssue[]>([]);
@@ -135,14 +143,15 @@ export function GithubPage() {
   const [deploy, setDeploy] = useState<GithubDeployStatus | null>(null);
   const [deployChecking, setDeployChecking] = useState(false);
   /** ブランチ作成ダイアログ。開くときに分岐元の選択肢を持たせる */
-  const [branchTarget, setBranchTarget] = useState<{ branches: GithubBranch[]; defaultBranch: string } | null>(null);
+  const [branchTarget, setBranchTarget] = useState<{ branches: GithubBranch[]; defaultBranch: string; repo: string } | null>(null);
   const [preparingBranch, setPreparingBranch] = useState(false);
   /** Dev Ticket から作ったブランチとチケットの紐付け。ブランチタブの表示に使う */
   const [ticketBranches, setTicketBranches] = useState<TicketGithubBranch[]>([]);
 
   const perms = apiPerms ?? access.perms ?? NO_GITHUB_PERMS;
+  // 別のリポジトリの同じ名前のブランチを取り違えないよう、リポジトリも鍵に入れる
   const ticketByBranch = useMemo(
-    () => new Map(ticketBranches.map(b => [b.branchName, b])),
+    () => new Map(ticketBranches.map(b => [`${b.repo.toLowerCase()}#${b.branchName}`, b])),
     [ticketBranches],
   );
 
@@ -167,6 +176,29 @@ export function GithubPage() {
   // 旧識別子で来たURLを現行のものへ置き換える（配布済みリンクの受け皿）
   useCanonicalSlugRedirect(projectSlug, aliasCanonicalSlug);
 
+  // 登録したリポジトリ。最初はメインを見る（KAIZEN202612-013）
+  useEffect(() => {
+    if (!project?.id) return;
+    let alive = true;
+    void fetchProjectRepos(project.id).then(list => {
+      if (!alive) return;
+      setProjectRepos(list);
+      setRepoSel(prev => prev || (mainRepoOf(list)?.repoFullName ?? ""));
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [project?.id]);
+
+  /** 見るリポジトリを切り替える。取得済みの中身は別のリポジトリのものなので捨てて取り直す */
+  const changeRepo = (next: string) => {
+    if (next === repoSel) return;
+    setRepoSel(next);
+    setLoadedTabs({ pulls: false, issues: false, commits: false, branches: false });
+    setPulls([]); setIssues([]); setCommits([]); setBranches([]); setPending([]); setTicketBranches([]);
+    setSelected(new Set());
+    setCommitBranch("");
+    setWriteBlock(null);
+  };
+
   // ── データ取得（自動ポーリングはしない） ────────────────
   /**
    * タブの中身を取る。取得できたら true を返す
@@ -180,28 +212,69 @@ export function GithubPage() {
     if (!force && loadedTabs[which]) return true;
     setFetching(true);
     setApiError("");
+    // 「すべて」のときは登録したリポジトリそれぞれから取り、1つの一覧にまとめる。
+    // 各行には、どのリポジトリのものかを付ける（KAIZEN202612-013）
+    const targetRepo = repoSel && repoSel !== ALL_REPOS ? repoSel : undefined;
+    const allRepos = repoSel === ALL_REPOS ? projectRepos.map(r => r.repoFullName) : null;
     try {
-      if (which === "pulls") {
+      if (which === "pulls" && allRepos) {
+        const results = await Promise.all(allRepos.map(rp => fetchPulls(project.id, { repo: rp }).then(r => ({ rp, r }))));
+        onStep?.("list"); onStep?.("extra");
+        setPulls(results.flatMap(({ rp, r }) => r.pulls.map(p => ({ ...p, repo: rp }))));
+        setLinks(results[0]?.r.links ?? []);
+        if (results[0]) setLevel(results[0].r.level);
+        setRepo("");
+        if (results[0]?.r.perms) setApiPerms(results[0].r.perms);
+        setWriteBlock(results.find(x => x.r.writeBlock)?.r.writeBlock ?? null);
+        // PR未作成のブランチからの作成は、リポジトリを1本選んだときに出す
+        setPending([]);
+        setSelected(new Set());
+      } else if (which === "issues" && allRepos) {
+        const results = await Promise.all(allRepos.map(rp => fetchIssues(project.id, rp).then(r => ({ rp, r }))));
+        onStep?.("list");
+        setIssues(results.flatMap(({ rp, r }) => r.issues.map(i => ({ ...i, repo: rp })))
+          .sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? "")));
+        if (results[0]) setLevel(results[0].r.level);
+        setRepo("");
+      } else if (which === "commits" && allRepos) {
+        // 各リポジトリの既定ブランチのコミットを、新しい順に並べる
+        const results = await Promise.all(allRepos.map(rp => fetchCommits(project.id, undefined, rp).then(r => ({ rp, r }))));
+        onStep?.("list");
+        setCommits(results.flatMap(({ rp, r }) => r.commits.map(c => ({ ...c, repo: rp })))
+          .sort((a, b) => (b.date ?? "").localeCompare(a.date ?? "")));
+        setRepo("");
+      } else if (which === "branches" && allRepos) {
+        const [results, linked] = await Promise.all([
+          Promise.all(allRepos.map(rp => fetchBranches(project.id, rp).then(r => ({ rp, r }))))
+            .then(reportStep(onStep, "list")),
+          fetchTicketBranches(project.id).then(t => t.branches).catch(() => [] as TicketGithubBranch[])
+            .then(reportStep(onStep, "extra")),
+        ]);
+        setBranches(results.flatMap(({ rp, r }) => r.branches.map(b => ({ ...b, repo: rp }))));
+        setRepo("");
+        setTicketBranches(linked);
+        if (results[0]?.r.perms) setApiPerms(results[0].r.perms);
+      } else if (which === "pulls") {
         // PR一覧と「PR未作成のブランチ」は並行して取り、まとめて反映する。
         // 別々に反映すると、PRを作った直後に「まだPRが作られていない」古い案内が
         // 一瞬だけ残り、そのあとマージの表示に切り替わって見えてしまう。
         // 未作成ブランチは付随情報なので、取れなくても一覧は表示する
         const [r, pendingBranches] = await Promise.all([
-          fetchPulls(project.id).then(reportStep(onStep, "list")),
-          fetchPendingBranches(project.id).then(p => p.branches).catch(() => [] as GithubPendingBranch[])
+          fetchPulls(project.id, { repo: targetRepo }).then(reportStep(onStep, "list")),
+          fetchPendingBranches(project.id, undefined, undefined, targetRepo).then(p => p.branches).catch(() => [] as GithubPendingBranch[])
             .then(reportStep(onStep, "extra")),
         ]);
-        setPulls(r.pulls); setLinks(r.links); setLevel(r.level); setRepo(r.repo);
+        setPulls(r.pulls.map(p => ({ ...p, repo: r.repo }))); setLinks(r.links); setLevel(r.level); setRepo(r.repo);
         if (r.perms) setApiPerms(r.perms);
         setWriteBlock(r.writeBlock ?? null);
         setPending(pendingBranches);
         setSelected(new Set());
       } else if (which === "issues") {
-        const r = await fetchIssues(project.id);
+        const r = await fetchIssues(project.id, targetRepo);
         onStep?.("list");
         setIssues(r.issues); setLevel(r.level); setRepo(r.repo);
       } else if (which === "commits") {
-        const r = await fetchCommits(project.id, commitBranch || undefined);
+        const r = await fetchCommits(project.id, commitBranch || undefined, targetRepo);
         onStep?.("list");
         setCommits(r.commits); setRepo(r.repo);
         // 未指定ならサーバーが既定ブランチに寄せるので、その名前を受け取って選択欄に反映する
@@ -211,11 +284,11 @@ export function GithubPage() {
         // 一覧に「何のブランチか」が出ていないと読めない（BRU13-054）。
         // 紐付けは付随情報なので、取れなくても一覧そのものは出す
         const [r, linked] = await Promise.all([
-          fetchBranches(project.id).then(reportStep(onStep, "list")),
+          fetchBranches(project.id, targetRepo).then(reportStep(onStep, "list")),
           fetchTicketBranches(project.id).then(t => t.branches).catch(() => [] as TicketGithubBranch[])
             .then(reportStep(onStep, "extra")),
         ]);
-        setBranches(r.branches); setDefaultBranch(r.defaultBranch); setRepo(r.repo);
+        setBranches(r.branches.map(b => ({ ...b, repo: r.repo }))); setDefaultBranch(r.defaultBranch); setRepo(r.repo);
         setTicketBranches(linked);
         if (r.perms) setApiPerms(r.perms);
       }
@@ -228,7 +301,7 @@ export function GithubPage() {
     } finally {
       setFetching(false);
     }
-  }, [project?.id, loadedTabs, commitBranch]);
+  }, [project?.id, loadedTabs, commitBranch, repoSel, projectRepos]);
 
   useEffect(() => {
     if (!project?.id || !access.linked || access.level === "none" || !access.level) return;
@@ -239,16 +312,19 @@ export function GithubPage() {
    * 本番反映の状態を取る。取れなくても画面は成立するので、失敗は握って何も出さない
    * （押していない処理の失敗をトーストで知らせても直しようがない。BRU13-015 と同じ方針）。
    */
+  // 本番反映の確認はリポジトリごと（KAIZEN202612-013-4）。選んでいるリポジトリの結果を出す。
+  // 「すべて」のときはメインの結果（指定を送らない）
+  const deployRepo = isAllRepos ? "" : repoSel;
   const loadDeploy = useCallback(async () => {
     if (!project?.id) return;
     try {
-      const r = await fetchDeployStatus(project.id);
+      const r = await fetchDeployStatus(project.id, { repo: deployRepo || undefined });
       setDeploy(r.deploy);
     } catch {
       // すでに出している帯は消さない。取得に失敗しただけで消えると
       // 「直った」と誤って読まれる（BUG-02 と同じ考え方）
     }
-  }, [project?.id]);
+  }, [project?.id, deployRepo]);
 
   useEffect(() => {
     if (!project?.id || !access.linked || access.level === "none" || !access.level) return;
@@ -305,7 +381,7 @@ export function GithubPage() {
     if (!project?.id || deployChecking) return;
     setDeployChecking(true);
     try {
-      const r = await runDeployCheck(project.id);
+      const r = await runDeployCheck(project.id, deployRepo || undefined);
       setDeploy(r.deploy);
       if (r.deploy.state === "in-sync") toast("本番は最新です", "success");
     } catch (e) {
@@ -323,24 +399,31 @@ export function GithubPage() {
    * 「取得済み」と判断して素通りし、一覧に紐付いたチケットが出ないままになる
    */
   const ensureBranches = useCallback(async () => {
-    if (!project?.id) return { list: branches, def: defaultBranch };
-    if (loadedTabs.branches && branches.length) return { list: branches, def: defaultBranch };
+    if (!project?.id) return { list: branches, def: defaultBranch, repo };
+    // 「すべて」のときは一覧が複数のリポジトリの混ざったものなので、メインのブランチを別に取る（一覧は書き換えない）
+    if (isAllRepos) {
+      const r = await fetchBranches(project.id, mainRepo || undefined);
+      return { list: r.branches, def: r.defaultBranch, repo: r.repo };
+    }
+    if (loadedTabs.branches && branches.length) return { list: branches, def: defaultBranch, repo };
     const [r, linked] = await Promise.all([
-      fetchBranches(project.id),
+      fetchBranches(project.id, repoSel || undefined),
       fetchTicketBranches(project.id).then(t => t.branches).catch(() => [] as TicketGithubBranch[]),
     ]);
-    setBranches(r.branches); setDefaultBranch(r.defaultBranch); setTicketBranches(linked);
+    setBranches(r.branches.map(b => ({ ...b, repo: r.repo }))); setDefaultBranch(r.defaultBranch); setTicketBranches(linked);
+    setRepo(r.repo);
     setLoadedTabs(prev => ({ ...prev, branches: true }));
-    return { list: r.branches, def: r.defaultBranch };
-  }, [project?.id, branches, defaultBranch, loadedTabs.branches]);
+    return { list: r.branches, def: r.defaultBranch, repo: r.repo };
+  }, [project?.id, branches, defaultBranch, loadedTabs.branches, isAllRepos, mainRepo, repoSel, repo]);
 
   // コミットタブの切り替え欄にブランチ名が要るので、タブを開いた時点で取っておく。
-  // 取れなくてもコミット一覧そのものは出るため、失敗は握りつぶす
+  // 取れなくてもコミット一覧そのものは出るため、失敗は握りつぶす。
+  // 「すべて」のときは各リポジトリの既定ブランチを出すので、切り替え欄は出さない
   useEffect(() => {
-    if (tab !== "commits" || !project?.id) return;
+    if (tab !== "commits" || !project?.id || isAllRepos) return;
     if (loadedTabs.branches && branches.length) return;
     void ensureBranches().catch(() => {});
-  }, [tab, project?.id, loadedTabs.branches, branches.length, ensureBranches]);
+  }, [tab, project?.id, loadedTabs.branches, branches.length, ensureBranches, isAllRepos]);
 
   /** コミットタブで見るブランチを切り替える */
   const changeCommitBranch = async (nextBranch: string) => {
@@ -349,7 +432,7 @@ export function GithubPage() {
     setFetching(true);
     setApiError("");
     try {
-      const r = await fetchCommits(project.id, nextBranch);
+      const r = await fetchCommits(project.id, nextBranch, repoSel && !isAllRepos ? repoSel : undefined);
       setCommits(r.commits); setRepo(r.repo); setCommitBranch(r.branch);
       setFetchedAt(new Date().toISOString());
     } catch (e) {
@@ -375,13 +458,14 @@ export function GithubPage() {
     }
   };
 
-  // ブランチ作成ダイアログも分岐元の選択肢が要る。PR作成と同じくここで揃えてから開く
+  // ブランチ作成ダイアログも分岐元の選択肢が要る。PR作成と同じくここで揃えてから開く。
+  // 作るリポジトリはダイアログの中で選び直せる（最初は見ているリポジトリ。「すべて」ならメイン）
   const openCreateBranch = async () => {
     if (!project?.id) return;
     setPreparingBranch(true);
     try {
-      const { list, def } = await ensureBranches();
-      setBranchTarget({ branches: list, defaultBranch: def || project.githubDefaultBranch || "main" });
+      const { list, def, repo: r } = await ensureBranches();
+      setBranchTarget({ branches: list, defaultBranch: def || project.githubDefaultBranch || "main", repo: r });
     } catch (e) {
       toast(e instanceof GithubApiError ? e.message : "ブランチを取得できませんでした", "error");
     } finally {
@@ -418,7 +502,8 @@ export function GithubPage() {
   // まとめてマージは、選択のうちマージできる状態のものだけを対象にする
   const selectedMergeable = useMemo(() => selectedPulls.filter(p => !mergeBlockReason(p)), [selectedPulls]);
   const allSelected = pulls.length > 0 && pulls.every(p => selected.has(p.number));
-  const canBulkMerge = perms.merge === "write" && !writeBlock && mergeablePulls.length > 1;
+  // まとめてマージは1つのリポジトリの中だけで行う（「すべて」では選べない）
+  const canBulkMerge = perms.merge === "write" && !writeBlock && mergeablePulls.length > 1 && !isAllRepos;
 
   // スプリント一覧の「リンクをコピー」と同じく、1行に1件ずつ改行で並べる
   const copySelectedLinks = async () => {
@@ -434,7 +519,7 @@ export function GithubPage() {
   //（一覧の取り直し）へ進めるために呼ぶ
   const handleMerge = async (method: GithubMergeMethod, onMerged: () => void, reason: string) => {
     if (!project?.id || !mergeTarget) return;
-    await mergePull(project.id, mergeTarget.number, method, reason, projectSlug ?? project.slug);
+    await mergePull(project.id, mergeTarget.number, method, reason, projectSlug ?? project.slug, mergeTarget.repo || repo || undefined);
     onMerged();
     // 完了の知らせはダイアログが全画面で出す（MergeCelebration）。ここでトーストは重ねない
     // loadedTabs は落とさない。落とすと取り直しの間だけページ全体がローダーに変わり、
@@ -525,15 +610,26 @@ export function GithubPage() {
           {/* リポジトリ帯 */}
           <div style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 12, padding: "12px 16px", marginBottom: 14 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" as const }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <span style={{ fontSize: 14, fontWeight: 700, color: "#1A1714", fontFamily: "var(--font-mono)" }}>
-                  {repo || project.githubRepoFullName}
-                </span>
-                <a href={`https://github.com/${repo || project.githubRepoFullName}`} target="_blank" rel="noopener noreferrer"
-                  title="GitHubのアカウントと権限が必要です"
-                  style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, color: "#0284C7", textDecoration: "none" }}>
-                  GitHubで開く <ExternalLink style={{ width: 10, height: 10 }} />
-                </a>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flexWrap: "wrap" as const }}>
+                {/* リポジトリの切り替え（KAIZEN202612-013）。登録が1本だけなら出さない */}
+                {projectRepos.length > 1 && (
+                  <RepoSelect repos={projectRepos} value={repoSel || mainRepo} allowAll
+                    onChange={changeRepo} disabled={fetching} />
+                )}
+                {isAllRepos ? (
+                  <span style={{ fontSize: 12, color: "#6B6458" }}>登録した {projectRepos.length} 本のリポジトリをまとめて表示しています</span>
+                ) : (
+                  <>
+                    <span style={{ fontSize: 14, fontWeight: 700, color: "#1A1714", fontFamily: "var(--font-mono)" }}>
+                      {repo || repoSel || project.githubRepoFullName}
+                    </span>
+                    <a href={`https://github.com/${repo || repoSel || project.githubRepoFullName}`} target="_blank" rel="noopener noreferrer"
+                      title="GitHubのアカウントと権限が必要です"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, color: "#0284C7", textDecoration: "none" }}>
+                      GitHubで開く <ExternalLink style={{ width: 10, height: 10 }} />
+                    </a>
+                  </>
+                )}
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 {fetchedAt && <span style={{ fontSize: 11, color: "#B0A9A4" }}>{relativeTime(fetchedAt)}に取得</span>}
@@ -559,9 +655,9 @@ export function GithubPage() {
               {/* 作成の入口は操作ごとの権限で出し分ける（BRU13-054）。
                   権限で必ず失敗する状態では押させない（理由はすぐ下の帯に出ている） */}
               {tab === "pulls" && perms.pull === "write" && (
-                <button onClick={() => openCreatePull()} disabled={preparingCreate || !!writeBlock}
-                  title={writeBlock ? writeBlock.message : undefined}
-                  style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "7px 16px", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "none", background: preparingCreate || writeBlock ? "#9CA3AF" : BLACK, color: "#FFF", cursor: preparingCreate || writeBlock ? "not-allowed" : "pointer", whiteSpace: "nowrap" as const }}>
+                <button onClick={() => openCreatePull()} disabled={preparingCreate || !!writeBlock || isAllRepos}
+                  title={writeBlock ? writeBlock.message : isAllRepos ? "作るリポジトリを上で選ぶと作成できます" : undefined}
+                  style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "7px 16px", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "none", background: preparingCreate || writeBlock || isAllRepos ? "#9CA3AF" : BLACK, color: "#FFF", cursor: preparingCreate || writeBlock || isAllRepos ? "not-allowed" : "pointer", whiteSpace: "nowrap" as const }}>
                   <GitPullRequest style={{ width: 13, height: 13 }} />
                   {preparingCreate ? "準備中..." : "プルリクエストを作成"}
                 </button>
@@ -597,7 +693,12 @@ export function GithubPage() {
               />
               {/* 選択の操作バー（リンクのまとめてコピー・まとめてマージ）。
                   まとめてマージのボタンは、マージできるPRが2件以上あるときだけ出す */}
-              {pulls.length > 0 && (
+              {isAllRepos && pulls.length > 0 && (
+                <p style={{ fontSize: 11, color: "#A09790", marginBottom: 8 }}>
+                  まとめてマージ・リンクのまとめてコピーは、上でリポジトリを1本選ぶと使えます。
+                </p>
+              )}
+              {pulls.length > 0 && !isAllRepos && (
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" as const, background: selected.size ? "#F0F9FF" : "#FFF", border: `1px solid ${selected.size ? "rgba(2,132,199,0.28)" : "rgba(26,23,20,0.09)"}`, borderRadius: 10, padding: "10px 14px", marginBottom: 8 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" as const }}>
                     <label style={{ display: "flex", alignItems: "center", gap: 7, cursor: "pointer", fontSize: 12, color: "#4B4540" }}>
@@ -641,28 +742,30 @@ export function GithubPage() {
               )}
 
               <PullRequestList
-                projectId={project.id} projectSlug={projectSlug ?? project.slug} repo={repo}
+                projectId={project.id} projectSlug={projectSlug ?? project.slug} repo={repo} repos={projectRepos}
                 pulls={pulls} level={level} links={links}
-                selected={selected} onToggleSelect={toggleSelect}
+                selected={isAllRepos ? undefined : selected} onToggleSelect={isAllRepos ? undefined : toggleSelect}
                 onMergeClick={setMergeTarget} onDetailLoaded={applyPullDetail}
                 writeBlocked={writeBlock?.message ?? null}
                 refreshedAt={fetchedAt}
               />
             </>
           ) : tab === "issues" ? (
-            <IssueList issues={issues} />
+            <IssueList issues={issues} repos={isAllRepos ? projectRepos : []} />
           ) : tab === "commits" ? (
             <>
-              <CommitBranchPicker
-                branches={branches}
-                value={commitBranch}
-                disabled={fetching}
-                onChange={changeCommitBranch}
-              />
-              <CommitList commits={commits} />
+              {!isAllRepos && (
+                <CommitBranchPicker
+                  branches={branches}
+                  value={commitBranch}
+                  disabled={fetching}
+                  onChange={changeCommitBranch}
+                />
+              )}
+              <CommitList commits={commits} repos={isAllRepos ? projectRepos : []} />
             </>
           ) : (
-            <BranchList branches={branches} ticketByBranch={ticketByBranch} />
+            <BranchList branches={branches} ticketByBranch={ticketByBranch} repos={isAllRepos ? projectRepos : []} />
           )}
         </>
       )}
@@ -680,10 +783,10 @@ export function GithubPage() {
       {mergeTarget && (
         <MergeConfirmDialog
           pull={mergeTarget}
-          repo={repo}
+          repo={mergeTarget.repo || repo}
           actorName={userName}
           onClose={() => setMergeTarget(null)}
-          onPrecheck={n => precheckMerge(project.id, [n])}
+          onPrecheck={n => precheckMerge(project.id, [n], mergeTarget.repo || repo || undefined)}
           onMerge={handleMerge}
         />
       )}
@@ -691,7 +794,8 @@ export function GithubPage() {
       {branchTarget && (
         <CreateBranchDialog
           projectId={project.id}
-          repo={repo || project.githubRepoFullName || ""}
+          repo={branchTarget.repo || repo || project.githubRepoFullName || ""}
+          repos={projectRepos}
           branches={branchTarget.branches}
           defaultBranch={branchTarget.defaultBranch}
           onClose={() => setBranchTarget(null)}
@@ -708,9 +812,9 @@ export function GithubPage() {
           repo={repo}
           actorName={userName}
           onClose={() => setBulkTargets(null)}
-          onPrecheck={numbers => precheckMerge(project.id, numbers)}
+          onPrecheck={numbers => precheckMerge(project.id, numbers, repo || undefined)}
           onMerge={(numbers, method, reason, runId) =>
-            mergePullsBulk(project.id, numbers, method, reason, projectSlug ?? project.slug, runId)}
+            mergePullsBulk(project.id, numbers, method, reason, projectSlug ?? project.slug, runId, repo || undefined)}
           onDone={async () => {
             await loadTab("pulls", true);
             void loadDeploy();
@@ -771,13 +875,15 @@ function UnlinkedMember() {
 }
 
 // ── 一覧 ─────────────────────────────────────────────────────
-function IssueList({ issues }: { issues: GithubIssue[] }) {
+// repos … 「すべて」を表示しているときだけ渡す。各行にリポジトリの表示名を付ける（KAIZEN202612-013）
+function IssueList({ issues, repos }: { issues: GithubIssue[]; repos: ProjectGithubRepo[] }) {
   if (!issues.length) return <Empty>オープンな Issue はありません。</Empty>;
   return (
     <div style={{ display: "flex", flexDirection: "column" as const, gap: 8 }}>
       {issues.map(i => (
-        <div key={i.number} style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.09)", borderRadius: 12, padding: "12px 14px" }}>
+        <div key={`${i.repo ?? ""}#${i.number}`} style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.09)", borderRadius: 12, padding: "12px 14px" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" as const }}>
+            {repos.length > 0 && <RepoChip repo={i.repo} repos={repos} />}
             <span style={{ fontSize: 12, fontWeight: 700, color: "#8A837B", fontFamily: "var(--font-mono)" }}>#{i.number}</span>
             <a href={i.url} target="_blank" rel="noopener noreferrer"
               style={{ fontSize: 14, fontWeight: 700, color: "#1A1714", textDecoration: "none", wordBreak: "break-word" as const }}>{i.title}</a>
@@ -828,12 +934,13 @@ function CommitBranchPicker({ branches, value, disabled, onChange }: {
   );
 }
 
-function CommitList({ commits }: { commits: GithubCommit[] }) {
+function CommitList({ commits, repos }: { commits: GithubCommit[]; repos: ProjectGithubRepo[] }) {
   if (!commits.length) return <Empty>コミットがありません。</Empty>;
   return (
     <div style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.09)", borderRadius: 12, overflow: "hidden" }}>
       {commits.map((c, i) => (
-        <div key={c.sha} style={{ display: "flex", alignItems: "center", gap: 12, padding: "11px 14px", borderBottom: i < commits.length - 1 ? "1px solid rgba(26,23,20,0.05)" : "none" }}>
+        <div key={`${c.repo ?? ""}#${c.sha}`} style={{ display: "flex", alignItems: "center", gap: 12, padding: "11px 14px", borderBottom: i < commits.length - 1 ? "1px solid rgba(26,23,20,0.05)" : "none" }}>
+          {repos.length > 0 && <RepoChip repo={c.repo} repos={repos} />}
           <div style={{ flex: 1, minWidth: 0 }}>
             <a href={c.url} target="_blank" rel="noopener noreferrer" style={{ display: "block", minWidth: 0, textDecoration: "none" }}>
               <TruncatedText text={c.message}
@@ -854,17 +961,21 @@ function CommitList({ commits }: { commits: GithubCommit[] }) {
  * ブランチ一覧。Dev Ticket から作ったブランチには紐付いたチケットを添える（BRU13-054）。
  * ブランチ名を自由に決められるようにした以上、名前だけでは何のブランチか分からない。
  */
-function BranchList({ branches, ticketByBranch }: {
+function BranchList({ branches, ticketByBranch, repos }: {
   branches: GithubBranch[];
+  /** 鍵は「リポジトリ（小文字）#ブランチ名」 */
   ticketByBranch: Map<string, TicketGithubBranch>;
+  /** 「すべて」を表示しているときだけ渡す。各行にリポジトリの表示名を付ける */
+  repos: ProjectGithubRepo[];
 }) {
-  if (branches.length <= 1) return <Empty>既定ブランチ以外のブランチはありません。</Empty>;
+  if (branches.every(b => b.isDefault)) return <Empty>既定ブランチ以外のブランチはありません。</Empty>;
   return (
     <div style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.09)", borderRadius: 12, overflow: "hidden" }}>
       {branches.map((b, i) => {
-        const linked = ticketByBranch.get(b.name);
+        const linked = ticketByBranch.get(`${(b.repo ?? "").toLowerCase()}#${b.name}`);
         return (
-          <div key={b.name} style={{ display: "flex", alignItems: "center", gap: 10, padding: "11px 14px", borderBottom: i < branches.length - 1 ? "1px solid rgba(26,23,20,0.05)" : "none" }}>
+          <div key={`${b.repo ?? ""}#${b.name}`} style={{ display: "flex", alignItems: "center", gap: 10, padding: "11px 14px", borderBottom: i < branches.length - 1 ? "1px solid rgba(26,23,20,0.05)" : "none" }}>
+            {repos.length > 0 && <RepoChip repo={b.repo} repos={repos} />}
             <div style={{ flex: 1, minWidth: 0 }}>
               <TruncatedText text={b.name}
                 style={{ fontSize: 13, fontWeight: 600, color: "#1A1714", fontFamily: "var(--font-mono)", display: "block" }} />

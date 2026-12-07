@@ -297,7 +297,8 @@ export function CreatePullDialog({ projectId, projectSlug, repo, branches, defau
     setError("");
     let created: { number: number | null; url: string | null };
     try {
-      const r = await createPull(projectId, { head, base, title: title.trim(), body, draft }, projectSlug);
+      // 画面に出しているリポジトリに作る（KAIZEN202612-013。省略するとメインに作られる）
+      const r = await createPull(projectId, { head, base, title: title.trim(), body, draft, repo: repo || undefined }, projectSlug);
       created = { number: r.number, url: r.url };
     } catch (e) {
       // 失敗しても閉じない。差分が無い・既にPRがある、など理由を読ませる
