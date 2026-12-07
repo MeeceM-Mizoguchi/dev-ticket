@@ -18,6 +18,7 @@ import { checkForUpdate } from "@/app/hooks/useVersionCheck";
 import { buildWhiteboardPath, parseWhiteboardMentionContext } from "@/app/lib/whiteboardLink";
 import { buildFileCommentPath, parseFileMentionContext } from "@/app/lib/fileCommentLink";
 import { parseTaskMentionContext } from "@/app/lib/taskNotify";
+import { buildWbsLogPath, parseWbsLogMentionContext } from "@/app/lib/wbsLogNotify";
 import type { AppNotification, ActionMemoCategory, NotificationType, Announcement, AnnouncementItem } from "@/app/types";
 import { useGoogleAccountLink } from "@/app/hooks/useGoogleAccountLink";
 import { startGoogleOAuth, disconnectGoogle } from "@/app/lib/googleDrive";
@@ -379,7 +380,11 @@ export function Topbar() {
     const wb = parseWhiteboardMentionContext(notif.mentionContext);
     // ファイルボックスのコメント宛て（BRU12-025）。ファイルボックスでビューアを開いて着地する。
     const fc = parseFileMentionContext(notif.mentionContext);
-    if (wb && notif.projectSlug) {
+    // WBS の行のログ宛て（KAIZEN202612-012）。WBS の画面でその行のログを開いて着地する。
+    const wl = parseWbsLogMentionContext(notif.mentionContext);
+    if (wl && notif.projectSlug) {
+      navigate(buildWbsLogPath(notif.projectSlug, wl.sheetId, wl.itemId));
+    } else if (wb && notif.projectSlug) {
       navigate(buildWhiteboardPath(notif.projectSlug, wb.boardId, null, wb.commentId));
     } else if (fc && notif.projectSlug) {
       navigate(buildFileCommentPath(notif.projectSlug, fc.fileId, fc.commentId));

@@ -5,7 +5,7 @@
 // KAIZEN2611-004 snapshot を渡したときは、DB の今の行ではなく、その時点（バックアップ）の中身を表示する。
 // そのときは呼び出し側が canEdit=false で渡すので、変更の操作は出ない。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Trash2, Settings, Download, Upload, FilterX, Maximize2, Minimize2, FolderInput } from "lucide-react";
+import { Trash2, Settings, Download, Upload, FilterX, Maximize2, Minimize2, FolderInput, MessageSquare } from "lucide-react";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
@@ -13,8 +13,9 @@ import { PageLoader } from "@/app/components/shared/PageLoader";
 import { computeSortOrder } from "@/app/lib/taskService";
 import {
   WBS_SORT_GAP, addWbsItemTickets, createWbsItem, deleteWbsItems, loadWbsEditVersion, loadWbsHolidays, loadWbsItemTickets, loadWbsItems,
-  loadWbsStatuses, removeWbsItemTickets, renumberWbsItems, updateWbsItem, applyWbsOps,
+  loadWbsStatuses, removeWbsItemTickets, renumberWbsItems, updateWbsItem, applyWbsOps, loadWbsItemLogCounts,
 } from "@/app/lib/wbsService";
+import { WbsItemLogPopover, WBS_LOG_BTN_ATTR } from "./WbsItemLogPopover";
 import { WbsDiffView } from "./WbsDiffView";
 import { buildWbsDiff, type WbsDiffOp } from "@/app/lib/wbsDiff";
 import { buildWbsImportDiff } from "@/app/lib/wbsImportDiff";
@@ -58,8 +59,14 @@ function readColOrder(userId: string, sheetId: string): WbsColKey[] {
   return [];
 }
 
-export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, highlightIds, onHighlightChange, focusItemId = null, focusKey = null, onFocusDone, onExternalChange, snapshot = null, fullscreen = false, onFullscreenChange, openDialog = null, onOpenSettings }: {
+export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, highlightIds, onHighlightChange, focusItemId = null, focusKey = null, onFocusDone, onExternalChange, snapshot = null, fullscreen = false, onFullscreenChange, openDialog = null, onOpenSettings, openLogItemId = null, onOpenLogDone }: {
   sheet: WbsSheet;
+  /**
+   * KAIZEN202612-012 お知らせ（ログでのメンション）から来たときの行。最初の読み込みのあと、
+   * その行まで表を送ってログのポップアップを開き、onOpenLogDone を呼ぶ
+   */
+  openLogItemId?: string | null;
+  onOpenLogDone?: () => void;
   /**
    * KAIZEN2611-019 全画面（上の見出し・タブ・WBSの操作の列を隠して、表の領域を広げる）か。
    * 時点の切り替えでこの部品は key で作り直されるので、オン・オフは親（WbsPage）が持つ
@@ -101,6 +108,10 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
   const [holidays, setHolidays] = useState<WbsHoliday[]>([]);
   // 行の id → 紐づいたチケットの id
   const [links, setLinks] = useState<Map<string, string[]>>(new Map());
+  // KAIZEN202612-012 行の id → ログの件数。読めなかった（ログの表が無い環境）・過去の時点の表示では null で、ボタンを出さない
+  const [logCounts, setLogCounts] = useState<Map<string, number> | null>(null);
+  // ログのポップアップを開いている行
+  const [logItemId, setLogItemId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   // 一度でもデータを読んだら、以後は再読み込みでスピナーに差し替えない（画面のちらつき防止）
   const initializedRef = useRef(false);
@@ -196,14 +207,16 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
     }
     // 版の番号は中身より先に読む（読んでいる間に変わったら、次に画面へ戻ったときに読み直される）
     const version = sheet.backupEnabled ? await loadWbsEditVersion(sheet.id) : null;
-    const [its, sts, hols, lks] = await Promise.all([
+    const [its, sts, hols, lks, lcs] = await Promise.all([
       loadWbsItems(sheet.id), loadWbsStatuses(sheet.id), loadWbsHolidays(project.id, sheet.id), loadWbsItemTickets(sheet.id),
+      loadWbsItemLogCounts(sheet.id),
     ]);
     loadedVersionRef.current = version;
     setItems(its);
     setStatuses(sts);
     setHolidays(hols);
     setLinks(lks);
+    setLogCounts(lcs);
     initializedRef.current = true;
     setLoading(false);
   }, [sheet.id, sheet.backupEnabled, project.id, snapshot]);
@@ -383,6 +396,71 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
     <WbsTicketCell tickets={linkedTicketsOf(row.item.id)} canEdit={canEdit}
       onOpen={onOpenTicket} onAdd={() => setLinkTargetId(row.item.id)} />
   ), [linkedTicketsOf, canEdit, onOpenTicket]);
+
+  // ── KAIZEN202612-012 行ごとのログ ───────────────────────────
+  // ログは閲覧のみの人も書ける（その WBS を見られる人が読み書きできる）ので、canEdit では出し分けない。
+  // 過去の時点の表示では出さない（今のログは、その時点の内容ではないため）
+  const logsEnabled = !snapshot && logCounts !== null;
+  const renderLog = useCallback((row: (typeof rows)[number]) => {
+    const n = logCounts?.get(row.item.id) ?? 0;
+    const open = logItemId === row.item.id;
+    return (
+      <button type="button" {...{ [WBS_LOG_BTN_ATTR]: row.item.id }}
+        onClick={() => setLogItemId(open ? null : row.item.id)}
+        aria-label={n > 0 ? `ログ（${n}件）を開く` : "ログを開く"} aria-expanded={open}
+        title={n > 0 ? `ログ（${n}件）を見る・書く` : "ログを書く"}
+        style={{
+          display: "inline-flex", alignItems: "center", gap: 2, height: 20, padding: "0 4px", flexShrink: 0,
+          fontSize: 10, fontWeight: 700, lineHeight: 1, borderRadius: 4, cursor: "pointer",
+          border: "none", background: open ? "#D1FAE5" : "transparent",
+          color: n > 0 || open ? "#059669" : "#B4BBC6",
+        }}>
+        <MessageSquare style={{ width: 12, height: 12 }} />
+        {n > 0 && <span>{n}</span>}
+      </button>
+    );
+  }, [logCounts, logItemId]);
+
+  const handleLogCount = useCallback((itemId: string, count: number) => {
+    setLogCounts(prev => {
+      if (!prev || (prev.get(itemId) ?? 0) === count) return prev;
+      const next = new Map(prev);
+      if (count > 0) next.set(itemId, count); else next.delete(itemId);
+      return next;
+    });
+  }, []);
+
+  /** ログの本文の # チケットのリンクを押した。ポップアップを閉じて、WBS画面のままチケット詳細を開く */
+  const handleLogTicket = useCallback((wbs: string) => {
+    const t = tickets.find(x => x.ticket.wbs === wbs);
+    if (!t) { toast(`チケット ${wbs} が見つかりません`, "error"); return; }
+    setLogItemId(null);
+    onOpenTicket(t.ticket.id);
+  }, [tickets, onOpenTicket, toast]);
+
+  // お知らせから来たとき。その行まで表を送り、描き終わってからポップアップを開く
+  // （ポップアップはボタンの位置に置くので、送ったあとの位置を読む）
+  const logLandingRef = useRef<string | null>(null);
+  useEffect(() => {
+    // 開き終えたあと URL から外れたら、次のお知らせ（同じ行でも）でまた開けるように戻す
+    if (!openLogItemId) { logLandingRef.current = null; return; }
+    if (!initializedRef.current || logLandingRef.current === openLogItemId || snapshot) return;
+    logLandingRef.current = openLogItemId;
+    // 呼び出し側が URL から外す。外すと openLogItemId が null でこの処理がまた走るので、
+    // 下の requestAnimationFrame は取り消さない
+    onOpenLogDone?.();
+    if (logCounts === null) { toast("ログを読み込めませんでした", "error"); return; }
+    if (!items.some(i => i.id === openLogItemId)) { toast("ログの行が見つかりません（行が削除された可能性があります）", "error"); return; }
+    const id = openLogItemId;
+    setScrollTo({ id, nonce: Date.now() });
+    requestAnimationFrame(() => requestAnimationFrame(() => setLogItemId(id)));
+  }, [items, openLogItemId, logCounts, snapshot]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 開いている行が消えたら（削除・読み直し）ポップアップを閉じる
+  useEffect(() => {
+    if (logItemId && initializedRef.current && !items.some(i => i.id === logItemId)) setLogItemId(null);
+  }, [items, logItemId]);
+  const logItem = logItemId ? items.find(i => i.id === logItemId) ?? null : null;
 
   // ── エクスポート・インポート ────────────────────────────────
   /** いま画面に出ているWBSを Excel にして保存する（左に表、右にガント） */
@@ -784,8 +862,20 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
           onInsert={handleInsert} onAddNew={handleAddNew}
           collapseKey={`devticket:wbs:collapsed:${userId}:${sheet.id}`}
           gantt={gantt} renderTickets={renderTickets}
+          renderLog={logsEnabled ? renderLog : undefined}
         />
       </div>
+
+      {logsEnabled && logItem && (
+        <WbsItemLogPopover key={logItem.id}
+          projectId={project.id} projectSlug={project.slug}
+          sheetId={sheet.id} sheetName={sheet.name}
+          itemId={logItem.id} itemName={logItem.name}
+          members={project.members}
+          onOpenTicket={handleLogTicket}
+          onCountChange={handleLogCount}
+          onClose={() => setLogItemId(null)} />
+      )}
 
       {statusOpen && (
         <WbsStatusDialog sheetId={sheet.id} statuses={statuses} items={items} onChanged={load} onClose={() => setStatusOpen(false)} />
