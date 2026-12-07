@@ -13,6 +13,7 @@ import { usePrLinkedTickets } from "@/app/lib/prLinkAlert";
 import SprintBoardView from "@/app/components/sprints/SprintBoardView";
 import { SprintGanttView } from "@/app/components/sprints/SprintGanttView";
 import { NewSprintDialog } from "@/app/components/sprints/NewSprintDialog";
+import { SprintPlacementDialog } from "@/app/components/sprints/SprintPlacementDialog";
 import { PlanTooltip } from "@/app/components/shared/PlanTooltip";
 import { MyFilterModal } from "@/app/components/sprints/MyFilterModal";
 import { EditSprintDialog } from "@/app/components/sprints/EditSprintDialog";
@@ -89,6 +90,10 @@ export function SprintPage() {
     return (v === "gantt" || v === "board" || v === "list") ? v : "list";
   });
   const [showCreate, setShowCreate] = useState(false);
+  // KAIZEN202612-011: 「新規スプリント」は、追加する場所を選ぶモーダル → 作成フォームの順に開く。
+  // placing … モーダルを出しているか。placeAfterId … 選んだ行（null は「いちばん上に追加」）。フォームから戻っても残す
+  const [placing, setPlacing] = useState(false);
+  const [placeAfterId, setPlaceAfterId] = useState<string | null>(null);
   const [createForSprintId, setCreateForSprintId] = useState<string | null>(null);
   const [bulkCreateForSprintId, setBulkCreateForSprintId] = useState<string | null>(null);
   // 一括作成のメニューで選ばれた作成方法（表 / MDファイル）
@@ -310,6 +315,13 @@ export function SprintPage() {
   // 🌟 BRU10-068: 保存された並び順を適用した一覧。未設定ならこれまで通り開始日順のまま。
   const orderedSprints = useMemo(() => applySprintOrder(sprints, sprintOrder), [sprints, sprintOrder]);
 
+  // KAIZEN202612-011: 「新規スプリント」。初めは最後のスプリントを選んでおく（何も変えなければ今と同じくいちばん下に入る）
+  const openNewSprint = () => {
+    if (orderedSprints.length === 0) { setShowCreate(true); return; }
+    setPlaceAfterId(orderedSprints[orderedSprints.length - 1].id);
+    setPlacing(true);
+  };
+
   const handleSaveSprintOrder = async (sprintIds: string[], scope: SprintOrderScope) => {
     // await を挟むので二重実行よけは ref で行う（BUG-05）。
     // 「全員に適用」は消してから書き直す手順なので、2本走ると並び順が消えかねない。
@@ -444,7 +456,7 @@ export function SprintPage() {
             const atLimit = plan.maxSprintsPerProject !== null && sprints.length >= plan.maxSprintsPerProject;
             return (
               <PlanTooltip text="現在のプランではこれ以上作成できません" active={atLimit}>
-                <button onClick={atLimit ? undefined : () => setShowCreate(true)}
+                <button onClick={atLimit ? undefined : openNewSprint}
                   style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", background: atLimit ? "#9CA3AF" : "#059669", color: "#fff", fontSize: 13, fontWeight: 600, borderRadius: 10, border: "none", cursor: atLimit ? "not-allowed" : "pointer", boxShadow: atLimit ? "none" : "0 2px 8px rgba(5,150,105,0.25)", transition: "background 0.15s" }}
                   onMouseEnter={e => { if (!atLimit) (e.currentTarget as HTMLElement).style.background = "#047857"; }}
                   onMouseLeave={e => { if (!atLimit) (e.currentTarget as HTMLElement).style.background = "#059669"; }}>
@@ -462,7 +474,30 @@ export function SprintPage() {
         {viewMode === "board" && <SprintBoardView sprints={orderedSprints} loading={loading} canEdit={canEditDeleteSprint} onSelectTicket={handleSelectTicket} onUpdated={refreshSprints} onCreateTicket={canCreateTicket ? setCreateForSprintId : undefined} onBulkCreate={canCreateTicket ? openBulkCreate : undefined} onApiIntegration={canCreateTicket ? setApiIntegrationSprintId : undefined} highlightWbsList={highlightWbsList} stickyTop={headerH} />}
         {viewMode === "gantt" && <SprintGanttView sprints={orderedSprints} onSelectTicket={handleSelectTicket} onCreateTicket={canCreateTicket ? setCreateForSprintId : undefined} onBulkCreate={canCreateTicket ? openBulkCreate : undefined} onApiIntegration={canCreateTicket ? setApiIntegrationSprintId : undefined} highlightWbsList={highlightWbsList} stickyTop={headerH} />}
 
-        {showCreate && <NewSprintDialog onClose={() => setShowCreate(false)} projectId={projectId!} onCreated={(sid) => { refreshSprints(); if (sid) setCreatedHighlightSprintId(sid); }} currentSprintCount={sprints.length} />}
+        {placing && (
+          <SprintPlacementDialog
+            sprints={orderedSprints}
+            afterSprintId={placeAfterId}
+            onSelect={setPlaceAfterId}
+            onNext={() => { setPlacing(false); setShowCreate(true); }}
+            onClose={() => setPlacing(false)}
+          />
+        )}
+        {showCreate && (() => {
+          // スプリントが1件も無いときは、モーダルを出さずに開く（並び順も触らない）
+          const placed = orderedSprints.length > 0;
+          const afterName = placeAfterId ? orderedSprints.find(s => s.id === placeAfterId)?.name : undefined;
+          return (
+            <NewSprintDialog onClose={() => setShowCreate(false)} projectId={projectId!} onCreated={(sid) => { refreshSprints(); if (sid) setCreatedHighlightSprintId(sid); }} currentSprintCount={sprints.length}
+              {...(placed ? {
+                onBack: () => { setShowCreate(false); setPlacing(true); },
+                placementLabel: placeAfterId === null ? "いちばん上に追加します" : `「${afterName ?? ""}」の下に追加します`,
+                afterSprintId: placeAfterId,
+                baseSprintIds: sprints.map(s => s.id),
+              } : {})}
+            />
+          );
+        })()}
 
         {bulkCreateForSprintId && (() => {
           const bulkSprint = sprints.find(s => s.id === bulkCreateForSprintId);

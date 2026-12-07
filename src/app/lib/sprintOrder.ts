@@ -125,3 +125,79 @@ export async function saveSprintOrder(
     throw new Error(error.message);
   }
 }
+
+/** ids の afterId のすぐ後ろへ newId を入れる。afterId が null ならいちばん上、見つからなければいちばん下 */
+function insertAfter(ids: string[], newId: string, afterId: string | null): string[] {
+  const list = ids.filter(id => id !== newId);
+  if (afterId === null) return [newId, ...list];
+  const i = list.indexOf(afterId);
+  if (i < 0) return [...list, newId];
+  list.splice(i + 1, 0, newId);
+  return list;
+}
+
+/**
+ * 作ったスプリントを、指定したスプリントのすぐ下（afterSprintId が null ならいちばん上）に入れて保存する（KAIZEN202612-011）。
+ *
+ * baseSprintIds … プロジェクトのスプリント（作ったものを除く）を、画面と同じ既定の順（開始日の順）に並べたもの。
+ *   保存済みの並び順をそのまま使うと、並び順の保存のあとに作られたスプリントが落ちるため、
+ *   画面と同じく applySprintOrder を当てた並びを元にする。
+ *
+ * 書き換えるのは次の3つだけ。saveSprintOrder(..., "all") は全員の個人の並び順を消すので使わない。
+ *   1) 全員の並び順（projects.sprint_order）。一度も保存していなければ、今の表示順（開始日の順）に入れたものを保存する。
+ *   2) 旧保存先（sprint_orders の member_id is null）。行が残っていれば、更新前のクライアントのために 1) と同じ内容にそろえる。
+ *   3) 作った人の個人の並び順（sprint_orders の member_id = 本人）。持っているときだけ、同じ位置に入れる。
+ * ほかのメンバーの個人の並び順は変えない。
+ *
+ * 失敗したら throw する（スプリントは作れているので、呼び出し側は消さずに知らせるだけにする）。
+ */
+export async function insertSprintIntoOrder(
+  projectId: string,
+  userId: string | null,
+  baseSprintIds: string[],
+  newSprintId: string,
+  afterSprintId: string | null,
+  userName = "",
+): Promise<void> {
+  if (!isSupabaseEnabled || !projectId) return;
+
+  const [projectRes, rowsRes] = await Promise.all([
+    supabase!.from("projects").select("sprint_order").eq("id", projectId).maybeSingle(),
+    supabase!.from("sprint_orders").select("member_id, sprint_ids").eq("project_id", projectId),
+  ]);
+  if (projectRes.error) console.error("[sprintOrder] 共通の並び順を取得できませんでした:", projectRes.error.message);
+  if (rowsRes.error) throw new Error(rowsRes.error.message);
+
+  const rows = (rowsRes.data ?? []) as OrderRow[];
+  const legacy = rows.find(r => r.member_id === null);
+  const personal = userId ? rows.find(r => r.member_id === userId) : undefined;
+  const base = baseSprintIds.filter(id => id !== newSprintId).map(id => ({ id }));
+  const placed = (order: string[] | null) =>
+    insertAfter(applySprintOrder(base, order ?? []).map(s => s.id), newSprintId, afterSprintId);
+
+  // 1)・2) 全員の並び順。fetchSprintOrder と同じく、projects に無ければ旧保存先を今の共通の並び順とみなす
+  const sharedSaved = asIds((projectRes.data as { sprint_order?: unknown } | null)?.sprint_order) ?? asIds(legacy?.sprint_ids);
+  const shared = placed(sharedSaved);
+  const { error: projErr } = await supabase!.from("projects").update({ sprint_order: shared }).eq("id", projectId);
+  let legacyErr: { message: string } | null = null;
+  if (legacy) {
+    ({ error: legacyErr } = await supabase!.from("sprint_orders")
+      .update({ sprint_ids: shared, updated_by: userName })
+      .eq("project_id", projectId).is("member_id", null));
+  }
+  if (projErr) console.error("[sprintOrder] projects.sprint_order の保存に失敗しました:", projErr.message);
+  if (legacyErr) console.error("[sprintOrder] 旧保存先への保存に失敗しました:", legacyErr.message);
+  // saveSprintOrder と同じく、どちらかに入っていればほかのメンバーの画面に届くので成功とする
+  if (projErr && (!legacy || legacyErr)) throw new Error(projErr.message);
+
+  // 3) 作った人の個人の並び順
+  if (personal && userId) {
+    const { error } = await supabase!.from("sprint_orders")
+      .update({ sprint_ids: placed(asIds(personal.sprint_ids)), updated_by: userName })
+      .eq("project_id", projectId).eq("member_id", userId);
+    if (error) {
+      console.error("[sprintOrder] 個人の並び順の保存に失敗しました:", error.message);
+      throw new Error(error.message);
+    }
+  }
+}

@@ -1,5 +1,5 @@
-import { useState, useEffect } from "react";
-import { AlertCircle } from "lucide-react";
+import { useState, useEffect, useRef } from "react";
+import { AlertCircle, MapPin } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { usePlan } from "@/app/contexts/PlanContext";
 import { DialogShell } from "@/app/components/shared/DialogShell";
@@ -8,6 +8,9 @@ import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { FieldInput } from "@/app/components/shared/FieldInput";
 import { FieldTextarea } from "@/app/components/shared/FieldTextarea";
 import { DatePicker } from "@/app/components/shared/DatePicker";
+import { useAuth } from "@/app/contexts/AuthContext";
+import { useToast } from "@/app/contexts/ToastContext";
+import { insertSprintIntoOrder } from "@/app/lib/sprintOrder";
 
 const ErrMsg = ({ msg }: { msg: string }) => (
   <p style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, color: "#DC2626", marginTop: 4 }}>
@@ -16,8 +19,21 @@ const ErrMsg = ({ msg }: { msg: string }) => (
 );
 
 // zIndex: 別のダイアログの手前に重ねて開くとき用（チケット詳細の移動ダイアログは 320）。省略時は DialogShell の既定値（BRU20-003）
-export function NewSprintDialog({ onClose, projectId, onCreated, currentSprintCount, zIndex }: { onClose: () => void; projectId: string; onCreated?: (sprintId?: string) => void; currentSprintCount?: number; zIndex?: number }) {
+// KAIZEN202612-011: スプリント管理の「新規スプリント」からは、追加する場所を選ぶモーダルのあとに開く。
+//   onBack         … 「← 戻る」でモーダルへ戻る。渡さなければ「戻る」は出さない
+//   placementLabel … フォームの上に出す追加する場所（例:「Sprint 3」の下に追加します）
+//   afterSprintId  … 置く位置。null ならいちばん上。undefined（渡さない）なら並び順は触らない（いちばん下に出る）
+//   baseSprintIds  … 並び順を作る元。プロジェクトのスプリントを既定の順（開始日の順）に並べたもの
+//   バックログ・チケット詳細の移動ダイアログは、これらを渡さないので今までと同じ動き
+export function NewSprintDialog({ onClose, projectId, onCreated, currentSprintCount, zIndex, onBack, placementLabel, afterSprintId, baseSprintIds }: {
+  onClose: () => void; projectId: string; onCreated?: (sprintId?: string) => void; currentSprintCount?: number; zIndex?: number;
+  onBack?: () => void; placementLabel?: string; afterSprintId?: string | null; baseSprintIds?: string[];
+}) {
   const { plan } = usePlan();
+  const { userId, userName } = useAuth();
+  const { toast } = useToast();
+  // await を挟むので二重実行よけは ref で行う（BUG-05）。saving は表示用
+  const savingRef = useRef(false);
   const [name, setName] = useState("");
   const [goal, setGoal] = useState("");
   const [startDate, setStartDate] = useState("");
@@ -62,6 +78,7 @@ export function NewSprintDialog({ onClose, projectId, onCreated, currentSprintCo
   const canSubmit = name.trim() !== "" && identifier.trim() !== "" && !isDuplicateIdentifier;
 
   const handleSave = async () => {
+    if (savingRef.current) return;
     setAttempted(true);
     if (!canSubmit) return;
     if (plan.maxSprintsPerProject !== null && currentSprintCount !== undefined && currentSprintCount >= plan.maxSprintsPerProject) {
@@ -71,18 +88,32 @@ export function NewSprintDialog({ onClose, projectId, onCreated, currentSprintCo
     setErrorMsg(null);
     let createdSprintId: string | undefined; // 作成後スクロール&強調のため親へ返す（BRU5-034）
     if (isSupabaseEnabled) {
+      savingRef.current = true;
       setSaving(true);
-      const { data: inserted, error } = await supabase!.from("sprints").insert({
-        id: `S-${Date.now()}`, project_id: projectId, name, goal,
-        start_date: startDate || null, end_date: endDate || null, status: "planning",
-        identifier: identifier.trim(),
-      }).select("id");
-      setSaving(false);
-      if (error || !inserted?.length) {
-        setErrorMsg(`作成に失敗しました: ${error?.message ?? "0件挿入 (RLS ポリシー不足の可能性)"}`);
-        return;
+      try {
+        const { data: inserted, error } = await supabase!.from("sprints").insert({
+          id: `S-${Date.now()}`, project_id: projectId, name, goal,
+          start_date: startDate || null, end_date: endDate || null, status: "planning",
+          identifier: identifier.trim(),
+        }).select("id");
+        if (error || !inserted?.length) {
+          setErrorMsg(`作成に失敗しました: ${error?.message ?? "0件挿入 (RLS ポリシー不足の可能性)"}`);
+          return;
+        }
+        createdSprintId = inserted[0].id;
+        // 選んだ位置に入れた並び順を保存する（KAIZEN202612-011）。
+        // 失敗してもスプリントは消さずに残し（いちばん下に出る）、保存できなかったことだけを知らせる
+        if (afterSprintId !== undefined && createdSprintId) {
+          try {
+            await insertSprintIntoOrder(projectId, userId || null, baseSprintIds ?? [], createdSprintId, afterSprintId, userName);
+          } catch {
+            toast("スプリントは作成しましたが、追加する場所（並び順）を保存できませんでした。いちばん下に表示されます", "error");
+          }
+        }
+      } finally {
+        savingRef.current = false;
+        setSaving(false);
       }
-      createdSprintId = inserted[0].id;
     }
     onCreated?.(createdSprintId);
     onClose();
@@ -91,7 +122,16 @@ export function NewSprintDialog({ onClose, projectId, onCreated, currentSprintCo
   return (
     <DialogShell title="新規スプリント作成" onClose={onClose} zIndex={zIndex}
       // 🌟 修正: disabled 条件に「!canSubmit」を適用し、未入力や重複時はボタンを非活性にする
-      footer={<><BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave} disabled={saving || !canSubmit}>{saving ? "作成中..." : "作成する"}</BtnPrimary></>}>
+      footer={<>
+        {onBack && <span style={{ marginRight: "auto" }}><BtnSecondary onClick={onBack} disabled={saving}>← 戻る</BtnSecondary></span>}
+        <BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave} disabled={saving || !canSubmit}>{saving ? "作成中..." : "作成する"}</BtnPrimary>
+      </>}>
+      {placementLabel && (
+        <div style={{ display: "flex", alignItems: "center", gap: 7, padding: "9px 12px", borderRadius: 10, background: "#ECFDF5", border: "1px solid rgba(5,150,105,0.25)", color: "#065F46", fontSize: 12 }}>
+          <MapPin style={{ width: 13, height: 13, flexShrink: 0 }} />
+          <span>追加する場所：{placementLabel}</span>
+        </div>
+      )}
       <div>
         <FieldInput label="スプリント名" placeholder="例: Sprint 5: リリース準備" required value={name} onChange={setName} />
         {attempted && !name.trim() && <ErrMsg msg="スプリント名を入力してください" />}
