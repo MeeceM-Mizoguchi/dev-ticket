@@ -42,6 +42,7 @@ import { WbsVisibilityDialog } from "@/app/components/wbs/WbsVisibilityDialog";
 import { WbsManualDialog } from "@/app/components/wbs/WbsManualDialog";
 import { WbsAiUpdateDialog } from "@/app/components/wbs/WbsAiUpdateDialog";
 import { WbsWorkspace } from "@/app/components/wbs/WbsWorkspace";
+import { WBS_LOG_PARAM } from "@/app/lib/wbsLogNotify";
 import type { WbsTicketRef } from "@/app/components/wbs/WbsTicketLinkDialog";
 import { TicketDetailPanel } from "@/app/components/tickets/TicketDetailPanel";
 import { WBS_COLORS, wbsToolBtn, wbsToolBtnDisabled } from "@/app/components/wbs/wbsStyles";
@@ -75,6 +76,8 @@ export function WbsPage() {
   // KAIZEN2611-015 ?proposal=<案のid> のときは、表の代わりに比べる画面を出す
   const [searchParams, setSearchParams] = useSearchParams();
   const proposalId = searchParams.get("proposal");
+  // KAIZEN202612-012 ?log=<行のid> のときは、その行のログのポップアップを開く（ログでのメンションのお知らせから来たとき）
+  const logItemId = searchParams.get(WBS_LOG_PARAM);
   const { userId, userName, userRole, userOrgId } = useAuth();
   // マスタースケジュールの行を押して来たときの、強調する行（大項目）
   const focusItemId = ((location.state as Record<string, unknown> | null)?.[WBS_FOCUS_STATE_KEY] as string | undefined) ?? null;
@@ -263,6 +266,15 @@ export function WbsPage() {
     next.delete("proposal");
     setSearchParams(next, { replace: true });
   };
+  // ログを開いたら URL から外す（再読み込みや戻るで、もう一度開き直さないように）
+  const clearLogParam = useCallback(() => {
+    setSearchParams(prev => {
+      if (!prev.has(WBS_LOG_PARAM)) return prev;
+      const next = new URLSearchParams(prev);
+      next.delete(WBS_LOG_PARAM);
+      return next;
+    }, { replace: true });
+  }, [setSearchParams]);
   const handleProposalDecided = (applied: boolean) => {
     closeProposal();
     reloadProposals().catch(() => { });
@@ -701,6 +713,7 @@ export function WbsPage() {
                 focusItemId={focusItemId}
                 // KAIZEN202612-004 画面のタブで同じWBSの画面が残っていても、来るたびに強調し直すための目印
                 focusKey={focusItemId ? location.key : null}
+                openLogItemId={logItemId} onOpenLogDone={clearLogParam}
                 fullscreen={hideChrome} onFullscreenChange={setFullscreen}
                 openDialog={workspaceDialog}
                 onOpenSettings={canEdit ? () => setSettingsOpen(true) : undefined}

@@ -802,3 +802,82 @@ export async function loadSharedWbsProposal(token: string): Promise<{ ok: true; 
     },
   };
 }
+
+// ── KAIZEN202612-012 行ごとのログ ──────────────────────────────
+// テーブルと RLS は supabase/add_wbs_item_logs.sql。読む・書くのは、その WBS を見られる人。
+// 編集・削除は書いた本人だけ（DB でも拒否する）。ログは版の番号（edit_version）を上げない。
+
+export interface WbsItemLog {
+  id: string;
+  sheetId: string;
+  itemId: string;
+  /** 本文の HTML（RichEditor） */
+  body: string;
+  authorId: string | null;
+  authorName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapWbsItemLog(r: any): WbsItemLog {
+  return {
+    id: String(r.id), sheetId: String(r.wbs_sheet_id), itemId: String(r.wbs_item_id),
+    body: String(r.body ?? ""), authorId: r.author_id ? String(r.author_id) : null, authorName: String(r.author_name ?? ""),
+    createdAt: String(r.created_at ?? ""), updatedAt: String(r.updated_at ?? ""),
+  };
+}
+
+/**
+ * そのWBSの行ごとのログの件数（行の id → 件数）。
+ * テーブルが無い環境（SQL 未適用）など、読めなかったときは null を返す（画面はログのボタンを出さない）
+ */
+export async function loadWbsItemLogCounts(sheetId: string): Promise<Map<string, number> | null> {
+  if (!isSupabaseEnabled || !sheetId) return null;
+  const { data, error } = await supabase!.from("wbs_item_logs").select("wbs_item_id")
+    .eq("wbs_sheet_id", sheetId)
+    .order("created_at", { ascending: true }).order("id", { ascending: true });
+  if (error) { console.error("[wbs] load item log counts failed:", error.message); return null; }
+  const map = new Map<string, number>();
+  for (const r of (data ?? []) as { wbs_item_id: string }[]) map.set(r.wbs_item_id, (map.get(r.wbs_item_id) ?? 0) + 1);
+  return map;
+}
+
+/** 1行ぶんのログ（古い順）。読めなかったときは null */
+export async function loadWbsItemLogs(sheetId: string, itemId: string): Promise<WbsItemLog[] | null> {
+  if (!isSupabaseEnabled || !sheetId || !itemId) return null;
+  const { data, error } = await supabase!.from("wbs_item_logs").select("*")
+    .eq("wbs_sheet_id", sheetId).eq("wbs_item_id", itemId)
+    .order("created_at", { ascending: true }).order("id", { ascending: true });
+  if (error) { console.error("[wbs] load item logs failed:", error.message); return null; }
+  return (data ?? []).map(mapWbsItemLog);
+}
+
+/** ログを登録する。書いた人は自分（RLS が author_id = 自分 でなければ拒否する） */
+export async function createWbsItemLog(input: {
+  sheetId: string; itemId: string; body: string; authorId: string; authorName: string;
+}): Promise<WbsItemLog | null> {
+  if (!isSupabaseEnabled) return null;
+  const { data, error } = await supabase!.from("wbs_item_logs").insert({
+    wbs_sheet_id: input.sheetId, wbs_item_id: input.itemId, body: input.body,
+    author_id: input.authorId, author_name: input.authorName,
+  }).select("*").single();
+  if (error || !data) { console.error("[wbs] create item log failed:", error?.message); return null; }
+  return mapWbsItemLog(data);
+}
+
+/** ログの本文を直す。更新日時は DB のトリガーが入れる。本人以外のログは RLS で 0 件になり、null を返す */
+export async function updateWbsItemLog(id: string, body: string): Promise<WbsItemLog | null> {
+  if (!isSupabaseEnabled) return null;
+  const { data, error } = await supabase!.from("wbs_item_logs").update({ body }).eq("id", id).select("*").maybeSingle();
+  if (error || !data) { console.error("[wbs] update item log failed:", error?.message ?? "not found"); return null; }
+  return mapWbsItemLog(data);
+}
+
+/** ログを消す。本人以外のログは RLS で 0 件になり、false を返す */
+export async function deleteWbsItemLog(id: string): Promise<boolean> {
+  if (!isSupabaseEnabled) return false;
+  const { data, error } = await supabase!.from("wbs_item_logs").delete().eq("id", id).select("id");
+  if (error) { console.error("[wbs] delete item log failed:", error.message); return false; }
+  return (data ?? []).length > 0;
+}

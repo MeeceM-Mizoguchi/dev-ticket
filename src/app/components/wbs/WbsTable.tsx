@@ -196,6 +196,11 @@ interface WbsTableProps {
   gantt: WbsGanttModel;
   /** 「チケット」列の中身（紐づいたチケットのチップと「＋」） */
   renderTickets: (row: WbsRow) => ReactNode;
+  /**
+   * KAIZEN202612-012 一番下の段の行の「項目」セルの右端に出す、ログのボタン。
+   * 見出し行には出さない。渡さなければ出さない（過去の時点の表示・ログの表が無い環境）
+   */
+  renderLog?: (row: WbsRow) => ReactNode;
 }
 
 // ── セルの中の入力部品 ────────────────────────────────────────
@@ -379,6 +384,8 @@ interface RowCtx {
   onDragStart: (e: DragEvent, id: string) => void;
   onDragEnd: () => void;
   renderTickets: (row: WbsRow) => ReactNode;
+  /** 一番下の段の行の「項目」セルの右端に出すログのボタン */
+  renderLog?: (row: WbsRow) => ReactNode;
   /** 閉じている見出し行 */
   collapsed: ReadonlySet<string>;
   onToggle: (id: string) => void;
@@ -446,6 +453,8 @@ function renderCell(key: WbsColKey, row: WbsRow, ctx: RowCtx): ReactNode {
           {closed && row.descendantCount > 0 && (
             <span style={{ fontSize: 10, fontWeight: 700, color: WBS_COLORS.subText, flexShrink: 0 }}>{row.descendantCount}行</span>
           )}
+          {/* KAIZEN202612-012 一番下の段の行だけ、右端にログのボタン */}
+          {!heading && ctx.renderLog?.(row)}
         </div>
       );
     }
@@ -659,7 +668,7 @@ function WbsTableRow({ row, cols, side, template, selected, highlighted, flashed
 
 export function WbsTable({
   rows, levels, statuses, members, holidays, canEdit, freezeKey, checkedIds, onToggleCheck, onToggleAll, allCheckState, editing, onEditingChange,
-  highlightIds, scrollTo, flashId = null, focusGroupId = null, onUpdate, onMove, gantt, renderTickets, onFreezeChange, onInsert, onAddNew, collapseKey,
+  highlightIds, scrollTo, flashId = null, focusGroupId = null, onUpdate, onMove, gantt, renderTickets, renderLog, onFreezeChange, onInsert, onAddNew, collapseKey,
   filters, filterOptions, onFilterChange, shownIds, colOrder, onColOrderChange,
 }: WbsTableProps) {
   // 絞り込み中は、行の追加（境目のボタン）とドラッグでの並べ替えを止める
@@ -969,7 +978,7 @@ export function WbsTable({
   };
 
   const ctx: RowCtx = {
-    levels, statuses, members, holidays, canEdit, canDrag: canArrange, editing, onEditingChange, onUpdate, renderTickets,
+    levels, statuses, members, holidays, canEdit, canDrag: canArrange, editing, onEditingChange, onUpdate, renderTickets, renderLog,
     collapsed, onToggle: toggleCollapsed, checkedIds, onToggleCheck,
     onDragStart: (e, id) => {
       e.dataTransfer.effectAllowed = "move";
