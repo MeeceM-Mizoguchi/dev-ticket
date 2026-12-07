@@ -304,6 +304,37 @@ function syncLocalRules(base: string, baseName: string, mergedCommit: string): s
 /** 「マージ」を選んだときだけ、報告に足す項目（KAIZEN2611-009） */
 const SYNC_LOCAL_REPORT_ITEM = "- ローカルを最新にした結果（今のブランチと " + c("git log -1 --oneline") + " の出力。行わなかったときはその理由）";
 
+/** 応答の見本（JSON の例）に足す、本文・コメントに貼られたファイルボックスのファイル（KAIZEN202612-010） */
+const LINKED_FILES_JSON_LINES = [
+  '  "linkedFiles": [ { "id": "…", "fileName": "仕様書.pdf", "folder": "設計 / 画面", "url": "https://…（ファイルボックスの画面のURL）", "google": false } ],',
+  '  "linkedFilesMissing": []',
+];
+
+/**
+ * 「チケットを読み取る」の手順に足す、linkedFiles の読み方（KAIZEN202612-010）。1件用・まとめて実装用で共用する。
+ * ファイルボックスの画面とファイルの置き場所はログインが要るので、AI は file-text が返す文字とダウンロード用の URL で読む。
+ */
+function linkedFilesRules(baseUrl: string): string[] {
+  return [
+    "- " + c("linkedFiles") + " … 本文・コメント（親・子を含む）に貼られたファイルボックスのファイル（10件まで）。**実装の前に、1件ずつ中身を読む。**"
+      + c("url") + " はログインが要る画面なので開かない。次の API で読む。",
+    "",
+    FENCE,
+    `GET ${baseUrl}/api/v1/file-text?id=<linkedFiles の id>`,
+    "Authorization: Bearer <APIキー>",
+    FENCE,
+    "",
+    "  - 応答の " + c("text") + " … ファイルから取り出した文字。" + c("error") + " … 取り出せなかった理由（対象外の形式・画像だけのPDF・まだ取り出していない など）。",
+    "  - 応答の " + c("downloadUrl") + " … 元のファイルをログインなしでダウンロードできる URL（" + c("downloadUrlExpiresIn") + " 秒で切れる）。Google のファイルは " + c("null") + "（取り出した文字だけを読む）。",
+    "  - 文字だけでは足りないとき（表・図・レイアウト・文字が取り出せていないとき）は、" + c("downloadUrl") + " から元のファイルをダウンロードして開いてから実装する。**画像・画像だけのPDFは、元のファイルを開いて見る。**期限が切れていたら、file-text をもう一度呼んで新しい URL をもらう。",
+    "  - ダウンロードしたファイルは、リポジトリの外（作業用の一時フォルダ）に置く。",
+    "- " + c("linkedFilesMissing") + " … 貼られているが、見つからない・APIキーを発行した人が見られない（限定公開）ファイルの ID。中身は読めない。",
+  ];
+}
+
+/** 報告に足す、読んだファイル・読めなかったファイルの項目（KAIZEN202612-010） */
+const LINKED_FILES_REPORT_ITEM = "- 読んだファイル（" + c("linkedFiles") + " のファイル名）と、読めなかったファイル（file-text の " + c("error") + "・" + c("linkedFilesMissing") + " の ID）";
+
 /**
  * 「PRの作成・マージの仕様」の節（BRU21-001）。1件用・まとめて実装用で共用する。
  * wbs / head / title は例に出す値。
@@ -539,7 +570,8 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
     '  "parent": null,',
     '  "children": [ { "wbs": "T-012-1", "…": "ticket と同じ形" } ],',
     '  "linkedTickets": [ { "wbs": "T-005", "…": "ticket と同じ形" } ],',
-    '  "linkedTicketsMissing": []',
+    '  "linkedTicketsMissing": [],',
+    ...LINKED_FILES_JSON_LINES,
     "}",
     FENCE,
     "",
@@ -550,6 +582,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
     "- " + c("commentsOmitted") + " が 0 でなければ、古いコメントが省かれている。その旨を報告に書く。",
     "- " + c("linkedTickets") + " … 本文・コメントで参照されている関連チケット（同じプロジェクトのもの、10件まで）。**背景・決定事項として読み、関連チケットそのものは実装しない。**実装するチケットと食い違うときは、実装するチケットを優先する。",
     "- どの関連チケットを参考にしたかを、最後の報告に書く。" + c("linkedTicketsMissing") + " が空でなければ（参照されているが見つからなかった WBS）、そのことも報告に書く。",
+    ...linkedFilesRules(ctx.baseUrl),
     "- " + c("401") + "（キーが無効）・" + c("403") + "（キーの権限不足）・" + c("404") + "（チケットが無い）が返ったら、**内容を変えて再試行せず**、エラー文をそのまま利用者に伝えて止まる。",
   );
 
@@ -618,7 +651,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
       "- **チケット1件につき1コミット**を基本にする" + (hasChildren ? "（子チケットごとにコミットする）" : "") + "。",
       `- コミットメッセージの先頭にチケット番号とタイトルを書く（例: ${c(`${ctx.wbs} ${ctx.title}`)}）。子チケットは子の WBS を使う。`,
       "- そのチケットに関係するファイルだけをステージする。" + c("git add -A") + " でまとめて入れず、" + c("git status") + " と " + c("git diff --staged") + " で中身を確かめる。",
-      "- APIキー・" + c(".env") + "・ダウンロードした画像や添付ファイルをコミットに含めない。",
+      "- APIキー・" + c(".env") + "・ダウンロードした画像や添付ファイル・ファイルボックスのファイルをコミットに含めない。",
       ...(sel.pr ? [] : ["- **push はしない。**コミットは手元に置いたままにする。"]),
     );
   } else {
@@ -702,6 +735,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
     "- 実装したチケット（WBS とタイトル）と、飛ばしたチケット・その理由",
     "- 変更したファイルと、変更の要点",
     "- 実行した検証コマンドと結果",
+    LINKED_FILES_REPORT_ITEM,
     ...(sel.branch ? ["- 作ったブランチ名"] : []),
     ...(sel.commit ? ["- 作ったコミット"] : []),
     ...(sel.pr ? [
@@ -936,7 +970,8 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
     '  "parent": null,',
     '  "children": [ { "wbs": "T-012-1", "…": "ticket と同じ形" } ],',
     '  "linkedTickets": [ { "wbs": "T-005", "…": "ticket と同じ形" } ],',
-    '  "linkedTicketsMissing": []',
+    '  "linkedTicketsMissing": [],',
+    ...LINKED_FILES_JSON_LINES,
     "}",
     FENCE,
     "",
@@ -947,6 +982,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
     "- " + c("commentsOmitted") + " が 0 でなければ、古いコメントが省かれている。その旨を報告に書く。",
     "- " + c("linkedTickets") + " … 本文・コメントで参照されている関連チケット（同じプロジェクトのもの、10件まで）。**背景・決定事項として読み、関連チケットそのものは実装しない。**実装するチケットと食い違うときは、実装するチケットを優先する。",
     "- どの関連チケットを参考にしたかを、最後の報告に書く。" + c("linkedTicketsMissing") + " が空でなければ（参照されているが見つからなかった WBS）、そのことも報告に書く。",
+    ...linkedFilesRules(ctx.baseUrl),
     "- " + c("401") + "（キーが無効）・" + c("403") + "（キーの権限不足）・" + c("404") + "（チケットが無い）が返ったら、**内容を変えて再試行せず**、エラー文をそのまま利用者に伝えて止まる。",
   );
 
@@ -999,7 +1035,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
       "- **チケット1件につき1コミット**を基本にする（子チケットを持つ親のときは、子チケットごとにコミットする）。",
       `- コミットメッセージの先頭にチケット番号とタイトルを書く（例: ${c(`${first} ${tickets[0]?.title ?? "…"}`)}）。子チケットは子の WBS を使う。`,
       "- そのチケットに関係するファイルだけをステージする。" + c("git add -A") + " でまとめて入れず、" + c("git status") + " と " + c("git diff --staged") + " で中身を確かめる。",
-      "- APIキー・" + c(".env") + "・ダウンロードした画像や添付ファイルをコミットに含めない。",
+      "- APIキー・" + c(".env") + "・ダウンロードした画像や添付ファイル・ファイルボックスのファイルをコミットに含めない。",
       ...(sel.pr ? [] : ["- **push はしない。**コミットは手元に置いたままにする。"]),
     );
   } else {
@@ -1094,6 +1130,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
     "- 実装したチケット（WBS とタイトル）と、飛ばしたチケット・その理由。途中で止まったときは、どのチケットのどの手順で止まったか",
     "- 変更したファイルと、変更の要点",
     "- 実行した検証コマンドと結果",
+    LINKED_FILES_REPORT_ITEM,
     ...(sel.branch ? ["- 作ったブランチ名"] : []),
     ...(sel.commit ? ["- 作ったコミット"] : []),
     ...(sel.pr ? [
