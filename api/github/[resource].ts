@@ -980,7 +980,8 @@ async function projectContext(
     installationId,
     level: toLegacyLevel(perms),
     perms,
-    deployCheckMode: deployMode((project as any).deploy_check_mode),
+    // 本番反映の確認はリポジトリごと。メインは projects の列、2本目以降は登録した行の値（KAIZEN202612-013-4）
+    deployCheckMode: entry.isMain ? deployMode((project as any).deploy_check_mode) : entry.deployCheckMode,
     requireChecksMode: requireChecksMode((project as any).require_checks_mode),
   };
 }
@@ -1192,6 +1193,71 @@ function deployActive(project: any): boolean {
 }
 function requireChecksMode(v: unknown): RequireChecksMode {
   return v === "off" || v === "reason" || v === "block" ? v : "warn";
+}
+
+// ── リポジトリごとの本番反映の確認（KAIZEN202612-013-4）──────────────
+//
+// 確認先URL・キー・モードは、メインのリポジトリは projects の列（プロジェクト設定が書く所）、
+// 2本目以降は project_github_repos の行に持つ。マージ前の確認（require_checks_mode）はプロジェクトで1つのまま。
+//
+// evaluateDeploy・deployGateFor・mapDeployRow・Slack の文面は projects の行の形を受け取るので、
+// リポジトリごとにその形（view）を作って渡す。メインの view は projects の行そのもの（今までと同じ動き）。
+//
+// 観測結果は、メインは project_deploy_status（今までどおり）、2本目以降は project_repo_deploy_status に残す
+// （add_project_repo_deploy_status.sql）。その表が無い環境では2本目以降の結果を残さず、Slack にも流さない
+// （同じ状態で何度も流さないための記録を残せないため）。
+
+const REPO_DEPLOY_STATUS_TABLE = "project_repo_deploy_status";
+
+/** 表示名。空ならリポジトリ名（owner を除いた部分） */
+function repoDisplayLabel(entry: Pick<RepoEntry, "repo" | "displayName">): string {
+  const name = String(entry.displayName ?? "").trim();
+  if (name) return name;
+  const i = entry.repo.indexOf("/");
+  return i >= 0 ? entry.repo.slice(i + 1) : entry.repo;
+}
+
+/** リポジトリごとの、本番反映の確認に使う projects の行の形 */
+function deployViewFor(project: any, entry: RepoEntry, multi: boolean): any {
+  const meta = { __repo: entry.repo, __isMain: entry.isMain, __label: repoDisplayLabel(entry), __multi: multi };
+  if (entry.isMain) return { ...project, ...meta };
+  return {
+    ...project, ...meta,
+    github_repo_full_name: entry.repo,
+    github_default_branch: entry.defaultBranch || null,
+    deploy_check_url: entry.deployCheckUrl,
+    deploy_check_key: entry.deployCheckKey,
+    deploy_check_mode: entry.deployCheckMode,
+  };
+}
+
+/** メインのリポジトリの view か（deployViewFor を通していない projects の行もメインとみなす） */
+function isMainDeployView(view: any): boolean {
+  return view?.__isMain !== false;
+}
+
+/** 保存済みの観測結果。stored=false は2本目以降の表が無い（SQL 未適用） */
+async function readDeployStatus(sb: SupabaseClient, view: any): Promise<{ row: any; stored: boolean }> {
+  if (isMainDeployView(view)) {
+    const { data } = await sb.from("project_deploy_status").select("*").eq("project_id", view.id).maybeSingle();
+    return { row: data ?? null, stored: true };
+  }
+  const { data, error } = await sb.from(REPO_DEPLOY_STATUS_TABLE).select("*")
+    .eq("project_id", view.id).eq("repo", view.__repo).maybeSingle();
+  if (error) return { row: null, stored: false };
+  return { row: data ?? null, stored: true };
+}
+
+async function writeDeployStatus(sb: SupabaseClient, view: any, row: Record<string, unknown>): Promise<void> {
+  const { error } = isMainDeployView(view)
+    ? await sb.from("project_deploy_status").upsert(row, { onConflict: "project_id" })
+    : await sb.from(REPO_DEPLOY_STATUS_TABLE).upsert({ ...row, repo: view.__repo }, { onConflict: "project_id,repo" });
+  if (error) console.error("[github deploy-check] 保存に失敗:", view.__repo ?? view.id, error.message);
+}
+
+/** Slack に出すプロジェクトの名前。リポジトリが2本以上なら、どのリポジトリかを添える */
+function deployViewName(view: any): string {
+  return view?.__multi ? `${view.name}（${view.__label}）` : String(view?.name ?? "");
 }
 
 /** 本番への確認の待ち時間。長く待たせると画面が固まるので短くする */
@@ -1745,8 +1811,8 @@ async function postProjectSlack(sb: SupabaseClient, projectId: string, text: str
 
 function slackAlertText(project: any, ev: DeployEval, level: "slack" | "critical"): string {
   const head = level === "critical"
-    ? `:rotating_light: *本番に反映されていません（24時間以上）* — ${project.name}`
-    : `:warning: *本番に反映されていません* — ${project.name}`;
+    ? `:rotating_light: *本番に反映されていません（24時間以上）* — ${deployViewName(project)}`
+    : `:warning: *本番に反映されていません* — ${deployViewName(project)}`;
   const lines = [
     head,
     `${ev.message}`,
@@ -1768,8 +1834,8 @@ async function runDeployCheck(
 ): Promise<DeployEval> {
   const ev = await evaluateDeploy(sb, project);
 
-  const { data: prev } = await sb.from("project_deploy_status")
-    .select("alerted_level, alerted_sha").eq("project_id", project.id).maybeSingle();
+  // project は deployViewFor の形（リポジトリごと）。通さずに渡された projects の行はメインとして扱う
+  const { row: prev, stored } = await readDeployStatus(sb, project);
   const prevLevel = String((prev as any)?.alerted_level ?? "none");
   const prevSha = String((prev as any)?.alerted_sha ?? "");
 
@@ -1778,7 +1844,8 @@ async function runDeployCheck(
   let alertedSha = prevSha;
   let alertedAt: string | null = null;
 
-  if (opts?.notify) {
+  // 記録を残せないとき（2本目以降の表が無い）は流さない。流すたびに「初めて」と判断して毎回鳴るため
+  if (opts?.notify && stored) {
     if ((level === "slack" || level === "critical")
       && (prevLevel !== level || prevSha !== (ev.headSha ?? ""))) {
       const sent = await postProjectSlack(sb, project.id, slackAlertText(project, ev, level));
@@ -1786,7 +1853,7 @@ async function runDeployCheck(
     } else if (ev.state === "in-sync" && (prevLevel === "slack" || prevLevel === "critical")) {
       // 直ったことも必ず言う。言わないと「まだ止まっているのか」を毎回確かめに行くことになる
       await postProjectSlack(sb, project.id,
-        `:white_check_mark: *本番へ反映されました* — ${project.name}\n本番: \`${(ev.deployedSha ?? "").slice(0, 7)}\``);
+        `:white_check_mark: *本番へ反映されました* — ${deployViewName(project)}\n本番: \`${(ev.deployedSha ?? "").slice(0, 7)}\``);
       alertedLevel = "none"; alertedSha = ""; alertedAt = new Date().toISOString();
     }
   }
@@ -1817,8 +1884,7 @@ async function runDeployCheck(
     updated_at: new Date().toISOString(),
     ...(alertedAt ? { alerted_at: alertedAt } : {}),
   };
-  const { error } = await sb.from("project_deploy_status").upsert(row, { onConflict: "project_id" });
-  if (error) console.error("[github deploy-check] 保存に失敗:", error.message);
+  if (stored) await writeDeployStatus(sb, project, row);
 
   return ev;
 }
@@ -1860,6 +1926,27 @@ function mapDeployRow(row: any, project: any): Record<string, unknown> {
     error: row?.error ?? null,
     repo: project?.github_repo_full_name ?? null,
     defaultBranch: project?.github_default_branch ?? null,
+    // どのリポジトリの結果か（KAIZEN202612-013-4）
+    repoLabel: project?.__label ?? null,
+    isMain: isMainDeployView(project),
+  };
+}
+
+/**
+ * 保存できなかった（2本目以降の表が無い）ときに、観測した結果をそのまま画面へ返すための形。
+ * 列名は project_deploy_status の行と同じ
+ */
+function evalToRow(ev: DeployEval | null): any {
+  if (!ev) return null;
+  return {
+    checked_at: new Date().toISOString(), state: ev.state, ok: ev.ok,
+    deployed_ref: ev.deployedRef, deployed_sha: ev.deployedSha, head_sha: ev.headSha,
+    head_message: ev.headMessage, head_committed_at: ev.headCommittedAt,
+    behind_by: ev.behindBy, behind_since: ev.behindSince,
+    pending_pulls: ev.pendingPulls, pending_tickets: ev.pendingTickets,
+    check_state: ev.check?.state ?? null, check_summary: ev.check?.summary ?? null,
+    check_detail: ev.check?.checks ?? [], check_unavailable: ev.check?.unavailable ?? [],
+    message: ev.message, error: ev.error,
   };
 }
 
@@ -1872,10 +1959,12 @@ const DEPLOY_PROJECT_COLUMNS =
 
 async function handleDeployStatus(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { installation: false, repo: req.query?.repo });
-  const { data: project } = await sb.from("projects").select(DEPLOY_PROJECT_COLUMNS).eq("id", ctx.id).maybeSingle();
-  if (!project) throw new HttpError(404, "プロジェクトが見つかりません。");
+  const { data: projectRow } = await sb.from("projects").select(DEPLOY_PROJECT_COLUMNS).eq("id", ctx.id).maybeSingle();
+  if (!projectRow) throw new HttpError(404, "プロジェクトが見つかりません。");
+  // 選んだリポジトリ（指定が無ければメイン）の確認（KAIZEN202612-013-4）
+  const project = deployViewFor(projectRow, ctx.repoEntry, ctx.repos.length > 1);
 
-  const { data: row } = await sb.from("project_deploy_status").select("*").eq("project_id", ctx.id).maybeSingle();
+  const { row } = await readDeployStatus(sb, project);
 
   const active = deployActive(project);
   const stale = !row?.checked_at || Date.now() - new Date(row.checked_at as string).getTime() > DEPLOY_FRESH_MS;
@@ -1883,11 +1972,12 @@ async function handleDeployStatus(sb: SupabaseClient, caller: Caller, req: any, 
 
   if (active && (stale || force)) {
     // 通知は定期実行に任せる。画面を開くたびに Slack が鳴ると誰も見なくなる
-    await runDeployCheck(sb, project, { notify: false }).catch(e => {
+    let evaluated: DeployEval | null = null;
+    await runDeployCheck(sb, project, { notify: false }).then(ev => { evaluated = ev; }).catch(e => {
       console.error("[github deploy-status]", ctx.id, (e as Error)?.message);
     });
-    const { data: fresh } = await sb.from("project_deploy_status").select("*").eq("project_id", ctx.id).maybeSingle();
-    return res.status(200).json({ deploy: mapDeployRow(fresh, project), level: ctx.level });
+    const { row: fresh, stored } = await readDeployStatus(sb, project);
+    return res.status(200).json({ deploy: mapDeployRow(stored ? fresh : evalToRow(evaluated), project), level: ctx.level });
   }
 
   return res.status(200).json({ deploy: mapDeployRow(row, project), level: ctx.level });
@@ -1898,14 +1988,17 @@ async function handleDeployCheck(sb: SupabaseClient, caller: Caller, req: any, r
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
   const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
-  const { data: project } = await sb.from("projects").select(DEPLOY_PROJECT_COLUMNS).eq("id", ctx.id).maybeSingle();
-  if (!project) throw new HttpError(404, "プロジェクトが見つかりません。");
+  const { data: projectRow } = await sb.from("projects").select(DEPLOY_PROJECT_COLUMNS).eq("id", ctx.id).maybeSingle();
+  if (!projectRow) throw new HttpError(404, "プロジェクトが見つかりません。");
+  const project = deployViewFor(projectRow, ctx.repoEntry, ctx.repos.length > 1);
   if (!deployActive(project)) {
-    throw new HttpError(409, "このプロジェクトでは本番反映の確認が有効になっていません（設定でURLと確認の強さを指定してください）。");
+    throw new HttpError(409, ctx.repos.length > 1
+      ? `リポジトリ「${ctx.repo}」では本番反映の確認が有効になっていません（設定でURLと確認の強さを指定してください）。`
+      : "このプロジェクトでは本番反映の確認が有効になっていません（設定でURLと確認の強さを指定してください）。");
   }
-  await runDeployCheck(sb, project, { notify: false });
-  const { data: row } = await sb.from("project_deploy_status").select("*").eq("project_id", ctx.id).maybeSingle();
-  return res.status(200).json({ deploy: mapDeployRow(row, project), level: ctx.level });
+  const ev = await runDeployCheck(sb, project, { notify: false });
+  const { row, stored } = await readDeployStatus(sb, project);
+  return res.status(200).json({ deploy: mapDeployRow(stored ? row : evalToRow(ev), project), level: ctx.level });
 }
 
 /**
@@ -1930,6 +2023,18 @@ async function handleDeployOverview(sb: SupabaseClient, caller: Caller, req: any
 
   const { data: statuses } = await sb.from("project_deploy_status").select("*");
   const byProject = new Map(((statuses ?? []) as any[]).map(s => [String(s.project_id), s]));
+  // 2本目以降のリポジトリの観測結果（KAIZEN202612-013-4）。表が無ければ空のまま（未確認として出る）
+  const { data: repoStatuses } = await sb.from(REPO_DEPLOY_STATUS_TABLE).select("*");
+  const byProjectRepo = new Map(((repoStatuses ?? []) as any[])
+    .map(s => [`${s.project_id}|${String(s.repo).toLowerCase()}`, s]));
+
+  // 1行＝1リポジトリ。プロジェクトの中はメインを先頭に、登録の順で並べる
+  const repoRows = await fetchRepoRows(sb, projects.map(p => String(p.id)));
+  const pairs = projects.flatMap(p => {
+    const entries = repoEntriesFor(p, repoRows);
+    const ordered = [...entries.filter(e => e.isMain), ...entries.filter(e => !e.isMain)];
+    return ordered.map(entry => ({ p, entry, view: deployViewFor(p, entry, entries.length > 1) }));
+  });
 
   // ブランチ保護は GitHub を叩かないと分からない。接続が無ければ判定不能のまま返す。
   // 複数アカウントを接続できるので、リポジトリの owner ごとにトークンを使い分ける
@@ -1944,27 +2049,33 @@ async function handleDeployOverview(sb: SupabaseClient, caller: Caller, req: any
   const soleToken = tokenByOwner.size === 1 ? Array.from(tokenByOwner.values())[0] : "";
   const tokenFor = (repo: string) => tokenByOwner.get(repoOwner(repo)) ?? soleToken;
 
-  const targets = projects.slice(0, DEPLOY_OVERVIEW_MAX);
+  const targets = pairs.slice(0, DEPLOY_OVERVIEW_MAX);
   const rows: any[] = [];
   // 全件を一度に投げると GitHub 側の連続アクセス制限に当たる。少しずつ進める
   for (let i = 0; i < targets.length; i += DEPLOY_OVERVIEW_CHUNK) {
-    const chunk = await Promise.all(targets.slice(i, i + DEPLOY_OVERVIEW_CHUNK).map(async p => {
+    const chunk = await Promise.all(targets.slice(i, i + DEPLOY_OVERVIEW_CHUNK).map(async ({ p, entry, view }) => {
+      const repo = String(view.github_repo_full_name ?? "");
       let branchProtected: boolean | null = null;
-      let defaultBranch: string = p.github_default_branch ?? "";
-      const token = tokenFor(String(p.github_repo_full_name ?? ""));
+      let defaultBranch: string = view.github_default_branch ?? "";
+      const token = tokenFor(repo);
       if (token) {
-        const info = await gh(token, `/repos/${p.github_repo_full_name}`).catch(() => null);
+        const info = await gh(token, `/repos/${repo}`).catch(() => null);
         defaultBranch = info?.default_branch || defaultBranch || "main";
-        const branch = await gh(token, `/repos/${p.github_repo_full_name}/branches/${encodeURIComponent(defaultBranch)}`).catch(() => null);
+        const branch = await gh(token, `/repos/${repo}/branches/${encodeURIComponent(defaultBranch)}`).catch(() => null);
         if (branch) branchProtected = !!branch.protected;
       }
+      const status = entry.isMain
+        ? byProject.get(String(p.id))
+        : byProjectRepo.get(`${p.id}|${entry.repo.toLowerCase()}`);
       return {
         projectId: p.id,
         projectName: p.name,
-        repo: p.github_repo_full_name,
+        repo,
+        repoLabel: view.__multi ? view.__label : null,
+        isMain: entry.isMain,
         defaultBranch: defaultBranch || null,
         branchProtected,
-        deploy: mapDeployRow(byProject.get(String(p.id)), p),
+        deploy: mapDeployRow(status, view),
       };
     }));
     rows.push(...chunk);
@@ -1976,7 +2087,7 @@ async function handleDeployOverview(sb: SupabaseClient, caller: Caller, req: any
 
   return res.status(200).json({
     rows,
-    truncated: Math.max(0, projects.length - targets.length),
+    truncated: Math.max(0, pairs.length - targets.length),
     optionalMissingPermissions,
   });
 }
@@ -2205,28 +2316,44 @@ async function runReleaseSync(sb: SupabaseClient, orgId: string | null, res: any
   let released = 0;
   let behind = 0;
 
+  // 登録したリポジトリ（KAIZEN202612-013-4）。表が無ければ projects の列からメインの1本を作る
+  const repoRows = await fetchRepoRows(sb, ((projects ?? []) as any[]).map(p => String(p.id)));
+
   for (const p of (projects ?? []) as any[]) {
     const detail: ReleaseSyncDetail = { projectId: p.id, projectName: p.name, released: [] };
+    const entries = repoEntriesFor(p, repoRows);
+    const multi = entries.length > 1;
 
-    // ① 先に本番反映を観測する（層C）。
+    // ① 先に本番反映を観測する（層C）。リポジトリごとに、モードが off でないものだけ。
     //    リリース待ちのチケットが1件も無くても必ず走らせる。
     //    「リリース済みにしたものが無い＝問題なし」ではないため、ここを条件付きにしない。
     //    ここで得た結果を②へ渡し、同じ確認を二度走らせない。
-    let ev: DeployEval | undefined;
-    if (deployMode(p.deploy_check_mode) !== "off") {
+    const evs = new Map<string, DeployEval>();
+    const observed: { entry: RepoEntry; ev: DeployEval }[] = [];
+    for (const entry of entries) {
+      const view = deployViewFor(p, entry, multi);
+      if (deployMode(view.deploy_check_mode) === "off") continue;
       try {
-        ev = await runDeployCheck(sb, p, { notify: opts?.notify !== false });
-        detail.deployState = ev.state;
-        detail.deployMessage = ev.message;
+        const ev = await runDeployCheck(sb, view, { notify: opts?.notify !== false });
+        evs.set(entry.repo.toLowerCase(), ev);
+        observed.push({ entry, ev });
         if (ev.state === "behind") behind++;
       } catch (e) {
-        console.error("[github deploy-check]", p.id, (e as Error)?.message);
+        console.error("[github deploy-check]", p.id, entry.repo, (e as Error)?.message);
       }
+    }
+    if (observed.length) {
+      // 遅れているリポジトリがあればそれを代表にする。2本以上なら、どのリポジトリかを添えて並べる
+      const lead = observed.find(o => o.ev.state === "behind") ?? observed[0];
+      detail.deployState = lead.ev.state;
+      detail.deployMessage = multi
+        ? observed.map(o => `${repoDisplayLabel(o.entry)}: ${o.ev.message}`).join(" / ")
+        : lead.ev.message;
     }
 
     // ② リリース待ち → リリース済み
     try {
-      await syncProjectReleases(sb, p, detail, SYNC_FULL, ev);
+      await syncProjectReleases(sb, p, detail, SYNC_FULL, evs, entries);
       released += detail.released.length;
     } catch (e) {
       // 1プロジェクトの失敗で全体を止めない（接続が切れている組織などがあり得る）
@@ -2367,37 +2494,33 @@ async function deployGateFor(
   return { pending: new Set(), hold: ev.message || "本番への反映を確認できないため保留しています。" };
 }
 
-async function syncProjectReleases(
-  sb: SupabaseClient, project: any, detail: ReleaseSyncDetail, depth: ReleaseSyncDepth,
-  /** 直前に観測済みなら渡す。同じ確認を二度走らせないため */
-  preDeploy?: DeployEval,
-) {
-  const { data: sprints } = await sb.from("sprints").select("id").eq("project_id", project.id);
-  const sprintIds = (sprints ?? []).map(s => (s as any).id);
-  if (!sprintIds.length) return;
+/** 1つのリポジトリでの、チケットごとの判定（KAIZEN202612-013-4） */
+interface RepoReleaseVerdict {
+  /** リリース済みにしてはいけない（開いているPR・状態を確認できないPR・本番へ未反映のマージ） */
+  block: boolean;
+  /** 既定ブランチへマージ済みのPR */
+  merged: PrState[];
+  /** 走査で見つけた、まだ紐付いていないマージ済みのPR。リリース済みにしたときだけ紐付けとして残す */
+  newLinks: Record<string, unknown>[];
+}
 
-  // 前へ進めるのは「リリース待ち」からだけ。他のステータスには一切触らない
-  const { data: tickets } = await sb
-    .from("sprint_tickets").select("id, wbs, title")
-    .in("sprint_id", sprintIds).eq("status", "waiting-release");
-  // 対象が無ければ GitHub は一切叩かない（PR一覧の表示のたびに呼ばれるため）
-  if (!tickets?.length) return;
-
-  // 層B: 本番へ反映されたことを確認できるまで「リリース済み」にしない。
-  // hold が入っているプロジェクトは、この回は1件も進めない
-  const gate = await deployGateFor(sb, project, preDeploy);
-  if (gate?.hold) {
-    detail.deployHold = gate.hold;
-    return;
-  }
-
-  const repo = String(project.github_repo_full_name ?? "");
+/**
+ * 1つのリポジトリのPRで、リリース待ちのチケットごとの判定を作る。
+ * このリポジトリにPRが無いチケット・閉じただけのPRしか無いチケットは、結果に入れない（判定に使わない）。
+ *
+ * gate … このリポジトリの層B（deployGateFor）。null なら本番反映を確かめない（モードが off / warn）。
+ *        hold が入っていたら、このリポジトリにマージ済みのPRがあるチケットはすべて見送る。
+ */
+async function evaluateRepoReleases(
+  sb: SupabaseClient, project: any, entry: RepoEntry, tickets: any[], hasRepo: boolean,
+  depth: ReleaseSyncDepth, gate: { pending: Set<string>; hold: string } | null,
+): Promise<Map<string, RepoReleaseVerdict>> {
+  const repo = entry.repo;
   const installationId = await getInstallationId(sb, project.organization_id, repo);
   const token = await installationToken(installationId);
 
-  const ticketIds = (tickets ?? []).map(t => (t as any).id);
+  const ticketIds = tickets.map(t => (t as any).id);
   // このリポジトリのPRの紐付けだけを見る（別のリポジトリの同じ番号と混ぜない。KAIZEN202612-013）
-  const hasRepo = await hasLinkRepoColumn(sb);
   let linksQ = sb.from("ticket_github_links").select("ticket_id, number")
     .eq("project_id", project.id).eq("kind", "pull").in("ticket_id", ticketIds);
   if (hasRepo) linksQ = linksQ.eq("repo", repo);
@@ -2409,7 +2532,7 @@ async function syncProjectReleases(
   const prState = new Map<number, PrState>();
   const byWbs = new Map<string, number[]>();
   const unmatched = new Set(
-    (tickets ?? []).map(t => String((t as any).wbs ?? "").toUpperCase()).filter(Boolean),
+    tickets.map(t => String((t as any).wbs ?? "").toUpperCase()).filter(Boolean),
   );
   let repoInfo: any = null;
 
@@ -2436,8 +2559,10 @@ async function syncProjectReleases(
     if (!unmatched.size) break;
   }
 
-  // 既定ブランチはリポジトリ側を正とする（接続時に保存した値が古いことがある）
-  const defaultBranch = repoInfo?.default_branch || project.github_default_branch || "main";
+  // 既定ブランチはリポジトリ側を正とする（接続時に保存した値が古いことがある）。
+  // メインは今までどおり projects の値、2本目以降は登録した行の値を控えに使う
+  const defaultBranch = repoInfo?.default_branch
+    || (entry.isMain ? project.github_default_branch : entry.defaultBranch) || "main";
 
   // ② 明示的に紐付いているのに走査範囲の外だったPRは、番号を指定して引き直す。
   //    存在しない番号（手で紐付けを間違えた等）は判定から外す。ここで「状態不明」の
@@ -2457,8 +2582,8 @@ async function syncProjectReleases(
     }));
   }
 
-  const targets: { id: string; wbs: string; title: string; pulls: number[] }[] = [];
-  const newLinks: Record<string, unknown>[] = [];
+  const out = new Map<string, RepoReleaseVerdict>();
+  const blocked: RepoReleaseVerdict = { block: true, merged: [], newLinks: [] };
 
   for (const t of tickets as any[]) {
     const wbs = String(t.wbs ?? "").toUpperCase();
@@ -2470,9 +2595,9 @@ async function syncProjectReleases(
 
     const states = numbers.map(n => prState.get(n));
     // 1つでも状態を確認できなかったら見送る（誤って完了扱いにしない）
-    if (states.some(s => !s)) continue;
+    if (states.some(s => !s)) { out.set(t.id, blocked); continue; }
     // まだ開いているPRがあるなら作業の途中とみなして触らない
-    if (states.some(s => s!.open)) continue;
+    if (states.some(s => s!.open)) { out.set(t.id, blocked); continue; }
 
     // マージされずに閉じただけのPR（取り下げ・作り直し）は判定から外す。
     // 1件でも既定ブランチへ入っていればリリース済みとして良い
@@ -2480,31 +2605,99 @@ async function syncProjectReleases(
     if (!merged.length) continue;
 
     // マージ済みでも、そのマージコミットがまだ本番に入っていなければ進めない（層B）。
-    // マージコミットが分からないものも「確認できていない」として見送る
+    // マージコミットが分からないものも「確認できていない」として見送る。
+    // このリポジトリの確認が保留（hold）なら、マージ済みのPRがあるチケットはすべて見送る
     if (gate) {
-      const notDeployed = merged.some(m => !m.mergeCommitSha || gate.pending.has(m.mergeCommitSha));
-      if (notDeployed) continue;
+      const notDeployed = !!gate.hold || merged.some(m => !m.mergeCommitSha || gate.pending.has(m.mergeCommitSha));
+      if (notDeployed) { out.set(t.id, blocked); continue; }
     }
 
+    // 走査で見つけた分は紐付けとしても残す（チケットから辿れるようにするため）
+    const newLinks = merged.filter(m => !linked.includes(m.number)).map(m => withLinkRepo(hasRepo, {
+      project_id: project.id,
+      ticket_id: t.id,
+      kind: "pull",
+      number: m.number,
+      title: m.title,
+      state: "merged",
+      url: m.url,
+      auto_linked: true,
+      auto_reason: m.reason,
+    } as Record<string, unknown>, repo));
+    out.set(t.id, { block: false, merged, newLinks });
+  }
+  return out;
+}
+
+async function syncProjectReleases(
+  sb: SupabaseClient, project: any, detail: ReleaseSyncDetail, depth: ReleaseSyncDepth,
+  /** 直前に観測済みなら渡す（キーは小文字のリポジトリ名）。同じ確認を二度走らせないため */
+  preDeploy?: Map<string, DeployEval>,
+  /** 読み込み済みなら、プロジェクトのリポジトリの一覧を渡す */
+  reposIn?: RepoEntry[],
+) {
+  const { data: sprints } = await sb.from("sprints").select("id").eq("project_id", project.id);
+  const sprintIds = (sprints ?? []).map(s => (s as any).id);
+  if (!sprintIds.length) return;
+
+  // 前へ進めるのは「リリース待ち」からだけ。他のステータスには一切触らない
+  const { data: tickets } = await sb
+    .from("sprint_tickets").select("id, wbs, title")
+    .in("sprint_id", sprintIds).eq("status", "waiting-release");
+  // 対象が無ければ GitHub は一切叩かない（PR一覧の表示のたびに呼ばれるため）
+  if (!tickets?.length) return;
+
+  // 見るのは、プロジェクトに登録したすべてのリポジトリ（KAIZEN202612-013-4）。
+  // 紐付けに repo 列が無い環境（SQL 未適用）では、別のリポジトリの同じ番号を見分けられないので
+  // メインだけを見る（今までと同じ）
+  const hasRepo = await hasLinkRepoColumn(sb);
+  const all = reposIn ?? await loadProjectRepos(sb, project);
+  const entries = hasRepo ? all : all.filter(e => e.isMain).slice(0, 1);
+  if (!entries.length) return;
+  const multi = entries.length > 1;
+
+  // 層B: リポジトリごとに、本番へ反映されたことを確認できるまで「リリース済み」にしない。
+  // モードが off（と warn）のリポジトリは確かめない（gate は null）
+  const gates = new Map<string, { pending: Set<string>; hold: string } | null>();
+  for (const e of entries) {
+    gates.set(e.repo, await deployGateFor(sb, deployViewFor(project, e, multi), preDeploy?.get(e.repo.toLowerCase())));
+  }
+  const held = entries.filter(e => gates.get(e.repo)?.hold);
+  if (held.length) {
+    detail.deployHold = held
+      .map(e => multi ? `${repoDisplayLabel(e)}: ${gates.get(e.repo)!.hold}` : gates.get(e.repo)!.hold)
+      .join(" / ");
+  }
+  // すべてのリポジトリが保留なら、この回は1件も進めない（GitHub も叩かない。今までと同じ）。
+  // 一部だけなら、保留のリポジトリにマージ済みのPRがあるチケットだけを見送る（evaluateRepoReleases）
+  if (held.length === entries.length) return;
+
+  // リポジトリごとの判定を、チケットごとにまとめる
+  const verdicts = new Map<string, { block: boolean; merged: { repo: string; st: PrState }[]; newLinks: Record<string, unknown>[] }>();
+  for (const e of entries) {
+    const byTicket = await evaluateRepoReleases(sb, project, e, tickets as any[], hasRepo, depth, gates.get(e.repo) ?? null);
+    for (const [id, v] of byTicket) {
+      const cur = verdicts.get(id) ?? { block: false, merged: [], newLinks: [] };
+      cur.block = cur.block || v.block;
+      cur.merged.push(...v.merged.map(st => ({ repo: e.repo, st })));
+      cur.newLinks.push(...v.newLinks);
+      verdicts.set(id, cur);
+    }
+  }
+
+  // マージ済みのPRがあり、そのリポジトリすべてで見送る理由が無いチケットだけを進める
+  const targets: { id: string; wbs: string; title: string; pulls: { repo: string; number: number }[] }[] = [];
+  const newLinks: Record<string, unknown>[] = [];
+  for (const t of tickets as any[]) {
+    const v = verdicts.get(t.id);
+    if (!v || v.block || !v.merged.length) continue;
     targets.push({
       id: t.id, wbs: t.wbs ?? "", title: t.title ?? "",
-      pulls: merged.map(m => m.number).sort((a, b) => a - b),
+      pulls: v.merged
+        .map(m => ({ repo: m.repo, number: m.st.number }))
+        .sort((a, b) => a.repo.localeCompare(b.repo) || a.number - b.number),
     });
-    // 走査で見つけた分は紐付けとしても残す（チケットから辿れるようにするため）
-    for (const m of merged) {
-      if (linked.includes(m.number)) continue;
-      newLinks.push(withLinkRepo(hasRepo, {
-        project_id: project.id,
-        ticket_id: t.id,
-        kind: "pull",
-        number: m.number,
-        title: m.title,
-        state: "merged",
-        url: m.url,
-        auto_linked: true,
-        auto_reason: m.reason,
-      } as Record<string, unknown>, repo));
-    }
+    newLinks.push(...v.newLinks);
   }
   if (!targets.length) return;
 
@@ -2522,22 +2715,27 @@ async function syncProjectReleases(
       .upsert(newLinks, { onConflict: linkConflict(hasRepo) });
   }
 
-  // 一覧の表示に使う紐付けの状態も合わせておく
-  const mergedNumbers = Array.from(new Set(targets.flatMap(t => t.pulls)));
-  if (mergedNumbers.length) await markLinksMerged(sb, project.id, repo, mergedNumbers);
+  // 一覧の表示に使う紐付けの状態も合わせておく（リポジトリごと）
+  for (const e of entries) {
+    const numbers = Array.from(new Set(targets.flatMap(t => t.pulls.filter(p => p.repo === e.repo).map(p => p.number))));
+    if (numbers.length) await markLinksMerged(sb, project.id, e.repo, numbers);
+  }
 
+  // リポジトリが2本以上なら、どのリポジトリのPRかを添える（例「フロント#12」）
+  const labelOf = new Map(entries.map(e => [e.repo, repoDisplayLabel(e)]));
+  const pullText = (p: { repo: string; number: number }) => multi ? `${labelOf.get(p.repo) ?? p.repo}#${p.number}` : `#${p.number}`;
   await sb.from("github_action_logs").insert(targets.map(t => ({
     project_id: project.id,
     actor_id: SYSTEM_ACTOR_ID,
     actor_name: "システム（PRマージによる自動反映）",
     action: "auto_release",
-    repo: project.github_repo_full_name,
-    pr_number: t.pulls[0] ?? null,
+    repo: t.pulls[0]?.repo ?? project.github_repo_full_name,
+    pr_number: t.pulls[0]?.number ?? null,
     result: "ok",
-    detail: `${t.wbs} ${t.title} / PR #${t.pulls.join(", #")}`.slice(0, 500),
+    detail: `${t.wbs} ${t.title} / PR ${t.pulls.map(pullText).join(", ")}`.slice(0, 500),
   })));
 
-  detail.released = targets.map(t => ({ wbs: t.wbs, title: t.title, pulls: t.pulls }));
+  detail.released = targets.map(t => ({ wbs: t.wbs, title: t.title, pulls: t.pulls.map(p => p.number) }));
 }
 
 /**

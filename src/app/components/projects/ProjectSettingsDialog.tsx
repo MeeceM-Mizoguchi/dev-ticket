@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { Github } from "lucide-react";
 import type {
-  Project, GithubRepo, GithubDeployCheckMode, GithubRequireChecksMode,
+  Project, GithubRepo, GithubDeployCheckMode, GithubRequireChecksMode, ProjectGithubRepo,
 } from "@/app/types";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { useAuth } from "@/app/contexts/AuthContext";
@@ -19,6 +19,29 @@ import {
 } from "@/app/lib/github";
 import { invalidateGithubAccessCache } from "@/app/hooks/useGithubAccess";
 import { findSlugConflict, SLUG_CONFLICT_MESSAGE } from "@/app/lib/projectResolve";
+import { fetchReposForProjects, saveProjectRepos, repoLabel } from "@/app/lib/githubRepos";
+
+/** 本番反映の確認の設定（1リポジトリ分）。2本目以降のリポジトリの入力に使う（KAIZEN202612-013-4） */
+interface DeployDraft { url: string; key: string; mode: GithubDeployCheckMode }
+
+/** 確認先URLとモードの組み合わせの誤り。問題が無ければ空 */
+function deployDraftError(d: DeployDraft, name?: string): string {
+  const url = d.url.trim();
+  const who = name ? `「${name}」の` : "";
+  if (!url && d.mode !== "off") return `${who}本番反映の確認先URLを入力してください（未入力なら「確認しない」を選んでください）。`;
+  if (url && !/^https?:\/\//i.test(url)) return `${who}確認先URLは http:// または https:// から入力してください。`;
+  return "";
+}
+
+/** 保存する列の値。URL が無ければ確認しない（今の保存と同じ決まり） */
+function deployColumns(d: DeployDraft) {
+  const url = d.url.trim();
+  return {
+    deploy_check_url: url || null,
+    deploy_check_key: url ? (d.key.trim() || "buildId") : null,
+    deploy_check_mode: url ? d.mode : "off",
+  };
+}
 
 const RESERVED_SLUGS = new Set(["login", "dashboard", "projects", "clients", "members", "permissions", "roles", "settings", "accept-invite"]);
 
@@ -54,6 +77,36 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
   const [requireChecks, setRequireChecks] = useState<GithubRequireChecksMode>(project.requireChecksMode ?? "warn");
   const [deployError, setDeployError] = useState("");
 
+  // ── 登録したリポジトリ（KAIZEN202612-013-4） ──
+  // 2本以上なら、本番反映の確認をリポジトリごとに設定する（メインは上の state、2本目以降は extraDeploy）。
+  // リポジトリの追加・変更は「外部連携 > GitHub連携」で行うので、2本以上のときはここでは変えない。
+  // tableReady … リポジトリの表（add_project_github_repos.sql）があるか
+  const [repoList, setRepoList] = useState<ProjectGithubRepo[]>([]);
+  const [tableReady, setTableReady] = useState(false);
+  const [extraDeploy, setExtraDeploy] = useState<Record<string, DeployDraft>>({});
+  const multiRepo = repoList.length > 1;
+  const extraRepos = repoList.filter(r => !r.isMain);
+  const mainRepoRow = repoList.find(r => r.isMain) ?? null;
+  // 保存の二重実行よけ（BUG-05）
+  const savingRef = useRef(false);
+
+  useEffect(() => {
+    if (!plan.featureGithub || !isSupabaseEnabled) return;
+    let alive = true;
+    void fetchReposForProjects([project]).then(({ byProject, tableReady: ready }) => {
+      if (!alive) return;
+      const list = byProject.get(project.id) ?? [];
+      setRepoList(list);
+      setTableReady(ready);
+      setExtraDeploy(Object.fromEntries(list.filter(r => !r.isMain).map(r => [r.repoFullName, {
+        url: r.deployCheckUrl ?? "", key: r.deployCheckKey ?? "", mode: r.deployCheckMode ?? "off",
+      }])));
+    }).catch(() => { /* 読めなければ今までどおり1本の画面で出す */ });
+    return () => { alive = false; };
+    // 親の再描画で project のオブジェクトが作り直されても読み直さない（入力中の値を消さないため）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [plan.featureGithub, project.id]);
+
   useEffect(() => {
     if (!plan.featureGithub || !isSupabaseEnabled) { setGhInstalled(false); return; }
     let alive = true;
@@ -78,6 +131,16 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
   };
 
   const handleSave = async () => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    try {
+      await saveAll();
+    } finally {
+      savingRef.current = false;
+    }
+  };
+
+  const saveAll = async () => {
     const finalSlug = sanitizeSlug(slug.trim().toUpperCase());
 
     if (!finalSlug) { setSlugError("識別子を入力してください。"); return; }
@@ -98,6 +161,13 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
       setDeployError("確認先URLは http:// または https:// から入力してください。");
       return;
     }
+    // 2本目以降のリポジトリも同じ決まりで確かめる（KAIZEN202612-013-4）
+    if (multiRepo) {
+      for (const r of extraRepos) {
+        const err = deployDraftError(extraDeploy[r.repoFullName] ?? { url: "", key: "", mode: "off" }, repoLabel(r));
+        if (err) { setDeployError(err); return; }
+      }
+    }
     setDeployError("");
 
     if (isSupabaseEnabled) {
@@ -106,15 +176,33 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
         const conflict = await findSlugConflict(finalSlug, orgId, project.id);
         if (conflict) { setSlugError(SLUG_CONFLICT_MESSAGE[conflict]); setSaving(false); return; }
       }
+      // リポジトリが1本（か未登録）で、ここでリポジトリ・既定ブランチを変えたときは、リポジトリの表もそろえる
+      // （KAIZEN202612-013）。サーバーは表を先に読むので、projects だけを変えると変更が効かない。
+      // 表のメインを projects へ写すので、このあと projects を書く（本番反映の確認の値はこの画面の値になる）
+      const current = repoList[0] ?? null;
+      const repoChanged = ghRepo !== (current?.repoFullName ?? "")
+        || (ghBranch.trim() || null) !== (current?.defaultBranch ?? null);
+      if (tableReady && ghInstalled && !multiRepo && repoChanged) {
+        try {
+          await saveProjectRepos(project.id, ghRepo ? [{
+            repoFullName: ghRepo,
+            defaultBranch: ghBranch.trim() || null,
+            displayName: current && current.repoFullName === ghRepo ? current.displayName : null,
+            isMain: true,
+          }] : [], true);
+        } catch (e) {
+          setSaving(false);
+          setSlugError(`リポジトリを保存できませんでした: ${(e as Error)?.message ?? e}`);
+          return;
+        }
+      }
       const { data, error } = await supabase!.from("projects").update({
         slug: finalSlug,
         // env_memos は送らない。環境メモのモーダルで足したメモを、ここで古い内容に戻さないため
         github_repo_full_name: ghRepo || null,
         github_default_branch: ghRepo ? (ghBranch || null) : null,
         github_enabled: !!ghRepo,
-        deploy_check_url: trimmedDeployUrl || null,
-        deploy_check_key: trimmedDeployUrl ? (deployKey.trim() || "buildId") : null,
-        deploy_check_mode: trimmedDeployUrl ? deployCheckMode : "off",
+        ...deployColumns({ url: deployUrl, key: deployKey, mode: deployCheckMode }),
         require_checks_mode: requireChecks,
       }).eq("id", project.id).select("id");
       setSaving(false);
@@ -127,6 +215,30 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
       if (!data || data.length === 0) {
         setSlugError("保存できませんでした。編集権限をご確認ください。");
         return;
+      }
+      // 本番反映の確認を、リポジトリの表にも書く（KAIZEN202612-013-4）。
+      // メインはサーバーが projects の列を使うので、表の行は写しとしてそろえるだけ（失敗しても動きは変わらない）。
+      // 2本目以降は表の行が正なので、書けなければ知らせて閉じない
+      if (tableReady && ghRepo && repoList.length > 0) {
+        setSaving(true);
+        const { error: mainErr } = await supabase!.from("project_github_repos")
+          .update({ ...deployColumns({ url: deployUrl, key: deployKey, mode: deployCheckMode }), updated_at: new Date().toISOString() })
+          .eq("project_id", project.id).eq("repo_full_name", ghRepo);
+        if (mainErr) console.error("[ProjectSettings] メインのリポジトリの本番反映の確認を表へ写せませんでした:", mainErr.message);
+        if (multiRepo) {
+          for (const r of extraRepos) {
+            const d = extraDeploy[r.repoFullName] ?? { url: "", key: "", mode: "off" as GithubDeployCheckMode };
+            const { error: extraErr } = await supabase!.from("project_github_repos")
+              .update({ ...deployColumns(d), updated_at: new Date().toISOString() })
+              .eq("project_id", project.id).eq("repo_full_name", r.repoFullName);
+            if (extraErr) {
+              setSaving(false);
+              setDeployError(`「${repoLabel(r)}」の本番反映の確認を保存できませんでした: ${extraErr.message}`);
+              return;
+            }
+          }
+        }
+        setSaving(false);
       }
       // 旧識別子は projects の UPDATE トリガーが project_slug_aliases に残す（lib/projectResolve.ts 参照）
       // 紐付けたリポジトリの過去PRを1回だけ遡って埋める。
@@ -178,6 +290,26 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
                 <p style={{ fontSize: 12, color: "#B0A9A4" }}>読み込み中...</p>
               ) : ghInstalled ? (
                 <>
+                  {multiRepo ? (
+                    // 2本以上のときは、リポジトリの追加・変更は「外部連携 > GitHub連携」だけで行う（KAIZEN202612-013）
+                    <div>
+                      <p style={{ fontSize: 12, color: "#4B4640", lineHeight: 1.7 }}>
+                        このプロジェクトには {repoList.length} 本のリポジトリを登録しています。
+                      </p>
+                      <ul style={{ margin: "4px 0 0", paddingLeft: 18, fontSize: 12, color: "#1A1714", lineHeight: 1.8 }}>
+                        {repoList.map(r => (
+                          <li key={r.repoFullName}>
+                            {r.isMain ? "★ " : ""}{repoLabel(r)}
+                            <span style={{ fontFamily: "var(--font-mono)", color: "#8A837B", marginLeft: 6 }}>{r.repoFullName}</span>
+                          </li>
+                        ))}
+                      </ul>
+                      <p style={{ fontSize: 11, color: "#9CA3AF", marginTop: 6 }}>
+                        リポジトリの追加・変更は「外部連携 &gt; GitHub連携」で行います。★ はメインのリポジトリです。
+                      </p>
+                    </div>
+                  ) : (
+                  <>
                   <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <label className={labelCls}>リポジトリ</label>
@@ -202,6 +334,8 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
                   <p style={{ fontSize: 11, color: "#9CA3AF", marginTop: 6 }}>
                     選択すると、このプロジェクトに GitHub タブが表示されます（閲覧できるのは権限を付与されたメンバーだけです）。
                   </p>
+                  </>
+                  )}
 
                   {/* 本番反映の確認（docs/deploy-verification-design.md）。
                       リポジトリを紐付けているプロジェクトでだけ意味を持つのでここに置く */}
@@ -211,7 +345,14 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
                       <p style={{ fontSize: 11, color: "#9CA3AF", lineHeight: 1.75, marginBottom: 10 }}>
                         本番が公開しているバージョン情報を読み、いま動いているコミットと {ghBranch || "main"} を突き合わせます。
                         マージは成功しているのにデプロイが止まっている状態を、そのまま「リリース済み」にしないための設定です。
+                        {multiRepo && <><br />リポジトリごとに設定します。チケットは、紐付いたマージ済みのPRのリポジトリすべてで反映を確認できてから「リリース済み」になります（「確認しない」のリポジトリは確かめません）。</>}
                       </p>
+                      {multiRepo && mainRepoRow && (
+                        <p style={{ fontSize: 12, fontWeight: 700, color: "#1A1714", marginBottom: 6 }}>
+                          ★ {repoLabel(mainRepoRow)}
+                          <span style={{ fontSize: 11, fontWeight: 400, fontFamily: "var(--font-mono)", color: "#8A837B", marginLeft: 6 }}>{mainRepoRow.repoFullName}</span>
+                        </p>
+                      )}
 
                       <label className={labelCls}>確認先URL</label>
                       <input
@@ -256,7 +397,62 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
                         )}
                       </p>
 
-                      <div style={{ marginTop: 10 }}>
+                      {/* 2本目以降のリポジトリの本番反映の確認（KAIZEN202612-013-4） */}
+                      {multiRepo && extraRepos.map(r => {
+                        const d = extraDeploy[r.repoFullName] ?? { url: "", key: "", mode: "off" as GithubDeployCheckMode };
+                        const set = (patch: Partial<DeployDraft>) => {
+                          setExtraDeploy(prev => ({ ...prev, [r.repoFullName]: { ...d, ...patch } }));
+                          setDeployError("");
+                        };
+                        return (
+                          <div key={r.repoFullName} style={{ marginTop: 14, paddingTop: 12, borderTop: "1px dashed rgba(26,23,20,0.10)" }}>
+                            <p style={{ fontSize: 12, fontWeight: 700, color: "#1A1714", marginBottom: 6 }}>
+                              {repoLabel(r)}
+                              <span style={{ fontSize: 11, fontWeight: 400, fontFamily: "var(--font-mono)", color: "#8A837B", marginLeft: 6 }}>{r.repoFullName}</span>
+                            </p>
+                            <label className={labelCls}>確認先URL</label>
+                            <input
+                              className={inputCls}
+                              placeholder="https://example.com/version.json"
+                              value={d.url}
+                              onChange={e => set({ url: e.target.value })}
+                            />
+                            <div style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 8 }}>
+                              <div style={{ flex: "0 0 180px" }}>
+                                <label className={labelCls}>コミットのキー名</label>
+                                <input
+                                  className={inputCls}
+                                  placeholder="buildId"
+                                  value={d.key}
+                                  disabled={!d.url.trim()}
+                                  onChange={e => set({ key: e.target.value })}
+                                />
+                              </div>
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <label className={labelCls}>反映を確認できないとき</label>
+                                <CustomSelect
+                                  value={d.mode}
+                                  options={(Object.keys(DEPLOY_MODE_LABELS) as GithubDeployCheckMode[])
+                                    .map(v => ({ value: v, label: DEPLOY_MODE_LABELS[v] }))}
+                                  onChange={v => set({ mode: v as GithubDeployCheckMode })}
+                                />
+                              </div>
+                            </div>
+                            <p style={{ fontSize: 11, color: "#9CA3AF", marginTop: 3, lineHeight: 1.7 }}>
+                              既定ブランチ {r.defaultBranch || "（GitHub の既定ブランチ）"} と突き合わせます。
+                              {d.mode === "gate" && (
+                                <><br />
+                                  <span style={{ color: "#B45309" }}>
+                                    このリポジトリへの反映を確認できない間は、このリポジトリのPRが紐付いたチケットが「リリース待ち」のまま残ります。
+                                  </span>
+                                </>
+                              )}
+                            </p>
+                          </div>
+                        );
+                      })}
+
+                      <div style={{ marginTop: multiRepo ? 16 : 10 }}>
                         <label className={labelCls}>マージ前に失敗しているチェックがあるとき</label>
                         <CustomSelect
                           value={requireChecks}

@@ -312,16 +312,19 @@ export function GithubPage() {
    * 本番反映の状態を取る。取れなくても画面は成立するので、失敗は握って何も出さない
    * （押していない処理の失敗をトーストで知らせても直しようがない。BRU13-015 と同じ方針）。
    */
+  // 本番反映の確認はリポジトリごと（KAIZEN202612-013-4）。選んでいるリポジトリの結果を出す。
+  // 「すべて」のときはメインの結果（指定を送らない）
+  const deployRepo = isAllRepos ? "" : repoSel;
   const loadDeploy = useCallback(async () => {
     if (!project?.id) return;
     try {
-      const r = await fetchDeployStatus(project.id);
+      const r = await fetchDeployStatus(project.id, { repo: deployRepo || undefined });
       setDeploy(r.deploy);
     } catch {
       // すでに出している帯は消さない。取得に失敗しただけで消えると
       // 「直った」と誤って読まれる（BUG-02 と同じ考え方）
     }
-  }, [project?.id]);
+  }, [project?.id, deployRepo]);
 
   useEffect(() => {
     if (!project?.id || !access.linked || access.level === "none" || !access.level) return;
@@ -378,7 +381,7 @@ export function GithubPage() {
     if (!project?.id || deployChecking) return;
     setDeployChecking(true);
     try {
-      const r = await runDeployCheck(project.id);
+      const r = await runDeployCheck(project.id, deployRepo || undefined);
       setDeploy(r.deploy);
       if (r.deploy.state === "in-sync") toast("本番は最新です", "success");
     } catch (e) {

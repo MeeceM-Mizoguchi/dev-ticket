@@ -1236,13 +1236,21 @@ export interface GithubDeployStatus {
   error: string | null;
   repo: string | null;
   defaultBranch: string | null;
+  /** どのリポジトリの結果か（表示名。KAIZEN202612-013-4）。古いサーバーでは返らない */
+  repoLabel?: string | null;
+  /** メインのリポジトリの結果か */
+  isMain?: boolean;
 }
 
-/** 外部連携画面の診断（組織のプロジェクトを横に並べる） */
+/** 外部連携画面の診断（組織のプロジェクトを横に並べる）。1行＝1リポジトリ（KAIZEN202612-013-4） */
 export interface GithubDeployOverviewRow {
   projectId: string;
   projectName: string;
   repo: string;
+  /** リポジトリの表示名。プロジェクトのリポジトリが1本なら null */
+  repoLabel?: string | null;
+  /** メインのリポジトリの行か */
+  isMain?: boolean;
   defaultBranch: string | null;
   /** 既定ブランチにブランチ保護が掛かっているか。判定できなければ null */
   branchProtected: boolean | null;

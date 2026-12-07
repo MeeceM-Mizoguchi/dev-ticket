@@ -352,16 +352,19 @@ export function backfillGithubLinks(projectId: string, repo?: string) {
  * 観測結果はサーバー側に保存されていて、古ければ取得のついでに取り直される。
  * fresh を付けると必ず取り直す。
  */
-export function fetchDeployStatus(projectId: string, opts?: { fresh?: boolean }) {
+export function fetchDeployStatus(projectId: string, opts?: { fresh?: boolean; repo?: string }) {
   return call<{ deploy: GithubDeployStatus; level: GithubAccessLevel }>(
-    "deploy-status", { query: { projectId, fresh: opts?.fresh ? 1 : undefined } },
+    "deploy-status", { query: { projectId, fresh: opts?.fresh ? 1 : undefined, repo: opts?.repo || undefined } },
   );
 }
 
-/** 「今すぐ確認する」。本番へ問い合わせて観測をやり直す */
-export function runDeployCheck(projectId: string) {
+/**
+ * 「今すぐ確認する」。本番へ問い合わせて観測をやり直す。
+ * repo … どのリポジトリの確認か（省略したらメイン。KAIZEN202612-013-4）
+ */
+export function runDeployCheck(projectId: string, repo?: string) {
   return call<{ deploy: GithubDeployStatus; level: GithubAccessLevel }>(
-    "deploy-check", { body: { projectId } },
+    "deploy-check", { body: { projectId, repo: repo || undefined } },
   );
 }
 

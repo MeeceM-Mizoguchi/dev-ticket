@@ -498,19 +498,21 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
     }
   };
 
-  /** 1プロジェクトだけ本番反映を確認し直す */
+  /** 1行（＝1リポジトリ）だけ本番反映を確認し直す（KAIZEN202612-013-4） */
   const handleRecheckDeploy = async (row: GithubDeployOverviewRow) => {
-    setRecheckingId(row.projectId);
+    const key = deployRowKey(row);
+    setRecheckingId(key);
     try {
-      const r = await runDeployCheck(row.projectId);
+      const r = await runDeployCheck(row.projectId, row.repo);
       setOverview(prev => prev && ({
         ...prev,
-        rows: prev.rows.map(x => (x.projectId === row.projectId ? { ...x, deploy: r.deploy } : x)),
+        rows: prev.rows.map(x => (deployRowKey(x) === key ? { ...x, deploy: r.deploy } : x)),
       }));
+      const name = row.repoLabel ? `${row.projectName}（${row.repoLabel}）` : row.projectName;
       toast(
-        r.deploy.state === "in-sync" ? `${row.projectName}: 本番は最新です`
-          : r.deploy.state === "behind" ? `${row.projectName}: ${r.deploy.behindBy}コミット未反映です`
-            : `${row.projectName}: ${r.deploy.message ?? "確認できませんでした"}`,
+        r.deploy.state === "in-sync" ? `${name}: 本番は最新です`
+          : r.deploy.state === "behind" ? `${name}: ${r.deploy.behindBy}コミット未反映です`
+            : `${name}: ${r.deploy.message ?? "確認できませんでした"}`,
         r.deploy.state === "in-sync" ? "success" : "error",
       );
     } catch (e) {
@@ -1072,10 +1074,10 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
                 </div>
                 {overview.rows.map((r, i) => (
                   <DeployOverviewRow
-                    key={r.projectId}
+                    key={deployRowKey(r)}
                     row={r}
                     last={i === overview.rows.length - 1}
-                    rechecking={recheckingId === r.projectId}
+                    rechecking={recheckingId === deployRowKey(r)}
                     onRecheck={() => handleRecheckDeploy(r)}
                   />
                 ))}
@@ -1112,6 +1114,11 @@ const cardStyle = { background: "#FFF", border: "1px solid #E5E7EB", borderRadiu
 const DEPLOY_GRACE_LABEL = "30分";
 const DEPLOY_SLACK_LABEL = "2時間";
 
+/** 診断の行の目印。1行＝1リポジトリなので、プロジェクトとリポジトリの組で見分ける（KAIZEN202612-013-4） */
+function deployRowKey(row: Pick<GithubDeployOverviewRow, "projectId" | "repo">): string {
+  return `${row.projectId}|${String(row.repo ?? "").toLowerCase()}`;
+}
+
 /** 診断の1行。状態は「良い／注意／悪い／確認できていない」の4つに落として出す */
 function DeployOverviewRow({ row, last, rechecking, onRecheck }: {
   row: GithubDeployOverviewRow;
@@ -1139,7 +1146,15 @@ function DeployOverviewRow({ row, last, rechecking, onRecheck }: {
   return (
     <div style={{ display: "grid", gridTemplateColumns: "1.2fr 110px 1fr 92px", gap: 10, padding: "9px 12px", alignItems: "center", borderBottom: last ? "none" : "1px solid rgba(26,23,20,0.05)" }}>
       <div style={{ minWidth: 0 }}>
-        <p style={{ fontSize: 13, fontWeight: 600, color: "#1A1714", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{row.projectName}</p>
+        <p style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, fontSize: 13, fontWeight: 600, color: "#1A1714" }}>
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{row.projectName}</span>
+          {/* リポジトリが2本以上のプロジェクトは、どのリポジトリの行かを表示名で出す */}
+          {row.repoLabel && (
+            <span style={{ fontSize: 10, fontWeight: 700, padding: "1px 7px", borderRadius: 10, background: "#EEF2FF", color: "#4338CA", whiteSpace: "nowrap" as const, flexShrink: 0 }}>
+              {row.isMain ? `★ ${row.repoLabel}` : row.repoLabel}
+            </span>
+          )}
+        </p>
         <p style={{ fontSize: 10, color: "#A09790", fontFamily: "var(--font-mono)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{row.repo}</p>
       </div>
 

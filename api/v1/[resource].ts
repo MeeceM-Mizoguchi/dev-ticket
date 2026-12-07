@@ -1305,7 +1305,7 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
     const { data: project, error: projectError } = await sb
       .from("projects").select("deploy_check_mode").eq("id", key.project_id).maybeSingle();
     if (projectError) return res.status(500).json({ error: projectError.message });
-    if (project?.deploy_check_mode === "gate") {
+    if (await hasDeployGate(sb, key.project_id, project?.deploy_check_mode)) {
       target = "waiting-release";
       warnings.push("このプロジェクトは本番への反映を確認してからクローズにする設定のため、「リリース待ち」にしました。本番への反映を確認できたら自動でクローズになります");
     }
@@ -1513,6 +1513,18 @@ async function registeredRepos(sb: SupabaseClient, projectId: string): Promise<s
     .from("projects").select("github_repo_full_name").eq("id", projectId).maybeSingle();
   const repo = projectError ? "" : String(project?.github_repo_full_name ?? "");
   return repo ? [repo] : [];
+}
+
+/**
+ * 本番反映の確認が gate（反映を確かめてからクローズ）のリポジトリがあるか（KAIZEN202612-013-4）。
+ * メインは projects.deploy_check_mode、2本目以降は project_github_repos の行で決まる。
+ * 表が無い環境（SQL 未適用）ではメインだけを見る（今までと同じ）
+ */
+async function hasDeployGate(sb: SupabaseClient, projectId: string, mainMode: unknown): Promise<boolean> {
+  if (mainMode === "gate") return true;
+  const { data, error } = await sb.from("project_github_repos")
+    .select("id").eq("project_id", projectId).eq("is_main", false).eq("deploy_check_mode", "gate").limit(1);
+  return !error && (data?.length ?? 0) > 0;
 }
 
 // ── 担当者への Slack 通知 ─────────────────────────────────────
@@ -2283,7 +2295,7 @@ export async function handleUpdateTicket(sb: SupabaseClient, key: ApiKeyRow, bod
       return res.status(400).json({ error: `「${row.wbs}」は親チケットです。「対応完了」にできるのは子チケットだけです（親は「クローズ」を指定します）` });
     }
     // 本番反映の確認が gate のプロジェクトは、クローズの代わりにリリース待ちにとどめる（ticket-status と同じ）
-    if (target === "released" && project?.deploy_check_mode === "gate") {
+    if (target === "released" && await hasDeployGate(sb, key.project_id, project?.deploy_check_mode)) {
       target = "waiting-release";
       warnings.push("このプロジェクトは本番への反映を確認してからクローズにする設定のため、「リリース待ち」にしました。本番への反映を確認できたら自動でクローズになります");
     }
