@@ -718,11 +718,168 @@ async function resolveGithubPerms(sb: SupabaseClient, caller: Caller, projectId:
   return permsFrom(role?.base_permissions) ?? { ...NO_PERMS };
 }
 
+// ── プロジェクトのリポジトリ（KAIZEN202612-013）──────────────────
+//
+// 1つのプロジェクトに複数のリポジトリを登録できる（表は project_github_repos）。
+// projects.github_repo_full_name などの今の列は、メインのリポジトリの写し。
+// 表が無い環境（add_project_github_repos.sql 未適用）・行が無いプロジェクトでは、
+// projects の列からメインの1本だけを組み立てて、今までと同じに動かす。
+
+interface RepoEntry {
+  /** "owner/name" */
+  repo: string;
+  defaultBranch: string;
+  displayName: string | null;
+  isMain: boolean;
+  /** project_github_repos の行から読んだか（false なら projects の列から作ったもの） */
+  fromTable: boolean;
+  deployCheckUrl: string | null;
+  deployCheckKey: string | null;
+  deployCheckMode: DeployCheckMode;
+  linksBackfilledAt: string | null;
+}
+
+const REPO_COLUMNS =
+  "project_id, repo_full_name, default_branch, display_name, sort_order, is_main, "
+  + "deploy_check_url, deploy_check_key, deploy_check_mode, links_backfilled_at";
+
+/** projects の行（github_repo_full_name など）から、メインの1本を作る */
+function fallbackRepoEntries(project: any): RepoEntry[] {
+  const repo = String(project?.github_repo_full_name ?? "");
+  if (!repo) return [];
+  return [{
+    repo,
+    defaultBranch: String(project?.github_default_branch ?? ""),
+    displayName: null,
+    isMain: true,
+    fromTable: false,
+    deployCheckUrl: project?.deploy_check_url ?? null,
+    deployCheckKey: project?.deploy_check_key ?? null,
+    deployCheckMode: deployMode(project?.deploy_check_mode),
+    linksBackfilledAt: String(project?.github_links_backfilled_repo ?? "") === repo
+      ? (project?.github_links_backfilled_at ?? null) : null,
+  }];
+}
+
+function repoEntryFromRow(r: any): RepoEntry {
+  return {
+    repo: String(r.repo_full_name),
+    defaultBranch: String(r.default_branch ?? ""),
+    displayName: r.display_name ?? null,
+    isMain: !!r.is_main,
+    fromTable: true,
+    deployCheckUrl: r.deploy_check_url ?? null,
+    deployCheckKey: r.deploy_check_key ?? null,
+    deployCheckMode: deployMode(r.deploy_check_mode),
+    linksBackfilledAt: r.links_backfilled_at ?? null,
+  };
+}
+
+/**
+ * 複数のプロジェクトの project_github_repos の行。
+ * 表が無い・読めなかったときは null（呼び出し側は projects の列に戻る）
+ */
+async function fetchRepoRows(sb: SupabaseClient, projectIds: string[]): Promise<any[] | null> {
+  if (!projectIds.length) return [];
+  const { data, error } = await sb.from("project_github_repos").select(REPO_COLUMNS)
+    .in("project_id", projectIds)
+    // 並びが毎回変わらないよう2つ重ねる（BUG-01）
+    .order("sort_order", { ascending: true })
+    .order("id", { ascending: true });
+  if (error) return null;
+  return (data ?? []) as any[];
+}
+
+/** 行（無ければ projects の列）から、プロジェクトのリポジトリの一覧を作る。メインが先頭とは限らない */
+function repoEntriesFor(project: any, rows: any[] | null): RepoEntry[] {
+  const mine = (rows ?? []).filter(r => String(r.project_id) === String(project?.id));
+  if (!mine.length) return fallbackRepoEntries(project);
+  const list = mine.map(repoEntryFromRow);
+  // メインの印が無い（ありえないが念のため）ときは先頭をメインとして扱う
+  if (!list.some(r => r.isMain)) list[0] = { ...list[0], isMain: true };
+  return list;
+}
+
+/** 1つのプロジェクトのリポジトリの一覧（project は projects の行。fallback に使う列を含めること） */
+async function loadProjectRepos(sb: SupabaseClient, project: any): Promise<RepoEntry[]> {
+  return repoEntriesFor(project, await fetchRepoRows(sb, [String(project?.id ?? "")]));
+}
+
+function mainRepoEntry(repos: RepoEntry[]): RepoEntry | null {
+  return repos.find(r => r.isMain) ?? repos[0] ?? null;
+}
+
+/**
+ * 指定されたリポジトリ（無ければメイン）を選ぶ。
+ * 登録されていないリポジトリは 400 で理由を返す（KAIZEN202612-013-3）。
+ * 大文字小文字の違いは同じリポジトリとみなす（GitHub と同じ扱い）
+ */
+function pickRepoEntry(repos: RepoEntry[], requested: unknown): RepoEntry | null {
+  const want = String(requested ?? "").trim();
+  if (!want) return mainRepoEntry(repos);
+  const hit = repos.find(r => r.repo.toLowerCase() === want.toLowerCase());
+  if (!hit) {
+    const names = repos.map(r => r.repo).join(", ");
+    throw new HttpError(400, `リポジトリ「${want}」はこのプロジェクトに登録されていません。${names ? `登録されているリポジトリ: ${names}` : ""}`);
+  }
+  return hit;
+}
+
+// ── PRの紐付けの repo 列（KAIZEN202612-013）────────────────────
+//
+// ticket_github_links・ticket_github_link_candidates に repo 列を足し、一意の条件を
+// 「プロジェクト・チケット・種類・repo・番号」に張り替えた（add_project_github_repos.sql）。
+// SQL を当てる前と後で、書き込むときの onConflict が違う。
+// 当てる前のDBに repo を書くと insert ごと失敗し、当てたあとに古い onConflict を使うと
+// 「一致する一意の条件が無い」で失敗するため、列があるかを確かめてから書き分ける。
+
+const LINK_CONFLICT_LEGACY = "project_id,ticket_id,kind,number";
+const LINK_CONFLICT_REPO = "project_id,ticket_id,kind,repo,number";
+/** 列の有無の確認を覚えておく時間。SQL を当てたあと、この時間のうちに切り替わる */
+const LINK_REPO_COLUMN_TTL_MS = 60_000;
+let linkRepoColumnCache: { at: number; ok: boolean } | null = null;
+
+async function hasLinkRepoColumn(sb: SupabaseClient): Promise<boolean> {
+  const now = Date.now();
+  if (linkRepoColumnCache && now - linkRepoColumnCache.at < LINK_REPO_COLUMN_TTL_MS) return linkRepoColumnCache.ok;
+  const { error } = await sb.from("ticket_github_links").select("repo").limit(1);
+  if (!error) {
+    linkRepoColumnCache = { at: now, ok: true };
+    return true;
+  }
+  // 列が無いと分かったときだけ覚える。一時的な失敗は覚えず、前回の結果（無ければ「無い」）を使う
+  const msg = String(error.message ?? "");
+  if (error.code === "42703" || error.code === "PGRST204" || msg.includes("repo")) {
+    linkRepoColumnCache = { at: now, ok: false };
+    return false;
+  }
+  return linkRepoColumnCache?.ok ?? false;
+}
+
+function linkConflict(hasRepo: boolean): string {
+  return hasRepo ? LINK_CONFLICT_REPO : LINK_CONFLICT_LEGACY;
+}
+
+/** 紐付けの行を突き合わせるキー。repo 列が無いDBでは repo を見ない */
+function linkKey(hasRepo: boolean, ticketId: unknown, repo: unknown, number: unknown): string {
+  return `${ticketId}#${hasRepo ? String(repo ?? "").toLowerCase() : ""}#${number}`;
+}
+
+/** 書き込む行に repo を足す（列が無いDBでは足さない） */
+function withLinkRepo<T extends Record<string, unknown>>(hasRepo: boolean, row: T, repo: string): T {
+  return hasRepo ? { ...row, repo } : row;
+}
+
 interface ProjectCtx {
   id: string;
   organizationId: string | null;
+  /** 今回の操作の対象のリポジトリ（指定が無ければメイン） */
   repo: string;
   defaultBranch: string;
+  /** 今回の操作の対象のリポジトリの設定 */
+  repoEntry: RepoEntry;
+  /** プロジェクトに登録したすべてのリポジトリ */
+  repos: RepoEntry[];
   installationId: string;
   /** 表示用の1段階。3軸を畳んだもの（応答の level はこれ） */
   level: GithubLevel;
@@ -767,17 +924,20 @@ const NEED_AXIS: Record<Exclude<GithubNeed, "view">, keyof GithubPerms> = {
  */
 async function projectContext(
   sb: SupabaseClient, caller: Caller, projectId: string, need: GithubNeed,
-  opts?: { installation?: boolean },
+  /** repo … 操作するリポジトリ（"owner/name"）。省略したらメイン（KAIZEN202612-013） */
+  opts?: { installation?: boolean; repo?: unknown },
 ): Promise<ProjectCtx> {
   // 権限の解決はプロジェクト行を必要としないので、待たずに並行して走らせる。
   // 直列にすると、チケットを開くたびにSupabaseへの往復がそのぶん積み上がる（BRU13-023）。
-  // アクセス不可で弾く場合に権限クエリが1回無駄になるが、判定順は下で従来どおり保つ
-  const [{ data: project }, perms] = await Promise.all([
+  // アクセス不可で弾く場合に権限クエリが1回無駄になるが、判定順は下で従来どおり保つ。
+  // 登録したリポジトリの一覧も同じく並行して読む
+  const [{ data: project }, perms, repoRows] = await Promise.all([
     sb.from("projects")
-      .select("id, organization_id, members, github_repo_full_name, github_default_branch, github_enabled, deploy_check_mode, require_checks_mode")
+      .select("id, organization_id, members, github_repo_full_name, github_default_branch, github_enabled, deploy_check_url, deploy_check_key, deploy_check_mode, require_checks_mode")
       .eq("id", projectId)
       .maybeSingle(),
     resolveGithubPerms(sb, caller, projectId),
+    fetchRepoRows(sb, [projectId]),
   ]);
   if (!project) throw new HttpError(404, "プロジェクトが見つかりません。");
 
@@ -800,10 +960,12 @@ async function projectContext(
     throw new HttpError(403, NEED_MESSAGE[need]);
   }
 
-  const repo = (project.github_repo_full_name as string | null) ?? "";
-  if (!repo || project.github_enabled !== true) {
+  const repos = repoEntriesFor(project, repoRows);
+  if (!repos.length || project.github_enabled !== true) {
     throw new HttpError(409, "このプロジェクトにはGitHubリポジトリが紐付いていません。");
   }
+  const entry = pickRepoEntry(repos, opts?.repo)!;
+  const repo = entry.repo;
 
   // 紐付いたリポジトリの owner で、どのGitHubアカウントの接続を使うかが決まる
   const installationId = opts?.installation === false ? "" : await getInstallationId(sb, orgId, repo);
@@ -811,7 +973,9 @@ async function projectContext(
     id: projectId,
     organizationId: orgId,
     repo,
-    defaultBranch: (project.github_default_branch as string | null) || "",
+    defaultBranch: entry.defaultBranch,
+    repoEntry: entry,
+    repos,
     installationId,
     level: toLegacyLevel(perms),
     perms,
@@ -1706,7 +1870,7 @@ const DEPLOY_PROJECT_COLUMNS =
   + "deploy_check_url, deploy_check_key, deploy_check_mode, require_checks_mode";
 
 async function handleDeployStatus(sb: SupabaseClient, caller: Caller, req: any, res: any) {
-  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { installation: false });
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { installation: false, repo: req.query?.repo });
   const { data: project } = await sb.from("projects").select(DEPLOY_PROJECT_COLUMNS).eq("id", ctx.id).maybeSingle();
   if (!project) throw new HttpError(404, "プロジェクトが見つかりません。");
 
@@ -1732,7 +1896,7 @@ async function handleDeployStatus(sb: SupabaseClient, caller: Caller, req: any, 
 async function handleDeployCheck(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
-  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false });
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
   const { data: project } = await sb.from("projects").select(DEPLOY_PROJECT_COLUMNS).eq("id", ctx.id).maybeSingle();
   if (!project) throw new HttpError(404, "プロジェクトが見つかりません。");
   if (!deployActive(project)) {
@@ -2231,10 +2395,12 @@ async function syncProjectReleases(
   const token = await installationToken(installationId);
 
   const ticketIds = (tickets ?? []).map(t => (t as any).id);
-  const { data: links } = ticketIds.length
-    ? await sb.from("ticket_github_links").select("ticket_id, number")
-      .eq("project_id", project.id).eq("kind", "pull").in("ticket_id", ticketIds)
-    : { data: [] as any[] };
+  // このリポジトリのPRの紐付けだけを見る（別のリポジトリの同じ番号と混ぜない。KAIZEN202612-013）
+  const hasRepo = await hasLinkRepoColumn(sb);
+  let linksQ = sb.from("ticket_github_links").select("ticket_id, number")
+    .eq("project_id", project.id).eq("kind", "pull").in("ticket_id", ticketIds);
+  if (hasRepo) linksQ = linksQ.eq("repo", repo);
+  const { data: links } = ticketIds.length ? await linksQ : { data: [] as any[] };
 
   // ① 更新の新しい順にPRを遡り、WBS番号で突き合わせる。
   //    紐付けが1件も無いチケットはここで拾う（マージ済みPRは open の一覧に出ないため）。
@@ -2326,7 +2492,7 @@ async function syncProjectReleases(
     // 走査で見つけた分は紐付けとしても残す（チケットから辿れるようにするため）
     for (const m of merged) {
       if (linked.includes(m.number)) continue;
-      newLinks.push({
+      newLinks.push(withLinkRepo(hasRepo, {
         project_id: project.id,
         ticket_id: t.id,
         kind: "pull",
@@ -2336,7 +2502,7 @@ async function syncProjectReleases(
         url: m.url,
         auto_linked: true,
         auto_reason: m.reason,
-      });
+      } as Record<string, unknown>, repo));
     }
   }
   if (!targets.length) return;
@@ -2352,15 +2518,12 @@ async function syncProjectReleases(
 
   if (newLinks.length) {
     await sb.from("ticket_github_links")
-      .upsert(newLinks, { onConflict: "project_id,ticket_id,kind,number" });
+      .upsert(newLinks, { onConflict: linkConflict(hasRepo) });
   }
 
   // 一覧の表示に使う紐付けの状態も合わせておく
   const mergedNumbers = Array.from(new Set(targets.flatMap(t => t.pulls)));
-  if (mergedNumbers.length) {
-    await sb.from("ticket_github_links").update({ state: "merged" })
-      .eq("project_id", project.id).eq("kind", "pull").in("number", mergedNumbers);
-  }
+  if (mergedNumbers.length) await markLinksMerged(sb, project.id, repo, mergedNumbers);
 
   await sb.from("github_action_logs").insert(targets.map(t => ({
     project_id: project.id,
@@ -2482,14 +2645,12 @@ async function githubWebhook(sb: SupabaseClient, req: any, res: any) {
     return res.status(200).json({ ok: true, skipped: "対象を特定できませんでした" });
   }
 
-  const { data: projects } = await sb.from("projects")
-    .select(DEPLOY_PROJECT_COLUMNS)
-    .eq("github_repo_full_name", repo).eq("github_enabled", true);
-  if (!projects?.length) return res.status(200).json({ ok: true, skipped: "未接続のリポジトリ" });
+  const projects = await projectsForRepo(sb, repo);
+  if (!projects.length) return res.status(200).json({ ok: true, skipped: "未接続のリポジトリ" });
 
-  for (const p of projects as any[]) {
+  for (const { project: p, repo: registered } of projects) {
     try {
-      await applyPullRequestEvent(sb, p, number);
+      await applyPullRequestEvent(sb, p, registered, number);
     } catch (e) {
       // 1プロジェクトの失敗で他を止めない。GitHub には受領を返す
       console.error("[github webhook]", p.id, (e as Error)?.message);
@@ -2498,15 +2659,38 @@ async function githubWebhook(sb: SupabaseClient, req: any, res: any) {
   return res.status(200).json({ ok: true, projects: projects.length });
 }
 
+/**
+ * そのリポジトリを登録しているプロジェクト（GitHub連携を有効にしているもの）。
+ * project_github_repos に登録したもの（2本目以降のリポジトリ）と、メインの写しの
+ * projects.github_repo_full_name の両方から探す（KAIZEN202612-013）。
+ * repo … プロジェクトに登録されている綴りのリポジトリ名
+ */
+async function projectsForRepo(sb: SupabaseClient, repo: string): Promise<{ project: any; repo: string }[]> {
+  const found = new Map<string, string>();
+  const { data: rows, error } = await sb.from("project_github_repos")
+    .select("project_id, repo_full_name").eq("repo_full_name", repo);
+  if (!error) for (const r of (rows ?? []) as any[]) found.set(String(r.project_id), String(r.repo_full_name));
+  const { data: legacy } = await sb.from("projects").select("id, github_repo_full_name")
+    .eq("github_repo_full_name", repo);
+  for (const p of (legacy ?? []) as any[]) if (!found.has(String(p.id))) found.set(String(p.id), String(p.github_repo_full_name));
+  if (!found.size) return [];
+
+  const { data: projects } = await sb.from("projects")
+    .select(DEPLOY_PROJECT_COLUMNS)
+    .in("id", Array.from(found.keys())).eq("github_enabled", true)
+    .order("id", { ascending: true });
+  return ((projects ?? []) as any[]).map(p => ({ project: p, repo: found.get(String(p.id))! }));
+}
+
 /** 通知されたPRを GitHub から引き直し、紐付けとリリース反映を行う */
-async function applyPullRequestEvent(sb: SupabaseClient, project: any, number: number) {
-  const installationId = await getInstallationId(sb, project.organization_id, project.github_repo_full_name);
+async function applyPullRequestEvent(sb: SupabaseClient, project: any, repo: string, number: number) {
+  const installationId = await getInstallationId(sb, project.organization_id, repo);
   const token = await installationToken(installationId);
   // payload を信用せず必ず引き直す。ここが偽の通知に対する歯止めになっている
-  const pr = await gh(token, `/repos/${project.github_repo_full_name}/pulls/${number}`);
+  const pr = await gh(token, `/repos/${repo}/pulls/${number}`);
   if (!pr?.number) return;
 
-  await autoLink(sb, project.id, String(project.github_repo_full_name ?? ""), [mapPull(pr)]);
+  await autoLink(sb, project.id, repo, [mapPull(pr)]);
   await syncProjectReleases(sb, project, {
     projectId: project.id, projectName: project.name ?? "", released: [],
   }, SYNC_INTERACTIVE);
@@ -3005,7 +3189,7 @@ async function handleRepos(sb: SupabaseClient, caller: Caller, req: any, res: an
 }
 
 async function handlePulls(sb: SupabaseClient, caller: Caller, req: any, res: any) {
-  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view");
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
   const token = await installationToken(ctx.installationId);
 
   // light=1 … 番号・タイトル・検出WBSだけあればよい呼び出し（チケット詳細の紐付け候補）。
@@ -3070,7 +3254,7 @@ async function handlePulls(sb: SupabaseClient, caller: Caller, req: any, res: an
 }
 
 async function handlePull(sb: SupabaseClient, caller: Caller, req: any, res: any) {
-  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view");
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
   const number = Number(req.query?.number ?? 0);
   if (!number) throw new HttpError(400, "PR番号が不正です。");
 
@@ -3104,7 +3288,7 @@ async function handlePull(sb: SupabaseClient, caller: Caller, req: any, res: any
 }
 
 async function handleIssues(sb: SupabaseClient, caller: Caller, req: any, res: any) {
-  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view");
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
   const token = await installationToken(ctx.installationId);
   const list = await gh(token, `/repos/${ctx.repo}/issues?state=open&per_page=50&sort=updated&direction=desc`);
   // /issues は PR も返すので、pull_request を持つものを外す
@@ -3122,7 +3306,7 @@ async function handleIssues(sb: SupabaseClient, caller: Caller, req: any, res: a
 }
 
 async function handleCommits(sb: SupabaseClient, caller: Caller, req: any, res: any) {
-  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view");
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
   const token = await installationToken(ctx.installationId);
   const branch = String(req.query?.branch ?? "") || ctx.defaultBranch;
   const q = branch ? `&sha=${encodeURIComponent(branch)}` : "";
@@ -3140,7 +3324,7 @@ async function handleCommits(sb: SupabaseClient, caller: Caller, req: any, res: 
 }
 
 async function handleBranches(sb: SupabaseClient, caller: Caller, req: any, res: any) {
-  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view");
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
   const token = await installationToken(ctx.installationId);
   // 1ページ（100件）で打ち切ると、ブランチ数が多いリポジトリで新しいブランチが一覧にも
   // PR作成ダイアログの選択肢にも出てこないため、全ページ辿る
@@ -3224,7 +3408,7 @@ async function ghPaged(token: string, path: string, pages: number): Promise<any[
 }
 
 async function handlePendingBranches(sb: SupabaseClient, caller: Caller, req: any, res: any) {
-  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view");
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
   const token = await installationToken(ctx.installationId);
   const [owner, name] = ctx.repo.split("/");
 
@@ -3393,13 +3577,17 @@ async function ticketsByWbs(
 /** PostgREST が1リクエストで返す上限。これを超える件数は分割して読む */
 const REST_PAGE_SIZE = 1000;
 
-/** このプロジェクトのPR紐付けを全件。件数が上限を超えても取りこぼさないよう分割して読む */
-async function allPullLinks(sb: SupabaseClient, projectId: string): Promise<any[]> {
+/**
+ * このプロジェクトのPR紐付けを全件。件数が上限を超えても取りこぼさないよう分割して読む。
+ * hasRepo … repo 列があるDBか（あれば repo も読む。KAIZEN202612-013）
+ */
+async function allPullLinks(sb: SupabaseClient, projectId: string, hasRepo = false): Promise<any[]> {
   const out: any[] = [];
+  const cols = `id, ticket_id, number, auto_linked, state, title, url, wbs_spelling${hasRepo ? ", repo" : ""}`;
   for (let from = 0; ; from += REST_PAGE_SIZE) {
     const { data } = await sb
       .from("ticket_github_links")
-      .select("id, ticket_id, number, auto_linked, state, title, url, wbs_spelling")
+      .select(cols)
       .eq("project_id", projectId).eq("kind", "pull")
       .order("id").range(from, from + REST_PAGE_SIZE - 1);
     const page = (data ?? []) as any[];
@@ -3443,14 +3631,16 @@ async function linkByBranch(sb: SupabaseClient, projectId: string, repo: string,
   const byBranch = await branchTicketMap(sb, projectId, repo, pulls.map(p => String(p.head ?? "")));
   if (!byBranch.size) return;
 
-  const existing = await allPullLinks(sb, projectId);
-  const before = new Map(existing.map(e => [`${e.ticket_id}#${e.number}`, e]));
+  // 別のリポジトリの同じ番号のPRを区別する（KAIZEN202612-013）
+  const hasRepo = await hasLinkRepoColumn(sb);
+  const existing = await allPullLinks(sb, projectId, hasRepo);
+  const before = new Map(existing.map(e => [linkKey(hasRepo, e.ticket_id, e.repo, e.number), e]));
 
   const toUpsert: Record<string, unknown>[] = [];
   for (const p of pulls) {
     const ticketId = byBranch.get(String(p.head ?? ""));
     if (!ticketId) continue;
-    const row = {
+    const row = withLinkRepo(hasRepo, {
       project_id: projectId,
       ticket_id: ticketId,
       kind: "pull",
@@ -3460,15 +3650,15 @@ async function linkByBranch(sb: SupabaseClient, projectId: string, repo: string,
       url: p.url,
       auto_linked: true,
       auto_reason: `ブランチ ${p.head}（Dev Ticketで作成）`,
-    };
-    const prev = before.get(`${ticketId}#${p.number}`);
+    } as Record<string, unknown>, repo);
+    const prev = before.get(linkKey(hasRepo, ticketId, repo, p.number));
     const next = prev?.auto_linked === false ? { ...row, auto_linked: false, auto_reason: null } : row;
     // 中身が変わっていない行は書かない（全PRを渡して呼ばれることがあるため）
     if (prev && prev.state === next.state && prev.title === next.title && prev.url === next.url) continue;
     toUpsert.push(next);
   }
   if (!toUpsert.length) return;
-  await sb.from("ticket_github_links").upsert(toUpsert, { onConflict: "project_id,ticket_id,kind,number" });
+  await sb.from("ticket_github_links").upsert(toUpsert, { onConflict: linkConflict(hasRepo) });
 }
 
 /**
@@ -3518,8 +3708,12 @@ async function autoLink(sb: SupabaseClient, projectId: string, repo: string, pul
   }
   if (!pullsByKey.size) return;
 
-  const existing = await allPullLinks(sb, projectId);
-  const before = new Map(existing.map(e => [`${e.ticket_id}#${e.number}`, e]));
+  // 紐付けは「どのリポジトリの何番か」で見分ける。別のリポジトリの同じ番号のPRを
+  // 同じものとして扱わないため（KAIZEN202612-013）。repo 列が無いDBでは今までどおり番号だけで見る
+  const hasRepo = await hasLinkRepoColumn(sb);
+  const existing = await allPullLinks(sb, projectId, hasRepo);
+  const before = new Map(existing.map(e => [linkKey(hasRepo, e.ticket_id, e.repo, e.number), e]));
+  const sameRepo = (e: any) => !hasRepo || String(e.repo ?? "").toLowerCase() === repo.toLowerCase();
 
   // WBS番号ごとに、綴りが何通りあるかを数える。
   // 既に紐付いている行の綴りも見る。前回のWebhookで入った demo-071 と、
@@ -3536,7 +3730,7 @@ async function autoLink(sb: SupabaseClient, projectId: string, repo: string, pul
     for (const p of ps) add(k, (p.detectedSpellings ?? {})[k]);
     const ticketIds = new Set((ticketsByKey.get(k) ?? []).map(t => t.id));
     for (const e of existing) {
-      if (ticketIds.has(e.ticket_id) && !incoming.has(e.number)) add(k, e.wbs_spelling);
+      if (ticketIds.has(e.ticket_id) && !(sameRepo(e) && incoming.has(e.number))) add(k, e.wbs_spelling);
     }
   }
 
@@ -3550,7 +3744,7 @@ async function autoLink(sb: SupabaseClient, projectId: string, repo: string, pul
 
     for (const t of ts) {
       for (const p of ps) {
-        const row = {
+        const row = withLinkRepo(hasRepo, {
           project_id: projectId,
           ticket_id: t.id,
           kind: "pull",
@@ -3558,7 +3752,7 @@ async function autoLink(sb: SupabaseClient, projectId: string, repo: string, pul
           title: p.title,
           state: p.merged ? "merged" : p.state,
           url: p.url,
-        };
+        } as Record<string, unknown>, repo);
         if (!ambiguous) {
           rows.push({ ...row, auto_linked: true, auto_reason: p.autoReason ?? null, wbs_spelling: (p.detectedSpellings ?? {})[k] ?? null });
           continue;
@@ -3566,7 +3760,7 @@ async function autoLink(sb: SupabaseClient, projectId: string, repo: string, pul
         candidates.push({ ...row, wbs_key: k, spelling: (p.detectedSpellings ?? {})[k] ?? null, auto_reason: p.autoReason ?? null });
         // 綴りが割れる前に自動で付けてしまった紐付けは引っ込める。
         // 人が選んだもの・手で付けたもの（auto_linked=false）はそのまま残す
-        const prev = before.get(`${t.id}#${p.number}`);
+        const prev = before.get(linkKey(hasRepo, t.id, repo, p.number));
         if (prev?.auto_linked === true) withdrawIds.push(prev.id);
       }
     }
@@ -3575,7 +3769,7 @@ async function autoLink(sb: SupabaseClient, projectId: string, repo: string, pul
   if (candidates.length) {
     // 既にある候補は上書きしない。人が選び終えた印（resolved_at）を消さないため
     await sb.from("ticket_github_link_candidates")
-      .upsert(candidates, { onConflict: "project_id,ticket_id,kind,number", ignoreDuplicates: true });
+      .upsert(candidates, { onConflict: linkConflict(hasRepo), ignoreDuplicates: true });
   }
   if (withdrawIds.length) {
     await sb.from("ticket_github_links").delete().in("id", withdrawIds);
@@ -3583,7 +3777,7 @@ async function autoLink(sb: SupabaseClient, projectId: string, repo: string, pul
 
   const toUpsert: Record<string, unknown>[] = [];
   for (const r of rows) {
-    const prev = before.get(`${r.ticket_id}#${r.number}`);
+    const prev = before.get(linkKey(hasRepo, r.ticket_id, repo, r.number));
     // 手動で付けた紐付け（auto_linked=false）を自動で上書きしない
     const row = prev?.auto_linked === false ? { ...r, auto_linked: false, auto_reason: null } : r;
     if (prev && prev.state === row.state && prev.title === row.title && prev.url === row.url
@@ -3592,7 +3786,7 @@ async function autoLink(sb: SupabaseClient, projectId: string, repo: string, pul
   }
   if (!toUpsert.length) return;
 
-  await sb.from("ticket_github_links").upsert(toUpsert, { onConflict: "project_id,ticket_id,kind,number" });
+  await sb.from("ticket_github_links").upsert(toUpsert, { onConflict: linkConflict(hasRepo) });
 }
 
 /**
@@ -3602,8 +3796,7 @@ async function autoLink(sb: SupabaseClient, projectId: string, repo: string, pul
  * されたPRが永久に紐付かない。リポジトリを紐付けた直後に1回だけ走らせて過去分を埋める。
  * 全PRの走査を伴うので、定期実行では行わない。
  */
-async function backfillProjectLinks(sb: SupabaseClient, project: any): Promise<number> {
-  const repo = String(project.github_repo_full_name ?? "");
+async function backfillProjectLinks(sb: SupabaseClient, project: any, repo: string): Promise<number> {
   const installationId = await getInstallationId(sb, (project.organization_id as string | null) ?? null, repo);
   const token = await installationToken(installationId);
 
@@ -3625,29 +3818,41 @@ async function backfillProjectLinks(sb: SupabaseClient, project: any): Promise<n
 
 /**
  * リポジトリを紐付けた直後の穴埋め。画面から保存のたびに呼ばれるので、
- * 同じリポジトリでは1回しか走らせない。別のリポジトリへ付け替えたときは
- * 対象のPRが変わるので、もう一度だけ走らせる。
+ * 同じリポジトリでは1回しか走らせない。別のリポジトリへ付け替えたとき・追加したときは
+ * 対象のPRが変わるので、そのリポジトリだけもう一度走らせる。
+ *
+ * body.repo … 穴埋めするリポジトリ。省略したら、まだ穴埋めしていない登録済みのリポジトリすべて
+ * （KAIZEN202612-013。実行した日時はリポジトリごとに project_github_repos.links_backfilled_at へ残す）
  */
 async function handleBackfillLinks(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
-  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge");
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge", { installation: false, repo: body.repo });
 
   const { data: project } = await sb.from("projects")
-    .select("id, organization_id, github_repo_full_name, github_links_backfilled_repo")
+    .select("id, organization_id, github_repo_full_name, github_default_branch, github_links_backfilled_repo, github_links_backfilled_at")
     .eq("id", ctx.id).maybeSingle();
   if (!project) throw new HttpError(404, "プロジェクトが見つかりません。");
 
-  const repo = String((project as any).github_repo_full_name ?? "");
-  if (String((project as any).github_links_backfilled_repo ?? "") === repo) {
-    return res.status(200).json({ ok: true, skipped: true, scanned: 0 });
-  }
+  const targets = (String(body.repo ?? "").trim() ? [ctx.repoEntry] : ctx.repos).filter(r => !r.linksBackfilledAt);
+  if (!targets.length) return res.status(200).json({ ok: true, skipped: true, scanned: 0 });
 
-  const scanned = await backfillProjectLinks(sb, project);
-  await sb.from("projects").update({
-    github_links_backfilled_repo: repo,
-    github_links_backfilled_at: new Date().toISOString(),
-  }).eq("id", ctx.id);
+  let scanned = 0;
+  for (const t of targets) {
+    scanned += await backfillProjectLinks(sb, project, t.repo);
+    const now = new Date().toISOString();
+    if (t.fromTable) {
+      await sb.from("project_github_repos").update({ links_backfilled_at: now })
+        .eq("project_id", ctx.id).eq("repo_full_name", t.repo);
+    }
+    // メインは今までの列にも残す（更新前のコード・表が無い環境は、こちらで判定している）
+    if (t.isMain) {
+      await sb.from("projects").update({
+        github_links_backfilled_repo: t.repo,
+        github_links_backfilled_at: now,
+      }).eq("id", ctx.id);
+    }
+  }
 
   return res.status(200).json({ ok: true, skipped: false, scanned });
 }
@@ -3687,6 +3892,8 @@ function mapLink(r: any) {
     url: r.url ?? null,
     autoLinked: !!r.auto_linked,
     autoReason: r.auto_reason ?? null,
+    /** どのリポジトリのPRか（KAIZEN202612-013）。repo 列が無いDB・移行前の行は null */
+    repo: r.repo || null,
   };
 }
 
@@ -3700,7 +3907,7 @@ function mapLink(r: any) {
  *    （使うのは GitHub画面のPR一覧＝ticketId 指定なしの呼び出しだけ）
  */
 async function handleLinks(sb: SupabaseClient, caller: Caller, req: any, res: any) {
-  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { installation: false });
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { installation: false, repo: req.query?.repo });
   const ticketId = String(req.query?.ticketId ?? "");
 
   let q = sb.from("ticket_github_links").select("*").eq("project_id", ctx.id);
@@ -3727,12 +3934,16 @@ async function handleLinks(sb: SupabaseClient, caller: Caller, req: any, res: an
  * チケット詳細を開くたびに走っても handleLinks と同じくらい軽い。
  */
 async function handleTicketBranches(sb: SupabaseClient, caller: Caller, req: any, res: any) {
-  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { installation: false });
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { installation: false, repo: req.query?.repo });
   const ticketId = String(req.query?.ticketId ?? "");
 
+  // repo の指定が無ければ、登録したすべてのリポジトリのブランチ（KAIZEN202612-013）。
+  // 登録から外したリポジトリのブランチは出さない（同名のブランチへ誤って紐付けないため）
+  const repoFilter = String(req.query?.repo ?? "").trim() ? [ctx.repo] : ctx.repos.map(r => r.repo);
   let q = sb.from("ticket_github_branches").select("*")
-    .eq("project_id", ctx.id).eq("repo", ctx.repo)
-    .order("created_at", { ascending: false });
+    .eq("project_id", ctx.id).in("repo", repoFilter)
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: false });
   if (ticketId) q = q.eq("ticket_id", ticketId);
   const { data } = await q;
   const rows = (data ?? []) as any[];
@@ -3786,6 +3997,7 @@ function mapCandidate(r: any) {
     state: r.state ?? null,
     url: r.url ?? null,
     autoReason: r.auto_reason ?? null,
+    repo: r.repo || null,
   };
 }
 
@@ -3799,29 +4011,39 @@ function mapCandidate(r: any) {
 async function handleResolveCandidate(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
-  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge");
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge", { repo: body.repo });
   const ticketId = String(body.ticketId ?? "");
   const number = Number(body.number ?? 0);
   if (!ticketId || !number) throw new HttpError(400, "選択された候補が不正です。");
 
   const { data: group } = await sb.from("ticket_github_link_candidates").select("*")
     .eq("project_id", ctx.id).eq("ticket_id", ticketId).is("resolved_at", null);
-  const chosen = (group ?? []).find(c => Number((c as any).number) === number);
+  // 別のリポジトリの同じ番号を区別する。repo の指定が無い（更新前の画面）ときは番号だけで探す（KAIZEN202612-013）
+  const hasRepo = await hasLinkRepoColumn(sb);
+  const wantRepo = String(body.repo ?? "").trim().toLowerCase();
+  const sameRepoAs = (c: any, repo: string) => !hasRepo || String(c.repo ?? "").toLowerCase() === repo.toLowerCase();
+  const chosen = (group ?? []).find(c => Number((c as any).number) === number
+    && (!wantRepo || !hasRepo || String((c as any).repo ?? "").toLowerCase() === wantRepo));
   if (!chosen) throw new HttpError(404, "候補が見つかりません。すでに解決済みの可能性があります。");
+  const chosenRepo = String((chosen as any).repo ?? "") || ctx.repo;
 
   const wbsKey = String((chosen as any).wbs_key ?? "");
   const siblings = (group ?? []).filter(c => String((c as any).wbs_key ?? "") === wbsKey);
 
   // 選ばれなかったPRの自動紐付けを外す。人が付けたもの（auto_linked=false）は触らない
-  const drop = siblings.filter(c => Number((c as any).number) !== number).map(c => Number((c as any).number));
-  if (drop.length) {
-    await sb.from("ticket_github_links").delete()
+  const drop = siblings.filter(c => (c as any).id !== (chosen as any).id);
+  for (const c of drop) {
+    // 選んだものと同じリポジトリ・同じ番号の行は消さない（下で付け直す）
+    if (Number((c as any).number) === number && sameRepoAs(c, chosenRepo)) continue;
+    let del = sb.from("ticket_github_links").delete()
       .eq("project_id", ctx.id).eq("ticket_id", ticketId).eq("kind", "pull")
-      .eq("auto_linked", true).in("number", drop);
+      .eq("auto_linked", true).eq("number", Number((c as any).number));
+    if (hasRepo) del = del.eq("repo", String((c as any).repo ?? ""));
+    await del;
   }
 
   // 人が選んだ紐付けは auto_linked=false で残す。以後の自動処理で書き換えられない
-  await sb.from("ticket_github_links").upsert({
+  await sb.from("ticket_github_links").upsert(withLinkRepo(hasRepo, {
     project_id: ctx.id,
     ticket_id: ticketId,
     kind: (chosen as any).kind ?? "pull",
@@ -3833,7 +4055,7 @@ async function handleResolveCandidate(sb: SupabaseClient, caller: Caller, req: a
     auto_linked: false,
     auto_reason: null,
     wbs_spelling: (chosen as any).spelling ?? null,
-  }, { onConflict: "project_id,ticket_id,kind,number" });
+  } as Record<string, unknown>, chosenRepo), { onConflict: linkConflict(hasRepo) });
 
   const now = new Date().toISOString();
   await sb.from("ticket_github_link_candidates")
@@ -3848,7 +4070,7 @@ async function handleResolveCandidate(sb: SupabaseClient, caller: Caller, req: a
 async function handleLink(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
-  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge");
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge", { repo: body.repo });
   const ticketId = String(body.ticketId ?? "");
   const kind = body.kind === "issue" ? "issue" : "pull";
   const number = Number(body.number ?? 0);
@@ -3858,7 +4080,8 @@ async function handleLink(sb: SupabaseClient, caller: Caller, req: any, res: any
   const path = kind === "pull" ? `/repos/${ctx.repo}/pulls/${number}` : `/repos/${ctx.repo}/issues/${number}`;
   const item = await gh(token, path);
 
-  const { data, error } = await sb.from("ticket_github_links").upsert({
+  const hasRepo = await hasLinkRepoColumn(sb);
+  const { data, error } = await sb.from("ticket_github_links").upsert(withLinkRepo(hasRepo, {
     project_id: ctx.id,
     ticket_id: ticketId,
     kind,
@@ -3869,7 +4092,7 @@ async function handleLink(sb: SupabaseClient, caller: Caller, req: any, res: any
     linked_by: caller.id,
     auto_linked: false,
     auto_reason: null,
-  }, { onConflict: "project_id,ticket_id,kind,number" }).select("*").maybeSingle();
+  } as Record<string, unknown>, ctx.repo), { onConflict: linkConflict(hasRepo) }).select("*").maybeSingle();
   if (error) throw new HttpError(500, "紐付けの保存に失敗しました。");
 
   return res.status(200).json({ link: data ? mapLink(data) : null });
@@ -3878,7 +4101,7 @@ async function handleLink(sb: SupabaseClient, caller: Caller, req: any, res: any
 async function handleUnlink(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
-  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge");
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge", { repo: body.repo });
   const id = Number(body.id ?? 0);
   if (!id) throw new HttpError(400, "対象が不正です。");
 
@@ -4062,7 +4285,7 @@ function branchNameError(name: string): string | null {
 async function handleCreateBranch(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
-  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "branch");
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "branch", { repo: body.repo });
 
   // refs/heads/ を付けて書く人がいるので、受け取り側で剥がす（弾くほどのことではない）
   const name = String(body.name ?? "").trim().replace(/^refs\/heads\//, "");
@@ -4143,7 +4366,7 @@ async function handleCreateBranch(sb: SupabaseClient, caller: Caller, req: any, 
 async function handleCreatePull(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
-  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "create-pull");
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "create-pull", { repo: body.repo });
   const r = await createPull(sb, ctx, caller, body);
   return res.status(r.status).json(r.body);
 }
@@ -4358,7 +4581,7 @@ function parseMergeNumbers(raw: unknown): number[] {
 async function handleMergePrecheck(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
-  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge");
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge", { repo: body.repo });
   const numbers = parseMergeNumbers(body.numbers);
 
   const token = await installationToken(ctx.installationId);
@@ -4444,18 +4667,21 @@ function overrideReason(body: Record<string, any>): string {
  *
  * 表示用の更新なので、書けなくてもマージの結果は変えない。
  */
-async function markLinksMerged(sb: SupabaseClient, projectId: string, numbers: number[]) {
+async function markLinksMerged(sb: SupabaseClient, projectId: string, repo: string, numbers: number[]) {
   if (!numbers.length) return;
   try {
-    await sb.from("ticket_github_links").update({ state: "merged" })
+    // 別のリポジトリの同じ番号のPRまで「マージ済み」にしない（KAIZEN202612-013）
+    let q = sb.from("ticket_github_links").update({ state: "merged" })
       .eq("project_id", projectId).eq("kind", "pull").in("number", numbers);
+    if (await hasLinkRepoColumn(sb)) q = q.eq("repo", repo);
+    await q;
   } catch { /* 表示用。落ちてもマージの結果には影響させない */ }
 }
 
 async function handleMerge(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
-  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge");
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge", { repo: body.repo });
   const number = Number(body.number ?? 0);
   const method = ["merge", "squash", "rebase"].includes(body.method) ? body.method : "squash";
   if (!number) throw new HttpError(400, "PR番号が不正です。");
@@ -4517,7 +4743,7 @@ async function mergePull(
         },
       }));
     await writeLog(sb, ctx, caller, "merge", number, "ok", `${method} / ${result?.sha ?? ""}`);
-    await markLinksMerged(sb, ctx.id, [number]);
+    await markLinksMerged(sb, ctx.id, ctx.repo, [number]);
     // マージした直後に「リリース待ち → リリース済み」を反映する
     await syncReleasesNow(sb, ctx.id);
     return { status: 200, body: { ok: true, sha: result?.sha ?? null } };
@@ -4608,14 +4834,16 @@ async function handleTicketPullCreate(
   let linked = false;
   let linkError: string | null = null;
   try {
-    const { data: prev } = await sb
+    const hasRepo = await hasLinkRepoColumn(sb);
+    let prevQ = sb
       .from("ticket_github_links").select("auto_linked")
-      .eq("project_id", ctx.id).eq("ticket_id", ticket.id).eq("kind", "pull").eq("number", pr.number)
-      .maybeSingle();
+      .eq("project_id", ctx.id).eq("ticket_id", ticket.id).eq("kind", "pull").eq("number", pr.number);
+    if (hasRepo) prevQ = prevQ.eq("repo", ctx.repo);
+    const { data: prev } = await prevQ.maybeSingle();
     if (prev?.auto_linked === false) {
       linked = true;
     } else {
-      const { error } = await sb.from("ticket_github_links").upsert({
+      const { error } = await sb.from("ticket_github_links").upsert(withLinkRepo(hasRepo, {
         project_id: ctx.id,
         ticket_id: ticket.id,
         kind: "pull",
@@ -4625,7 +4853,7 @@ async function handleTicketPullCreate(
         url: pr.html_url ?? "",
         auto_linked: true,
         auto_reason: "AIで実装（APIからPR作成）",
-      }, { onConflict: "project_id,ticket_id,kind,number" });
+      } as Record<string, unknown>, ctx.repo), { onConflict: linkConflict(hasRepo) });
       linked = !error;
       if (error) linkError = error.message;
     }
@@ -4657,10 +4885,12 @@ async function handleTicketMerge(
 
   const ctx = await projectContext(sb, caller, key.project_id, "merge");
 
-  const { data: link } = await sb
+  // repo と番号の組で、チケットに紐付いたPRを特定する（KAIZEN202612-013）
+  let linkQ = sb
     .from("ticket_github_links").select("id")
-    .eq("project_id", ctx.id).eq("ticket_id", ticket.id).eq("kind", "pull").eq("number", number)
-    .maybeSingle();
+    .eq("project_id", ctx.id).eq("ticket_id", ticket.id).eq("kind", "pull").eq("number", number);
+  if (await hasLinkRepoColumn(sb)) linkQ = linkQ.eq("repo", ctx.repo);
+  const { data: link } = await linkQ.maybeSingle();
   if (!link) {
     throw new HttpError(400, `PR #${number} はチケット「${ticket.wbs}」に紐づいていないため、マージしません。`);
   }
@@ -4872,7 +5102,7 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
   // 本番のマージに回すぶんを必ず残すため、確認の側に先に締め切りを置く
   const startedAt = Date.now();
   const body = parseBody(req);
-  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge");
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge", { repo: body.repo });
   const method = ["merge", "squash", "rebase"].includes(body.method) ? body.method : "squash";
 
   const numbers = parseMergeNumbers(body.numbers);
@@ -5084,7 +5314,7 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
   }
 
   // 途中で打ち切った場合も、入った分は「マージ済み」にしておく
-  await markLinksMerged(sb, ctx.id, results.filter(r => r.ok).map(r => r.number));
+  await markLinksMerged(sb, ctx.id, ctx.repo, results.filter(r => r.ok).map(r => r.number));
 
   // まとめてマージしたぶんも、最後に1回だけ反映する
   if (results.some(r => r.ok)) await syncReleasesNow(sb, ctx.id);
@@ -5104,7 +5334,7 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
 async function handleReview(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
-  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge");
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge", { repo: body.repo });
   const number = Number(body.number ?? 0);
   const event = body.event === "REQUEST_CHANGES" ? "REQUEST_CHANGES" : "APPROVE";
   if (!number) throw new HttpError(400, "PR番号が不正です。");
@@ -5135,7 +5365,7 @@ async function handleReview(sb: SupabaseClient, caller: Caller, req: any, res: a
 async function handleComment(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
-  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge");
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge", { repo: body.repo });
   const number = Number(body.number ?? 0);
   const text = String(body.body ?? "").trim();
   if (!number || !text) throw new HttpError(400, "コメントを入力してください。");

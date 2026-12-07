@@ -11,10 +11,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, GitBranch, Search } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
-import { createBranch, GithubApiError } from "@/app/lib/github";
+import { createBranch, fetchBranches, GithubApiError } from "@/app/lib/github";
 import { inputCls, labelCls } from "@/app/lib/helpers";
 import { submitOnEnter } from "@/app/lib/submitKey";
-import type { GithubBranch } from "@/app/types";
+import { RepoSelect } from "@/app/components/github/RepoSelect";
+import type { GithubBranch, ProjectGithubRepo } from "@/app/types";
 
 const BLACK = "#1F2328";
 
@@ -53,10 +54,16 @@ export function branchNameError(name: string): string | null {
 }
 
 export function CreateBranchDialog({
-  projectId, repo, branches, defaultBranch, initialName, ticketId, ticketWbs, ticketTitle, onClose, onCreated,
+  projectId, repo, repos, branches, defaultBranch, initialName, ticketId, ticketWbs, ticketTitle, onClose, onCreated,
 }: {
   projectId: string;
+  /** 最初に選んでおくリポジトリ（branches・defaultBranch はこのリポジトリのもの） */
   repo: string;
+  /**
+   * プロジェクトに登録したリポジトリ（KAIZEN202612-013）。作るリポジトリをここから選ぶ。
+   * 1本だけ（または渡さない）ときも欄は出し、変えられないようにする
+   */
+  repos?: ProjectGithubRepo[];
   /** 分岐元の選択肢。取得できていなければ空でよい（既定ブランチだけを出す） */
   branches: GithubBranch[];
   defaultBranch: string;
@@ -68,10 +75,39 @@ export function CreateBranchDialog({
   ticketTitle?: string;
   onClose: () => void;
   /** 一覧の取り直しまで待てるように、Promise を返してよい */
-  onCreated: (created: { name: string; base: string; url: string }) => void | Promise<void>;
+  onCreated: (created: { name: string; base: string; url: string; repo: string }) => void | Promise<void>;
 }) {
   const [name, setName] = useState(initialName ?? "");
   const [base, setBase] = useState(defaultBranch || "main");
+  // 作るリポジトリ。最初に渡されたもの以外を選んだら、そのリポジトリのブランチを取り直す
+  const repoChoices = useMemo<ProjectGithubRepo[]>(() => (repos?.length ? repos : [{
+    id: null, projectId, repoFullName: repo, defaultBranch, displayName: null, sortOrder: 0, isMain: true,
+    deployCheckUrl: null, deployCheckKey: null, deployCheckMode: "off", linksBackfilledAt: null,
+  }]), [repos, projectId, repo, defaultBranch]);
+  const [targetRepo, setTargetRepo] = useState(repo);
+  const [repoBranches, setRepoBranches] = useState<{ repo: string; list: GithubBranch[]; def: string } | null>(null);
+  const [loadingBranches, setLoadingBranches] = useState(false);
+  const shownBranches = targetRepo === repo ? branches : (repoBranches?.repo === targetRepo ? repoBranches.list : []);
+  const shownDefault = targetRepo === repo ? defaultBranch : (repoBranches?.repo === targetRepo ? repoBranches.def : "");
+
+  const changeRepo = async (next: string) => {
+    if (next === targetRepo) return;
+    setTargetRepo(next);
+    setError("");
+    if (next === repo) { setBase(defaultBranch || "main"); return; }
+    setLoadingBranches(true);
+    try {
+      const r = await fetchBranches(projectId, next);
+      setRepoBranches({ repo: next, list: r.branches, def: r.defaultBranch });
+      setBase(r.defaultBranch || "main");
+    } catch (e) {
+      setRepoBranches({ repo: next, list: [], def: "" });
+      setBase(repoChoices.find(x => x.repoFullName === next)?.defaultBranch || "main");
+      setError(e instanceof GithubApiError ? e.message : "このリポジトリのブランチを取得できませんでした。");
+    } finally {
+      setLoadingBranches(false);
+    }
+  };
   const [filter, setFilter] = useState("");
   const [phase, setPhase] = useState<"idle" | "creating" | "refreshing">("idle");
   const [error, setError] = useState("");
@@ -89,26 +125,26 @@ export function CreateBranchDialog({
   // 必ず選択肢に含めておく（CreatePullDialog と同じ扱い）
   const baseCandidates = useMemo<GithubBranch[]>(() => {
     const q = filter.trim().toLowerCase();
-    const filtered = branches.filter(b => !q || b.name.toLowerCase().includes(q) || b.name === base);
+    const filtered = shownBranches.filter(b => !q || b.name.toLowerCase().includes(q) || b.name === base);
     return filtered.some(b => b.name === base)
       ? filtered
-      : [{ name: base, protected: false, isDefault: base === (defaultBranch || "main"), lastCommitSha: "" }, ...filtered];
-  }, [branches, base, filter, defaultBranch]);
+      : [{ name: base, protected: false, isDefault: base === (shownDefault || "main"), lastCommitSha: "" }, ...filtered];
+  }, [shownBranches, base, filter, shownDefault]);
 
   const trimmed = name.trim();
   const nameError = branchNameError(trimmed);
-  const duplicated = !!trimmed && branches.some(b => b.name === trimmed);
+  const duplicated = !!trimmed && shownBranches.some(b => b.name === trimmed);
   const busy = phase !== "idle";
-  const canCreate = !!trimmed && !nameError && !duplicated && trimmed !== base && !busy;
+  const canCreate = !!trimmed && !nameError && !duplicated && trimmed !== base && !busy && !loadingBranches;
 
   const handleCreate = async () => {
     if (!canCreate) return;
     setPhase("creating");
     setError("");
-    let created: { name: string; base: string; url: string };
+    let created: { name: string; base: string; url: string; repo: string };
     try {
-      const r = await createBranch(projectId, { name: trimmed, base, ticketId });
-      created = { name: r.name, base: r.base, url: r.url };
+      const r = await createBranch(projectId, { name: trimmed, base, ticketId, repo: targetRepo });
+      created = { name: r.name, base: r.base, url: r.url, repo: targetRepo };
     } catch (e) {
       // 失敗しても閉じない。同名がある・分岐元が無い、など理由を読ませる
       setError(e instanceof GithubApiError ? e.message : "ブランチを作成できませんでした。");
@@ -134,9 +170,12 @@ export function CreateBranchDialog({
         </button>
       </>}>
       <div style={{ display: "flex", flexDirection: "column" as const, gap: 16 }}>
-        <p style={{ fontSize: 12, color: "#6B6458" }}>
-          リポジトリ <strong style={{ fontFamily: "var(--font-mono)" }}>{repo}</strong>
-        </p>
+        <div>
+          <label className={labelCls} htmlFor="create-branch-repo">リポジトリ</label>
+          <RepoSelect id="create-branch-repo" repos={repoChoices} value={targetRepo}
+            onChange={v => { void changeRepo(v); }} disabled={busy || loadingBranches} style={{ width: "100%" }} />
+          {loadingBranches && <p style={{ fontSize: 11, color: "#A09790", marginTop: 5 }}>ブランチを取得中...</p>}
+        </div>
 
         <div>
           <label className={labelCls}>ブランチ名</label>
@@ -153,7 +192,7 @@ export function CreateBranchDialog({
 
         <div>
           <label className={labelCls}>分岐元</label>
-          {branches.length > 8 && (
+          {shownBranches.length > 8 && (
             <div style={{ position: "relative", marginBottom: 6 }}>
               <Search style={{ width: 13, height: 13, color: "#B0A9A4", position: "absolute", left: 10, top: 9 }} />
               <input value={filter} onChange={e => setFilter(e.target.value)} placeholder="ブランチ名で絞り込む"

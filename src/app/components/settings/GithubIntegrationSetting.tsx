@@ -426,11 +426,13 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
       // 同じリポジトリで2回目以降はサーバー側が何もせずに返す
       let backfilled = 0;
       for (const a of added) {
-        try {
-          const b = await backfillGithubLinks(a.projectId);
-          if (!b.skipped) backfilled += b.scanned;
-        } catch {
-          // 穴埋めに失敗しても紐付けの保存自体は済んでいる。以後は Webhook で追従できる
+        for (const repo of a.repos) {
+          try {
+            const b = await backfillGithubLinks(a.projectId, repoTableReady ? repo : undefined);
+            if (!b.skipped) backfilled += b.scanned;
+          } catch {
+            // 穴埋めに失敗しても紐付けの保存自体は済んでいる。以後は Webhook で追従できる
+          }
         }
       }
 

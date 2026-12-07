@@ -1424,7 +1424,8 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
 // これが無いと誰かがPR一覧を開くまで紐づかなかった（BRU20-004）。
 //
 // GitHub のヘルパー（installationToken 等）は api/github 側にしか無いので、GitHub へは問い合わせない。
-// 受け取った URL がプロジェクトのリポジトリのPRで、番号と一致することだけを確かめて保存する。
+// 受け取った URL がプロジェクトに登録したリポジトリ（どれでもよい。KAIZEN202612-013）のPRで、
+// 番号と一致することだけを確かめて保存する。
 // state は open で保存する。マージ済みなどへの更新は PR一覧・Webhook・マージ時の autoLink が行う。
 const PULL_URL_RE = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)\/?$/i;
 
@@ -1443,18 +1444,16 @@ async function handleLinkPull(sb: SupabaseClient, key: ApiKeyRow, body: any, res
   if (!title) return res.status(400).json({ error: "title（プルリクエストのタイトル）は必須です" });
   if (title.length > MAX_TITLE_LENGTH) return res.status(400).json({ error: `title が長すぎます（${MAX_TITLE_LENGTH}文字まで）` });
 
-  const { data: project, error: projectError } = await sb
-    .from("projects").select("github_repo_full_name").eq("id", key.project_id).maybeSingle();
-  // GitHub連携の列（add_github_integration.sql）が無い環境もエラーになるので、未登録と同じ扱いにする
-  const repo = projectError ? "" : String(project?.github_repo_full_name ?? "");
-  if (!repo) {
+  const repos = await registeredRepos(sb, key.project_id);
+  if (!repos.length) {
     return res.status(400).json({ error: "このプロジェクトには GitHub リポジトリが登録されていないため、PRを紐づけできません" });
   }
 
   const m = url.match(PULL_URL_RE);
-  if (!m || `${m[1]}/${m[2]}`.toLowerCase() !== repo.toLowerCase()) {
+  const repo = m ? repos.find(r => r.toLowerCase() === `${m[1]}/${m[2]}`.toLowerCase()) : undefined;
+  if (!m || !repo) {
     return res.status(400).json({
-      error: `url がこのプロジェクトのリポジトリ（${repo}）のプルリクエストではありません。https://github.com/${repo}/pull/<番号> の形で指定してください`,
+      error: `url がこのプロジェクトのリポジトリ（${repos.join(", ")}）のプルリクエストではありません。https://github.com/${repos[0]}/pull/<番号> の形で指定してください`,
     });
   }
   if (Number(m[3]) !== number) {
@@ -1465,10 +1464,13 @@ async function handleLinkPull(sb: SupabaseClient, key: ApiKeyRow, body: any, res
   if (!found.ok) return res.status(found.status).json({ error: found.error });
   const row = found.row;
 
-  const { data: prev, error: prevError } = await sb
+  // 紐付けの表に repo 列があるか（add_project_github_repos.sql）。あれば repo と番号の組で見分ける
+  const hasRepo = !(await sb.from("ticket_github_links").select("repo").limit(1)).error;
+  let prevQ = sb
     .from("ticket_github_links").select("id, auto_linked, state, title, url")
-    .eq("project_id", key.project_id).eq("ticket_id", row.id).eq("kind", "pull").eq("number", number)
-    .maybeSingle();
+    .eq("project_id", key.project_id).eq("ticket_id", row.id).eq("kind", "pull").eq("number", number);
+  if (hasRepo) prevQ = prevQ.eq("repo", repo);
+  const { data: prev, error: prevError } = await prevQ.maybeSingle();
   if (prevError) return res.status(500).json({ error: prevError.message });
 
   const done = (message: string) => res.status(200).json({ ok: true, changed: false, wbs: row.wbs, number, url, message });
@@ -1487,10 +1489,30 @@ async function handleLinkPull(sb: SupabaseClient, key: ApiKeyRow, body: any, res
     url,
     auto_linked: true,
     auto_reason: "AIで実装（APIから登録）",
-  }, { onConflict: "project_id,ticket_id,kind,number" });
+    ...(hasRepo ? { repo } : {}),
+  }, { onConflict: hasRepo ? "project_id,ticket_id,kind,repo,number" : "project_id,ticket_id,kind,number" });
   if (upsertError) return res.status(500).json({ error: `PRの紐づけに失敗しました: ${upsertError.message}` });
 
   return res.status(200).json({ ok: true, changed: true, wbs: row.wbs, number, url });
+}
+
+/**
+ * プロジェクトに登録したリポジトリ（"owner/name"）。メインが先頭。
+ * project_github_repos が無い環境（SQL 未適用）・行が無いときは projects.github_repo_full_name の1本。
+ * GitHub連携の列（add_github_integration.sql）が無い環境もエラーになるので、未登録と同じ扱いにする
+ */
+async function registeredRepos(sb: SupabaseClient, projectId: string): Promise<string[]> {
+  const { data: rows, error } = await sb.from("project_github_repos")
+    .select("repo_full_name, is_main").eq("project_id", projectId)
+    .order("sort_order", { ascending: true }).order("id", { ascending: true });
+  if (!error && rows?.length) {
+    const list = rows as any[];
+    return [...list.filter(r => r.is_main), ...list.filter(r => !r.is_main)].map(r => String(r.repo_full_name));
+  }
+  const { data: project, error: projectError } = await sb
+    .from("projects").select("github_repo_full_name").eq("id", projectId).maybeSingle();
+  const repo = projectError ? "" : String(project?.github_repo_full_name ?? "");
+  return repo ? [repo] : [];
 }
 
 // ── 担当者への Slack 通知 ─────────────────────────────────────

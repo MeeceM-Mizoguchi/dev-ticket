@@ -955,6 +955,8 @@ export interface GithubPull {
   detectedSpellings?: Record<string, string>;
   /** 自動検出の根拠（ブランチ名 / タイトル） */
   autoReason?: string | null;
+  /** どのリポジトリのPRか（KAIZEN202612-013。GitHub の画面で「すべて」を表示するときに画面側で付ける） */
+  repo?: string;
 }
 
 export interface GithubIssue {
@@ -966,6 +968,8 @@ export interface GithubIssue {
   createdAt: string;
   labels: string[];
   comments: number;
+  /** どのリポジトリか（「すべて」を表示するときに画面側で付ける） */
+  repo?: string;
 }
 
 export interface GithubCommit {
@@ -976,6 +980,8 @@ export interface GithubCommit {
   authorLogin: string | null;
   avatarUrl: string | null;
   date: string;
+  /** どのリポジトリか（「すべて」を表示するときに画面側で付ける） */
+  repo?: string;
 }
 
 export interface GithubBranch {
@@ -983,6 +989,8 @@ export interface GithubBranch {
   protected: boolean;
   isDefault: boolean;
   lastCommitSha: string;
+  /** どのリポジトリか（「すべて」を表示するときに画面側で付ける） */
+  repo?: string;
 }
 
 /** まだプルリクエストが作られていないブランチ */
@@ -1041,6 +1049,8 @@ export interface TicketGithubLink {
   /** 表示用。内部IDではなくWBS番号を出すためにサーバーで引き直したもの */
   ticketWbs?: string | null;
   ticketTitle?: string | null;
+  /** どのリポジトリのPRか（KAIZEN202612-013）。DB の更新前・移行前の行は null */
+  repo?: string | null;
 }
 
 /**
@@ -1060,6 +1070,8 @@ export interface TicketGithubLinkCandidate {
   state: string | null;
   url: string | null;
   autoReason: string | null;
+  /** どのリポジトリのPRか（KAIZEN202612-013） */
+  repo?: string | null;
 }
 
 export type GithubMergeMethod = "merge" | "squash" | "rebase";
