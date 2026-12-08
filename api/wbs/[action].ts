@@ -349,14 +349,17 @@ async function handleProposalApplyEdited(sb: SupabaseClient, userId: string, pro
   if (!Array.isArray(ops) || ops.length === 0) return res.status(400).json({ error: "反映する変更がありません" });
   if (ops.length > MAX_APPLY_OPS) return res.status(400).json({ error: `一度に反映できる変更は ${MAX_APPLY_OPS} 件までです` });
 
+  // 列は * で読む（logs は KAIZEN202612-015 で後から足した列。名指しすると SQL 未適用の環境で読めなくなる）
   const { data: pr, error: prErr } = await sb.from("wbs_proposals")
-    .select("id, wbs_sheet_id, status, base_version").eq("id", proposalId).maybeSingle();
+    .select("*").eq("id", proposalId).maybeSingle();
   if (prErr) return res.status(500).json({ error: `案を読めませんでした: ${prErr.message}` });
   // 見られない WBS の案も「見つからない」と返す（存在を探れないようにする）
   if (!pr || !(await canView(sb, userId, String(pr.wbs_sheet_id)))) return res.status(404).json({ error: "案が見つかりません", code: "not_found" });
   if (pr.status !== "pending") {
     return res.status(409).json({ error: pr.status === "applied" ? "この案はすでに反映されています" : "この案はすでに取り消されています", code: "decided" });
   }
+  // KAIZEN202612-015 ログのある案は、直した値の反映とログの書き込みを、DB の関数で1回の処理にする
+  if (Array.isArray(pr.logs) && pr.logs.length > 0) return applyEditedWithLogs(sb, userId, proposalId, ops, res);
 
   const { data: result, error } = await sb.rpc("wbs_api_apply", {
     p_user_id: userId, p_sheet_id: pr.wbs_sheet_id, p_expected_version: Number(pr.base_version), p_ops: ops,
@@ -385,6 +388,36 @@ async function handleProposalApplyEdited(sb: SupabaseClient, userId: string, pro
     .update({ status: "applied", decided_by: userId, decided_by_name: String(me?.name ?? ""), decided_at: new Date().toISOString() })
     .eq("id", proposalId).eq("status", "pending");
   if (updErr) console.warn("[wbs proposal-apply] 案を反映済みにできませんでした:", updErr.message);
+  return res.status(200).json({ ok: true, version: result.version ?? null });
+}
+
+// ── KAIZEN202612-015 ログのある案を、直した値（ops）で反映する ──
+// 行の反映（wbs_api_apply）・ログの書き込み・案を反映済みにすることを、wbs_proposal_apply_with_ops が1回の処理で行う。
+// 行の変更が反映できないとき（版の番号が古い など）は、ログも書き込まれない
+async function applyEditedWithLogs(sb: SupabaseClient, userId: string, proposalId: string, ops: unknown[], res: any) {
+  const { data: result, error } = await sb.rpc("wbs_proposal_apply_with_ops", { p_user_id: userId, p_proposal_id: proposalId, p_ops: ops });
+  if (error) {
+    if (error.code === "PGRST202" || error.code === "42883" || /wbs_proposal_apply_with_ops/.test(error.message ?? "")) {
+      return res.status(503).json({ error: "更新の案でログを書く仕組み（supabase/add_wbs_proposal_logs_KAIZEN202612-015.sql）が、まだデータベースに作られていません。管理者に SQL の適用を依頼してください" });
+    }
+    return res.status(500).json({ error: `反映に失敗しました: ${error.message}` });
+  }
+  if (!result?.ok) {
+    const reason = String(result?.reason ?? "");
+    if (reason === "not_found") return res.status(404).json({ error: "案が見つかりません", code: reason });
+    if (reason === "decided") {
+      return res.status(409).json({ error: result?.status === "applied" ? "この案はすでに反映されています" : "この案はすでに取り消されています", code: reason });
+    }
+    if (reason === "conflict") {
+      return res.status(409).json({
+        error: "案のあとに WBS が変わったため反映できません", code: reason,
+        editedByName: result?.editedByName ?? "", editedAt: result?.editedAt ?? null,
+      });
+    }
+    if (reason === "invalid") return res.status(422).json({ error: `反映できない変更がありました（${String(result?.detail ?? "")}）。WBS は何も変えていません`, code: reason });
+    const f = failure(result);
+    return res.status(f.status).json(f.body);
+  }
   return res.status(200).json({ ok: true, version: result.version ?? null });
 }
 

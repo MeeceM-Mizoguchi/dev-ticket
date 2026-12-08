@@ -6,6 +6,8 @@
 //   POST /api/v1/wbs-proposal        … wbs-update と同じ形。すぐには反映せず「更新の案」として預ける（KAIZEN2611-015）
 //   GET  /api/v1/wbs-proposal?id=…   … 案の状態（反映待ち・反映済み・取り消し）
 //   案の反映・取り消しは、WBS 画面から（api/wbs/[action].ts の proposal-apply / proposal-reject）。
+//   KAIZEN202612-015 wbs-proposal だけは、行のログ（op: "log"）も受ける。ログは案の logs に預け、反映のときに書き込む
+//   （supabase/add_wbs_proposal_logs_KAIZEN202612-015.sql の wbs_proposal_apply_with_ops）。
 //
 // 振り分けと APIキーの認証・権限（scope）の判定は api/v1/[resource].ts が行い、ここは中身だけを持つ。
 //   読む API … 権限「読み取りのみ」「すべて」 / 書く API … 権限「すべて」だけ
@@ -47,6 +49,21 @@ const MISSING_FUNCTION_ERROR =
 
 const PROPOSAL_MISSING_ERROR =
   "WBS の更新の案を預ける仕組み（supabase/add_wbs_proposals_KAIZEN2611-015.sql）が、まだデータベースに作られていません。管理者に SQL の適用を依頼してください";
+
+/** KAIZEN202612-015 ログ（op: "log"）の本文の長さの上限（備考と同じ） */
+const MAX_LOG_LENGTH = 10_000;
+
+const PROPOSAL_LOGS_MISSING_ERROR =
+  "WBS の更新の案でログを書く仕組み（supabase/add_wbs_proposal_logs_KAIZEN202612-015.sql）が、まだデータベースに作られていません。管理者に SQL の適用を依頼してください（ログ（op: \"log\"）の無い案は、今のまま作れます）";
+
+/**
+ * KAIZEN202612-015 API から受けたログの文字を、ログの本文（RichEditor の HTML）に直す。
+ * 文字はすべてエスケープし（HTML・メンションは受け付けない）、改行ごとに段落にする
+ */
+function logTextToHtml(text: string): string {
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  return text.split(/\r?\n/).map(line => `<p>${esc(line)}</p>`).join("");
+}
 
 // ── 共通 ─────────────────────────────────────────────────────
 
@@ -351,12 +368,14 @@ export function createWbsHandlers(opts: { appOrigin: () => string }) {
    * wbs-update と wbs-proposal（KAIZEN2611-015）で共通の確かめ。
    * 送られた操作を今の中身に当てはめ、wbs_api_apply に渡す形（sqlOps）と、errors・warnings・変更の一覧を作る。
    * 確かめの処理はここ1か所にまとめる（どちらの入口からでも同じ結果になるように）
+   * KAIZEN202612-015 ログ（op: "log"）は wbs-proposal（mode: "proposal"）だけで受け、wbs_api_apply に渡す ops とは別に logs に入れる
    */
-  async function prepareWbsUpdate(sb: SupabaseClient, key: ApiKeyRow, owner: KeyOwner, body: any): Promise<Fail | {
+  async function prepareWbsUpdate(sb: SupabaseClient, key: ApiKeyRow, owner: KeyOwner, body: any, mode: "update" | "proposal"): Promise<Fail | {
     ok: true; sheet: SheetRow; expectedVersion: number;
     errors: string[]; warnings: string[]; changes: string[];
     created: { ref: string | null; id: string; name: string; level: number }[];
     sqlOps: Record<string, unknown>[];
+    logs: { item_id: string; name: string; body: string; text: string }[];
   }> {
     const expectedVersion = Number(body?.expectedVersion);
     if (!Number.isInteger(expectedVersion) || expectedVersion < 0) {
@@ -421,6 +440,7 @@ export function createWbsHandlers(opts: { appOrigin: () => string }) {
     const changes: string[] = [];
     const created: { ref: string | null; id: string; name: string; level: number }[] = [];
     const sqlOps: Record<string, unknown>[] = [];
+    const logs: { item_id: string; name: string; body: string; text: string }[] = [];
     // add の ref → 作る行の id。段の数を超えて足さなかった add の ref は skippedRefs に入れる
     const refs = new Map<string, string>();
     const skippedRefs = new Set<string>();
@@ -664,10 +684,33 @@ export function createWbsHandlers(opts: { appOrigin: () => string }) {
         return;
       }
 
-      errors.push(`${where}：op「${String(op.op ?? "")}」は使えません（add / update / move / link / unlink のいずれか）`);
+      // KAIZEN202612-015 行のログ。案を反映したときに、案を作った人の名前で書き込む
+      if (kind === "log") {
+        if (mode !== "proposal") {
+          errors.push(`${where}：op「log」（行のログ）は POST /api/v1/wbs-proposal でだけ使えます。ログを書くときは、更新の案として送ってください`);
+          return;
+        }
+        if (refSkipped(op.id)) { warnings.push(`${where}：行（ref「${String(op.id).trim()}」）を足していないので、ログも書いていません`); return; }
+        const id = resolve(op.id);
+        const it = id ? state.get(id) : undefined;
+        if (!it) { errors.push(`${where}：行「${String(op.id ?? "")}」がこのWBSに見つかりません`); return; }
+        if (it.level < levels) {
+          warnings.push(`${where}：${rowLabelOf(it)}は${LEVEL_LABELS[it.level - 1]}の行です。ログを書けるのは一番下の段（${LEVEL_LABELS[levels - 1]}）の行だけです（書いていません）`);
+          return;
+        }
+        if (typeof op.body !== "string") { warnings.push(`${where}（${labelOf(it)}）：body は文字で指定してください（ログを書いていません）`); return; }
+        const text = op.body.replace(/\r\n/g, "\n").trim();
+        if (!text) { warnings.push(`${where}（${labelOf(it)}）：body が空です（ログを書いていません）`); return; }
+        if (text.length > MAX_LOG_LENGTH) { warnings.push(`${where}（${labelOf(it)}）：body が長すぎます（${MAX_LOG_LENGTH}文字まで。ログを書いていません）`); return; }
+        logs.push({ item_id: it.id, name: it.name, body: logTextToHtml(text), text });
+        changes.push(`ログを追加：${labelOf(it)}`);
+        return;
+      }
+
+      errors.push(`${where}：op「${String(op.op ?? "")}」は使えません（${mode === "proposal" ? "add / update / move / link / unlink / log" : "add / update / move / link / unlink"} のいずれか）`);
     });
 
-    return { ok: true, sheet, expectedVersion, errors, warnings, changes, created, sqlOps };
+    return { ok: true, sheet, expectedVersion, errors, warnings, changes, created, sqlOps, logs };
   }
 
   // ── POST /api/v1/wbs-update ──
@@ -676,7 +719,7 @@ export function createWbsHandlers(opts: { appOrigin: () => string }) {
     if (!ownerRes.ok) return res.status(ownerRes.status).json(ownerRes.body);
     const owner = ownerRes.owner;
 
-    const prep = await prepareWbsUpdate(sb, key, owner, body);
+    const prep = await prepareWbsUpdate(sb, key, owner, body, "update");
     if (!prep.ok) return res.status(prep.status).json(prep.body);
     const { sheet, expectedVersion, errors, warnings, changes, created, sqlOps } = prep;
 
@@ -706,23 +749,29 @@ export function createWbsHandlers(opts: { appOrigin: () => string }) {
     if (!ownerRes.ok) return res.status(ownerRes.status).json(ownerRes.body);
     const owner = ownerRes.owner;
 
-    const prep = await prepareWbsUpdate(sb, key, owner, body);
+    const prep = await prepareWbsUpdate(sb, key, owner, body, "proposal");
     if (!prep.ok) return res.status(prep.status).json(prep.body);
-    const { sheet, expectedVersion, errors, warnings, changes, created, sqlOps } = prep;
+    const { sheet, expectedVersion, errors, warnings, changes, created, sqlOps, logs } = prep;
 
     if (errors.length > 0) {
       return res.status(400).json({ error: "反映できない操作があるため、案を作っていません", errors, warnings });
     }
-    if (sqlOps.length === 0) {
+    // KAIZEN202612-015 ログだけの案も作れる
+    if (sqlOps.length === 0 && logs.length === 0) {
       return res.status(400).json({ error: "変わるところが1つも無いため、案を作っていません", errors: [], warnings });
     }
 
+    // KAIZEN202612-015 logs の列は、ログがあるときだけ送る（SQL が未適用の DB でも、ログの無い案は今のまま作れるように）
     const { data: row, error } = await sb.from("wbs_proposals").insert({
       wbs_sheet_id: sheet.id, project_id: sheet.project_id, ops: sqlOps, changes, warnings,
       base_version: expectedVersion, created_by: owner.id, created_by_name: owner.name,
       api_key_id: key.id, api_key_name: key.name ?? "",
+      ...(logs.length > 0 ? { logs } : {}),
     }).select("id, created_at").single();
     if (error) {
+      if (logs.length > 0 && (error.code === "PGRST204" || error.code === "42703" || /'?logs'? column|column "?logs"?/i.test(error.message ?? ""))) {
+        return res.status(503).json({ error: PROPOSAL_LOGS_MISSING_ERROR });
+      }
       if (error.code === "42P01" || error.code === "PGRST205" || /wbs_proposals/.test(error.message ?? "")) {
         return res.status(503).json({ error: PROPOSAL_MISSING_ERROR });
       }
@@ -738,7 +787,7 @@ export function createWbsHandlers(opts: { appOrigin: () => string }) {
       status: "pending",
       url: base ? `${base}?proposal=${row.id}` : null,
       version: expectedVersion,
-      counts: { changedRows: updatedRows, addedRows: created.length, warnings: warnings.length },
+      counts: { changedRows: updatedRows, addedRows: created.length, logs: logs.length, warnings: warnings.length },
       changes, created, warnings,
     });
   }

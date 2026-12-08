@@ -111,10 +111,14 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, members,
       const edited = action === "apply" && hasEdits;
       const r = await decideWbsProposal(proposal.id, action, edited ? ops : undefined);
       if (r.ok) {
+        // KAIZEN202612-015 ログだけの案は行を変えないので、バックアップも作られない
+        const logOnly = ops.length === 0;
         toast(action === "apply"
-          ? (edited
-            ? "直した値と一緒に、案の内容で WBS を反映しました（反映の前の状態はバックアップに残っています）"
-            : "案の内容で WBS を反映しました（反映の前の状態はバックアップに残っています）")
+          ? (logOnly
+            ? "案のログを書き込みました"
+            : edited
+              ? "直した値と一緒に、案の内容で WBS を反映しました（反映の前の状態はバックアップに残っています）"
+              : "案の内容で WBS を反映しました（反映の前の状態はバックアップに残っています）")
           : "案を取り消しました");
         onDecided(action === "apply");
         return;
@@ -182,6 +186,8 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, members,
     ? (proposal.status === "applied" ? "この案はすでに反映されているため、リンクは発行できません" : "この案はすでに取り消されているため、リンクは発行できません")
     : !canEdit ? "この WBS を編集する権限が無いため、リンクは発行できません" : undefined;
   const pdfTitle = `AIからの更新の案（${sheet.name}）`;
+  // KAIZEN202612-015 ログだけの案は版の番号を比べずに書き込むので、出さない
+  const versionChanged = data?.version !== null && data?.version !== undefined && data.version !== proposal.baseVersion && !decided && ops.length > 0;
   return (
     <>
     <WbsDiffView
@@ -189,9 +195,8 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, members,
       meta={<>受け取った日時：{receivedAtText(proposal.createdAt)}{source ? `　${source}` : ""}</>}
       model={model}
       warnings={proposal.warnings}
-      notice={notice ?? (data?.version !== null && data?.version !== undefined && data.version !== proposal.baseVersion && !decided
-        ? "案を作ったあとに WBS が変わっています。このまま反映しようとしても反映されません"
-        : null)}
+      notice={notice ?? (versionChanged ? "案を作ったあとに WBS が変わっています。このまま反映しようとしても反映されません" : null)}
+      logs={proposal.logs}
       canApply={canEdit && !decided}
       disabledReason={disabledReason}
       busy={busy}

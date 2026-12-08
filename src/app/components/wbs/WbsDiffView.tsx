@@ -70,7 +70,7 @@ const FIXED_EDITOR_WIDTH: Partial<Record<WbsDiffEditField, number>> = { progress
 
 export function WbsDiffView({
   title, meta, model, warnings, notice, canApply, disabledReason, busy, onApply, onReject, onClose, applyLabel = "この内容で反映", edit,
-  printInfo, share, readOnly, marks: marksProp,
+  printInfo, share, readOnly, marks: marksProp, logs = [],
 }: {
   title: string;
   /** 受け取った日時・送った人など、帯の2行目に出すもの */
@@ -98,6 +98,8 @@ export function WbsDiffView({
   readOnly?: boolean;
   /** 「手で修正」の印を付ける値（edit を渡さないとき。見るだけのリンクの画面） */
   marks?: WbsDiffEdits;
+  /** KAIZEN202612-015 反映したときに書き込む行のログ（AI からの更新の案）。あれば表の上に一覧で出す */
+  logs?: { itemId: string; name: string; text: string }[];
 }) {
   const [onlyChanged, setOnlyChanged] = useState(true);
   const [printing, setPrinting] = useState(false);
@@ -120,7 +122,8 @@ export function WbsDiffView({
       .map(r => ({ row: r, context: !keep.has(r.id) }));
   }, [model.rows, onlyChanged, edits]);
 
-  const nothing = model.changedCount === 0 && model.addedCount === 0;
+  // KAIZEN202612-015 ログだけの案も反映できる
+  const nothing = model.changedCount === 0 && model.addedCount === 0 && logs.length === 0;
   const gridTemplateColumns = COLUMNS.map(c => (typeof c.width === "number" ? `${c.width}px` : c.width)).join(" ");
 
   const applyDisabled = !canApply || busy || nothing;
@@ -136,6 +139,7 @@ export function WbsDiffView({
         <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, fontWeight: 700 }}>
           <span style={{ padding: "2px 8px", borderRadius: 20, background: PURPLE_BG, color: PURPLE }}>変わる行 {model.changedCount}</span>
           <span style={{ padding: "2px 8px", borderRadius: 20, background: "#DCFCE7", color: GREEN }}>追加 {model.addedCount}</span>
+          {logs.length > 0 && <span style={{ padding: "2px 8px", borderRadius: 20, background: "#E0F2FE", color: "#0369A1" }}>ログ {logs.length}</span>}
           <span style={{ padding: "2px 8px", borderRadius: 20, background: warnings.length ? "#FEF3C7" : "#F4F5F6", color: warnings.length ? "#B45309" : "#9E9690" }}>注意 {warnings.length}</span>
         </div>
         <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, color: "#4B4640", cursor: "pointer", whiteSpace: "nowrap" }}>
@@ -199,6 +203,21 @@ export function WbsDiffView({
         </div>
       )}
 
+      {/* KAIZEN202612-015 反映したときに書き込むログ。行の名前と本文（送られた文字のまま） */}
+      {logs.length > 0 && (
+        <div style={{ flexShrink: 0, maxHeight: 200, overflowY: "auto", padding: "7px 12px", background: "#F0F9FF", border: "1px solid #BAE6FD", borderRadius: 8 }}>
+          <p style={{ fontSize: 12, fontWeight: 700, color: "#0369A1", marginBottom: 4 }}>ログを追加（{logs.length}件）</p>
+          {logs.map((l, i) => (
+            <div key={i} style={{ display: "flex", gap: 8, fontSize: 12, lineHeight: 1.7, padding: "3px 0", borderTop: i ? "1px solid #E0F2FE" : undefined }}>
+              <span style={{ flexShrink: 0, maxWidth: 240, fontWeight: 700, color: WBS_COLORS.text, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={l.name}>
+                「{l.name || "(名前なし)"}」
+              </span>
+              <span style={{ flex: 1, minWidth: 0, color: WBS_COLORS.text, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{l.text}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* 表 */}
       <div style={{ flex: 1, minHeight: 0, overflow: "auto", background: "#FFFFFF", border: `1px solid ${WBS_COLORS.border}`, borderRadius: 10 }}>
         <div style={{ display: "grid", gridTemplateColumns, minWidth: 1240 }}>
@@ -209,7 +228,8 @@ export function WbsDiffView({
           ))}
           {visible.length === 0 ? (
             <div style={{ gridColumn: "1 / -1", padding: "32px 0", textAlign: "center", fontSize: 13, color: "#A09790" }}>
-              {nothing ? "変わるところはありません" : "表示する行がありません"}
+              {nothing ? "変わるところはありません"
+                : model.changedCount === 0 && model.addedCount === 0 ? "変わる行はありません（ログの追加だけです）" : "表示する行がありません"}
             </div>
           ) : visible.map(({ row, context }) => (
             <DiffRow key={row.id} row={row} context={context} edit={edit} marks={edits} />
