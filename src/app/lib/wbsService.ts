@@ -681,6 +681,11 @@ export interface WbsProposal {
   sheetId: string;
   /** wbs_api_apply に渡す形の操作（wbsDiff.ts の WbsDiffOp） */
   ops: WbsDiffOp[];
+  /**
+   * KAIZEN202612-015 反映したときに書き込む行のログ（op: "log"）。name は案を作ったときの行の名前、text は送られた文字。
+   * 列が無い環境（SQL 未適用）・ログの無い案は空
+   */
+  logs: { itemId: string; name: string; text: string }[];
   changes: string[];
   warnings: string[];
   /** 案を作ったときの版の番号 */
@@ -696,6 +701,8 @@ function mapWbsProposal(r: any): WbsProposal {
   return {
     id: String(r.id), sheetId: String(r.wbs_sheet_id),
     ops: Array.isArray(r.ops) ? (r.ops as WbsDiffOp[]) : [],
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    logs: Array.isArray(r.logs) ? r.logs.map((l: any) => ({ itemId: String(l?.item_id ?? ""), name: String(l?.name ?? ""), text: String(l?.text ?? "") })) : [],
     changes: Array.isArray(r.changes) ? r.changes.map(String) : [],
     warnings: Array.isArray(r.warnings) ? r.warnings.map(String) : [],
     baseVersion: Number(r.base_version ?? 0),
