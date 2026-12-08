@@ -52,13 +52,21 @@ const COLUMNS: { field: WbsDiffField | "no"; label: string; width: number | stri
   { field: "assignee", label: "担当者", width: "minmax(110px, 1fr)" },
   { field: "startDate", label: "開始日", width: 150 },
   { field: "endDate", label: "終了日", width: 150 },
-  { field: "progress", label: "進捗率", width: 100 },
-  { field: "status", label: "ステータス", width: "minmax(110px, 1fr)" },
+  // KAIZEN202612-014 変わるセルは「旧の値 → 入力欄」を1行に並べるので、そのぶん広くとる
+  { field: "progress", label: "進捗率", width: 130 },
+  { field: "status", label: "ステータス", width: "minmax(170px, 1fr)" },
   { field: "tickets", label: "チケット", width: "minmax(120px, 1fr)" },
   { field: "note", label: "備考", width: "minmax(140px, 1.4fr)" },
 ];
 
 const display = wbsDiffCellText;
+
+/**
+ * KAIZEN202612-014 進捗率・ステータスの入力欄は、セルの右端の決まった幅の枠に置く。
+ * 変わる行（左に「旧の値 →」が並ぶ）とほかの行で、入力欄・プルダウンの位置と幅をそろえ、
+ * 「旧 → 新」が2段に折り返さないようにするため
+ */
+const FIXED_EDITOR_WIDTH: Partial<Record<WbsDiffEditField, number>> = { progress: 52, statusId: 92 };
 
 export function WbsDiffView({
   title, meta, model, warnings, notice, canApply, disabledReason, busy, onApply, onReject, onClose, applyLabel = "この内容で反映", edit,
@@ -193,7 +201,7 @@ export function WbsDiffView({
 
       {/* 表 */}
       <div style={{ flex: 1, minHeight: 0, overflow: "auto", background: "#FFFFFF", border: `1px solid ${WBS_COLORS.border}`, borderRadius: 10 }}>
-        <div style={{ display: "grid", gridTemplateColumns, minWidth: 1100 }}>
+        <div style={{ display: "grid", gridTemplateColumns, minWidth: 1240 }}>
           {COLUMNS.map(c => (
             <div key={c.field} style={{ position: "sticky", top: 0, zIndex: 1, background: WBS_COLORS.headBg, color: WBS_COLORS.headText, fontSize: 11, fontWeight: 700, padding: "7px 8px", whiteSpace: "nowrap" }}>
               {c.label}
@@ -253,10 +261,13 @@ function DiffRow({ row, context, edit, marks }: { row: WbsDiffRow; context: bool
             </div>
           );
         }
+        // KAIZEN202612-014 進捗率・ステータスの入力欄は右端にそろえる（変わらない行も同じ位置）
+        const fixed = !!(editor && ef && FIXED_EDITOR_WIDTH[ef]);
         return (
-          <div key={f} style={cellBase}>
-            {cell.changed ? <Changed field={f} cell={cell} editor={editor} /> : (editor ?? <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{display(f, cell.after)}</span>)}
-            {mark}
+          <div key={f} style={fixed ? { ...cellBase, justifyContent: "flex-end" } : cellBase}>
+            {cell.changed ? <Changed field={f} cell={cell} editor={editor} fixed={fixed} /> : (editor ?? <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{display(f, cell.after)}</span>)}
+            {/* 入力欄の右に並べると入力欄の位置がずれるので、進捗率・ステータスでは下の行に出す */}
+            {fixed && mark ? <span style={{ flexBasis: "100%", display: "flex", justifyContent: "flex-end" }}>{mark}</span> : mark}
           </div>
         );
       })}
@@ -264,10 +275,24 @@ function DiffRow({ row, context, edit, marks }: { row: WbsDiffRow; context: bool
   );
 }
 
-/** 変わるセル。旧の値（取り消し線） → 新の値。値を直せるときは、新の値のところが入力欄になる */
-function Changed({ field, cell, editor }: { field: WbsDiffField; cell: { before: string; after: string }; editor?: ReactNode }) {
+/**
+ * 変わるセル。旧の値（取り消し線） → 新の値。値を直せるときは、新の値のところが入力欄になる。
+ * fixed（KAIZEN202612-014 進捗率・ステータスの入力欄）… 折り返さずに1行に並べ、入力欄は右端の決まった幅の枠に置く。
+ * 旧の値が長いときは「…」で切り、マウスを乗せると全文を出す
+ */
+function Changed({ field, cell, editor, fixed }: { field: WbsDiffField; cell: { before: string; after: string }; editor?: ReactNode; fixed?: boolean }) {
   const before = display(field, cell.before);
   const after = display(field, cell.after);
+  if (editor && fixed) {
+    return (
+      <span style={{ display: "flex", alignItems: "center", gap: 4, flex: 1, minWidth: 0 }}>
+        <s title={before || "（空）"} style={{ color: "#9E9690", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{before || "（空）"}</s>
+        <span style={{ color: "#9E9690", flexShrink: 0 }}>→</span>
+        <span style={{ flex: 1 }} />
+        {editor}
+      </span>
+    );
+  }
   return (
     <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", minWidth: 0, flex: editor ? 1 : undefined }}>
       <s style={{ color: "#9E9690" }}>{before || "（空）"}</s>
@@ -290,9 +315,12 @@ function CellEditor({ field, row, edit, highlight }: { field: WbsDiffEditField; 
   const it = row.item;
   const set = (patch: WbsDiffEditPatch) => edit.onEdit(row.id, patch);
   // AI が変えた値（と直した値）は、表示だけのときと同じく紫の背景で見分ける
+  // KAIZEN202612-014 進捗率・ステータスは決まった幅の枠にし、紫の背景が入力欄から横にはみ出さないようにする
+  const fixedWidth = FIXED_EDITOR_WIDTH[field];
   const wrap: CSSProperties = {
-    flex: 1, minWidth: 0, display: "flex", alignItems: "center", borderRadius: 4,
-    background: highlight ? PURPLE_BG : undefined, padding: highlight ? "0 3px" : undefined,
+    flex: fixedWidth ? `0 0 ${fixedWidth}px` : 1, width: fixedWidth, boxSizing: "border-box",
+    minWidth: 0, display: "flex", alignItems: "center", borderRadius: 4,
+    background: highlight ? PURPLE_BG : undefined, padding: highlight || fixedWidth ? "0 3px" : undefined,
   };
   switch (field) {
     case "name":
