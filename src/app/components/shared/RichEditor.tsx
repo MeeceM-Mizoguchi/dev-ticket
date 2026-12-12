@@ -24,6 +24,7 @@ import type { SuggestionKeyDownProps } from "@tiptap/suggestion";
 import { Copy, X, CheckCheck, Trash2, FileUp } from "lucide-react";
 // 🌟 追加: 外部リンクを開く共通ヘルパー（ネイティブはアプリ内ブラウザ、Webは別タブ）
 import { openExternalUrl } from "@/lib/openExternal";
+import { LinkHoverOpenButton } from "./LinkHoverOpenButton";
 // ホワイトボードのオブジェクトリンクは外部ブラウザではなく、右半分のプレビューで開く
 import { usePreviewPanel } from "@/app/contexts/PreviewPanelContext";
 import { parseWhiteboardLink } from "@/app/lib/whiteboardLink";
@@ -1900,6 +1901,8 @@ export function RichEditor({
           onClose={() => setMermaidModalOpen(false)}
         />
       )}
+      {/* 編集中の外部リンクにマウスを乗せたら「別タブで開く」ボタンを出す（KAIZEN202612-016） */}
+      <LinkHoverOpenButton containerId={id} enabled={!readOnly} />
     </div>
   );
 }
