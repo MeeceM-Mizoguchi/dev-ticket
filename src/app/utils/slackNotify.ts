@@ -1,4 +1,5 @@
 import { appOrigin } from "@/app/lib/appOrigin";
+import { supabase } from "@/lib/supabase";
 
 export interface SlackNotifyParams {
   recipientUserNames: string[];
@@ -68,11 +69,17 @@ export function fireSlackNotify(params: SlackNotifyParams): void {
     body: displayBody
   };
 
-  fetch("/api/slack-notify", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  })
+  // API はログイン中の人だけを受け付けるので、トークンを付ける（ENHA2-060-2）
+  const send = async (): Promise<Response> => {
+    const token = (await supabase?.auth.getSession())?.data.session?.access_token;
+    return fetch("/api/slack-notify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(payload),
+    });
+  };
+
+  send()
     .then(async res => {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
