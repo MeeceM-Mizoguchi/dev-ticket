@@ -40,11 +40,25 @@ import type { PreviewOptions, PreviewType } from "@/app/contexts/PreviewPanelCon
 
 export const INTERNAL_LINK_NODE_NAME = "internalLink";
 
+/** 押されたリンク。id は、議事録の日時の形の URL でも正規の ID に直してある */
+export interface InternalLinkClick {
+  kind: InternalLinkKind;
+  projectSlug: string;
+  id: string;
+  href: string;
+  missing: boolean;
+}
+
 /** チップのクリック先。RichEditor が editor.storage 経由で最新のものを差し込む。 */
 export interface InternalLinkHandlers {
   openPreview?: (type: PreviewType, id: string, opts?: PreviewOptions) => void;
   navigate?: (path: string) => void;
   onTicketClick?: (wbs: string) => void;
+  /**
+   * 押したときの動きを画面が決めるとき（依頼リスト。ENHA2-060-4）。渡された画面では、下の既定の動きをしない。
+   * 存在しない・見られないリンクでも呼ぶので、画面の側で知らせる。
+   */
+  onInternalLinkClick?: (link: InternalLinkClick) => void;
   /** いま開いているプロジェクトの slug。同一プロジェクトのチケットは既存の挙動に寄せる */
   currentProjectSlug?: string;
 }
@@ -149,8 +163,13 @@ function InternalLinkView({ node, editor }: NodeViewProps) {
   const handleClick = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    if (isMissing) return; // 行き先が無いので何もしない（理由はツールチップで出している）
     const h: InternalLinkHandlers = editor.storage[INTERNAL_LINK_NODE_NAME]?.handlers ?? {};
+    if (h.onInternalLinkClick) {
+      const id = kind !== "ticket" && resolved?.status === "ok" ? resolved.canonicalId : ref.id;
+      h.onInternalLinkClick({ kind, projectSlug: ref.projectSlug, id, href, missing: isMissing });
+      return;
+    }
+    if (isMissing) return; // 行き先が無いので何もしない（理由はツールチップで出している）
 
     if (kind === "whiteboard") {
       // 既存のホワイトボード導線をそのまま使う（同じボードを開いていればその場で移動）
