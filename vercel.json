@@ -23,6 +23,9 @@
     },
     "api/wbs/[action].ts": {
       "maxDuration": 60
+    },
+    "api/requests/[resource].ts": {
+      "maxDuration": 60
     }
   },
   "rewrites": [
