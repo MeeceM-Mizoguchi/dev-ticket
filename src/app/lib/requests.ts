@@ -20,6 +20,8 @@ export interface WorkRequest {
   priority: RequestPriority;
   dueDate: string | null;
   status: RequestStatus;
+  /** 保留を解除したときに戻るステータス（保留中のときだけ） */
+  holdFromStatus: RequestStatus | null;
   requesterId: string | null;
   requesterName: string;
   createdAt: string;
@@ -157,7 +159,7 @@ function toRequest(r: any): WorkRequest {
   const of = (kind: MemberKind) => members.filter(m => m.kind === kind).map(m => ({ id: m.profile_id, name: m.name }));
   return {
     id: r.id, projectId: r.project_id ?? null, title: r.title ?? "", body: r.body ?? "",
-    priority: r.priority, dueDate: r.due_date ?? null, status: r.status,
+    priority: r.priority, dueDate: r.due_date ?? null, status: r.status, holdFromStatus: r.hold_from_status ?? null,
     requesterId: r.requester_id ?? null, requesterName: r.requester_name ?? "",
     createdAt: r.created_at, updatedAt: r.updated_at,
     assignees: of("assignee"), related: of("related"),
@@ -215,6 +217,55 @@ export function newRequestId(): string {
 }
 
 export const createRequest = (input: NewRequest) => callApi<{ id: string }>("create", input);
+
+/** 依頼名・依頼内容・期限・優先度の変更。変えた項目だけを送る（依頼者だけ） */
+export interface RequestPatch { title?: string; body?: string; dueDate?: string | null; priority?: RequestPriority }
+export const updateRequest = (id: string, patch: RequestPatch) => callApi<{ changed: boolean }>("update", { id, ...patch });
+
+/** 依頼先・関連をまるごと置き換える（依頼者だけ） */
+export const changeRequestMembers = (id: string, assigneeIds: string[], relatedIds: string[]) =>
+  callApi<{ changed: boolean }>("members", { id, assigneeIds, relatedIds });
+
+/** set は依頼先だけ（未対応・対応中・完了）。hold / unhold は依頼者と依頼先、withdraw / unwithdraw は依頼者だけ */
+export type StatusAction = "set" | "hold" | "unhold" | "withdraw" | "unwithdraw";
+export const changeRequestStatus = (id: string, action: StatusAction, status?: "todo" | "in-progress" | "done") =>
+  callApi<{ status: RequestStatus; changed: boolean }>("status", { id, action, status });
+
+/** logId は画面で決める。同じ送信が2回届いても2件にならない */
+export const addRequestLog = (id: string, logId: string, body: string) => callApi<{ id: string }>("log", { id, logId, body });
+
+export const deleteRequest = (id: string) => callApi<{ deleted: boolean }>("delete", { id });
+
+// ── ログ ──────────────────────────────────────────────────────
+
+export interface RequestLog {
+  id: string;
+  /** event はステータス・編集の自動の記録、comment は人が書いたログ */
+  kind: "event" | "comment";
+  authorId: string | null;
+  authorName: string;
+  body: string;
+  createdAt: string;
+}
+
+/** 古い順 */
+export async function loadRequestLogs(requestId: string): Promise<RequestLog[]> {
+  if (!isSupabaseEnabled) return [];
+  const rows: any[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabase!.from("work_request_logs")
+      .select("id, kind, author_id, author_name, body, created_at").eq("request_id", requestId)
+      .order("created_at", { ascending: true }).order("id", { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
+    if (error) throw new Error(error.message);
+    rows.push(...(data ?? []));
+    if ((data?.length ?? 0) < PAGE_SIZE) break;
+  }
+  return rows.map(r => ({
+    id: r.id, kind: r.kind === "event" ? "event" : "comment", authorId: r.author_id ?? null,
+    authorName: r.author_name ?? "", body: r.body ?? "", createdAt: r.created_at,
+  }));
+}
 
 export async function bulkRequests(ids: string[], action: BulkAction): Promise<{ done: number; skipped: number }> {
   const total = { done: 0, skipped: 0 };

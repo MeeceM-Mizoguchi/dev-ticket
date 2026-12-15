@@ -288,7 +288,10 @@ export function RequestsPage() {
       )}
 
       {openRow && (
-        <RequestDetailPanel request={openRow} projectName={projectName(openRow.projectId)} emails={emails} onClose={closeDetail} />
+        <RequestDetailPanel key={openRow.id} request={openRow} projectName={projectName(openRow.projectId)}
+          project={openRow.projectId ? [...(options?.projects ?? []), ...(options?.otherProjects ?? [])].find(p => p.id === openRow.projectId) ?? null : null}
+          people={options?.people ?? []} emails={emails} userId={userId}
+          onClose={closeDetail} onChanged={load} onDeleted={() => { closeDetail(); load(); }} />
       )}
 
       {missingId && missingId === openId && (

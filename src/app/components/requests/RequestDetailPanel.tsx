@@ -1,54 +1,666 @@
-// 依頼の詳細（右側に開くパネル）。
-// ENHA2-060-5 では、一覧から開いて中身を読めるところまで。編集・ステータス・ログは ENHA2-060-6 で足す。
-import { useEffect } from "react";
-import { X } from "lucide-react";
-import { RichEditor } from "@/app/components/shared/RichEditor";
+// 依頼の詳細（右側に開くパネル。ENHA2-060-6）。
+//
+// 見た目（幅・背景・見出し・枠・アイコン・開くときの動き）は、チケット詳細（TicketDetailPanel）に合わせる。
+//   ・アイコンは使える人にだけ出す（編集・取り下げ・削除は依頼者、保留は依頼者と依頼先、コピー2つは全員）
+//   ・未対応・対応中・完了のボタンは、依頼先だけ押せる（ほかの人には今の状態の表示だけ）
+//   ・ログは古い順。自動の記録（ステータス・編集）と、人が書いたログを見分けて出す
+//   ・チケットのリンクは、依頼の詳細の上にチケット詳細を重ねて開く（閉じると依頼の詳細に戻る）
+//   ・ファイル・バックログ・Wiki・議事録は右側のプレビュー、そのほかの Dev Ticket の URL は新しいタブで開く
+//   ・Esc は、いちばん手前に開いているものから1つずつ閉じる（escStack）
+import {
+  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  type ComponentProps, type CSSProperties, type ReactNode,
+} from "react";
+import { Ban, Copy, Link as LinkIcon, PauseCircle, Pencil, PlayCircle, RotateCcw, Trash2, X } from "lucide-react";
+import { RichEditor, type MentionPerson } from "@/app/components/shared/RichEditor";
+import type { InternalLinkClick } from "@/app/components/shared/InternalLinkChip";
+import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
+import { CustomSelect } from "@/app/components/shared/CustomSelect";
+import { DatePicker } from "@/app/components/shared/DatePicker";
+import { Avatar } from "@/app/components/shared/Avatar";
+import { TicketDetailPanel } from "@/app/components/tickets/TicketDetailPanel";
+import { usePreviewPanel, type PreviewType } from "@/app/contexts/PreviewPanelContext";
+import { useToast } from "@/app/contexts/ToastContext";
+import { useLinkSuggestions } from "@/app/hooks/useLinkSuggestions";
+import { isSupabaseEnabled, supabase } from "@/lib/supabase";
+import { copyText } from "@/lib/clipboard";
 import { escStack } from "@/app/lib/escStack";
-import { REQUEST_PRIORITY, REQUEST_STATUS, slashDate, type WorkRequest } from "@/app/lib/requests";
-import { PeopleBoxes } from "./PeopleBoxes";
+import { isBlankRichText } from "@/app/lib/helpers";
+import { mapSprintTicket } from "@/app/lib/mappers";
+import { submitOnEnter } from "@/app/lib/submitKey";
+import { parseWhiteboardLink } from "@/app/lib/whiteboardLink";
+import { LINK_BLOCKED_MESSAGE, hasBlockedLink } from "@/app/lib/requestLinkScope";
+import {
+  PRIORITY_OPTIONS, REQUEST_PRIORITY, REQUEST_STATUS, addRequestLog, changeRequestMembers, changeRequestStatus,
+  deleteRequest, isAssignee, isFinished, isOverdue, isRequester, loadRequestLogs, newRequestId, requestUrl,
+  richTextToLines, slashDate, updateRequest,
+  type RequestLog, type RequestPatch, type RequestPerson, type RequestPriority, type RequestProject, type RequestStatus,
+  type StatusAction, type WorkRequest,
+} from "@/app/lib/requests";
+import type { SprintTicket } from "@/app/types";
+import { PeopleBoxes, type PeopleValue } from "./PeopleBoxes";
 
-const noop = () => {};
-const NO_SCOPE = { keys: null };
+const MAX_TITLE_LENGTH = 200;
+const NO_ITEMS: never[] = [];
+/** 依頼先が押せる3つのステータス */
+const SET_STATUSES = ["todo", "in-progress", "done"] as const;
+type SetStatus = typeof SET_STATUSES[number];
 
-export function RequestDetailPanel({ request, projectName, emails, onClose }: {
+/** @ # の候補の枠が開いているか。開いている間の Esc は、候補を閉じるだけにする（候補は escStack を使っていない） */
+const suggestionOpen = () => !!document.querySelector("[data-mention-suggestion]");
+
+/** 書きかけのログ。パネルを閉じて開き直しても・画面を読み直しても残す（同じタブの中。人と依頼ごと） */
+const draftKey = (userId: string, requestId: string) => `request-log-draft:${userId}:${requestId}`;
+const logDrafts = {
+  get(key: string): string { try { return sessionStorage.getItem(key) ?? ""; } catch { return ""; } },
+  set(key: string, html: string) { try { sessionStorage.setItem(key, html); } catch { /* 保存できない環境では、開いている間だけ残る */ } },
+  delete(key: string) { try { sessionStorage.removeItem(key); } catch { /* 同上 */ } },
+};
+
+const PREVIEW_OF: Partial<Record<InternalLinkClick["kind"], PreviewType>> = {
+  backlog: "backlog", wiki: "wiki", minute: "minute", file: "file",
+};
+
+type LinkHandlers = Pick<ComponentProps<typeof RichEditor>,
+  "linkScope" | "onTicketClick" | "onBacklogClick" | "onWikiClick" | "onMinuteClick" | "onFileClick" | "onInternalLinkClick">;
+
+// ── 見た目（チケット詳細と同じ値） ──
+const LABEL: CSSProperties = { fontSize: 9, fontWeight: 700, color: "#B0A9A4", textTransform: "uppercase", letterSpacing: "0.07em", margin: "0 0 10px" };
+const CARD: CSSProperties = { background: "#FFF", border: "1px solid rgba(26,23,20,0.07)", borderRadius: 12, padding: "14px 16px" };
+const ROW_LABEL: CSSProperties = { fontSize: 12, fontWeight: 700, color: "#A09790", width: 52, flexShrink: 0 };
+const CHIP: CSSProperties = { fontSize: 11, fontWeight: 700, borderRadius: 20, padding: "3px 10px", display: "inline-flex", alignItems: "center" };
+const ICON: CSSProperties = { width: 15, height: 15 };
+
+function formatTs(ts: string): string {
+  if (!ts) return "";
+  const d = new Date(ts);
+  return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+interface TicketPanelState { ticket: SprintTicket; projectId: string; sprintId: string; projectSlug: string }
+interface EditDraft { title: string; body: string; dueDate: string; priority: RequestPriority }
+
+export function RequestDetailPanel({
+  request, project, projectName, people, emails, userId, onClose, onChanged, onDeleted,
+}: {
   request: WorkRequest;
+  /** 対象プロジェクト。その他（プロジェクトなし）と、候補に無いプロジェクトは null */
+  project: RequestProject | null;
   projectName: string;
+  /** 自分の組織の人（自分を除く） */
+  people: RequestPerson[];
   emails: Map<string, string>;
+  userId: string;
   onClose: () => void;
+  /** 一覧を読み直す（変更のあと） */
+  onChanged: () => Promise<unknown>;
+  onDeleted: () => void;
 }) {
-  useEffect(() => {
-    escStack.push(onClose);
-    return () => escStack.pop(onClose);
-  }, [onClose]);
+  const { toast } = useToast();
+  const { target: previewTarget, open: openPreview, close: closePreview } = usePreviewPanel();
+  const id = request.id;
+  const status = request.status;
 
-  const st = REQUEST_STATUS[request.status];
+  // ── 立場と、できること（サーバーも同じ決まりで確かめている） ──
+  const mineRequester = isRequester(request, userId);
+  const mineAssignee = isAssignee(request, userId);
+  const canEdit = mineRequester && !isFinished(request);
+  const showHold = (mineRequester || mineAssignee) && (status === "todo" || status === "in-progress" || status === "on-hold");
+  const showWithdraw = mineRequester && status !== "done";
+  const canSetStatus = mineAssignee && status !== "withdrawn";
+
+  // ── Esc：プレビュー → 依頼の詳細 の順に閉じる ──
+  useEffect(() => {
+    const h = () => { if (!suggestionOpen()) onClose(); };
+    escStack.push(h);
+    return () => escStack.pop(h);
+  }, [onClose]);
+  // 右側のプレビューは escStack を使っていないため、開いている間はここで上に積み、依頼の詳細まで閉じないようにする。
+  // ホワイトボードは自分で積んでいる（パネル内の Esc は選択解除に使う）
+  useEffect(() => {
+    if (!previewTarget || previewTarget.type === "whiteboard") return;
+    const h = () => closePreview();
+    escStack.push(h);
+    return () => escStack.pop(h);
+  }, [previewTarget, closePreview]);
+
+  // ── 選べる人 ──
+  const pool = useMemo(() => {
+    if (!request.projectId) return people;
+    if (!project) return [];
+    const ids = new Set(project.personIds);
+    return people.filter(p => ids.has(p.id));
+  }, [request.projectId, project, people]);
+  const peopleValue: PeopleValue = useMemo(() => ({ assignees: request.assignees, related: request.related }), [request.assignees, request.related]);
+  const [pendingPeople, setPendingPeople] = useState<PeopleValue | null>(null);
+  const shownPeople = pendingPeople ?? peopleValue;
+  // 登録のあとでプロジェクトを外れた人も、入っている間は残せる
+  const peopleCandidates = useMemo(() => {
+    const seen = new Set(pool.map(p => p.id));
+    return [...pool, ...[...request.assignees, ...request.related].filter(p => !seen.has(p.id))];
+  }, [pool, request.assignees, request.related]);
+
+  const toMention = useCallback((list: RequestPerson[]): MentionPerson[] =>
+    list.map(p => ({ id: p.id, name: p.name, sub: emails.get(p.id) })), [emails]);
+  const editMentions = useMemo(() => toMention(pool), [toMention, pool]);
+  // ログの @ は、依頼者・依頼先・関連のうち自分以外
+  const logMentions = useMemo(() => {
+    const all: RequestPerson[] = [
+      ...(request.requesterId ? [{ id: request.requesterId, name: request.requesterName }] : []),
+      ...request.assignees, ...request.related,
+    ];
+    const seen = new Set<string>([userId]);
+    return toMention(all.filter(p => {
+      if (seen.has(p.id)) return false;
+      seen.add(p.id);
+      return true;
+    }));
+  }, [request.requesterId, request.requesterName, request.assignees, request.related, userId, toMention]);
+
+  // ── リンク ──
+  const linkKeys = project?.linkKeys ?? null;
+  const linkScope = useMemo(() => ({ keys: linkKeys }), [linkKeys]);
+  const suggest = useLinkSuggestions(request.projectId);
+  const ready = !!request.projectId && suggest.loadedProjectId === request.projectId;
+
+  const [ticketPanel, setTicketPanel] = useState<TicketPanelState | null>(null);
+  const ticketRunRef = useRef(0);
+  const openTicket = useCallback(async (wbs: string) => {
+    const r = ++ticketRunRef.current;
+    const fail = () => toast("このチケットは開けません", "error");
+    // リンクは対象プロジェクトのものだけ貼れる。ほかのプロジェクトの同じ WBS を開かないよう、対象プロジェクトの中で探す
+    if (!wbs || !request.projectId || !isSupabaseEnabled) { fail(); return; }
+    const { data } = await supabase!.from("sprint_tickets").select("*, sprints!inner(project_id)")
+      .eq("wbs", wbs).eq("sprints.project_id", request.projectId)
+      .order("created_at", { ascending: true }).order("id", { ascending: true }).limit(1).maybeSingle();
+    if (r !== ticketRunRef.current) return;
+    if (!data) { fail(); return; }
+    setTicketPanel({ ticket: mapSprintTicket(data), projectId: request.projectId, sprintId: data.sprint_id ?? "", projectSlug: project?.slug ?? "" });
+  }, [request.projectId, project?.slug, toast]);
+
+  const onInternalLink = useCallback((link: InternalLinkClick) => {
+    if (link.kind === "ticket") { void openTicket(link.id); return; }
+    if (link.missing) { toast("リンク先が見つかりません", "error"); return; }
+    const type = PREVIEW_OF[link.kind];
+    if (type) { openPreview(type, link.id, { projectSlug: link.projectSlug }); return; }
+    if (link.kind === "whiteboard") {
+      const wb = parseWhiteboardLink(link.href);
+      if (wb) {
+        openPreview("whiteboard", wb.boardId, { elementId: wb.elementId, commentId: wb.commentId, replyId: wb.replyId, projectSlug: wb.projectSlug });
+        return;
+      }
+    }
+    // スプリント・プロジェクトなど、右側で開く部品が無いもの
+    window.open(link.href, "_blank", "noopener,noreferrer");
+  }, [openTicket, openPreview, toast]);
+  const linkHandlers: LinkHandlers = useMemo(() => ({
+    linkScope,
+    onTicketClick: (wbs: string) => { void openTicket(wbs); },
+    onBacklogClick: (x: string) => openPreview("backlog", x),
+    onWikiClick: (x: string) => openPreview("wiki", x),
+    onMinuteClick: (x: string) => openPreview("minute", x),
+    onFileClick: (x: string) => openPreview("file", x),
+    onInternalLinkClick: onInternalLink,
+  }), [linkScope, openTicket, openPreview, onInternalLink]);
+  const suggestions = {
+    tickets: ready ? suggest.tickets : NO_ITEMS, backlogItems: ready ? suggest.backlogItems : NO_ITEMS,
+    wikiItems: ready ? suggest.wikiItems : NO_ITEMS, minuteItems: ready ? suggest.minuteItems : NO_ITEMS,
+    fileItems: ready ? suggest.fileItems : NO_ITEMS,
+  };
+
+  // ── 操作（連打は ref で止める） ──
+  const busyRef = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const run = async (fn: () => Promise<unknown>, done?: string): Promise<boolean> => {
+    if (busyRef.current) return false;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      await fn();
+      if (done) toast(done);
+      await onChanged();
+      return true;
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "処理に失敗しました", "error");
+      // ほかの人が先に変えていたときなどに、今の状態へそろえる
+      await onChanged();
+      return false;
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const setStatus = (to: SetStatus) => {
+    if (!canSetStatus || to === status) return;
+    void run(() => changeRequestStatus(id, "set", to), `「${REQUEST_STATUS[to].label}」にしました`);
+  };
+  const toggleHold = () => {
+    const action: StatusAction = status === "on-hold" ? "unhold" : "hold";
+    void run(() => changeRequestStatus(id, action), action === "hold" ? "保留にしました" : "保留を解除しました");
+  };
+  const [confirm, setConfirm] = useState<"withdraw" | "delete" | null>(null);
+  const onWithdrawClick = () => {
+    if (status === "withdrawn") void run(() => changeRequestStatus(id, "unwithdraw"), "取り下げを取り消しました");
+    else setConfirm("withdraw");
+  };
+  const doWithdraw = async () => { await run(() => changeRequestStatus(id, "withdraw"), "取り下げました"); };
+  const doDelete = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      await deleteRequest(id);
+      logDrafts.delete(draftKey(userId, id));
+      toast("依頼を削除しました");
+      onDeleted();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "削除に失敗しました", "error");
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const onPeopleChange = (next: PeopleValue) => {
+    setPendingPeople(next);
+    void run(() => changeRequestMembers(id, next.assignees.map(p => p.id), next.related.map(p => p.id)), "依頼先・関連を変更しました")
+      .finally(() => setPendingPeople(null));
+  };
+
+  // ── コピー ──
+  const [copied, setCopied] = useState<"content" | "link" | null>(null);
+  const copiedTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
+  const showCopied = (what: "content" | "link") => {
+    setCopied(what);
+    window.clearTimeout(copiedTimer.current);
+    copiedTimer.current = window.setTimeout(() => setCopied(null), 2000);
+  };
+  const copyContent = async () => {
+    const names = (list: RequestPerson[]) => (list.length > 0 ? list.map(p => p.name).join("、") : "なし");
+    const text = [
+      `【依頼】${request.title}`,
+      `状態：${REQUEST_STATUS[status].label}`,
+      `優先度：${REQUEST_PRIORITY[request.priority].label}`,
+      `期限：${request.dueDate ? slashDate(request.dueDate) : "なし"}`,
+      `プロジェクト：${projectName}`,
+      `依頼者：${request.requesterName || "（削除された人）"}`,
+      `依頼先：${names(request.assignees)}`,
+      `関連：${names(request.related)}`,
+      "",
+      "【依頼内容】",
+      richTextToLines(request.body) || "なし",
+    ].join("\n");
+    if (await copyText(text)) showCopied("content"); else toast("コピーできませんでした", "error");
+  };
+  const copyLink = async () => {
+    if (await copyText(requestUrl(id))) showCopied("link"); else toast("コピーできませんでした", "error");
+  };
+
+  // ── 編集 ──
+  const [draft, setDraft] = useState<EditDraft | null>(null);
+  const editing = draft !== null;
+  const startEdit = () => setDraft({ title: request.title, body: request.body, dueDate: request.dueDate ?? "", priority: request.priority });
+  const cancelEdit = useCallback(() => setDraft(null), []);
+  // ほかの人が完了・取り下げにしたら、編集をやめる
+  useEffect(() => { if (!canEdit) setDraft(null); }, [canEdit]);
+  // 編集中の Esc は、編集をやめるだけにする
+  useEffect(() => {
+    if (!editing) return;
+    const h = () => { if (!suggestionOpen()) cancelEdit(); };
+    escStack.push(h);
+    return () => escStack.pop(h);
+  }, [editing, cancelEdit]);
+  const saveEdit = async () => {
+    if (!draft || busyRef.current) return;
+    const title = draft.title.trim();
+    if (!title) { toast("依頼名を入れてください", "error"); return; }
+    const body = isBlankRichText(draft.body) ? "" : draft.body;
+    if (body && hasBlockedLink(body, linkKeys)) { toast(`${LINK_BLOCKED_MESSAGE}。依頼内容から取り除いてください`, "error"); return; }
+    const patch: RequestPatch = {};
+    if (title !== request.title) patch.title = title;
+    if (body !== request.body) patch.body = body;
+    if ((draft.dueDate || null) !== request.dueDate) patch.dueDate = draft.dueDate || null;
+    if (draft.priority !== request.priority) patch.priority = draft.priority;
+    if (Object.keys(patch).length === 0) { setDraft(null); return; }
+    if (await run(() => updateRequest(id, patch), "保存しました")) setDraft(null);
+  };
+
+  // ── ログ ──
+  const [logs, setLogs] = useState<RequestLog[] | null>(null);
+  const [logError, setLogError] = useState(false);
+  const logRunRef = useRef(0);
+  const reloadLogs = useCallback(async () => {
+    const r = ++logRunRef.current;
+    try {
+      const list = await loadRequestLogs(id);
+      if (r === logRunRef.current) { setLogs(list); setLogError(false); }
+    } catch {
+      if (r === logRunRef.current) setLogError(true);
+    }
+  }, [id]);
+  // 一覧の読み直しで、ほかの人の変更（ステータス・ログ）が届いたときも読み直す
+  useEffect(() => { void reloadLogs(); }, [reloadLogs, request.updatedAt, request.logCount, status]);
+
+  const draftId = draftKey(userId, id);
+  const [logText, setLogText] = useState(() => logDrafts.get(draftId));
+  const onLogChange = useCallback((html: string) => {
+    setLogText(html);
+    if (isBlankRichText(html)) logDrafts.delete(draftId); else logDrafts.set(draftId, html);
+  }, [draftId]);
+  const logPostingRef = useRef(false);
+  const [logPosting, setLogPosting] = useState(false);
+  /** 同じ内容を送り直したときは同じ ID にする（返事が届かなかった送信が、実は保存されていた場合に2件にしない） */
+  const logSentRef = useRef<{ key: string; id: string } | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollToEndRef = useRef(false);
+  const postLog = async () => {
+    if (logPostingRef.current || isBlankRichText(logText)) return;
+    if (hasBlockedLink(logText, linkKeys)) { toast(`${LINK_BLOCKED_MESSAGE}。ログから取り除いてください`, "error"); return; }
+    logPostingRef.current = true;
+    setLogPosting(true);
+    try {
+      if (logSentRef.current?.key !== logText) logSentRef.current = { key: logText, id: newRequestId() };
+      await addRequestLog(id, logSentRef.current.id, logText);
+      logSentRef.current = null;
+      setLogText("");
+      logDrafts.delete(draftId);
+      scrollToEndRef.current = true;
+      await reloadLogs();
+      void onChanged();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "ログを登録できませんでした", "error");
+    } finally {
+      logPostingRef.current = false;
+      setLogPosting(false);
+    }
+  };
+  // 自分で登録したら、いちばん下まで送る
+  useLayoutEffect(() => {
+    if (!scrollToEndRef.current || !scrollRef.current) return;
+    scrollToEndRef.current = false;
+    scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+  }, [logs]);
+
+  const st = REQUEST_STATUS[status];
   const pr = REQUEST_PRIORITY[request.priority];
+  const overdue = isOverdue(request);
+  const logEmpty = isBlankRichText(logText) || logPosting;
+  const saveDisabled = busy || !draft?.title.trim();
+
   return (
     <>
       <style>{"@keyframes requestPanelIn{from{transform:translateX(102%)}to{transform:translateX(0)}}"}</style>
       <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 300, background: "rgba(10,14,12,0.30)", backdropFilter: "blur(3px)" }} />
-      <div data-request-detail={request.id}
-        style={{ position: "fixed", top: 0, right: 0, bottom: 0, width: "56%", minWidth: 520, background: "#FAFAF8", zIndex: 301, boxShadow: "-16px 0 60px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column", animation: "requestPanelIn 0.28s cubic-bezier(0.16,1,0.3,1)" }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 20px", borderBottom: "1px solid rgba(26,23,20,0.07)", background: "#FFF" }}>
-          <span style={{ fontSize: 12, color: "#A09790", fontWeight: 600 }}>依頼リスト / {projectName}</span>
-          <button type="button" onClick={onClose} aria-label="閉じる"
-            style={{ display: "flex", padding: 6, border: "none", borderRadius: 8, background: "transparent", color: "#A09790", cursor: "pointer" }}>
-            <X style={{ width: 16, height: 16 }} />
-          </button>
-        </div>
-        <div style={{ flex: 1, overflowY: "auto", padding: "18px 24px 32px", display: "flex", flexDirection: "column", gap: 14 }}>
-          <div style={{ display: "flex", gap: 6 }}>
-            <span style={{ fontSize: 11, fontWeight: 700, color: st.color, background: st.bg, border: `1px solid ${st.border}`, borderRadius: 99, padding: "2px 10px" }}>{st.label}</span>
-            <span style={{ fontSize: 11, fontWeight: 700, color: pr.color, background: pr.bg, border: `1px solid ${pr.border}`, borderRadius: 99, padding: "2px 10px" }}>優先度 {pr.label}</span>
+      <div data-request-detail={id}
+        style={{ position: "fixed", top: 0, right: 0, bottom: 0, width: "56%", minWidth: 520, background: "#FAFAF8", zIndex: 301, boxShadow: "-16px 0 60px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column", overflow: "hidden", animation: "requestPanelIn 0.28s cubic-bezier(0.16,1,0.3,1)" }}>
+
+        {/* 見出し */}
+        <div style={{ padding: "16px 24px 14px", borderBottom: "1px solid rgba(26,23,20,0.07)", background: "#FFF", flexShrink: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, fontWeight: 600, color: "#9E9690", minWidth: 0, flex: 1 }}>
+              <button type="button" onClick={onClose} title="依頼リストに戻る"
+                style={{ border: "none", background: "transparent", padding: 0, font: "inherit", color: "#9E9690", cursor: "pointer", flexShrink: 0 }}
+                onMouseEnter={e => { e.currentTarget.style.color = "#1A1714"; }} onMouseLeave={e => { e.currentTarget.style.color = "#9E9690"; }}>
+                依頼リスト
+              </button>
+              <span style={{ color: "#D5D0CB", fontSize: 10 }}>/</span>
+              <span data-request-project="" style={{ color: "#6B6458", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{projectName}</span>
+            </div>
+            <div data-request-actions="" style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              {canEdit && !editing && (
+                <IconButton action="edit" title="依頼を編集" hover={["#ECFDF5", "#059669"]} onClick={startEdit} disabled={busy}><Pencil style={ICON} /></IconButton>
+              )}
+              {showHold && (status === "on-hold"
+                ? <IconButton action="unhold" title="保留を解除する" hover={["#FFFBEB", "#D97706"]} onClick={toggleHold} disabled={busy}><PlayCircle style={ICON} /></IconButton>
+                : <IconButton action="hold" title="保留にする" hover={["#FFFBEB", "#D97706"]} onClick={toggleHold} disabled={busy}><PauseCircle style={ICON} /></IconButton>)}
+              {showWithdraw && (status === "withdrawn"
+                ? <IconButton action="unwithdraw" title="取り下げを取り消す" hover={["#F1F5F9", "#475569"]} onClick={onWithdrawClick} disabled={busy}><RotateCcw style={ICON} /></IconButton>
+                : <IconButton action="withdraw" title="依頼を取り下げる" hover={["#F1F5F9", "#475569"]} onClick={onWithdrawClick} disabled={busy}><Ban style={ICON} /></IconButton>)}
+              <IconButton action="copy" title="依頼の内容をコピー" hover={["#ECFDF5", "#059669"]} onClick={copyContent} bubble={copied === "content"}><Copy style={ICON} /></IconButton>
+              <IconButton action="link" title="依頼のリンクをコピー" hover={["#F0F9FF", "#0284C7"]} onClick={copyLink} bubble={copied === "link"}><LinkIcon style={ICON} /></IconButton>
+              {mineRequester && (
+                <IconButton action="delete" title="依頼を削除" hover={["#FEF2F2", "#DC2626"]} onClick={() => setConfirm("delete")} disabled={busy}><Trash2 style={ICON} /></IconButton>
+              )}
+              <IconButton action="close" title="閉じる" hover={["#F4F5F6", "#B0A9A4"]} onClick={onClose}><X style={{ width: 16, height: 16 }} /></IconButton>
+            </div>
           </div>
-          <h2 style={{ fontSize: 19, fontWeight: 800, color: "#1A1714", margin: 0, overflowWrap: "anywhere" }}>{request.title}</h2>
-          <p style={{ fontSize: 12, color: "#6B6458", margin: 0 }}>依頼者 {request.requesterName}　期限 {request.dueDate ? slashDate(request.dueDate) : "なし"}</p>
-          <PeopleBoxes layout="rows" value={{ assignees: request.assignees, related: request.related }} candidates={[]} emails={emails}
-            editable={false} onChange={noop} />
-          <RichEditor value={request.body} readOnly toolbar={false} minHeight={60} linkScope={NO_SCOPE}
-            onInternalLinkClick={noop} onTicketClick={noop} />
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 8 }}>
+            <span data-chip="status" style={{ ...CHIP, color: st.color, background: st.bg, border: `1px solid ${st.border}` }}>{st.label}</span>
+            <span data-chip="priority" style={{ ...CHIP, color: pr.color, background: pr.bg, border: `1px solid ${pr.border}` }}>優先度 {pr.label}</span>
+            {overdue && <span data-chip="overdue" style={{ ...CHIP, color: "#DC2626", background: "#FEF2F2", border: "1px solid #FECACA" }}>期限切れ</span>}
+          </div>
+
+          {draft ? (
+            <input value={draft.title} maxLength={MAX_TITLE_LENGTH} autoFocus data-edit="title" aria-label="依頼名"
+              onChange={e => setDraft(d => d && { ...d, title: e.target.value })}
+              onKeyDown={submitOnEnter(() => void saveEdit())}
+              style={{ fontSize: 16, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.025em", lineHeight: 1.3, background: "transparent", border: "none", outline: "none", width: "100%", padding: 0, borderBottom: "1.5px solid #059669" }} />
+          ) : (
+            <h2 data-request-title="" style={{ fontSize: 16, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.025em", lineHeight: 1.3, margin: 0, overflowWrap: "anywhere", borderBottom: "1.5px solid transparent" }}>
+              {request.title}
+            </h2>
+          )}
+
+          <StatusSegments status={status} enabled={canSetStatus && !busy && !editing} onSet={setStatus} />
+        </div>
+
+        {(status === "on-hold" || status === "withdrawn") && (
+          <div data-request-banner={status}
+            style={{ flexShrink: 0, padding: "9px 24px", fontSize: 12, fontWeight: 700, lineHeight: 1.6,
+              color: status === "on-hold" ? "#B45309" : "#475569", background: status === "on-hold" ? "#FFFBEB" : "#F1F5F9",
+              borderBottom: `1px solid ${status === "on-hold" ? "#FDE68A" : "#CBD5E1"}` }}>
+            {status === "on-hold"
+              ? <>保留中です。<span style={{ fontWeight: 500 }}>解除すると「{REQUEST_STATUS[request.holdFromStatus ?? "todo"].label}」に戻ります。</span></>
+              : <>取り下げられました。<span style={{ fontWeight: 500 }}>依頼者が取り消すと、取り下げる前のステータスに戻ります。</span></>}
+          </div>
+        )}
+
+        {/* 中身 */}
+        <div ref={scrollRef} data-request-body="" style={{ flex: 1, overflowY: "auto", padding: "18px 24px 24px", display: "flex", flexDirection: "column", gap: 14 }}>
+          <section style={CARD} data-section="info">
+            <p style={LABEL}>基本情報</p>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 200 }} data-field="requester">
+                  <span style={ROW_LABEL}>依頼者</span>
+                  {request.requesterName ? (
+                    <span style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600, color: "#1A1714", minWidth: 0 }}>
+                      <Avatar name={request.requesterName} size="xs" />
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{request.requesterName}</span>
+                    </span>
+                  ) : <span style={{ fontSize: 12, color: "#A09790" }}>（削除された人）</span>}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 200 }} data-field="due">
+                  <span style={ROW_LABEL}>期限</span>
+                  {draft ? (
+                    <div style={{ flex: 1 }}><DatePicker value={draft.dueDate} onChange={v => setDraft(d => d && { ...d, dueDate: v })} placeholder="期限なし" /></div>
+                  ) : (
+                    <span style={{ fontSize: 12.5, fontWeight: 600, color: overdue ? "#DC2626" : request.dueDate ? "#1A1714" : "#A09790" }}>
+                      {request.dueDate ? slashDate(request.dueDate) : "なし"}
+                    </span>
+                  )}
+                </div>
+              </div>
+              {draft && (
+                <div style={{ display: "flex", alignItems: "center", gap: 12 }} data-field="priority">
+                  <span style={ROW_LABEL}>優先度</span>
+                  <div style={{ width: 160 }}>
+                    <CustomSelect value={draft.priority} onChange={v => setDraft(d => d && { ...d, priority: v as RequestPriority })} options={PRIORITY_OPTIONS} />
+                  </div>
+                </div>
+              )}
+              <div data-field="people">
+                <PeopleBoxes layout="rows" value={shownPeople} candidates={peopleCandidates} emails={emails}
+                  editable={canEdit && !busy} commit="confirm" requireAssignee
+                  onChange={onPeopleChange} onBlocked={m => toast(m, "error")} />
+              </div>
+            </div>
+          </section>
+
+          <section style={CARD} data-section="body">
+            <p style={LABEL}>依頼内容</p>
+            {draft ? (
+              <div data-edit="body">
+                <RichEditor value={draft.body} onChange={html => setDraft(d => d && { ...d, body: html })} minHeight={140} maxHeight={360}
+                  placeholder="依頼したいことを書いてください。@ で人を、# でチケットを入れられます"
+                  mentionPeople={editMentions} {...suggestions} {...linkHandlers} onSubmit={() => void saveEdit()} />
+                <p style={{ fontSize: 11, color: "#A09790", margin: "6px 0 0 2px" }}>
+                  新しく @ した人が依頼先にも関連にもいなければ、保存したときに関連へ入ります。対象プロジェクトは変えられません。
+                </p>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 10 }}>
+                  <button type="button" onClick={cancelEdit} disabled={busy} data-edit="cancel"
+                    style={{ padding: "7px 14px", background: "#F4F5F6", color: "#6B6458", fontSize: 12, fontWeight: 700, borderRadius: 8, border: "none", cursor: busy ? "not-allowed" : "pointer", fontFamily: "inherit" }}>
+                    キャンセル
+                  </button>
+                  <button type="button" onClick={() => void saveEdit()} disabled={saveDisabled} data-edit="save"
+                    style={{ padding: "7px 16px", background: saveDisabled ? "#F4F5F6" : "#059669", color: saveDisabled ? "#B0A9A4" : "#FFF", fontSize: 12, fontWeight: 700, borderRadius: 8, border: "none", cursor: saveDisabled ? "not-allowed" : "pointer", fontFamily: "inherit" }}>
+                    {busy ? "保存中..." : "保存"}
+                  </button>
+                </div>
+              </div>
+            ) : isBlankRichText(request.body) ? (
+              <p style={{ fontSize: 12.5, color: "#A09790", margin: 0 }}>依頼内容はありません</p>
+            ) : (
+              <RichEditor key={request.updatedAt} value={request.body} readOnly toolbar={false} minHeight={20} {...linkHandlers} />
+            )}
+          </section>
+
+          <section style={CARD} data-section="logs">
+            <p style={LABEL}>ログ{logs ? ` ${logs.length}件` : ""}</p>
+            {logError && !logs ? (
+              <p style={{ fontSize: 12, color: "#DC2626", margin: 0 }}>
+                ログを読み込めませんでした。
+                <button type="button" onClick={() => void reloadLogs()} style={{ border: "none", background: "transparent", color: "#059669", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", fontSize: 12 }}>もう一度読み込む</button>
+              </p>
+            ) : !logs ? (
+              <p style={{ fontSize: 12, color: "#A09790", margin: 0 }}>読み込み中...</p>
+            ) : logs.length === 0 ? (
+              <p style={{ fontSize: 12, color: "#A09790", margin: 0 }}>まだログはありません</p>
+            ) : (
+              <div data-log-list="" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                {logs.map(l => (l.kind === "event"
+                  ? <EventLog key={l.id} log={l} />
+                  : <CommentLog key={l.id} log={l} linkHandlers={linkHandlers} />))}
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* ログの入力 */}
+        <div data-log-input="" style={{ flexShrink: 0, borderTop: "1px solid rgba(26,23,20,0.07)", background: "#FFF", padding: "12px 24px 14px" }}>
+          <div style={{ display: "flex", gap: 10, alignItems: "flex-end" }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <RichEditor value={logText} onChange={onLogChange} onSubmit={() => void postLog()} minHeight={44} maxHeight={180} toolbar={false}
+                placeholder="ログを入力...（@ で人を、# でチケットを入れられます。Ctrl+Enter で登録）"
+                mentionPeople={logMentions} {...suggestions} {...linkHandlers} />
+            </div>
+            <button type="button" onClick={() => void postLog()} disabled={logEmpty} data-log-submit=""
+              style={{ flexShrink: 0, padding: "9px 16px", background: logEmpty ? "#F4F5F6" : "#059669", color: logEmpty ? "#B0A9A4" : "#FFF", fontSize: 12, fontWeight: 700, borderRadius: 8, border: "none", cursor: logEmpty ? "not-allowed" : "pointer", fontFamily: "inherit" }}>
+              {logPosting ? "登録中..." : "登録"}
+            </button>
+          </div>
         </div>
       </div>
+
+      {/* チケット詳細は、依頼の詳細の上に重ねる（同じ重なり順で、後ろに置いたものが上に出る） */}
+      {ticketPanel && (
+        <TicketDetailPanel
+          ticket={ticketPanel.ticket}
+          projectId={ticketPanel.projectId}
+          sprintId={ticketPanel.sprintId}
+          projectSlug={ticketPanel.projectSlug}
+          onClose={() => setTicketPanel(null)}
+          onDeleted={() => setTicketPanel(null)}
+          onSelectTicket={child => setTicketPanel(prev => (prev ? { ...prev, ticket: child } : prev))}
+        />
+      )}
+
+      {confirm === "withdraw" && (
+        <ConfirmDialog zIndex={320} title="依頼の取り下げ" confirmLabel="取り下げる" confirmColor="#475569" hasWarningText={false}
+          message={"この依頼を取り下げます。\n依頼先・関連の人に知らせます。あとから依頼者が取り消せます。"}
+          onConfirm={doWithdraw} onClose={() => setConfirm(null)} />
+      )}
+      {confirm === "delete" && (
+        <ConfirmDialog zIndex={320} title="依頼の削除" confirmLabel="削除する" hasWarningText={false}
+          message={"この依頼を削除します。\n全員のリストから消え、元に戻せません。ログも消えます。"}
+          onConfirm={doDelete} onClose={() => setConfirm(null)} />
+      )}
     </>
+  );
+}
+
+/** 見出しのアイコン（チケット詳細と同じ形と色）。説明はマウスを乗せると出る */
+function IconButton({ action, title, hover, onClick, disabled, bubble, children }: {
+  action: string; title: string; hover: [string, string]; onClick: () => void; disabled?: boolean; bubble?: boolean; children: ReactNode;
+}) {
+  const rest = bubble ? "#059669" : "#B0A9A4";
+  return (
+    <div style={{ position: "relative" }}>
+      {bubble && (
+        <div style={{ position: "absolute", top: "calc(100% + 6px)", left: "50%", transform: "translateX(-50%)", background: "#1E293B", color: "#fff", fontSize: 12, padding: "4px 8px", borderRadius: 6, whiteSpace: "nowrap", pointerEvents: "none", zIndex: 9999 }}>
+          コピーしました！
+          <div style={{ position: "absolute", bottom: "100%", left: "50%", transform: "translateX(-50%)", border: "5px solid transparent", borderBottomColor: "#1E293B" }} />
+        </div>
+      )}
+      <button type="button" onClick={onClick} disabled={disabled} title={title} aria-label={title} data-action={action}
+        style={{ display: "flex", padding: 7, borderRadius: 9, border: "none", background: "transparent", cursor: disabled ? "not-allowed" : "pointer", color: rest, opacity: disabled ? 0.5 : 1 }}
+        onMouseEnter={e => { if (disabled) return; e.currentTarget.style.background = hover[0]; e.currentTarget.style.color = hover[1]; }}
+        onMouseLeave={e => { e.currentTarget.style.background = "transparent"; e.currentTarget.style.color = rest; }}>
+        {children}
+      </button>
+    </div>
+  );
+}
+
+/** 未対応・対応中・完了。押せるのは依頼先だけで、ほかの人には今の状態の表示だけを出す */
+function StatusSegments({ status, enabled, onSet }: { status: RequestStatus; enabled: boolean; onSet: (s: SetStatus) => void }) {
+  return (
+    <div data-status-segments={enabled ? "enabled" : "readonly"}
+      title={enabled ? undefined : "未対応・対応中・完了に変えられるのは依頼先だけです"}
+      style={{ display: "flex", marginTop: 12, border: "1px solid rgba(26,23,20,0.10)", borderRadius: 9, overflow: "hidden", background: "#FFF" }}>
+      {SET_STATUSES.map((s, i) => {
+        const on = s === status;
+        const meta = REQUEST_STATUS[s];
+        const style: CSSProperties = {
+          flex: 1, padding: "7px 0", fontSize: 12, fontWeight: 700, textAlign: "center", fontFamily: "inherit",
+          border: "none", borderLeft: i > 0 ? "1px solid rgba(26,23,20,0.10)" : "none",
+          background: on ? meta.bg : "#FFF", color: on ? meta.color : enabled ? "#6B6458" : "#C9C4BB",
+        };
+        return enabled
+          ? <button key={s} type="button" onClick={() => onSet(s)} data-set-status={s} aria-pressed={on} style={{ ...style, cursor: on ? "default" : "pointer" }}>{meta.label}</button>
+          : <span key={s} data-current={on ? "" : undefined} style={{ ...style, cursor: "default" }}>{meta.label}</span>;
+      })}
+    </div>
+  );
+}
+
+/** 自動の記録（ステータス・編集）。1行で、人が書いたログより目立たなくする */
+function EventLog({ log }: { log: RequestLog }) {
+  return (
+    <div data-log-kind="event" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, color: "#9E9690", padding: "2px 0" }}>
+      <span style={{ width: 7, height: 7, borderRadius: 99, background: "#C9C4BB", flexShrink: 0 }} />
+      <span style={{ fontWeight: 600, color: "#6B6458", overflowWrap: "anywhere", minWidth: 0 }}>{log.body}</span>
+      <span style={{ whiteSpace: "nowrap" }}>{log.authorName}</span>
+      <span style={{ whiteSpace: "nowrap", color: "#C9C4BB", marginLeft: "auto" }}>{formatTs(log.createdAt)}</span>
+    </div>
+  );
+}
+
+/** 人が書いたログ（チケット詳細のコメントと同じ形） */
+function CommentLog({ log, linkHandlers }: { log: RequestLog; linkHandlers: LinkHandlers }) {
+  return (
+    <div data-log-kind="comment" style={{ display: "flex", gap: 10 }}>
+      <Avatar name={log.authorName || "?"} size="xs" />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 5 }}>
+          <span style={{ fontSize: 12, fontWeight: 700, color: "#1A1714" }}>{log.authorName || "（削除された人）"}</span>
+          <span style={{ fontSize: 10, color: "#C9C4BB" }}>{formatTs(log.createdAt)}</span>
+        </div>
+        <RichEditor value={log.body} readOnly toolbar={false} minHeight={20} {...linkHandlers} />
+      </div>
+    </div>
   );
 }
