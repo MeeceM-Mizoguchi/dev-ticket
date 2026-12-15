@@ -13,7 +13,7 @@
 /** 1つ目の区切りがそのまま画面になるもの（PROTECTED_ROUTES の固定の経路） */
 const GLOBAL_SCREENS = new Set([
   "dashboard", "projects", "clients", "members", "permissions", "roles", "admin-settings",
-  "announcement-settings", "my-actions", "requests", "tasks", "release-notes", "reports", "bug-reports", "organization",
+  "announcement-settings", "my-actions", "requests", "release-notes", "reports", "bug-reports", "organization",
 ]);
 
 /** プロジェクトの中で、2つ目の区切りで画面が決まるもの */
@@ -23,7 +23,6 @@ export const PROJECT_SCREENS: Record<string, string> = {
   wiki: "Wiki",
   minutes: "議事録",
   files: "ファイルボックス",
-  tasks: "タスク",
   knowledge: "ナレッジノート",
   "release-notes": "リリースノート",
   github: "GitHub",
@@ -46,6 +45,8 @@ export function screenKeyForPath(path: string): string {
   if (first === "settings") return "admin-settings";
   if (first === "clients" && second && third === "notes") return `client-notes:${second}`;
   if (GLOBAL_SCREENS.has(first)) return first;
+  // 削除したタスク（ENHA2-032）の旧 URL（/tasks・/:slug/tasks）は依頼リストへ移るので、依頼リストと同じ画面にする（ENHA2-060）
+  if ((first === "tasks" && !second) || (second === "tasks" && seg.length === 2)) return "requests";
   if (!second) return `${first}:sprint`;
   if (second === "wbs" && third && fourth === "master") return `${first}:wbs-master`;
   if (PROJECT_SCREENS[second]) return `${first}:${second}`;

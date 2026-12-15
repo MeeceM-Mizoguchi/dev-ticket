@@ -12,7 +12,7 @@ import type { ReactNode } from "react";
 import { Pencil, Trash2, Globe, Lock, LockKeyhole, LockKeyholeOpen, Archive, Tags, CalendarOff, Layers } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
-import { PickerCell } from "@/app/components/tasks/TaskPickerCell";
+import { PickerCell } from "@/app/components/shared/PickerCell";
 import { WBS_LEVEL_OPTIONS } from "@/app/lib/wbsService";
 import type { WbsLevels, WbsSheet } from "@/app/types";
 import { wbsToolBtn, wbsToolBtnDisabled } from "./wbsStyles";

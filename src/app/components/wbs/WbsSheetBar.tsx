@@ -8,7 +8,7 @@ import type { ReactNode } from "react";
 import { Plus, BookOpen, Link2, CalendarRange, LockKeyhole, History, Sparkles, Settings } from "lucide-react";
 import { wbsSnapshotLabel } from "@/app/lib/wbsService";
 import type { WbsSheet, WbsSnapshotMeta } from "@/app/types";
-import { PickerCell } from "@/app/components/tasks/TaskPickerCell";
+import { PickerCell } from "@/app/components/shared/PickerCell";
 import { wbsToolBtn, wbsToolLabel } from "./wbsStyles";
 
 /** WBSを切り替えるプルダウンの、アーカイブ済みの一覧へ移る選択肢の値（WBSの id とは重ならない） */
@@ -66,7 +66,7 @@ export function WbsSheetBar({
 }) {
   return (
     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
-      {/* プルダウンはブラウザ標準の <select> ではなく、タスク画面と同じ PickerCell を使う */}
+      {/* プルダウンはブラウザ標準の <select> ではなく、共通の PickerCell を使う */}
       <PickerCell variant="chip" value={archivedSelected ? ARCHIVED_OPTION : deletedSelected ? DELETED_OPTION : current?.id ?? ""} title="WBSを切り替える"
         onChange={v => { if (v === ARCHIVED_OPTION) onOpenArchived?.(); else if (v === DELETED_OPTION) onOpenDeleted?.(); else onSelect(v); }}
         options={[

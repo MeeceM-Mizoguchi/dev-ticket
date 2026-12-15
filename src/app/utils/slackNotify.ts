@@ -53,11 +53,6 @@ export function slackTicketLinkList(projectSlug: string, tickets: { wbs: string;
   return lines.join("\n");
 }
 
-/** タスクへのリンク（Topbar のお知らせと同じ /tasks?task={id} へ飛ばす） */
-export function slackTaskLink(taskId: string, title: string): string {
-  return slackLink(`/tasks?task=${encodeURIComponent(taskId)}`, `タスク: ${title}`);
-}
-
 /** Slack通知をバックグラウンドで送信する（メイン処理をブロックしない）。 */
 export function fireSlackNotify(params: SlackNotifyParams): void {
   const displayBody = params.body && params.body.length > MAX_LENGTH

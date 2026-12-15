@@ -1,37 +1,5 @@
-import type { Project, Client, Sprint, SprintTicket, TicketCategory, Member, TicketComment, TicketSourceFile, TicketAttachment, BacklogAttachment, ProjectFile, AppNotification, ActionMemo, BacklogItem, WikiPage, MeetingMinute, ClientNote, BugReport, Skill, MemberSkill, SkillUpdateRun, MemberSkillChange, MlBatchRun, MlBatchMemberRun, KnowledgeDocument, KnowledgeChunk, KnowledgeSearchHit, KnowledgeFolder, Task, TaskShare, WbsSheet, WbsStatus, WbsItem, WbsHoliday, WbsSnapshotMeta } from "@/app/types";
+import type { Project, Client, Sprint, SprintTicket, TicketCategory, Member, TicketComment, TicketSourceFile, TicketAttachment, BacklogAttachment, ProjectFile, AppNotification, ActionMemo, BacklogItem, WikiPage, MeetingMinute, ClientNote, BugReport, Skill, MemberSkill, SkillUpdateRun, MemberSkillChange, MlBatchRun, MlBatchMemberRun, KnowledgeDocument, KnowledgeChunk, KnowledgeSearchHit, KnowledgeFolder, WbsSheet, WbsStatus, WbsItem, WbsHoliday, WbsSnapshotMeta } from "@/app/types";
 import { compareWbs } from "@/app/lib/helpers";
-
-// ── ENHA2-032 タスク ──
-// shares は一覧では引かない（詳細を開いたときだけ埋める）ので既定は空配列。
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function mapTask(r: any): Task {
-  return {
-    id: r.id, ownerId: r.owner_id || "", createdBy: r.created_by || "",
-    projectId: r.project_id ?? null, parentId: r.parent_id ?? null,
-    title: r.title || "", description: r.description || "",
-    // 分類は text[]。旧 category（単一）しか無い行も読めるようにしておく
-    // （supabase/add_task_categories.sql を流す前でも一覧が壊れないため）
-    categories: Array.isArray(r.categories)
-      ? r.categories.filter(Boolean)
-      : (r.category ? [r.category] : []),
-    status: r.status || "todo", priority: r.priority || "medium",
-    // 進捗率。列を足す前の行（supabase/add_task_progress.sql 未実行）でも 0% として読める
-    progress: Number(r.progress ?? 0),
-    assignee: r.assignee || "",
-    startDate: r.start_date || "", dueDate: r.due_date || "",
-    ticketId: r.ticket_id ?? null, ticketWbs: r.ticket_wbs || "",
-    sortOrder: Number(r.sort_order ?? 0),
-    completedAt: r.completed_at ?? null,
-    createdAt: r.created_at || "", updatedAt: r.updated_at || "",
-    shares: Array.isArray(r.task_shares) ? r.task_shares.map(mapTaskShare) : [],
-  };
-}
-
-// profiles を埋め込み select した場合は r.profiles に名前が入る
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function mapTaskShare(r: any): TaskShare {
-  return { profileId: r.profile_id, name: r.profiles?.name || r.name || "", canEdit: r.can_edit !== false };
-}
 
 // ── ナレッジノート ──
 // 一覧では content を引かないため、無い場合は空文字にフォールバックする

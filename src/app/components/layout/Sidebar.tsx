@@ -60,8 +60,6 @@ export function Sidebar() {
     if (p.startsWith("/admin-settings")) return "admin-settings";
     if (p.startsWith("/announcement-settings")) return "announcement-settings";
     if (p.startsWith("/my-actions")) return "my-actions";
-    // /:projectSlug/tasks はプロジェクト配下なので、ここでは拾わない(既定の "projects" になる)
-    if (p === "/tasks") return "tasks";
     if (p === "/requests") return "requests";
     if (p.startsWith("/release-notes")) return "release-notes";
     if (p.startsWith("/reports")) return "reports";

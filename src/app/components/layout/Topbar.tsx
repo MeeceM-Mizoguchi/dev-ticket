@@ -17,7 +17,6 @@ import { copyText } from "@/lib/clipboard";
 import { checkForUpdate } from "@/app/hooks/useVersionCheck";
 import { buildWhiteboardPath, parseWhiteboardMentionContext } from "@/app/lib/whiteboardLink";
 import { buildFileCommentPath, parseFileMentionContext } from "@/app/lib/fileCommentLink";
-import { parseTaskMentionContext } from "@/app/lib/taskNotify";
 import { parseRequestMentionContext } from "@/app/lib/requests";
 import { buildWbsLogPath, parseWbsLogMentionContext } from "@/app/lib/wbsLogNotify";
 import type { AppNotification, ActionMemoCategory, NotificationType, Announcement, AnnouncementItem } from "@/app/types";
@@ -383,10 +382,9 @@ export function Topbar() {
       navigate(`/requests?id=${encodeURIComponent(requestId)}`);
       return;
     }
-    // タスク宛て（ENHA2-032）。個人タスクは projectSlug が空なので、先に判定する。
-    const taskId = parseTaskMentionContext(notif.mentionContext);
-    if (taskId) {
-      navigate(`/tasks?task=${encodeURIComponent(taskId)}`);
+    // 削除したタスク（ENHA2-032）宛ての過去のお知らせ。タスクは ENHA2-060 で依頼リストに置き換えたので、依頼リストを開く。
+    if (notif.mentionContext?.startsWith("task:")) {
+      navigate("/requests");
       return;
     }
     // ホワイトボードのコメント宛て（ENHA2-039）。チケットではないので専用の飛び先へ。

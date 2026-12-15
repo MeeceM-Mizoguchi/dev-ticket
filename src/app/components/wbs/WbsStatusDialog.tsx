@@ -10,7 +10,7 @@ import { ArrowDown, ArrowUp, Lock, Plus, Trash2 } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { submitOnEnter } from "@/app/lib/submitKey";
-import { PickerCell } from "@/app/components/tasks/TaskPickerCell";
+import { PickerCell } from "@/app/components/shared/PickerCell";
 import { WBS_SORT_GAP, createWbsStatus, deleteWbsStatus, reorderWbsStatuses, updateWbsStatus } from "@/app/lib/wbsService";
 import { isWbsDefaultStatusName } from "@/app/lib/wbsCalc";
 import type { WbsItem, WbsStatus } from "@/app/types";

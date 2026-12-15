@@ -10,7 +10,7 @@ import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { PageLoader } from "@/app/components/shared/PageLoader";
-import { computeSortOrder } from "@/app/lib/taskService";
+import { computeSortOrder } from "@/app/lib/sortOrder";
 import {
   WBS_SORT_GAP, addWbsItemTickets, createWbsItem, deleteWbsItems, loadWbsEditVersion, loadWbsHolidays, loadWbsItemTickets, loadWbsItems,
   loadWbsStatuses, removeWbsItemTickets, renumberWbsItems, updateWbsItem, applyWbsOps, loadWbsItemLogCounts,
