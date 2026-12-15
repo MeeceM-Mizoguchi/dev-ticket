@@ -1,0 +1,649 @@
+// ENHA2-060-3 依頼リストの API。
+//
+//   GET  /api/requests/options                                   … 登録・編集で選べるプロジェクトと人
+//   POST /api/requests/create  {id?, title, projectId, assigneeIds, relatedIds, priority, dueDate, body}
+//                                                                  projectId は「その他」なら null（キーを省くと 400）
+//   POST /api/requests/update  {id, title?, body?, priority?, dueDate?}   … 依頼者だけ
+//   POST /api/requests/members {id, assigneeIds, relatedIds}              … 依頼者だけ。変えたあとの全員を送る
+//   POST /api/requests/status  {id, action, status?}  … action = set / hold / unhold / withdraw / unwithdraw
+//   POST /api/requests/log     {id, logId?, body}                         … 依頼者・依頼先・関連の全員
+//   POST /api/requests/delete  {id}                                       … 依頼者だけ
+//   POST /api/requests/bulk    {ids, action}          … action = hold / withdraw / delete
+//
+// 一覧・詳細の読み取りは、画面が Supabase から直接読む（RLS で、依頼者・依頼先・関連の人だけが読める）。
+// 書き込みはここからだけ。service_role で動くので RLS は効かない。「誰か」はログインのトークンで決め、
+// 送られてきた値は信用しない。ロール（オーナー・管理者）による例外は付けない。
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { serviceClient, authenticateCaller } from "../_lib/projectAuth.js";
+import { appHosts, findForbiddenLink, mentionedPeople, type LinkProject } from "../_lib/requestLinks.js";
+import { postRequestToSlack, sendBells, type BellItem } from "../_lib/requestNotify.js";
+
+type Status = "todo" | "in-progress" | "done" | "on-hold" | "withdrawn";
+type Priority = "high" | "medium" | "low";
+type Kind = "assignee" | "related";
+
+const STATUS_LABEL: Record<Status, string> = {
+  "todo": "未対応", "in-progress": "対応中", "done": "完了", "on-hold": "保留", "withdrawn": "取り下げ",
+};
+const PRIORITY_LABEL: Record<Priority, string> = { high: "高", medium: "中", low: "低" };
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_TITLE_LENGTH = 200;
+const MAX_BODY_LENGTH = 100_000;
+const MAX_BULK = 500;
+
+class Failure extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+const badRequest = (message: string) => new Failure(400, message);
+const forbidden = (message: string) => new Failure(403, message);
+/** 依頼が無いのか、見られないだけなのかは伝えない */
+const notVisible = () => forbidden("この依頼は見られません");
+const conflict = () => new Failure(409, "ほかの人が先に変更しました。最新の内容を確かめてから、もう一度操作してください");
+
+function must<T>(r: { data: T; error: { message: string } | null }): T {
+  if (r.error) throw new Error(r.error.message);
+  return r.data;
+}
+
+interface Me { id: string; name: string; orgId: string }
+interface Person { id: string; name: string; email: string }
+interface ProjectRow { id: string; name: string; slug: string; members: string[]; archived: boolean }
+interface RequestRow {
+  id: string; project_id: string | null; title: string; body: string; priority: Priority; due_date: string | null;
+  status: Status; hold_from_status: Status | null; withdrawn_from_status: Status | null;
+  requester_id: string | null; requester_name: string;
+}
+interface MemberRow { request_id: string; profile_id: string; name: string; kind: Kind }
+interface Ctx { sb: SupabaseClient; req: any; me: Me; body: any }
+
+// ── 候補（選べるプロジェクトと人） ────────────────────────────
+
+async function loadMe(sb: SupabaseClient, userId: string): Promise<Me> {
+  const p = must(await sb.from("profiles").select("id, name, organization_id, status").eq("id", userId).maybeSingle());
+  if (!p || !p.organization_id || p.status === "inactive") throw forbidden("依頼リストを使えるアカウントではありません");
+  return { id: String(p.id), name: String(p.name ?? ""), orgId: String(p.organization_id) };
+}
+
+/** 自分の組織の在籍している人（自分を含む） */
+async function loadOrgPeople(sb: SupabaseClient, orgId: string): Promise<Person[]> {
+  const rows = must(await sb.from("profiles").select("id, name, email, status").eq("organization_id", orgId)
+    .order("name", { ascending: true }).order("id", { ascending: true })) ?? [];
+  return rows.filter(r => r.name && r.status !== "inactive")
+    .map(r => ({ id: String(r.id), name: String(r.name), email: String(r.email ?? "") }));
+}
+
+// archived_at の列が無い環境でも動くよう、projects の列は名指しせずに読む（src/app/lib/projectArchive.ts と同じ）
+const toProjectRow = (r: any): ProjectRow => ({
+  id: String(r.id), name: String(r.name ?? ""), slug: String(r.slug || r.id),
+  members: Array.isArray(r.members) ? r.members.map(String) : [], archived: !!r.archived_at,
+});
+
+async function loadOrgProjects(sb: SupabaseClient, orgId: string): Promise<ProjectRow[]> {
+  return (must(await sb.from("projects").select("*").eq("organization_id", orgId)
+    .order("name", { ascending: true }).order("id", { ascending: true })) ?? []).map(toProjectRow);
+}
+
+/** 依頼の対象プロジェクト。登録のあとでアーカイブされた・参加を外れた場合も、登録済みの依頼では使う */
+async function projectOfRequest(sb: SupabaseClient, projectId: string | null): Promise<ProjectRow | null> {
+  if (!projectId) return null;
+  const r = must(await sb.from("projects").select("*").eq("id", projectId).maybeSingle());
+  return r ? toProjectRow(r) : null;
+}
+
+/** 依頼の対象に選べるプロジェクト。参加していて、アーカイブされていないもの。オーナーも同じ */
+const selectable = (projects: ProjectRow[], me: Me) => projects.filter(p => !p.archived && p.members.includes(me.name));
+
+/** 依頼先・関連に選べる人。プロジェクトがあればそのメンバーのうち自分の組織の人、無ければ自分の組織の人。自分は除く */
+const candidates = (people: Person[], project: ProjectRow | null, me: Me) =>
+  people.filter(p => p.id !== me.id && (!project || project.members.includes(p.name)));
+
+async function linkProjectOf(sb: SupabaseClient, me: Me, project: ProjectRow | null): Promise<LinkProject | null> {
+  if (!project) return null;
+  const keys = [project.id, project.slug];
+  // 前の識別子のままの URL も開ける。ほかのプロジェクトがその識別子を使い始めていたら、そちらを指すので外す
+  const aliases = must(await sb.from("project_slug_aliases").select("old_slug").eq("project_id", project.id)) ?? [];
+  const old = aliases.map(a => String(a.old_slug)).filter(Boolean);
+  if (old.length > 0) {
+    const reused = must(await sb.from("projects").select("id, slug").eq("organization_id", me.orgId).in("slug", old)) ?? [];
+    keys.push(...old.filter(s => !reused.some(r => r.slug === s && r.id !== project.id)));
+  }
+  return { id: project.id, keys };
+}
+
+async function getOptions({ sb, me }: Ctx) {
+  const [people, projects] = await Promise.all([loadOrgPeople(sb, me.orgId), loadOrgProjects(sb, me.orgId)]);
+  const mine = selectable(projects, me);
+
+  // 登録済みの依頼の対象プロジェクト。参加を外れると画面からは名前も読めなくなるので、ここで返す
+  const [asRequester, asMember] = await Promise.all([
+    sb.from("work_requests").select("project_id").eq("requester_id", me.id).not("project_id", "is", null),
+    sb.from("work_request_members").select("work_requests!inner(project_id)").eq("profile_id", me.id),
+  ]);
+  const requested = new Set((must(asRequester) ?? []).map(r => String(r.project_id)));
+  const used = new Set(requested);
+  for (const m of (must(asMember) ?? []) as any[]) {
+    if (m.work_requests?.project_id) used.add(String(m.work_requests.project_id));
+  }
+
+  const rest = Array.from(used).filter(id => !mine.some(p => p.id === id));
+  const others = (await Promise.all(rest.map(id => projectOfRequest(sb, id)))).filter((p): p is ProjectRow => p !== null);
+
+  // 画面でも同じ決まりでリンクを止められるよう、URL の先頭に来てよい文字（前の識別子を含む）も返す
+  const linkKeys = new Map(await Promise.all([...mine, ...others].map(async p =>
+    [p.id, (await linkProjectOf(sb, me, p))?.keys ?? []] as const)));
+  const toOption = (p: ProjectRow, withPeople: boolean) => ({
+    id: p.id, name: p.name, slug: p.slug, linkKeys: linkKeys.get(p.id) ?? [],
+    personIds: withPeople ? candidates(people, p, me).map(x => x.id) : [],
+  });
+  return {
+    people: candidates(people, null, me),
+    projects: mine.map(p => toOption(p, true)),
+    // 新しい依頼には選べないもの（アーカイブ済み・参加を外れた）。人の一覧は、自分が依頼者のときだけ要る
+    otherProjects: others.map(p => toOption(p, requested.has(p.id))),
+  };
+}
+
+// ── 送られてきた値の確認 ──────────────────────────────────────
+
+function readTitle(v: unknown): string {
+  const title = typeof v === "string" ? v.replace(/\s+/g, " ").trim() : "";
+  if (!title) throw badRequest("依頼名を入力してください");
+  if (title.length > MAX_TITLE_LENGTH) throw badRequest(`依頼名は${MAX_TITLE_LENGTH}文字までです`);
+  return title;
+}
+
+function readPriority(v: unknown): Priority {
+  if (v === "high" || v === "medium" || v === "low") return v;
+  throw badRequest("優先度は high / medium / low のどれかです");
+}
+
+function readDueDate(v: unknown): string | null {
+  if (v === null || v === undefined || v === "") return null;
+  if (typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v)) {
+    const d = new Date(`${v}T00:00:00Z`);
+    if (!Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v) return v;
+  }
+  throw badRequest("期限は YYYY-MM-DD の形で指定してください");
+}
+
+/** 見た目が空の本文か（src/app/lib/helpers.ts の isBlankRichText と同じ見方） */
+function isBlankHtml(html: string): boolean {
+  if (/<(img|hr|iframe|video|audio|table)\b/i.test(html)) return false;
+  if (/data-internal-link|data-type=["'](mention|mermaid)["']/i.test(html)) return false;
+  return html.replace(/<[^>]*>/g, "").replace(/&nbsp;|​/gi, " ").trim().length === 0;
+}
+
+function readHtml(v: unknown, label: string): string {
+  if (v === undefined || v === null) return "";
+  if (typeof v !== "string") throw badRequest(`${label}の形が正しくありません`);
+  if (v.length > MAX_BODY_LENGTH) throw badRequest(`${label}が長すぎます（${MAX_BODY_LENGTH.toLocaleString()}文字まで）`);
+  return isBlankHtml(v) ? "" : v;
+}
+
+function readIds(v: unknown, label: string): string[] {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v) || v.some(x => typeof x !== "string")) throw badRequest(`${label}の形が正しくありません`);
+  return Array.from(new Set(v as string[]));
+}
+
+/** 画面が決めた ID。同じ送信が2回届いたときに、2件にならないようにする */
+function readNewId(v: unknown): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "string" || !UUID_RE.test(v)) throw badRequest("ID の形が正しくありません");
+  return v.toLowerCase();
+}
+
+// ── 依頼の読み込み ────────────────────────────────────────────
+
+interface Loaded { row: RequestRow; members: MemberRow[]; isRequester: boolean; isAssignee: boolean }
+
+async function loadMembers(sb: SupabaseClient, ids: string[]): Promise<MemberRow[]> {
+  return (must(await sb.from("work_request_members").select("request_id, profile_id, name, kind").in("request_id", ids)
+    .order("created_at", { ascending: true }).order("profile_id", { ascending: true })) ?? []) as MemberRow[];
+}
+
+/** 自分の立場を求める。依頼者・依頼先・関連のどれでもなければ null */
+function relate(row: RequestRow, all: MemberRow[], me: Me): Loaded | null {
+  const members = all.filter(m => m.request_id === row.id);
+  const isRequester = row.requester_id === me.id;
+  const mine = members.find(m => m.profile_id === me.id);
+  return isRequester || mine ? { row, members, isRequester, isAssignee: mine?.kind === "assignee" } : null;
+}
+
+async function loadRequest({ sb, me, body }: Ctx): Promise<Loaded> {
+  const id = body.id;
+  if (typeof id !== "string" || !UUID_RE.test(id)) throw notVisible();
+  const row = must(await sb.from("work_requests").select("*").eq("id", id).maybeSingle()) as RequestRow | null;
+  if (!row) throw notVisible();
+  const loaded = relate(row, await loadMembers(sb, [row.id]), me);
+  if (!loaded) throw notVisible();
+  return loaded;
+}
+
+const idsOf = (members: MemberRow[], kind: Kind) => members.filter(m => m.kind === kind).map(m => m.profile_id);
+
+/** 読んだときのステータスのままなら更新する。ほかの人が先に変えていたら false */
+async function updateIfUnchanged(sb: SupabaseClient, row: RequestRow, patch: Record<string, unknown>): Promise<boolean> {
+  const updated = must(await sb.from("work_requests").update({ ...patch, updated_at: new Date().toISOString() })
+    .eq("id", row.id).eq("status", row.status).select("id"));
+  return (updated ?? []).length > 0;
+}
+
+async function touch(sb: SupabaseClient, id: string): Promise<void> {
+  must(await sb.from("work_requests").update({ updated_at: new Date().toISOString() }).eq("id", id));
+}
+
+async function addEvents(sb: SupabaseClient, me: Me, rows: { requestId: string; body: string }[]): Promise<void> {
+  if (rows.length === 0) return;
+  // 1回の操作で複数行になるときも書いた順に並ぶよう、時刻を少しずつずらす
+  const now = Date.now();
+  must(await sb.from("work_request_logs").insert(rows.map((r, i) => ({
+    request_id: r.requestId, kind: "event", author_id: me.id, author_name: me.name, body: r.body,
+    created_at: new Date(now + i).toISOString(),
+  }))));
+}
+
+function requestUrl(req: any, id: string): string {
+  const base = process.env.PUBLIC_URL || process.env.VITE_PUBLIC_APP_ORIGIN || `https://${req.headers?.host}`;
+  return `${base.replace(/\/+$/, "")}/requests?id=${id}`;
+}
+
+// ── 人の追加 ──────────────────────────────────────────────────
+
+function memberRows(requestId: string, people: Person[], kindOf: (id: string) => Kind) {
+  // 一覧に出す「1人目」が選んだ順になるよう、時刻を少しずつずらす
+  const now = Date.now();
+  return people.map((p, i) => ({
+    request_id: requestId, profile_id: p.id, name: p.name, kind: kindOf(p.id), created_at: new Date(now + i).toISOString(),
+  }));
+}
+
+const joinedBell = (me: Me, requestId: string, title: string, projectSlug: string) => (id: string, kind: Kind): BellItem => ({
+  recipientId: id, type: "assign", body: title, requestId, projectSlug,
+  title: kind === "assignee" ? `${me.name}さんから依頼が届きました` : `${me.name}さんの依頼の関連に入りました`,
+});
+
+/** 依頼内容で新しく @ された人。候補にいない人（他組織・不参加の人）が入っていたら保存しない */
+function newlyMentioned(html: string, pool: Person[], known: Set<string | null>): Person[] {
+  return mentionedPeople(html).filter(id => !known.has(id)).map(id => {
+    const person = pool.find(p => p.id === id);
+    if (!person) throw badRequest("依頼内容で @ した人の中に、選べない人がいます");
+    return person;
+  });
+}
+
+// ── 操作 ──────────────────────────────────────────────────────
+
+async function createRequest({ sb, req, me, body }: Ctx) {
+  const title = readTitle(body.title);
+  if (body.projectId === undefined || body.projectId === "") throw badRequest("対象プロジェクトを選んでください");
+  const assigneeIds = readIds(body.assigneeIds, "依頼先");
+  if (assigneeIds.length === 0) throw badRequest("依頼先を1人以上選んでください");
+  const explicitRelated = readIds(body.relatedIds, "関連").filter(id => !assigneeIds.includes(id));
+  const priority = body.priority === undefined ? "medium" : readPriority(body.priority);
+  const dueDate = readDueDate(body.dueDate);
+  const html = readHtml(body.body, "依頼内容");
+  const newId = readNewId(body.id);
+
+  const [people, projects] = await Promise.all([loadOrgPeople(sb, me.orgId), loadOrgProjects(sb, me.orgId)]);
+  const project = body.projectId === null ? null : selectable(projects, me).find(p => p.id === body.projectId) ?? null;
+  if (body.projectId !== null && !project) throw badRequest("選べないプロジェクトです");
+
+  const pool = candidates(people, project, me);
+  const explicit = [...assigneeIds, ...explicitRelated].map(id => {
+    const person = pool.find(p => p.id === id);
+    if (!person) throw badRequest("依頼先・関連に選べない人がいます");
+    return person;
+  });
+  // 依頼内容で @ した人が、依頼先にも関連にもいなければ関連に入れる
+  const chosen = [...explicit, ...newlyMentioned(html, pool, new Set([me.id, ...explicit.map(p => p.id)]))];
+  const kindOf = (id: string): Kind => assigneeIds.includes(id) ? "assignee" : "related";
+  const bad = await findForbiddenLink(sb, html, await linkProjectOf(sb, me, project), appHosts(req));
+  if (bad) throw badRequest(bad);
+
+  const inserted = await sb.from("work_requests").insert({
+    ...(newId ? { id: newId } : {}),
+    organization_id: me.orgId, project_id: project?.id ?? null, title, body: html, priority, due_date: dueDate,
+    requester_id: me.id, requester_name: me.name,
+  }).select("id").single();
+  if (inserted.error?.code === "23505" && newId) {
+    // 同じ送信が2回届いた。1件目が自分の依頼なら、そのまま成功として返す（通知も送り直さない）
+    const same = must(await sb.from("work_requests").select("requester_id").eq("id", newId).maybeSingle());
+    if (same?.requester_id === me.id) return { id: newId };
+    throw badRequest("ID の形が正しくありません");
+  }
+  const id = String(must(inserted)!.id);
+
+  const added = await sb.from("work_request_members").insert(memberRows(id, chosen, kindOf));
+  if (added.error) {
+    // 依頼先の無い依頼を残さない
+    await sb.from("work_requests").delete().eq("id", id);
+    throw new Error(added.error.message);
+  }
+
+  const bell = joinedBell(me, id, title, project?.slug ?? "");
+  await Promise.all([
+    sendBells(sb, me.id, chosen.map(p => bell(p.id, kindOf(p.id)))),
+    postRequestToSlack(sb, {
+      projectId: project?.id ?? null, fromName: me.name, url: requestUrl(req, id),
+      assigneeIds, relatedIds: chosen.map(p => p.id).filter(pid => kindOf(pid) === "related"),
+    }),
+  ]);
+  return { id };
+}
+
+async function updateRequest(ctx: Ctx) {
+  const { sb, req, me, body } = ctx;
+  const { row, members, isRequester } = await loadRequest(ctx);
+  if (!isRequester) throw forbidden("依頼を編集できるのは依頼者だけです");
+  if (row.status === "done" || row.status === "withdrawn") throw forbidden("完了・取り下げの依頼は編集できません");
+  if ("projectId" in body) throw badRequest("対象プロジェクトは、登録したあとに変えられません");
+
+  const patch: Record<string, unknown> = {};
+  const events: string[] = [];
+  if (body.title !== undefined) {
+    const title = readTitle(body.title);
+    if (title !== row.title) { patch.title = title; events.push(`依頼名：${row.title} → ${title}`); }
+  }
+  if (body.dueDate !== undefined) {
+    const due = readDueDate(body.dueDate);
+    const text = (d: string | null) => d ? d.replace(/-/g, "/") : "なし";
+    if (due !== row.due_date) { patch.due_date = due; events.push(`期限：${text(row.due_date)} → ${text(due)}`); }
+  }
+  if (body.priority !== undefined) {
+    const priority = readPriority(body.priority);
+    if (priority !== row.priority) {
+      patch.priority = priority;
+      events.push(`優先度：${PRIORITY_LABEL[row.priority]} → ${PRIORITY_LABEL[priority]}`);
+    }
+  }
+  const project = await projectOfRequest(sb, row.project_id);
+  let newPeople: Person[] = [];
+  const html = body.body === undefined ? row.body : readHtml(body.body, "依頼内容");
+  if (html !== row.body) {
+    // 前の本文からいた @ は数えない。関連から外した人が、編集のたびに戻ってしまうため
+    const known = new Set([me.id, ...members.map(m => m.profile_id), ...mentionedPeople(row.body)]);
+    newPeople = newlyMentioned(html, candidates(await loadOrgPeople(sb, me.orgId), project, me), known);
+    const bad = await findForbiddenLink(sb, html, await linkProjectOf(sb, me, project), appHosts(req), row.body);
+    if (bad) throw badRequest(bad);
+    patch.body = html;
+    events.push("依頼内容を変更しました");
+  }
+  if (events.length === 0) return { changed: false };
+
+  if (!(await updateIfUnchanged(sb, row, patch))) throw conflict();
+  if (newPeople.length > 0) {
+    must(await sb.from("work_request_members").upsert(memberRows(row.id, newPeople, () => "related"),
+      { onConflict: "request_id,profile_id", ignoreDuplicates: true }));
+  }
+  await addEvents(sb, me, events.map(e => ({ requestId: row.id, body: e })));
+
+  const title = String(patch.title ?? row.title);
+  const projectSlug = project?.slug ?? "";
+  const bell = joinedBell(me, row.id, title, projectSlug);
+  await Promise.all([
+    sendBells(sb, me.id, [
+      ...newPeople.map(p => bell(p.id, "related")),
+      ...members.map((m): BellItem => ({
+        recipientId: m.profile_id, type: "status", title: `${me.name}さんが依頼を編集しました`, body: title,
+        requestId: row.id, projectSlug,
+      })),
+    ]),
+    postRequestToSlack(sb, {
+      projectId: row.project_id, fromName: me.name, url: requestUrl(req, row.id),
+      assigneeIds: [], relatedIds: newPeople.map(p => p.id),
+    }),
+  ]);
+  return { changed: true };
+}
+
+async function changeMembers(ctx: Ctx) {
+  const { sb, req, me, body } = ctx;
+  const { row, members, isRequester } = await loadRequest(ctx);
+  if (!isRequester) throw forbidden("依頼先・関連を変えられるのは依頼者だけです");
+  const assigneeIds = readIds(body.assigneeIds, "依頼先");
+  if (assigneeIds.length === 0) throw badRequest("依頼先は1人以上必要です");
+  const wanted = [...assigneeIds, ...readIds(body.relatedIds, "関連").filter(id => !assigneeIds.includes(id))];
+  const kindOf = (id: string): Kind => assigneeIds.includes(id) ? "assignee" : "related";
+
+  const project = await projectOfRequest(sb, row.project_id);
+  const pool = candidates(await loadOrgPeople(sb, me.orgId), project, me);
+  const current = new Map(members.map(m => [m.profile_id, m]));
+  const people = wanted.map((id): Person => {
+    // すでに入っている人は、登録のあとでプロジェクトを外れていても残せる
+    const person = pool.find(p => p.id === id) ?? (current.has(id) ? { id, name: current.get(id)!.name, email: "" } : null);
+    if (!person) throw badRequest("依頼先・関連に選べない人がいます");
+    return person;
+  });
+
+  const changed = people.filter(p => current.get(p.id)?.kind !== kindOf(p.id));
+  const removed = members.map(m => m.profile_id).filter(id => !wanted.includes(id));
+  if (changed.length === 0 && removed.length === 0) return { changed: false };
+
+  // 足すほうを先にする。途中で失敗しても、依頼先が0人にはならない
+  if (changed.length > 0) {
+    must(await sb.from("work_request_members").upsert(memberRows(row.id, changed, kindOf), { onConflict: "request_id,profile_id" }));
+  }
+  if (removed.length > 0) {
+    must(await sb.from("work_request_members").delete().eq("request_id", row.id).in("profile_id", removed));
+  }
+  await touch(sb, row.id);
+
+  const bell = joinedBell(me, row.id, row.title, project?.slug ?? "");
+  const changedIds = changed.map(p => p.id);
+  await Promise.all([
+    sendBells(sb, me.id, changedIds.map(id => bell(id, kindOf(id)))),
+    postRequestToSlack(sb, {
+      projectId: row.project_id, fromName: me.name, url: requestUrl(req, row.id),
+      assigneeIds: changedIds.filter(id => kindOf(id) === "assignee"),
+      // 依頼先から関連へ移しただけの人は、Slack には出さない
+      relatedIds: changedIds.filter(id => kindOf(id) === "related" && !current.has(id)),
+    }),
+  ]);
+  return { changed: true };
+}
+
+type StatusAction = "set" | "hold" | "unhold" | "withdraw" | "unwithdraw";
+
+/** 操作したあとの値。できない操作なら Failure を投げる */
+function planStatus(loaded: Loaded, action: StatusAction, to?: Status): Record<string, unknown> & { status: Status } {
+  const { row, isRequester, isAssignee } = loaded;
+  switch (action) {
+    case "set":
+      if (!isAssignee) throw forbidden("未対応・対応中・完了に変えられるのは依頼先だけです");
+      if (row.status === "withdrawn") throw forbidden("取り下げられた依頼のステータスは変えられません");
+      return { status: to!, hold_from_status: null };
+    case "hold":
+      if (!isRequester && !isAssignee) throw forbidden("保留にできるのは依頼者と依頼先だけです");
+      if (row.status !== "todo" && row.status !== "in-progress") throw forbidden(`「${STATUS_LABEL[row.status]}」の依頼は保留にできません`);
+      return { status: "on-hold", hold_from_status: row.status };
+    case "unhold":
+      if (!isRequester && !isAssignee) throw forbidden("保留を解除できるのは依頼者と依頼先だけです");
+      if (row.status !== "on-hold") throw forbidden("保留中の依頼ではありません");
+      return { status: row.hold_from_status ?? "todo", hold_from_status: null };
+    case "withdraw":
+      if (!isRequester) throw forbidden("取り下げられるのは依頼者だけです");
+      if (row.status === "done" || row.status === "withdrawn") throw forbidden(`「${STATUS_LABEL[row.status]}」の依頼は取り下げられません`);
+      // 保留中に取り下げたときは hold_from_status を残す。取り消して保留に戻したあとも、保留を解除できるようにするため
+      return { status: "withdrawn", withdrawn_from_status: row.status };
+    case "unwithdraw":
+      if (!isRequester) throw forbidden("取り下げを取り消せるのは依頼者だけです");
+      if (row.status !== "withdrawn") throw forbidden("取り下げ中の依頼ではありません");
+      return { status: row.withdrawn_from_status ?? "todo", withdrawn_from_status: null };
+  }
+}
+
+/** ステータスを変えたことを知らせる相手 */
+function statusRecipients({ row, members, isRequester }: Loaded, action: StatusAction): string[] {
+  if (action === "withdraw" || action === "unwithdraw") return members.map(m => m.profile_id);
+  if (isRequester) return idsOf(members, "assignee");
+  return row.requester_id ? [row.requester_id] : [];
+}
+
+function statusTitle(me: Me, action: StatusAction, to: Status, count = 1): string {
+  const target = count > 1 ? `依頼${count}件` : "依頼";
+  switch (action) {
+    case "set": return `${me.name}さんが${target}を「${STATUS_LABEL[to]}」にしました`;
+    case "hold": return `${me.name}さんが${target}を保留にしました`;
+    case "unhold": return `${me.name}さんが${target}の保留を解除しました`;
+    case "withdraw": return `${me.name}さんが${target}を取り下げました`;
+    case "unwithdraw": return `${me.name}さんが${target}の取り下げを取り消しました`;
+  }
+}
+
+const eventText = (from: Status, to: Status) => `${STATUS_LABEL[from]} → ${STATUS_LABEL[to]}`;
+
+async function changeStatus(ctx: Ctx) {
+  const { sb, me, body } = ctx;
+  const action = body.action as StatusAction;
+  if (!["set", "hold", "unhold", "withdraw", "unwithdraw"].includes(action)) throw badRequest("action が正しくありません");
+  if (action === "set" && !["todo", "in-progress", "done"].includes(body.status)) {
+    throw badRequest("status は todo / in-progress / done のどれかです");
+  }
+  const loaded = await loadRequest(ctx);
+  const { row } = loaded;
+  const patch = planStatus(loaded, action, body.status);
+  if (patch.status === row.status) return { status: row.status, changed: false };
+  if (!(await updateIfUnchanged(sb, row, patch))) throw conflict();
+  await addEvents(sb, me, [{ requestId: row.id, body: eventText(row.status, patch.status) }]);
+
+  const project = await projectOfRequest(sb, row.project_id);
+  await sendBells(sb, me.id, statusRecipients(loaded, action).map((id): BellItem => ({
+    recipientId: id, type: "status", title: statusTitle(me, action, patch.status), body: row.title,
+    requestId: row.id, projectSlug: project?.slug ?? "",
+  })));
+  return { status: patch.status, changed: true };
+}
+
+async function addLog(ctx: Ctx) {
+  const { sb, req, me, body } = ctx;
+  const { row, members } = await loadRequest(ctx);
+  const html = readHtml(body.body, "ログ");
+  if (!html) throw badRequest("ログを入力してください");
+  const logId = readNewId(body.logId);
+  const mentioned = mentionedPeople(html);
+  const participants = new Set([row.requester_id, ...members.map(m => m.profile_id)]);
+  if (mentioned.some(id => !participants.has(id))) throw badRequest("ログで @ できるのは、依頼者・依頼先・関連の人だけです");
+  const project = await projectOfRequest(sb, row.project_id);
+  const bad = await findForbiddenLink(sb, html, await linkProjectOf(sb, me, project), appHosts(req));
+  if (bad) throw badRequest(bad);
+
+  const inserted = await sb.from("work_request_logs").insert({
+    ...(logId ? { id: logId } : {}),
+    request_id: row.id, kind: "comment", author_id: me.id, author_name: me.name, body: html,
+  }).select("id").single();
+  if (inserted.error?.code === "23505" && logId) {
+    // 同じ送信が2回届いた
+    const same = must(await sb.from("work_request_logs").select("author_id, request_id").eq("id", logId).maybeSingle());
+    if (same?.author_id === me.id && same.request_id === row.id) return { id: logId };
+    throw badRequest("ID の形が正しくありません");
+  }
+  const id = String(must(inserted)!.id);
+  await touch(sb, row.id);
+  await sendBells(sb, me.id, mentioned.map((pid): BellItem => ({
+    recipientId: pid, type: "mention", title: `${me.name}さんが依頼のログであなたをメンションしました`, body: row.title,
+    requestId: row.id, projectSlug: project?.slug ?? "",
+  })));
+  return { id };
+}
+
+async function deleteRequest(ctx: Ctx) {
+  const { row, isRequester } = await loadRequest(ctx);
+  if (!isRequester) throw forbidden("削除できるのは依頼者だけです");
+  // 人とログは、外部キーの設定で一緒に消える
+  must(await ctx.sb.from("work_requests").delete().eq("id", row.id).eq("requester_id", ctx.me.id));
+  return { deleted: true };
+}
+
+async function bulk({ sb, me, body }: Ctx) {
+  const action = body.action as "hold" | "withdraw" | "delete";
+  if (action !== "hold" && action !== "withdraw" && action !== "delete") {
+    throw badRequest("action は hold / withdraw / delete のどれかです");
+  }
+  const ids = readIds(body.ids, "ids");
+  if (ids.length === 0) throw badRequest("依頼を選んでください");
+  if (ids.length > MAX_BULK) throw badRequest(`一度に操作できるのは${MAX_BULK}件までです`);
+
+  const valid = ids.filter(id => UUID_RE.test(id));
+  const rows: RequestRow[] = [];
+  const members: MemberRow[] = [];
+  // ID を並べた URL が長くなりすぎないよう、分けて読む
+  for (let i = 0; i < valid.length; i += 100) {
+    const found = (must(await sb.from("work_requests").select("*").in("id", valid.slice(i, i + 100))
+      .order("created_at", { ascending: true }).order("id", { ascending: true })) ?? []) as RequestRow[];
+    rows.push(...found);
+    if (found.length > 0) members.push(...await loadMembers(sb, found.map(r => r.id)));
+  }
+  const mine = rows.map(r => relate(r, members, me)).filter((l): l is Loaded => l !== null);
+
+  if (action === "delete") {
+    let done = 0;
+    const targets = mine.filter(l => l.isRequester).map(l => l.row.id);
+    for (let i = 0; i < targets.length; i += 100) {
+      done += (must(await sb.from("work_requests").delete().in("id", targets.slice(i, i + 100))
+        .eq("requester_id", me.id).select("id")) ?? []).length;
+    }
+    return { done, skipped: ids.length - done };
+  }
+
+  const changed: { loaded: Loaded; from: Status; to: Status }[] = [];
+  for (const loaded of mine) {
+    let patch: ReturnType<typeof planStatus>;
+    try {
+      patch = planStatus(loaded, action);
+    } catch (e) {
+      if (e instanceof Failure) continue;   // 権限が無いもの・対象外のものは飛ばす
+      throw e;
+    }
+    if (await updateIfUnchanged(sb, loaded.row, patch)) changed.push({ loaded, from: loaded.row.status, to: patch.status });
+  }
+  await addEvents(sb, me, changed.map(c => ({ requestId: c.loaded.row.id, body: eventText(c.from, c.to) })));
+
+  // 1回の操作で同じ人に送るのは1件だけ。複数の依頼が当たる人には、件数にまとめて知らせる
+  const perPerson = new Map<string, Loaded[]>();
+  for (const { loaded } of changed) {
+    for (const id of new Set(statusRecipients(loaded, action))) perPerson.set(id, [...(perPerson.get(id) ?? []), loaded]);
+  }
+  const to: Status = action === "hold" ? "on-hold" : "withdrawn";
+  await sendBells(sb, me.id, Array.from(perPerson, ([id, list]): BellItem => ({
+    recipientId: id, type: "status", title: statusTitle(me, action, to, list.length),
+    body: list.map(l => l.row.title).join("、"), requestId: list[0].row.id, projectSlug: "",
+  })));
+  return { done: changed.length, skipped: ids.length - changed.length };
+}
+
+const ROUTES: Record<string, { method: "GET" | "POST"; run: (ctx: Ctx) => Promise<unknown> }> = {
+  options: { method: "GET", run: getOptions },
+  create: { method: "POST", run: createRequest },
+  update: { method: "POST", run: updateRequest },
+  members: { method: "POST", run: changeMembers },
+  status: { method: "POST", run: changeStatus },
+  log: { method: "POST", run: addLog },
+  delete: { method: "POST", run: deleteRequest },
+  bulk: { method: "POST", run: bulk },
+};
+
+export default async function handler(req: any, res: any) {
+  const resource = String(req.query?.resource ?? "");
+  const route = Object.prototype.hasOwnProperty.call(ROUTES, resource) ? ROUTES[resource] : undefined;
+  if (!route) return res.status(404).json({ error: "Not Found" });
+  if (req.method !== route.method) return res.status(405).json({ error: "Method Not Allowed" });
+
+  const sb = serviceClient();
+  if (!sb) return res.status(500).json({ error: "Supabase not configured" });
+  try {
+    const auth = await authenticateCaller(sb, req);
+    if (!auth.ok) return res.status(auth.status).json({ error: auth.error });
+    // 依頼は人と人のやり取りなので、APIキーでは扱えない
+    if (auth.caller.kind !== "user") return res.status(401).json({ error: "ログインが必要です" });
+    const me = await loadMe(sb, auth.caller.userId);
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    return res.status(200).json(await route.run({ sb, req, me, body }));
+  } catch (e: any) {
+    if (e instanceof Failure) return res.status(e.status).json({ error: e.message });
+    console.error(`[requests/${resource}]`, e?.message ?? e);
+    return res.status(500).json({ error: "処理に失敗しました。時間をおいて、もう一度お試しください" });
+  }
+}

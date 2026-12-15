@@ -17,9 +17,7 @@ import AssigneeRecommend from './articles/20260718-assignee-recommend';
 import FileBox from './articles/20260722-file-box';
 import FileBoxEdit from './articles/20260726-file-box-edit';
 import KnowledgeNote from './articles/20260803-knowledge-note';
-import TaskManagement from './articles/20260809-task-management';
 import WhiteboardPrivate from './articles/20260809-whiteboard-private';
-import MdBulkCreate from './articles/20260811-md-bulk-create';
 import ApiIntegration from './articles/20260811-api-integration';
 import TicketSearch from './articles/20260829-ticket-search';
 import GithubIntegration from './articles/20260901-github-integration';
@@ -107,28 +105,12 @@ export const NEWS: NewsEntry[] = [
     Component: ApiIntegration,
   },
   {
-    slug: '20260811-md-bulk-create',
-    date: '2026.08.11',
-    category: 'リリース',
-    title: 'MDファイルからチケット・タスクを一括作成できるようになりました',
-    excerpt: 'AIに書かせたMarkdownを取り込むだけで、タイトル・ステータス・優先度・分類・担当者・日程まで入った状態でまとめて起票。メンバー名と分類名を埋め込んだAI用プロンプトもワンクリックでコピーできます。',
-    Component: MdBulkCreate,
-  },
-  {
     slug: '20260809-whiteboard-private',
     date: '2026.08.09',
     category: 'リリース',
     title: 'ホワイトボードにボード単位のプライベートモードを追加しました',
     excerpt: '「作成者だけが見られるボード」を3点リーダーから切り替え。まとまる前の下書きや自分用のメモを置けます。遮断はデータベース側の権限で行っており、管理者であっても中身は見られません。',
     Component: WhiteboardPrivate,
-  },
-  {
-    slug: '20260809-task-management',
-    date: '2026.08.09',
-    category: 'リリース',
-    title: '未着手・進行中・完了だけを扱う軽量な「タスク」機能を追加しました',
-    excerpt: 'モーダルは出さず、表の最終行に打って Enter するだけで登録。完了しても一覧から消えずグレーアウトして残ります。リスト／かんばん／ガントで見方を切り替えられ、個人・指名共有・プロジェクトの3つの公開範囲を選べます。',
-    Component: TaskManagement,
   },
   {
     slug: '20260803-knowledge-note',

@@ -1,4 +1,4 @@
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { connect } from "node:http2";
 import { sign } from "node:crypto";
 
@@ -6,7 +6,10 @@ import { sign } from "node:crypto";
  * POST /api/push-send
  *
  * notifications テーブルへの INSERT を契機に Supabase Database Webhook から呼ばれ、
- * 該当ユーザー(user_name)の全デバイスへ APNs プッシュ通知を送る。
+ * 宛先の人の全デバイスへ APNs プッシュ通知を送る。
+ * 宛先は名前だけでは決めない（ENHA2-060-2。他組織の同姓同名の人の端末へ送らないため）。
+ *   recipient_id がある     … その人の端末だけ
+ *   無い                    … 組織（organization_id）と名前の両方が合う人の端末だけ
  *
  * Webhook ペイロード: { type:"INSERT", table:"notifications", record:{...行...}, ... }
  *
@@ -73,6 +76,37 @@ function sendToApns(
   });
 }
 
+/**
+ * 宛先の人の ID を求める。組織が決まっていない通知は、その名前の人が1人に決まるときだけ送る。
+ */
+async function resolveRecipientIds(
+  sb: SupabaseClient,
+  record: { recipient_id?: string | null; organization_id?: string | null; user_name: string },
+): Promise<string[]> {
+  if (record.recipient_id) return [record.recipient_id];
+  let query = sb.from("profiles").select("id").eq("name", record.user_name);
+  if (record.organization_id) query = query.eq("organization_id", record.organization_id);
+  const { data, error } = await query;
+  if (error) throw new Error(error.message);
+  const ids = (data ?? []).map(p => String(p.id));
+  return record.organization_id || ids.length === 1 ? ids : [];
+}
+
+/** 宛先の人の端末のトークン */
+async function loadTokens(sb: SupabaseClient, recipientIds: string[], userName: string): Promise<{ token: string }[]> {
+  const { data, error } = await sb.from("device_tokens").select("token").in("profile_id", recipientIds);
+  if (!error) return (data ?? []) as { token: string }[];
+  // profile_id の列が無い（add_notification_recipient_ENHA2-060.sql が未適用）間は名前で探す。
+  // ほかに同じ名前の人がいれば端末を見分けられないので送らない
+  if (!/profile_id/.test(error.message)) throw new Error(error.message);
+  const { data: sameName, error: nameError } = await sb.from("profiles").select("id").eq("name", userName);
+  if (nameError) throw new Error(nameError.message);
+  if ((sameName ?? []).length !== 1) return [];
+  const byName = await sb.from("device_tokens").select("token").eq("user_name", userName);
+  if (byName.error) throw new Error(byName.error.message);
+  return (byName.data ?? []) as { token: string }[];
+}
+
 export default async function handler(req: any, res: any) {
   if (req.method !== "POST") return res.status(405).json({ error: "Method Not Allowed" });
 
@@ -97,13 +131,15 @@ export default async function handler(req: any, res: any) {
     auth: { autoRefreshToken: false, persistSession: false },
   });
 
-  // 宛先ユーザーの全デバイストークンを取得
-  const { data: tokens, error } = await sb
-    .from("device_tokens")
-    .select("token")
-    .eq("user_name", userName);
-  if (error) return res.status(500).json({ error: error.message });
-  if (!tokens?.length) return res.status(200).json({ ok: true, sent: 0, reason: "no device tokens" });
+  // 宛先の人の全デバイストークンを取得
+  let tokens: { token: string }[];
+  try {
+    const recipientIds = await resolveRecipientIds(sb, { ...record, user_name: userName });
+    tokens = recipientIds.length > 0 ? await loadTokens(sb, recipientIds, userName) : [];
+  } catch (e: any) {
+    return res.status(500).json({ error: e?.message ?? String(e) });
+  }
+  if (!tokens.length) return res.status(200).json({ ok: true, sent: 0, reason: "no device tokens" });
 
   // APNs ペイロード（タップ時遷移用に project_slug / ticket_wbs を同梱）
   const payload = {

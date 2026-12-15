@@ -12,8 +12,7 @@ import { PermissionsPage } from "@/app/pages/PermissionsPage";
 import { RolesPage } from "@/app/pages/RolesPage";
 import { AdminSettingsPage } from "@/app/pages/AdminSettingsPage";
 import { MyActionsPage } from "@/app/pages/MyActionsPage";
-import { TasksPage } from "@/app/pages/TasksPage";
-import { ProjectTasksPage } from "@/app/pages/ProjectTasksPage";
+import { RequestsPage } from "@/app/pages/RequestsPage";
 import { ReleaseNotesPage } from "@/app/pages/ReleaseNotesPage";
 import { ReportsPage } from "@/app/pages/ReportsPage";
 import { BacklogPage } from "@/app/pages/BacklogPage";
@@ -50,7 +49,9 @@ export const PROTECTED_ROUTES: { path: string; element: ReactElement }[] = [
   { path: "/admin-settings", element: <AdminSettingsPage /> },
   { path: "/announcement-settings", element: <AnnouncementSettingsPage /> },
   { path: "/my-actions", element: <MyActionsPage /> },
-  { path: "/tasks", element: <TasksPage /> },
+  { path: "/requests", element: <RequestsPage /> },
+  // タスク（ENHA2-032）は ENHA2-060 で削除した。過去の URL・ブックマークは依頼リストへ移す
+  { path: "/tasks", element: <Navigate to="/requests" replace /> },
   { path: "/release-notes", element: <ReleaseNotesPage /> },
   { path: "/reports", element: <ReportsPage /> },
   { path: "/bug-reports", element: <BugReportsPage /> },
@@ -76,8 +77,8 @@ export const PROTECTED_ROUTES: { path: string; element: ReactElement }[] = [
   { path: "/:projectSlug/minutes/:minuteId", element: <MinutesPage /> },
   // ENHA2-035 ファイルボックス（静的セグメントなので /:projectSlug/:segment より優先される）
   { path: "/:projectSlug/files", element: <FileBoxPage /> },
-  // ENHA2-032 タスク（同上。/:projectSlug/:segment より必ず前に置くこと）
-  { path: "/:projectSlug/tasks", element: <ProjectTasksPage /> },
+  // 削除したタスク（ENHA2-032）の旧 URL。依頼リストへ移す（同上。/:projectSlug/:segment より必ず前に置くこと）
+  { path: "/:projectSlug/tasks", element: <Navigate to="/requests" replace /> },
   // ナレッジノート（静的セグメントなので /:projectSlug/:segment より優先される）
   { path: "/:projectSlug/knowledge", element: <KnowledgePage /> },
   { path: "/:projectSlug/knowledge/:docId", element: <KnowledgePage /> },

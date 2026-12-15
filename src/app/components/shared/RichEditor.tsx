@@ -31,7 +31,11 @@ import { parseWhiteboardLink } from "@/app/lib/whiteboardLink";
 import { requestWhiteboardFocus } from "@/app/lib/whiteboardFocusBus";
 // 貼られた DevTicket 内リンク(チケット/バックログ/Wiki/議事録/ファイル/ボード)をチップ表示にする
 import { InternalLinkNode, INTERNAL_LINK_NODE_NAME, convertInternalUrlsInEditor } from "./InternalLinkChip";
-import type { InternalLinkHandlers } from "./InternalLinkChip";
+import type { InternalLinkClick, InternalLinkHandlers } from "./InternalLinkChip";
+import { LinkScopeGuard, LINK_SCOPE_GUARD_NAME } from "./LinkScopeGuard";
+import type { LinkScope } from "./LinkScopeGuard";
+import { LINK_BLOCKED_MESSAGE, toAppPath } from "@/app/lib/requestLinkScope";
+import { parseInternalLink } from "@/app/lib/internalLink";
 import { navigateInActiveTab, getActiveTabPath } from "@/app/contexts/TabContext";
 import { useNavigate } from "react-router";
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
@@ -349,6 +353,7 @@ const SuggestionStore = Extension.create({
   addStorage() {
     return {
       members: [] as string[],
+      people: [] as MentionPerson[],
       tickets: [] as { wbs: string; title: string }[],
       backlogItems: [] as { id: string; title: string }[],
       wikiItems: [] as { id: string; title: string }[],
@@ -359,8 +364,12 @@ const SuggestionStore = Extension.create({
 });
 
 // ---- MentionList popup component ----------------------------------------
+/** @ の候補を、名前ではなく人の ID で持つ画面用。sub は同姓同名を見分けるための添え書き */
+export interface MentionPerson { id: string; name: string; sub?: string }
+const personOf = (item: string | MentionPerson): MentionPerson => typeof item === "string" ? { id: item, name: item } : item;
+
 interface MentionListProps {
-  items: string[];
+  items: (string | MentionPerson)[];
   command: (p: { id: string; label: string }) => void;
 }
 interface MentionListHandle {
@@ -384,8 +393,8 @@ const MentionList = forwardRef<MentionListHandle, MentionListProps>(({ items, co
       if (event.key === "ArrowUp") { setSel(i => (i - 1 + items.length) % items.length); return true; }
       if (event.key === "ArrowDown") { setSel(i => (i + 1) % items.length); return true; }
       if (event.key === "Enter") {
-        const item = items[sel];
-        if (item) command({ id: item, label: item });
+        const item = items[sel] && personOf(items[sel]);
+        if (item) command({ id: item.id, label: item.name });
         return true;
       }
       return false;
@@ -396,16 +405,21 @@ const MentionList = forwardRef<MentionListHandle, MentionListProps>(({ items, co
 
   return (
     <>
-      {items.map((item, i) => (
-        <button key={item}
+      {items.map(personOf).map((item, i) => (
+        <button key={item.id}
           ref={el => { itemRefs.current[i] = el; }}
-          onMouseDown={e => { e.preventDefault(); command({ id: item, label: item }); }}
+          onMouseDown={e => { e.preventDefault(); command({ id: item.id, label: item.name }); }}
           style={{ width: "100%", padding: "7px 12px", textAlign: "left" as const, background: i === sel ? "#ECFDF5" : "transparent", border: "none", cursor: "pointer", fontSize: 12, color: i === sel ? "#059669" : "#1A1714", display: "flex", alignItems: "center", gap: 8, transition: "background 0.1s", boxSizing: "border-box" as const }}
           onMouseEnter={() => setSel(i)}>
           <span style={{ width: 22, height: 22, borderRadius: "50%", background: "#E8F5F1", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: 700, color: "#059669", flexShrink: 0 }}>
-            {item.charAt(0)}
+            {item.name.charAt(0)}
           </span>
-          {item}
+          {item.name}
+          {item.sub && (
+            <span style={{ fontSize: 10, color: "#B0A9A4", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>
+              {item.sub}
+            </span>
+          )}
         </button>
       ))}
     </>
@@ -719,7 +733,7 @@ function makeSuggestionPopup<T>(
 
 // ---- RichEditor -------------------------------------------------------------
 export function RichEditor({
-  value, onChange, placeholder, minHeight = 120, maxHeight, readOnly = false, toolbar = true, members = [], tickets = [], backlogItems = [], wikiItems = [], minuteItems = [], fileItems = [], onTicketClick, onBacklogClick, onWikiClick, onMinuteClick, onFileClick, onImageUpload, onSubmit, autoFocus = false, style,
+  value, onChange, placeholder, minHeight = 120, maxHeight, readOnly = false, toolbar = true, members = [], tickets = [], backlogItems = [], wikiItems = [], minuteItems = [], fileItems = [], onTicketClick, onBacklogClick, onWikiClick, onMinuteClick, onFileClick, onImageUpload, onSubmit, autoFocus = false, style, mentionPeople, linkScope, onInternalLinkClick,
 }: {
   value?: string; onChange?: (html: string) => void;
   placeholder?: string; minHeight?: number | string; maxHeight?: number | string; readOnly?: boolean; toolbar?: boolean;
@@ -741,6 +755,13 @@ export function RichEditor({
   // 表示されたときにエディタへフォーカスし、カーソルを末尾に置く（返信欄など。既定はフォーカスしない）
   autoFocus?: boolean;
   style?: React.CSSProperties;
+  // ── 依頼リスト用（ENHA2-060-4）。渡さない画面の動きは変わらない ──
+  // @ の候補を人の ID で持つ。渡すと members の代わりに使い、data-id に ID、表示に名前を入れる
+  mentionPeople?: MentionPerson[];
+  // 貼り付けられるリンクを対象プロジェクトのものだけにし、候補が無いときは枠を出さない
+  linkScope?: LinkScope;
+  // Dev Ticket のリンク（貼り付けた URL）を押したときの動きを画面が決める
+  onInternalLinkClick?: (link: InternalLinkClick) => void;
 }) {
   const idRef = useRef(`re-${Math.random().toString(36).slice(2, 8)}`);
   const id = idRef.current;
@@ -784,6 +805,7 @@ export function RichEditor({
       // 生URLのアンカーを内部リンクのチップに読み替える。Link マークより先に <a> を判定するため
       // StarterKit より後ろに置き、拡張自体の priority を上げてある。
       InternalLinkNode,
+      LinkScopeGuard,
       SuggestionStore,
       Mention.configure({
         HTMLAttributes: {},
@@ -820,6 +842,11 @@ export function RichEditor({
             // @ユーザーメンション
             char: "@",
             items: ({ query, editor: ed }: { query: string; editor: any }) => {
+              if (ed?.storage?.[LINK_SCOPE_GUARD_NAME]?.scope) {
+                const people: MentionPerson[] = ed.storage.suggestionStore.people ?? [];
+                const q = query.toLowerCase();
+                return people.filter(p => p.name.toLowerCase().includes(q) || !!p.sub?.toLowerCase().includes(q)).slice(0, 8) as any[];
+              }
               const m: string[] = ed?.storage?.suggestionStore?.members ?? [];
               return m.filter((s): s is string => typeof s === "string" && s.toLowerCase().includes(query.toLowerCase())).slice(0, 8);
             },
@@ -881,7 +908,18 @@ export function RichEditor({
             },
             render: makeSuggestionPopup(FileMentionList, 320),
           },
-        ],
+        ].map(s => ({
+          ...s,
+          allow: ({ editor: ed, state, range }: { editor: any; state: any; range: { from: number; to: number } }) => {
+            // 1行目は Mention の既定の判定（ここで渡すと上書きになるため、同じものを書く）
+            if (!state.doc.resolve(range.from).parent.type.contentMatch.matchType(state.schema.nodes.mention)) return false;
+            const scope: LinkScope | null = ed?.storage?.[LINK_SCOPE_GUARD_NAME]?.scope ?? null;
+            if (!scope) return true;
+            if (!scope.keys && s.char !== "@") return false;
+            // 候補が無ければ枠を出さず、ただの文字として打てるようにする（Enter の改行・Ctrl+Enter の登録も効く）
+            return s.items({ query: state.doc.textBetween(range.from, range.to).slice(1), editor: ed }).length > 0;
+          },
+        })),
       }),
     ],
     content: value || "",
@@ -1085,12 +1123,20 @@ export function RichEditor({
   useLayoutEffect(() => {
     if (!editor || editor.isDestroyed) return;
     editor.storage.suggestionStore.members = members;
+    (editor.storage as any).suggestionStore.people = mentionPeople ?? [];
     editor.storage.suggestionStore.tickets = tickets;
     editor.storage.suggestionStore.backlogItems = backlogItems;
     editor.storage.suggestionStore.wikiItems = wikiItems;
     editor.storage.suggestionStore.minuteItems = minuteItems;
     editor.storage.suggestionStore.fileItems = fileItems;
-  }, [editor, members, tickets, backlogItems, wikiItems, minuteItems, fileItems]);
+  }, [editor, members, mentionPeople, tickets, backlogItems, wikiItems, minuteItems, fileItems]);
+
+  useLayoutEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    const guard = (editor.storage as any)[LINK_SCOPE_GUARD_NAME];
+    guard.scope = linkScope ?? null;
+    guard.onBlocked = () => toast(LINK_BLOCKED_MESSAGE, "error");
+  }, [editor, linkScope, toast]);
 
   // 内部リンクチップのクリック先。画面ごとに違うので editor.storage 経由で最新を渡す
   // （NodeView は useEditor の外側にいるため props では届かない）。
@@ -1102,10 +1148,11 @@ export function RichEditor({
       openPreview: openPreviewPanel,
       navigate: (path) => { if (!navigateInActiveTab(path)) navigate(path); },
       onTicketClick,
+      onInternalLinkClick,
       currentProjectSlug: basePath.split("?")[0].split("/").filter(Boolean)[0] ?? "",
     };
     editor.storage[INTERNAL_LINK_NODE_NAME].handlers = handlers;
-  }, [editor, openPreviewPanel, navigate, onTicketClick]);
+  }, [editor, openPreviewPanel, navigate, onTicketClick, onInternalLinkClick]);
 
   // 「URLを打って、空白も入れずにそのまま保存」に備える。autolink は末尾に空白か改行が来ないと
   // 動かないので、フォーカスが外れた時点で生URLを拾い直してチップにする。
@@ -1188,6 +1235,20 @@ export function RichEditor({
       const rawId = mentionEl.getAttribute("data-id") ?? "";
       const innerText = mentionEl.innerText || mentionEl.textContent || "";
 
+      // 対象プロジェクトを決めている画面では、data-id だけで行き先を決める。
+      // 下の WBS 形式の推測は、子チケット（BRU-007-1）を親に、題名に WBS を含む Wiki をチケットに取り違えるため
+      if (linkScope) {
+        e.preventDefault();
+        e.stopPropagation();
+        const [type, ...rest] = rawId.split(":");
+        if (mentionEl.classList.contains("ticket-mention")) onTicketClick?.(rawId);
+        else if (mentionEl.classList.contains("file-mention")) onFileClick?.(rawId);
+        else if (type === "wiki") onWikiClick?.(rest.join(":"));
+        else if (type === "minute") onMinuteClick?.(rest.join(":"));
+        else if (type === "backlog") onBacklogClick?.(rest.join(":"));
+        return;
+      }
+
       // 1. テキストまたは data-id 内から WBS形式 (例: BRU-048, TT-001) を最優先で抽出
       //    #BRU-048 や $BRU-048 など、先頭記号やクラス名に関わらず確実にチケットとしてヒットさせる
       const wbsInText = innerText.match(/([A-Za-z0-9]+-\d+)/);
@@ -1251,7 +1312,7 @@ export function RichEditor({
 
     dom.addEventListener("click", handler);
     return () => dom.removeEventListener("click", handler);
-  }, [editor, onTicketClick, onBacklogClick, onWikiClick, onMinuteClick, onFileClick]);
+  }, [editor, linkScope, onTicketClick, onBacklogClick, onWikiClick, onMinuteClick, onFileClick]);
 
   // 🌟 BRU4-049 / BRU13-045: 罫線の操作。
   //   - 縦罫線をダブルクリック → その列の内容にフィットした幅へ自動調整
@@ -1717,6 +1778,19 @@ export function RichEditor({
     // 内部リンクのチップは自分の onClick で行き先を決める（プレビューを開く / 画面内で開く）。
     // ここで拾うと外部ブラウザに逃げてしまうので、必ず先に降りる。
     if (anchor.classList.contains("internal-link-chip")) return;
+
+    // 書き手が文字を付けたリンク・https:// を省いた URL も、チップと同じ動きにする（依頼リスト）
+    if (onInternalLinkClick) {
+      const path = toAppPath(href);
+      if (path !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        const ref = parseInternalLink(path);
+        if (ref) onInternalLinkClick({ kind: ref.kind, projectSlug: ref.projectSlug, id: ref.id, href, missing: false });
+        else void openExternalUrl(href);
+        return;
+      }
+    }
 
     // ホワイトボードのオブジェクトリンクは外部ブラウザではなくアプリ内で開く。
     //   ・そのボードが既に見えている（＝ホワイトボード画面を開いている）→ その場で対象へ移動

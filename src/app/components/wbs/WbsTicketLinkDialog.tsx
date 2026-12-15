@@ -13,7 +13,7 @@ import { Check, Layers, Search } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
-import { PickerCell } from "@/app/components/tasks/TaskPickerCell";
+import { PickerCell } from "@/app/components/shared/PickerCell";
 import type { SprintTicket } from "@/app/types";
 
 /** 紐づけの候補にするチケット（スプリント名つき） */

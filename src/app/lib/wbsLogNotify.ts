@@ -1,6 +1,6 @@
 // KAIZEN202612-012 WBS の行のログでメンションしたときの通知。
 //
-// ファイルボックスのコメント（fileCommentNotify.ts）・タスク（taskNotify.ts）と同じ経路に相乗りする：
+// ファイルボックスのコメント（fileCommentNotify.ts）と同じ経路に相乗りする：
 //   notifications テーブルへ insert  → ベルのお知らせ＋（DBフックで）プッシュ通知
 //   /api/slack-notify へ POST        → Slack の DM/チャンネル通知
 // テーブルもAPIも既存のものをそのまま使うので、通知のための追加のマイグレーションは無い。

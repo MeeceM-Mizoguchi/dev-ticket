@@ -11,7 +11,7 @@ import type {
   AccessLevel, UserPermissions, WbsHoliday, WbsItem, WbsLevels, WbsSheet, WbsSnapshotContent, WbsSnapshotMeta, WbsStatus, WbsVisibility,
 } from "@/app/types";
 
-/** 並びの初期間隔。追加は末尾に積み、並べ替えは前後の中点を採る（tasks.sort_order と同じ） */
+/** 並びの初期間隔。追加は末尾に積み、並べ替えは前後の中点を採る（lib/sortOrder.ts と同じ考え方） */
 export const WBS_SORT_GAP = 1024;
 
 /** 段の名前。添字は level - 1 */

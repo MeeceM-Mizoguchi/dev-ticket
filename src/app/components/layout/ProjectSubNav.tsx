@@ -7,7 +7,7 @@ import { useGithubAccess } from "@/app/hooks/useGithubAccess";
 import { TICKET_SEARCH_PATH } from "@/app/lib/ticketSearch";
 import { useWbsAccess } from "@/app/hooks/useWbsAccess";
 
-type ProjectSubPage = "sprints" | "ticket-search" | "release-notes" | "backlog" | "tasks" | "wiki" | "minutes" | "whiteboard" | "wbs" | "files" | "knowledge" | "github" | "research";
+type ProjectSubPage = "sprints" | "ticket-search" | "release-notes" | "backlog" | "wiki" | "minutes" | "whiteboard" | "wbs" | "files" | "knowledge" | "github" | "research";
 
 // ファイルボックスは権限設定を持たない（プロジェクトメンバー全員が利用できる）ため permKey なし
 const ITEMS: { id: ProjectSubPage; label: string; icon: ElementType; path: string; permKey?: "backlog" | "wiki" | "minutes" | "whiteboard" | "wbs" | "github" }[] = [
@@ -18,7 +18,6 @@ const ITEMS: { id: ProjectSubPage; label: string; icon: ElementType; path: strin
   // リリースノートはプロジェクト単位のカレンダー。権限設定は持たない（プロジェクトメンバー全員）
   { id: "release-notes", label: "リリースノート", icon: Megaphone, path: "/release-notes" },
   { id: "backlog",    label: "バックログ",     icon: ClipboardList, path: "/backlog",    permKey: "backlog" },
-  // タスク（ENHA2-032）はサイドメニューの「タスク」に集約したため、プロジェクト内タブからは外している
   { id: "wiki",       label: "Wiki",           icon: BookOpen,      path: "/wiki",       permKey: "wiki" },
   { id: "minutes",    label: "議事録",         icon: FileText,      path: "/minutes",    permKey: "minutes" },
   { id: "files",      label: "ファイルボックス", icon: FolderOpen,  path: "/files" },

@@ -17,7 +17,7 @@ import { copyText } from "@/lib/clipboard";
 import { checkForUpdate } from "@/app/hooks/useVersionCheck";
 import { buildWhiteboardPath, parseWhiteboardMentionContext } from "@/app/lib/whiteboardLink";
 import { buildFileCommentPath, parseFileMentionContext } from "@/app/lib/fileCommentLink";
-import { parseTaskMentionContext } from "@/app/lib/taskNotify";
+import { parseRequestMentionContext } from "@/app/lib/requests";
 import { buildWbsLogPath, parseWbsLogMentionContext } from "@/app/lib/wbsLogNotify";
 import type { AppNotification, ActionMemoCategory, NotificationType, Announcement, AnnouncementItem } from "@/app/types";
 import { useGoogleAccountLink } from "@/app/hooks/useGoogleAccountLink";
@@ -47,7 +47,7 @@ function formatRelative(ts: string): string {
 const NOTIF_VIEWED_KEY = "notif_last_viewed_at";
 
 export function Topbar() {
-  const { userName, userRole, isSystemAdmin } = useAuth();
+  const { userName, userRole, userId, isSystemAdmin } = useAuth();
   const { refreshNonce, refreshing, refresh } = useRefresh();
   const navigate = useNavigate();
   const [showBugReport, setShowBugReport] = useState(false);
@@ -263,6 +263,12 @@ export function Topbar() {
     n => !n.isRead && (!lastViewedAt || n.createdAt > lastViewedAt)
   );
 
+  // 宛先の人の ID が入っている通知は、自分の ID のものだけにする（ENHA2-060-2。
+  // 同じ組織の同姓同名の人への通知を出さないため。列が無い環境では今までどおり名前で読む）
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const toMyNotifications = (rows: any[]) =>
+    rows.filter(r => !r.recipient_id || r.recipient_id === userId).map(mapNotification);
+
   const loadNotifications = async () => {
     if (!isSupabaseEnabled || !userName) return;
     const { data, error = null } = await supabase!
@@ -280,10 +286,10 @@ export function Topbar() {
         .order("created_at", { ascending: false })
         .limit(20);
       if (e2) { console.error("[notifications] load failed:", e2.message); return; }
-      if (d2) setNotifications(d2.map(mapNotification));
+      if (d2) setNotifications(toMyNotifications(d2));
       return;
     }
-    if (data) setNotifications(data.map(mapNotification));
+    if (data) setNotifications(toMyNotifications(data));
   };
 
   const loadExistingActionIds = async () => {
@@ -307,7 +313,7 @@ export function Topbar() {
     if (!isSupabaseEnabled) return;
     const id = setInterval(loadNotifications, 30000);
     return () => clearInterval(id);
-  }, [userName]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [userName, userId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ソフト更新(ヘッダーの更新ボタン)時に、Topbar 自身が持つ通知/お知らせも再取得する。
   // ページ本体は key 再マウントで再取得されるが、Topbar は再マウントされないためここで拾う。
@@ -370,10 +376,15 @@ export function Topbar() {
       await supabase!.from("notifications").update({ is_read: true }).eq("id", notif.id);
       setNotifications(prev => prev.map(n => n.id === notif.id ? { ...n, isRead: true } : n));
     }
-    // タスク宛て（ENHA2-032）。個人タスクは projectSlug が空なので、先に判定する。
-    const taskId = parseTaskMentionContext(notif.mentionContext);
-    if (taskId) {
-      navigate(`/tasks?task=${encodeURIComponent(taskId)}`);
+    // 依頼リスト宛て（ENHA2-060）。「その他」の依頼は projectSlug が空なので、先に判定する。
+    const requestId = parseRequestMentionContext(notif.mentionContext);
+    if (requestId) {
+      navigate(`/requests?id=${encodeURIComponent(requestId)}`);
+      return;
+    }
+    // 削除したタスク（ENHA2-032）宛ての過去のお知らせ。タスクは ENHA2-060 で依頼リストに置き換えたので、依頼リストを開く。
+    if (notif.mentionContext?.startsWith("task:")) {
+      navigate("/requests");
       return;
     }
     // ホワイトボードのコメント宛て（ENHA2-039）。チケットではないので専用の飛び先へ。

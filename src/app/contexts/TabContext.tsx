@@ -112,7 +112,7 @@ const PAGE_TITLES: Record<string, string> = {
   "/dashboard": "ダッシュ",
   "/projects": "PJ一覧",
   "/my-actions": "アクション",
-  "/tasks": "タスク",
+  "/requests": "依頼リスト",
   "/release-notes": "リリースノート",
   "/reports": "レポート管理",
   "/clients": "クライアント",

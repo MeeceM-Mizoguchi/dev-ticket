@@ -59,6 +59,7 @@ import { handleResearchStart, handleResearchResult, handleResearchFail, resolveK
 import { createDocHandlers, loadVisibleFiles, fileFolderPath } from "../_lib/researchSearch.js";
 import { createWbsHandlers } from "../_lib/wbsApi.js";
 import { htmlToText, decodeEntities, attrOf } from "../_lib/htmlText.js";
+import { slackMentionsByName } from "../_lib/slackMention.js";
 // 検証用に、これまでどおりここからも export する
 export { htmlToText };
 
@@ -1559,12 +1560,11 @@ async function notifyAssignSlack(
     byAssignee.set(t.assignee, list);
   }
 
-  const { data: profiles } = await sb
-    .from("profiles").select("name, slack_member_id").in("name", Array.from(byAssignee.keys()));
+  // 宛先はプロジェクトの組織の人だけから探す（ENHA2-060-2）
+  const mentionOf = await slackMentionsByName(sb, Array.from(byAssignee.keys()), project.organization_id);
 
   for (const [assignee, list] of byAssignee) {
-    const memberId = (profiles ?? []).find((p: any) => p.name === assignee)?.slack_member_id;
-    const mention = memberId ? `<@${memberId}>` : assignee;
+    const mention = mentionOf(assignee);
     const lines = list.slice(0, SLACK_MAX_TICKET_LINES).map(t => {
       const label = escapeSlackText(`${t.wbs}: ${t.title}`);
       return origin && slug
@@ -1673,12 +1673,10 @@ async function handleCreateComment(sb: SupabaseClient, key: ApiKeyRow, body: any
     });
     if (notifyError) warnings.push(`起票者への通知に失敗しました: ${notifyError.message}`);
 
-    // Slack は notifyAssignSlack と同じ作り（プロジェクトで有効なときだけ。profiles.slack_member_id でメンション）
+    // Slack は notifyAssignSlack と同じ作り（プロジェクトで有効なときだけ。プロジェクトの組織の人だけをメンション）
     if (project?.slack_notifications_enabled && project?.slack_channel && project?.slack_access_token) {
       try {
-        const { data: profile } = await sb
-          .from("profiles").select("slack_member_id").eq("name", recipient).maybeSingle();
-        const mention = profile?.slack_member_id ? `<@${profile.slack_member_id}>` : recipient;
+        const mention = (await slackMentionsByName(sb, [recipient], project.organization_id))(recipient);
         const label = escapeSlackText(`${row.wbs}: ${row.title}`);
         const link = url ? `<${url}|${label}>` : label;
         const plain = text.replace(/\s+/g, " ").trim();
@@ -1987,7 +1985,7 @@ export async function handleUpdateTicket(sb: SupabaseClient, key: ApiKeyRow, bod
 
   const [{ data: project }, { data: categoryRows }] = await Promise.all([
     sb.from("projects")
-      .select("slug, members, deploy_check_mode, slack_access_token, slack_channel, slack_notifications_enabled")
+      .select("slug, members, organization_id, deploy_check_mode, slack_access_token, slack_channel, slack_notifications_enabled")
       .eq("id", key.project_id).maybeSingle(),
     sb.from("ticket_categories").select("id, name").eq("project_id", key.project_id),
   ]);
@@ -2599,9 +2597,7 @@ export async function handleUpdateTicket(sb: SupabaseClient, key: ApiKeyRow, bod
     if (notifyError) warnings.push(`レビュアーへの通知に失敗しました: ${notifyError.message}`);
     if (project?.slack_notifications_enabled && project?.slack_channel && project?.slack_access_token) {
       try {
-        const { data: profile } = await sb
-          .from("profiles").select("slack_member_id").eq("name", reviewRequest.reviewer).maybeSingle();
-        const mention = profile?.slack_member_id ? `<@${profile.slack_member_id}>` : reviewRequest.reviewer;
+        const mention = (await slackMentionsByName(sb, [reviewRequest.reviewer], project.organization_id))(reviewRequest.reviewer);
         const origin = appPublicOrigin();
         const url = origin && slug ? `${origin}/${encodeURIComponent(slug)}/${encodeURIComponent(row.wbs)}` : null;
         const label = escapeSlackText(notifyBody);
