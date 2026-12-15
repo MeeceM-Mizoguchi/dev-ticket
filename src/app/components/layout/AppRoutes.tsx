@@ -12,6 +12,7 @@ import { PermissionsPage } from "@/app/pages/PermissionsPage";
 import { RolesPage } from "@/app/pages/RolesPage";
 import { AdminSettingsPage } from "@/app/pages/AdminSettingsPage";
 import { MyActionsPage } from "@/app/pages/MyActionsPage";
+import { RequestsPage } from "@/app/pages/RequestsPage";
 import { TasksPage } from "@/app/pages/TasksPage";
 import { ProjectTasksPage } from "@/app/pages/ProjectTasksPage";
 import { ReleaseNotesPage } from "@/app/pages/ReleaseNotesPage";
@@ -50,6 +51,7 @@ export const PROTECTED_ROUTES: { path: string; element: ReactElement }[] = [
   { path: "/admin-settings", element: <AdminSettingsPage /> },
   { path: "/announcement-settings", element: <AnnouncementSettingsPage /> },
   { path: "/my-actions", element: <MyActionsPage /> },
+  { path: "/requests", element: <RequestsPage /> },
   { path: "/tasks", element: <TasksPage /> },
   { path: "/release-notes", element: <ReleaseNotesPage /> },
   { path: "/reports", element: <ReportsPage /> },

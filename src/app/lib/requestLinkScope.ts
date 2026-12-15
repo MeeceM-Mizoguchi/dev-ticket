@@ -122,6 +122,7 @@ export function mentionedIds(html: string): string[] {
 /**
  * 指定した人への @ を、ただの文字に戻す。
  * 名前のすぐ後ろにカーソルが来ると候補の枠が勝手に開くので、名前のあとに空白を1つ残す。
+ * 段落の最後の普通の空白は、入力欄に読み込むときに消されるので、消えない空白（ノーブレークスペース）にする。
  */
 export function unmentionPeople(html: string, ids: string[]): string {
   if (ids.length === 0 || !html.includes("data-type")) return html;
@@ -129,9 +130,10 @@ export function unmentionPeople(html: string, ids: string[]): string {
   let changed = false;
   doc.querySelectorAll('span[data-type="mention"]').forEach(el => {
     if (mentionCharOf(el) !== "@" || !ids.includes(el.getAttribute("data-id") ?? "")) return;
+    // 候補から選んだ @ のあとには普通の空白が入っている。段落の最後だとそれも消えるので、置き換える
     const next = el.nextSibling;
-    const spaced = next?.nodeType === Node.TEXT_NODE && /^\s/.test((next as Text).data);
-    el.replaceWith(doc.createTextNode((el.textContent ?? "") + (spaced ? "" : " ")));
+    if (next?.nodeType === Node.TEXT_NODE && /^\s/.test((next as Text).data)) (next as Text).data = (next as Text).data.slice(1);
+    el.replaceWith(doc.createTextNode((el.textContent ?? "") + "\u00a0"));
     changed = true;
   });
   return changed ? doc.body.innerHTML : html;

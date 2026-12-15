@@ -1,4 +1,4 @@
-export type Page = "login" | "dashboard" | "projects" | "clients" | "members" | "sprint" | "permissions" | "roles" | "admin-settings" | "my-actions" | "tasks" | "release-notes" | "organization" | "announcement-settings" | "reports";
+export type Page = "login" | "dashboard" | "projects" | "clients" | "members" | "sprint" | "permissions" | "roles" | "admin-settings" | "my-actions" | "requests" | "tasks" | "release-notes" | "organization" | "announcement-settings" | "reports";
 
 export interface AnnouncementItem {
   imageUrl: string;

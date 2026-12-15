@@ -127,16 +127,21 @@ async function getOptions({ sb, me }: Ctx) {
     if (m.work_requests?.project_id) used.add(String(m.work_requests.project_id));
   }
 
-  const withPeople = (p: ProjectRow) => ({
-    id: p.id, name: p.name, slug: p.slug, personIds: candidates(people, p, me).map(x => x.id),
-  });
   const rest = Array.from(used).filter(id => !mine.some(p => p.id === id));
   const others = (await Promise.all(rest.map(id => projectOfRequest(sb, id)))).filter((p): p is ProjectRow => p !== null);
+
+  // 画面でも同じ決まりでリンクを止められるよう、URL の先頭に来てよい文字（前の識別子を含む）も返す
+  const linkKeys = new Map(await Promise.all([...mine, ...others].map(async p =>
+    [p.id, (await linkProjectOf(sb, me, p))?.keys ?? []] as const)));
+  const toOption = (p: ProjectRow, withPeople: boolean) => ({
+    id: p.id, name: p.name, slug: p.slug, linkKeys: linkKeys.get(p.id) ?? [],
+    personIds: withPeople ? candidates(people, p, me).map(x => x.id) : [],
+  });
   return {
     people: candidates(people, null, me),
-    projects: mine.map(withPeople),
+    projects: mine.map(p => toOption(p, true)),
     // 新しい依頼には選べないもの（アーカイブ済み・参加を外れた）。人の一覧は、自分が依頼者のときだけ要る
-    otherProjects: others.map(p => requested.has(p.id) ? withPeople(p) : { id: p.id, name: p.name, slug: p.slug, personIds: [] }),
+    otherProjects: others.map(p => toOption(p, requested.has(p.id))),
   };
 }
 

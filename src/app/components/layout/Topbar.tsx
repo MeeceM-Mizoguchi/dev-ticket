@@ -18,6 +18,7 @@ import { checkForUpdate } from "@/app/hooks/useVersionCheck";
 import { buildWhiteboardPath, parseWhiteboardMentionContext } from "@/app/lib/whiteboardLink";
 import { buildFileCommentPath, parseFileMentionContext } from "@/app/lib/fileCommentLink";
 import { parseTaskMentionContext } from "@/app/lib/taskNotify";
+import { parseRequestMentionContext } from "@/app/lib/requests";
 import { buildWbsLogPath, parseWbsLogMentionContext } from "@/app/lib/wbsLogNotify";
 import type { AppNotification, ActionMemoCategory, NotificationType, Announcement, AnnouncementItem } from "@/app/types";
 import { useGoogleAccountLink } from "@/app/hooks/useGoogleAccountLink";
@@ -375,6 +376,12 @@ export function Topbar() {
     if (!notif.isRead && isSupabaseEnabled) {
       await supabase!.from("notifications").update({ is_read: true }).eq("id", notif.id);
       setNotifications(prev => prev.map(n => n.id === notif.id ? { ...n, isRead: true } : n));
+    }
+    // 依頼リスト宛て（ENHA2-060）。「その他」の依頼は projectSlug が空なので、先に判定する。
+    const requestId = parseRequestMentionContext(notif.mentionContext);
+    if (requestId) {
+      navigate(`/requests?id=${encodeURIComponent(requestId)}`);
+      return;
     }
     // タスク宛て（ENHA2-032）。個人タスクは projectSlug が空なので、先に判定する。
     const taskId = parseTaskMentionContext(notif.mentionContext);

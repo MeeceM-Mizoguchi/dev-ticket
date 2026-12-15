@@ -13,7 +13,7 @@
 /** 1つ目の区切りがそのまま画面になるもの（PROTECTED_ROUTES の固定の経路） */
 const GLOBAL_SCREENS = new Set([
   "dashboard", "projects", "clients", "members", "permissions", "roles", "admin-settings",
-  "announcement-settings", "my-actions", "tasks", "release-notes", "reports", "bug-reports", "organization",
+  "announcement-settings", "my-actions", "requests", "tasks", "release-notes", "reports", "bug-reports", "organization",
 ]);
 
 /** プロジェクトの中で、2つ目の区切りで画面が決まるもの */
