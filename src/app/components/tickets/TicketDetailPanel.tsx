@@ -60,6 +60,7 @@ import { closeAsReleased, isWaivedReleaseDue, waivedReleaseHistoryHtml, type Wai
 import { fireSlackNotify, slackTicketLink } from "@/app/utils/slackNotify";
 import { escStack } from "@/app/lib/escStack";
 import { submitOnEnter } from "@/app/lib/submitKey";
+import { OperationCheckChip, needsOperationCheck } from "@/app/components/tickets/OperationCheckChip";
 
 function truncateQuoteHtml(html: string, maxLength = 100): string {
   if (!html) return "";
@@ -557,6 +558,8 @@ export function TicketDetailPanel({
   const [actualWorkHours, setActualWorkHours] = useState<number | null>(ticket?.actualWorkHours ?? null);
   // 動作確認チェック
   const [isOperationVerified, setIsOperationVerified] = useState(ticket?.isOperationVerified ?? false);
+  // クローズ後に動作確認するか（KAIZEN202612-017）。クローズにしたときに DB のトリガーが付けるので、クローズになったら読み直す
+  const [operationCheckRequired, setOperationCheckRequired] = useState<boolean | null>(ticket?.operationCheckRequired ?? null);
   const [showCompletionOverlay, setShowCompletionOverlay] = useState(false);
 
   // プレフィックス
@@ -611,6 +614,29 @@ export function TicketDetailPanel({
   // 「もう別のチケットに切り替わったあとの結果」かどうかを判定するために使う。
   const activeTicketIdRef = useRef<string | null>(null);
   activeTicketIdRef.current = ticket?.id ?? null;
+
+  // クローズになったら「動作確認待ち」の印を DB から読み直す（KAIZEN202612-017）。
+  // 印は DB のトリガーがクローズにしたときに付ける。画面はステータスを先に変えてから保存する経路があるので、
+  // 付いていなければ少し待ってもう1回だけ読む。列が無い DB（SQL を当てる前）では何もしない
+  useEffect(() => {
+    const id = ticket?.id;
+    if (!id || status !== "released" || !isSupabaseEnabled || ticket?.parentId) return;
+    let cancelled = false;
+    const read = async (): Promise<boolean | null | undefined> => {
+      const { data, error } = await supabase!.from("sprint_tickets").select("operation_check_required").eq("id", id).maybeSingle();
+      if (cancelled || error || !data || activeTicketIdRef.current !== id) return undefined;
+      return (data as { operation_check_required: boolean | null }).operation_check_required ?? null;
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    void read().then(v => {
+      if (v === undefined || cancelled) return;
+      setOperationCheckRequired(v);
+      if (v === null) {
+        timer = setTimeout(() => { void read().then(v2 => { if (v2 !== undefined && !cancelled) setOperationCheckRequired(v2); }); }, 1500);
+      }
+    });
+    return () => { cancelled = true; if (timer) clearTimeout(timer); };
+  }, [ticket?.id, ticket?.parentId, status]);
 
   // ───────── 詳細本文(description)はレンダー中に同期する ─────────
   // このパネルは `if (!ticket) return null` で中身ごと消えるため、閉じて開き直すたびに
@@ -727,6 +753,7 @@ export function TicketDetailPanel({
         setReleaseDate(t.releaseDate ?? "");
         setIsReleaseDateUndecided(t.isReleaseDateUndecided ?? false);
         setIsOperationVerified(t.isOperationVerified ?? false);
+        setOperationCheckRequired(t.operationCheckRequired ?? null);
         setPrLinkWaived(t.prLinkWaived ?? false);
         setReleaseNotRequired(t.releaseNotRequired ?? false);
         setPrefixes(t.prefixes ?? []);
@@ -1045,6 +1072,7 @@ export function TicketDetailPanel({
     setPendingReleaseDate(null);
     setActualWorkHours(ticket.actualWorkHours ?? null);
     setIsOperationVerified(ticket.isOperationVerified ?? false);
+    setOperationCheckRequired(ticket.operationCheckRequired ?? null);
     // チケットを切り替えたら、前のチケットの案内・離脱確認を持ち越さない
     setPrLinkWaived(ticket.prLinkWaived ?? false);
     setReleaseNotRequired(ticket.releaseNotRequired ?? false);
@@ -3204,6 +3232,8 @@ export function TicketDetailPanel({
                     親を変更
                   </button>
                 )}
+                {/* 動作確認待ち（KAIZEN202612-017）。「動作確認」を押すと消える */}
+                {needsOperationCheck({ status, parentId: ticket.parentId ?? null, operationCheckRequired, isOperationVerified }) && <OperationCheckChip />}
                 {/* リリース済みのみ動作確認ボタンを表示 */}
                 {status === "released" && (
                   <button

@@ -13,11 +13,14 @@
 //   ・「マージ」は取り消せないので、ON にするときに確認を1回挟む
 //   ・「チケットのステータスの更新」の下で、最後に進めるステータスを選ぶ（BRU21-004）。
 //     作業のチェックを切り替えるたびに、範囲に合わせた値（マージ → クローズ／PR作成 → レビュー中）へ切り替わる
+// 「クローズ後に動作確認する」のチェック（KAIZEN202612-017）は、手順をコピーしたときに選んだ親チケットへ保存する。
+//   付けたら、クローズ後に「動作確認」を押すまで「動作確認待ち」を出す。付けなければ、クローズしても出さない
+//   （人が手で進めたチケットは、クローズしたときに DB のトリガーが一律で付ける。値が入っていればトリガーは変えない）
 // 依存関係と手順書の中身は src/app/lib/apiImplementPrompt.ts が持つ。
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Sparkles, Copy, AlertTriangle, Loader2, ChevronRight, ChevronDown, Terminal, KeyRound, Lock } from "lucide-react";
-import { isSupabaseEnabled } from "@/lib/supabase";
+import { isSupabaseEnabled, supabase } from "@/lib/supabase";
 import { copyText as copyToClipboard } from "@/lib/clipboard";
 import { escStack } from "@/app/lib/escStack";
 import { fetchProjectRepos, mainRepoOf } from "@/app/lib/githubRepos";
@@ -42,6 +45,24 @@ const PURPLE = "#7C3AED";
 /** この画面から発行するキーの名前と期限。権限は「すべて」固定（読み取り・ステータス更新・PRの紐づけに要る） */
 const QUICK_KEY_NAME = "AIで実装用";
 const QUICK_KEY_DAYS = 90;
+
+/**
+ * 手順をコピーしたチケット（親だけ）に、クローズ後に動作確認するかを保存する（KAIZEN202612-017）。
+ * 列が無い DB（SQL を当てる前）では何もしない。保存できなかったときはエラーの文を返す
+ */
+async function saveOperationCheck(projectId: string, wbsList: string[], required: boolean): Promise<string | null> {
+  if (!isSupabaseEnabled || !projectId || wbsList.length === 0) return null;
+  const missingColumn = (e: { code?: string; message?: string }) =>
+    e.code === "42703" || e.code === "PGRST204" || /operation_check_required/.test(e.message ?? "");
+  const { data, error } = await supabase!.from("sprint_tickets").select("id, sprints!inner(project_id)")
+    .in("wbs", wbsList).eq("sprints.project_id", projectId).is("parent_id", null);
+  if (error) return error.message;
+  const ids = (data ?? []).map((r: { id: string }) => r.id);
+  if (ids.length === 0) return null;
+  const { error: updateError } = await supabase!.from("sprint_tickets").update({ operation_check_required: required }).in("id", ids);
+  if (updateError && !missingColumn(updateError)) return updateError.message;
+  return null;
+}
 
 export interface AiImplementPanelProps {
   /** 1件のチケットを実装させるとき（チケット詳細から開いたとき） */
@@ -73,6 +94,8 @@ export function AiImplementPanel({
   const canManage = userRole === "admin" || userRole === "owner";
 
   const [selection, setSelection] = useState<ImplementSelection>(EMPTY_SELECTION);
+  // クローズ後に動作確認する（KAIZEN202612-017）。初期値は OFF
+  const [operationCheck, setOperationCheck] = useState(false);
   // 「マージ」を ON にする前の確認
   const [mergeConfirm, setMergeConfirm] = useState(false);
 
@@ -247,8 +270,18 @@ export function AiImplementPanel({
           : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
             : null;
 
+  /** 動作確認の印を保存する親チケット。子チケットはクローズにならないので外す */
+  const parentWbsList = useMemo(
+    () => (bulk ? bulk.filter(t => !t.isChild).map(t => t.wbs) : (ticket && !target.isChild ? [ticket.wbs] : [])),
+    [bulk, ticket, target.isChild],
+  );
+
   const handleCopy = useCallback(async () => {
     const ok = await copyToClipboard(prompt);
+    // コピーしたら、そのときのチェックの値をチケットへ保存する（コピーし直したら、最後のコピーの値になる）
+    void saveOperationCheck(projectId, parentWbsList, operationCheck).then(err => {
+      if (err) toast(`「クローズ後に動作確認する」を保存できませんでした（${err}）`, "error");
+    });
     if (ok) {
       toast(keyEmbedded ? "手順をコピーしました（APIキー入り）。AIに貼り付けてください" : "手順をコピーしました。AIに貼り付けてください");
       setManualCopyText(null);
@@ -256,7 +289,7 @@ export function AiImplementPanel({
       setManualCopyText(prompt);
       toast("自動コピーできませんでした。下のテキストを手動でコピーしてください", "error");
     }
-  }, [prompt, keyEmbedded, toast]);
+  }, [prompt, keyEmbedded, toast, projectId, parentWbsList, operationCheck]);
 
   // ── 描画 ──────────────────────────────────────────────────────
   const renderKeySection = () => {
@@ -451,6 +484,24 @@ export function AiImplementPanel({
             })}
           </div>
         </div>
+
+        {/* クローズ後に動作確認する（KAIZEN202612-017）。子チケットだけのときは、クローズにならないので出さない */}
+        {parentWbsList.length > 0 && (
+          <label data-operation-check-option="" style={{
+            display: "flex", alignItems: "flex-start", gap: 11, padding: "11px 14px", cursor: "pointer",
+            border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, background: operationCheck ? "#FFFBEB" : "#FFFFFF",
+          }}>
+            <input type="checkbox" checked={operationCheck} onChange={e => setOperationCheck(e.target.checked)}
+              style={{ width: 16, height: 16, marginTop: 1, accentColor: "#D97706", flexShrink: 0, cursor: "pointer" }} />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <p style={{ fontSize: 12.5, fontWeight: 700, color: "#1A1714" }}>クローズ後に動作確認する</p>
+              <p style={{ fontSize: 11, color: "#9E9690", marginTop: 2, lineHeight: 1.65 }}>
+                付けると、クローズしたあと「動作確認」ボタンを押すまで、チケット詳細とスプリント一覧の行に「動作確認待ち」を出します。
+                付けなければ、クローズしても出しません。手順をコピーしたときに{bulk ? "選んだチケット" : "このチケット"}へ保存されます。
+              </p>
+            </div>
+          </label>
+        )}
 
         {/* ステータスがどこまで進むか。選んだ範囲で変わるので、コピーの前に見せる */}
         {selection.status && (
