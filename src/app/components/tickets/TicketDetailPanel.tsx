@@ -61,6 +61,7 @@ import { fireSlackNotify, slackTicketLink } from "@/app/utils/slackNotify";
 import { escStack } from "@/app/lib/escStack";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { OperationCheckChip, needsOperationCheck } from "@/app/components/tickets/OperationCheckChip";
+import { AiImplementingChip, isAiImplementing } from "@/app/components/tickets/AiImplementingChip";
 
 function truncateQuoteHtml(html: string, maxLength = 100): string {
   if (!html) return "";
@@ -560,6 +561,8 @@ export function TicketDetailPanel({
   const [isOperationVerified, setIsOperationVerified] = useState(ticket?.isOperationVerified ?? false);
   // クローズ後に動作確認するか（KAIZEN202612-017）。クローズにしたときに DB のトリガーが付けるので、クローズになったら読み直す
   const [operationCheckRequired, setOperationCheckRequired] = useState<boolean | null>(ticket?.operationCheckRequired ?? null);
+  // AI が API で進行中にした時刻（KAIZEN202612-019）。進行中のあいだ「AI実装中」を出す
+  const [aiImplementingSince, setAiImplementingSince] = useState<string | null>(ticket?.aiImplementingSince ?? null);
   const [showCompletionOverlay, setShowCompletionOverlay] = useState(false);
 
   // プレフィックス
@@ -754,6 +757,7 @@ export function TicketDetailPanel({
         setIsReleaseDateUndecided(t.isReleaseDateUndecided ?? false);
         setIsOperationVerified(t.isOperationVerified ?? false);
         setOperationCheckRequired(t.operationCheckRequired ?? null);
+        setAiImplementingSince(t.aiImplementingSince ?? null);
         setPrLinkWaived(t.prLinkWaived ?? false);
         setReleaseNotRequired(t.releaseNotRequired ?? false);
         setPrefixes(t.prefixes ?? []);
@@ -1073,6 +1077,7 @@ export function TicketDetailPanel({
     setActualWorkHours(ticket.actualWorkHours ?? null);
     setIsOperationVerified(ticket.isOperationVerified ?? false);
     setOperationCheckRequired(ticket.operationCheckRequired ?? null);
+    setAiImplementingSince(ticket.aiImplementingSince ?? null);
     // チケットを切り替えたら、前のチケットの案内・離脱確認を持ち越さない
     setPrLinkWaived(ticket.prLinkWaived ?? false);
     setReleaseNotRequired(ticket.releaseNotRequired ?? false);
@@ -3232,6 +3237,8 @@ export function TicketDetailPanel({
                     親を変更
                   </button>
                 )}
+                {/* AI実装中（KAIZEN202612-019）。進行中から変わったら出さない */}
+                {isAiImplementing({ status, aiImplementingSince }) && <AiImplementingChip />}
                 {/* 動作確認待ち（KAIZEN202612-017）。「動作確認」を押すと消える */}
                 {needsOperationCheck({ status, parentId: ticket.parentId ?? null, operationCheckRequired, isOperationVerified }) && <OperationCheckChip />}
                 {/* リリース済みのみ動作確認ボタンを表示 */}

@@ -22,6 +22,7 @@ import { CreateTicketMenu, useCreateTicketMenu, buildCreateTicketDisabled, type 
 import { needsPrLink, prLinkAlertTitle } from "@/app/lib/prLinkAlert";
 import { PrMissingChip } from "@/app/components/github/PrMissingChip";
 import { OperationCheckChip, needsOperationCheck } from "@/app/components/tickets/OperationCheckChip";
+import { AiImplementingChip, isAiImplementing } from "@/app/components/tickets/AiImplementingChip";
 // 列見出し（並び替え＋値のチェックボックス）はチケット一覧検索と共通
 import { ColumnFilter } from "@/app/components/shared/ColumnFilter";
 import { TicketAssigneeCell } from "@/app/components/tickets/TicketAssigneeCell";
@@ -875,6 +876,7 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                             })()}
                             {needsPr && <PrMissingChip />}
                             {needsOperationCheck(t) && <OperationCheckChip />}
+                            {isAiImplementing(t) && <AiImplementingChip />}
                           </div>
                           <span style={{ fontSize: 11, color: "#9C9490", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{htmlToText(t.description) || "—"}</span>
 
@@ -936,6 +938,7 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                                 <TruncatedText text={child.title} style={{ fontSize: 11, fontWeight: 400, color: "#4B4744" }} />
                                 <UnackedCommentChip count={unackedCounts.get(child.id) ?? 0} compact />
                                 {childNeedsPr && <PrMissingChip compact />}
+                                {isAiImplementing(child) && <AiImplementingChip compact />}
                               </div>
                               <span style={{ fontSize: 11, color: "#9C9490", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{htmlToText(child.description) || "—"}</span>
 
