@@ -1264,6 +1264,18 @@ function newCommentId(): string {
   return `CMT-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+/**
+ * AI実装中の印（KAIZEN202612-019）。AI が API で進行中にしたチケットに、その時刻を入れる。
+ * 進行中から変わったら DB のトリガーが消す（supabase/add_ai_implementing_KAIZEN202612-019.sql）。
+ * ステータスの更新とは別に書く。列が無い DB（SQL を当てる前）でも、ステータスの更新は失敗させないため
+ */
+async function markAiImplementing(sb: SupabaseClient, ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const { error } = await sb.from("sprint_tickets")
+    .update({ ai_implementing_since: new Date().toISOString() }).in("id", ids).eq("status", "in-progress");
+  if (error) console.warn("[ticket-status] AI実装中の印を付けられませんでした:", error.message);
+}
+
 async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any, res: any) {
   const wbs = typeof body?.wbs === "string" ? body.wbs.trim() : "";
   const id = typeof body?.id === "string" ? body.id.trim() : "";
@@ -1317,6 +1329,8 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
 
   // 後ろへは戻さない。同じステータスへの再送もここで止まる
   if ((STATUS_RANK[current] ?? 0) >= STATUS_RANK[target]) {
+    // 人が先に進行中にしていたチケットを AI が実装するときも、AI実装中にする
+    if (target === "in-progress" && current === "in-progress") await markAiImplementing(sb, [row.id]);
     return res.status(200).json({
       ok: true, changed: false, wbs: row.wbs, status: fromLabel, parentStarted: null,
       message: `すでに「${fromLabel}」のため変更していません`,
@@ -1407,6 +1421,11 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
         });
       }
     }
+  }
+
+  if (target === "in-progress") {
+    const startedParentId = parentStarted ? String(row.parent_id) : null;
+    await markAiImplementing(sb, startedParentId ? [row.id, startedParentId] : [row.id]);
   }
 
   // ステータス自体は変わっているので、履歴の失敗で応答を落とさない
