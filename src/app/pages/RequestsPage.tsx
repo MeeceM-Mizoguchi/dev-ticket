@@ -67,12 +67,29 @@ export function RequestsPage() {
   /** URL の id が見られない依頼だったとき */
   const [missingId, setMissingId] = useState<string | null>(null);
 
+  // 選べるプロジェクトと人（API）は、依頼の操作では変わらない。
+  // 操作のあとの読み直しでは読まず、開いたときと、戻ってきたとき・一定間隔のときだけ裏で読む（KAIZEN202612-018）
+  const optionsRunRef = useRef(0);
+  /** 最初の候補の読み込みが終わったか（失敗も含む）。終わるまでは、プロジェクト名が「—」にならないよう一覧を出さない */
+  const [optionsTried, setOptionsTried] = useState(false);
+  const refreshOptions = useCallback(async () => {
+    const run = ++optionsRunRef.current;
+    try {
+      const opts = await loadRequestOptions();
+      if (run === optionsRunRef.current) setOptions(opts);
+    } catch {
+      // 前に読めた候補のまま使う。読めていなければ、登録を押したときに読み直す
+    } finally {
+      setOptionsTried(true);
+    }
+  }, []);
+
   const loadRunRef = useRef(0);
+  /** 一覧を読み直す。操作のあとはこれだけを待つ */
   const load = useCallback(async () => {
     const run = ++loadRunRef.current;
-    const [list, opts] = await Promise.allSettled([loadRequests(), loadRequestOptions()]);
+    const [list] = await Promise.allSettled([loadRequests()]);
     if (run !== loadRunRef.current) return null;
-    if (opts.status === "fulfilled") setOptions(opts.value);
     if (list.status === "fulfilled") {
       setRows(list.value);
       setLoadError(null);
@@ -84,12 +101,13 @@ export function RequestsPage() {
     return list.status === "fulfilled" ? list.value : null;
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  // 一覧と候補は同時に読み始める
+  useEffect(() => { load(); void refreshOptions(); }, [load, refreshOptions]);
 
   // 戻ってきたとき（別のアプリ・タブから）と、開いている間の一定間隔で読み直す
   useEffect(() => {
     const visible = () => document.visibilityState === "visible" && rootRef.current?.offsetParent !== null;
-    const onBack = () => { if (visible()) load(); };
+    const onBack = () => { if (visible()) { load(); void refreshOptions(); } };
     const timer = window.setInterval(onBack, RELOAD_INTERVAL_MS);
     document.addEventListener("visibilitychange", onBack);
     window.addEventListener("focus", onBack);
@@ -98,7 +116,7 @@ export function RequestsPage() {
       document.removeEventListener("visibilitychange", onBack);
       window.removeEventListener("focus", onBack);
     };
-  }, [load]);
+  }, [load, refreshOptions]);
 
   const projectName = useCallback((id: string | null) => {
     if (!id) return OTHER_PROJECT_LABEL;
@@ -177,13 +195,13 @@ export function RequestsPage() {
   const startCreate = () => {
     if (!options) {
       toast("依頼先の候補を読み込めていません。少し待ってから、もう一度お試しください", "error");
-      load();
+      void refreshOptions();
       return;
     }
     setCreating(true);
   };
 
-  if (loading && !initializedRef.current) return <PageLoader label="依頼リストを読み込み中..." />;
+  if ((loading || !optionsTried) && !initializedRef.current) return <PageLoader label="依頼リストを読み込み中..." />;
 
   return (
     <div ref={rootRef} data-requests-page="" style={{ padding: "24px 24px 40px" }}>
