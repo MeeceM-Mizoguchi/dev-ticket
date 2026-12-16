@@ -21,6 +21,7 @@ import { useAlert } from "@/app/contexts/AlertContext";
 import { CreateTicketMenu, useCreateTicketMenu, buildCreateTicketDisabled, type BulkCreateMode } from "@/app/components/sprints/CreateTicketMenu";
 import { needsPrLink, prLinkAlertTitle } from "@/app/lib/prLinkAlert";
 import { PrMissingChip } from "@/app/components/github/PrMissingChip";
+import { OperationCheckChip, needsOperationCheck } from "@/app/components/tickets/OperationCheckChip";
 // 列見出し（並び替え＋値のチェックボックス）はチケット一覧検索と共通
 import { ColumnFilter } from "@/app/components/shared/ColumnFilter";
 import { TicketAssigneeCell } from "@/app/components/tickets/TicketAssigneeCell";
@@ -873,6 +874,7 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                               return <UnackedCommentChip count={(unackedCounts.get(t.id) ?? 0) + childUnacked} childCount={childUnacked} />;
                             })()}
                             {needsPr && <PrMissingChip />}
+                            {needsOperationCheck(t) && <OperationCheckChip />}
                           </div>
                           <span style={{ fontSize: 11, color: "#9C9490", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{htmlToText(t.description) || "—"}</span>
 

@@ -111,6 +111,8 @@ export interface SprintTicket {
   actualWorkHours?: number | null;
   // 動作確認チェック
   isOperationVerified?: boolean;
+  // クローズ後に動作確認するか（KAIZEN202612-017）。true でクローズ済み・未確認なら「動作確認待ち」を出す。null は未決定（過去のチケット）
+  operationCheckRequired?: boolean | null;
   // PR未紐付けアラートを出さない（PR不要と人が確定したチケット）。
   // アラート自体は「リリース待ち以降 かつ 関連PR0件」から導出するので、この値は抑止だけを担う
   prLinkWaived?: boolean;
