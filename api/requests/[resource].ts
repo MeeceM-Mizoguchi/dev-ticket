@@ -31,6 +31,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const MAX_TITLE_LENGTH = 200;
 const MAX_BODY_LENGTH = 100_000;
 const MAX_BULK = 500;
+/** 一括の操作で、同時に更新する件数 */
+const BULK_CONCURRENCY = 10;
 
 class Failure extends Error {
   readonly status: number;
@@ -99,40 +101,59 @@ const selectable = (projects: ProjectRow[], me: Me) => projects.filter(p => !p.a
 const candidates = (people: Person[], project: ProjectRow | null, me: Me) =>
   people.filter(p => p.id !== me.id && (!project || project.members.includes(p.name)));
 
+/**
+ * プロジェクトごとの、URL の先頭に来てよい文字（ID・識別子・前の識別子）。
+ * プロジェクトの数に関係なく、問い合わせは2回まで（KAIZEN202612-018。以前はプロジェクトごとに問い合わせていた）
+ */
+async function linkKeysOf(sb: SupabaseClient, me: Me, projects: ProjectRow[]): Promise<Map<string, string[]>> {
+  const result = new Map(projects.map(p => [p.id, [p.id, p.slug]]));
+  if (projects.length === 0) return result;
+  // 前の識別子のままの URL も開ける。ほかのプロジェクトがその識別子を使い始めていたら、そちらを指すので外す
+  const aliases = (must(await sb.from("project_slug_aliases").select("project_id, old_slug")
+    .in("project_id", projects.map(p => p.id))) ?? [])
+    .map(a => ({ projectId: String(a.project_id), slug: String(a.old_slug ?? "") }))
+    .filter(a => a.slug);
+  if (aliases.length === 0) return result;
+  const reused = must(await sb.from("projects").select("id, slug").eq("organization_id", me.orgId)
+    .in("slug", Array.from(new Set(aliases.map(a => a.slug))))) ?? [];
+  for (const a of aliases) {
+    if (reused.some(r => r.slug === a.slug && String(r.id) !== a.projectId)) continue;
+    result.get(a.projectId)?.push(a.slug);
+  }
+  return result;
+}
+
 async function linkProjectOf(sb: SupabaseClient, me: Me, project: ProjectRow | null): Promise<LinkProject | null> {
   if (!project) return null;
-  const keys = [project.id, project.slug];
-  // 前の識別子のままの URL も開ける。ほかのプロジェクトがその識別子を使い始めていたら、そちらを指すので外す
-  const aliases = must(await sb.from("project_slug_aliases").select("old_slug").eq("project_id", project.id)) ?? [];
-  const old = aliases.map(a => String(a.old_slug)).filter(Boolean);
-  if (old.length > 0) {
-    const reused = must(await sb.from("projects").select("id, slug").eq("organization_id", me.orgId).in("slug", old)) ?? [];
-    keys.push(...old.filter(s => !reused.some(r => r.slug === s && r.id !== project.id)));
-  }
-  return { id: project.id, keys };
+  return { id: project.id, keys: (await linkKeysOf(sb, me, [project])).get(project.id) ?? [project.id, project.slug] };
 }
 
 async function getOptions({ sb, me }: Ctx) {
-  const [people, projects] = await Promise.all([loadOrgPeople(sb, me.orgId), loadOrgProjects(sb, me.orgId)]);
-  const mine = selectable(projects, me);
-
-  // 登録済みの依頼の対象プロジェクト。参加を外れると画面からは名前も読めなくなるので、ここで返す
-  const [asRequester, asMember] = await Promise.all([
+  // 互いに関係のない読み込みは、順に待たずに同時に行う（KAIZEN202612-018）
+  const [people, projects, asRequester, asMember] = await Promise.all([
+    loadOrgPeople(sb, me.orgId),
+    loadOrgProjects(sb, me.orgId),
+    // 登録済みの依頼の対象プロジェクト。参加を外れると画面からは名前も読めなくなるので、ここで返す
     sb.from("work_requests").select("project_id").eq("requester_id", me.id).not("project_id", "is", null),
     sb.from("work_request_members").select("work_requests!inner(project_id)").eq("profile_id", me.id),
   ]);
+  const mine = selectable(projects, me);
   const requested = new Set((must(asRequester) ?? []).map(r => String(r.project_id)));
   const used = new Set(requested);
   for (const m of (must(asMember) ?? []) as any[]) {
     if (m.work_requests?.project_id) used.add(String(m.work_requests.project_id));
   }
 
+  // 組織のプロジェクトは読み終えているので、そこに無いもの（ほかの組織へ移ったものなど）だけを読み足す
   const rest = Array.from(used).filter(id => !mine.some(p => p.id === id));
-  const others = (await Promise.all(rest.map(id => projectOfRequest(sb, id)))).filter((p): p is ProjectRow => p !== null);
+  const known = new Map(projects.map(p => [p.id, p]));
+  const missing = rest.filter(id => !known.has(id));
+  const extra = missing.length === 0 ? [] : (must(await sb.from("projects").select("*").in("id", missing)) ?? []).map(toProjectRow);
+  for (const p of extra) known.set(p.id, p);
+  const others = rest.map(id => known.get(id)).filter((p): p is ProjectRow => !!p);
 
   // 画面でも同じ決まりでリンクを止められるよう、URL の先頭に来てよい文字（前の識別子を含む）も返す
-  const linkKeys = new Map(await Promise.all([...mine, ...others].map(async p =>
-    [p.id, (await linkProjectOf(sb, me, p))?.keys ?? []] as const)));
+  const linkKeys = await linkKeysOf(sb, me, [...mine, ...others]);
   const toOption = (p: ProjectRow, withPeople: boolean) => ({
     id: p.id, name: p.name, slug: p.slug, linkKeys: linkKeys.get(p.id) ?? [],
     personIds: withPeople ? candidates(people, p, me).map(x => x.id) : [],
@@ -215,9 +236,14 @@ function relate(row: RequestRow, all: MemberRow[], me: Me): Loaded | null {
 async function loadRequest({ sb, me, body }: Ctx): Promise<Loaded> {
   const id = body.id;
   if (typeof id !== "string" || !UUID_RE.test(id)) throw notVisible();
-  const row = must(await sb.from("work_requests").select("*").eq("id", id).maybeSingle()) as RequestRow | null;
+  // 依頼と人は、順に待たずに同時に読む（KAIZEN202612-018）
+  const [found, members] = await Promise.all([
+    sb.from("work_requests").select("*").eq("id", id).maybeSingle(),
+    loadMembers(sb, [id]),
+  ]);
+  const row = must(found) as RequestRow | null;
   if (!row) throw notVisible();
-  const loaded = relate(row, await loadMembers(sb, [row.id]), me);
+  const loaded = relate(row, members, me);
   if (!loaded) throw notVisible();
   return loaded;
 }
@@ -374,11 +400,13 @@ async function updateRequest(ctx: Ctx) {
   if (events.length === 0) return { changed: false };
 
   if (!(await updateIfUnchanged(sb, row, patch))) throw conflict();
-  if (newPeople.length > 0) {
-    must(await sb.from("work_request_members").upsert(memberRows(row.id, newPeople, () => "related"),
-      { onConflict: "request_id,profile_id", ignoreDuplicates: true }));
-  }
-  await addEvents(sb, me, events.map(e => ({ requestId: row.id, body: e })));
+  await Promise.all([
+    newPeople.length > 0
+      ? sb.from("work_request_members").upsert(memberRows(row.id, newPeople, () => "related"),
+        { onConflict: "request_id,profile_id", ignoreDuplicates: true }).then(must)
+      : null,
+    addEvents(sb, me, events.map(e => ({ requestId: row.id, body: e }))),
+  ]);
 
   const title = String(patch.title ?? row.title);
   const projectSlug = project?.slug ?? "";
@@ -408,8 +436,8 @@ async function changeMembers(ctx: Ctx) {
   const wanted = [...assigneeIds, ...readIds(body.relatedIds, "関連").filter(id => !assigneeIds.includes(id))];
   const kindOf = (id: string): Kind => assigneeIds.includes(id) ? "assignee" : "related";
 
-  const project = await projectOfRequest(sb, row.project_id);
-  const pool = candidates(await loadOrgPeople(sb, me.orgId), project, me);
+  const [project, orgPeople] = await Promise.all([projectOfRequest(sb, row.project_id), loadOrgPeople(sb, me.orgId)]);
+  const pool = candidates(orgPeople, project, me);
   const current = new Map(members.map(m => [m.profile_id, m]));
   const people = wanted.map((id): Person => {
     // すでに入っている人は、登録のあとでプロジェクトを外れていても残せる
@@ -507,9 +535,10 @@ async function changeStatus(ctx: Ctx) {
   const patch = planStatus(loaded, action, body.status);
   if (patch.status === row.status) return { status: row.status, changed: false };
   if (!(await updateIfUnchanged(sb, row, patch))) throw conflict();
-  await addEvents(sb, me, [{ requestId: row.id, body: eventText(row.status, patch.status) }]);
-
-  const project = await projectOfRequest(sb, row.project_id);
+  const [, project] = await Promise.all([
+    addEvents(sb, me, [{ requestId: row.id, body: eventText(row.status, patch.status) }]),
+    projectOfRequest(sb, row.project_id),
+  ]);
   await sendBells(sb, me.id, statusRecipients(loaded, action).map((id): BellItem => ({
     recipientId: id, type: "status", title: statusTitle(me, action, patch.status), body: row.title,
     requestId: row.id, projectSlug: project?.slug ?? "",
@@ -541,11 +570,13 @@ async function addLog(ctx: Ctx) {
     throw badRequest("ID の形が正しくありません");
   }
   const id = String(must(inserted)!.id);
-  await touch(sb, row.id);
-  await sendBells(sb, me.id, mentioned.map((pid): BellItem => ({
-    recipientId: pid, type: "mention", title: `${me.name}さんが依頼のログであなたをメンションしました`, body: row.title,
-    requestId: row.id, projectSlug: project?.slug ?? "",
-  })));
+  await Promise.all([
+    touch(sb, row.id),
+    sendBells(sb, me.id, mentioned.map((pid): BellItem => ({
+      recipientId: pid, type: "mention", title: `${me.name}さんが依頼のログであなたをメンションしました`, body: row.title,
+      requestId: row.id, projectSlug: project?.slug ?? "",
+    }))),
+  ]);
   return { id };
 }
 
@@ -588,16 +619,21 @@ async function bulk({ sb, me, body }: Ctx) {
     return { done, skipped: ids.length - done };
   }
 
-  const changed: { loaded: Loaded; from: Status; to: Status }[] = [];
+  const planned: { loaded: Loaded; patch: ReturnType<typeof planStatus> }[] = [];
   for (const loaded of mine) {
-    let patch: ReturnType<typeof planStatus>;
     try {
-      patch = planStatus(loaded, action);
+      planned.push({ loaded, patch: planStatus(loaded, action) });
     } catch (e) {
       if (e instanceof Failure) continue;   // 権限が無いもの・対象外のものは飛ばす
       throw e;
     }
-    if (await updateIfUnchanged(sb, loaded.row, patch)) changed.push({ loaded, from: loaded.row.status, to: patch.status });
+  }
+  // 1件ずつ順に待つと件数に比例して遅くなるので、少しずつまとめて同時に更新する（KAIZEN202612-018）
+  const changed: { loaded: Loaded; from: Status; to: Status }[] = [];
+  for (let i = 0; i < planned.length; i += BULK_CONCURRENCY) {
+    const chunk = planned.slice(i, i + BULK_CONCURRENCY);
+    const results = await Promise.all(chunk.map(p => updateIfUnchanged(sb, p.loaded.row, p.patch)));
+    chunk.forEach((p, j) => { if (results[j]) changed.push({ loaded: p.loaded, from: p.loaded.row.status, to: p.patch.status }); });
   }
   await addEvents(sb, me, changed.map(c => ({ requestId: c.loaded.row.id, body: eventText(c.from, c.to) })));
 

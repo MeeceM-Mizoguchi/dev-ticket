@@ -231,9 +231,13 @@ export function RequestDetailPanel({
     }
   };
 
+  // 押したステータスは、保存と一覧の読み直しを待たずに先に出す（失敗したら、読み直した今の状態に戻る）。KAIZEN202612-018
+  const [pendingStatus, setPendingStatus] = useState<SetStatus | null>(null);
   const setStatus = (to: SetStatus) => {
-    if (!canSetStatus || to === status) return;
-    void run(() => changeRequestStatus(id, "set", to), `「${REQUEST_STATUS[to].label}」にしました`);
+    if (!canSetStatus || to === status || busyRef.current) return;
+    setPendingStatus(to);
+    void run(() => changeRequestStatus(id, "set", to), `「${REQUEST_STATUS[to].label}」にしました`)
+      .finally(() => setPendingStatus(null));
   };
   const toggleHold = () => {
     const action: StatusAction = status === "on-hold" ? "unhold" : "hold";
@@ -383,7 +387,7 @@ export function RequestDetailPanel({
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [logs]);
 
-  const st = REQUEST_STATUS[status];
+  const st = REQUEST_STATUS[pendingStatus ?? status];
   const pr = REQUEST_PRIORITY[request.priority];
   const overdue = isOverdue(request);
   const logEmpty = isBlankRichText(logText) || logPosting;
@@ -444,7 +448,7 @@ export function RequestDetailPanel({
             </h2>
           )}
 
-          <StatusSegments status={status} enabled={canSetStatus && !busy && !editing} onSet={setStatus} />
+          <StatusSegments status={pendingStatus ?? status} enabled={canSetStatus && !busy && !editing} onSet={setStatus} />
         </div>
 
         {(status === "on-hold" || status === "withdrawn") && (

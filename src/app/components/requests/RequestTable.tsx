@@ -4,7 +4,7 @@
 // 依頼内容の列がいちばん広く、画面が広いほど伸びる。
 // 見切れた依頼名・依頼内容と、2人以上の依頼先・関連は、マウスを乗せると全部出る
 // （中の文字を選んでコピーでき、長い依頼内容は枠の中でスクロールして最後まで読める）。
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import { MessageSquare } from "lucide-react";
 import { SelBox } from "@/app/components/sprints/SelBox";
 import { Avatar } from "@/app/components/shared/Avatar";
@@ -36,8 +36,18 @@ export function RequestTable({ rows, selected, onToggle, onToggleAll, onOpen, op
   const allOn = rows.length > 0 && rows.every(r => selected.has(r.id));
   const someOn = !allOn && rows.some(r => selected.has(r.id));
 
-  // 本文を文字にするのは重いので、行が変わったときだけ
-  const texts = useMemo(() => new Map(rows.map(r => [r.id, richTextToLines(r.body)])), [rows]);
+  // 本文を文字にするのは重いので、本文が変わった依頼だけ変換する。
+  // 一覧は操作のたび・一定間隔で読み直し、そのたびに rows が新しくなるため、前の結果を本文ごとに取っておく（KAIZEN202612-018）
+  const textCache = useRef(new Map<string, { body: string; text: string }>());
+  const texts = useMemo(() => {
+    const next = new Map<string, { body: string; text: string }>();
+    for (const r of rows) {
+      const hit = textCache.current.get(r.id);
+      next.set(r.id, hit && hit.body === r.body ? hit : { body: r.body, text: richTextToLines(r.body) });
+    }
+    textCache.current = next;
+    return new Map(Array.from(next, ([id, v]) => [id, v.text]));
+  }, [rows]);
 
   /** 見切れているときだけ出す（全部見えているなら邪魔なだけ） */
   const bindClipped = (key: string) => {
