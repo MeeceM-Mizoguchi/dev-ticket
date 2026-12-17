@@ -54,9 +54,10 @@ const escapeSlack = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;"
 /**
  * Slack に「依頼が届きました」を1件だけ投稿する。依頼名・依頼内容は載せない。
  * 「その他」の依頼と、Slack を設定していないプロジェクトは投稿しない。
+ * headline を渡すと1行目をその文にする（KAIZEN202612-032 再依頼など）。渡さなければ「〇〇さんから依頼が届きました」
  */
 export async function postRequestToSlack(sb: SupabaseClient, input: {
-  projectId: string | null; fromName: string; assigneeIds: string[]; relatedIds: string[]; url: string;
+  projectId: string | null; fromName: string; assigneeIds: string[]; relatedIds: string[]; url: string; headline?: string;
 }): Promise<void> {
   const { projectId, assigneeIds, relatedIds } = input;
   if (!projectId || assigneeIds.length + relatedIds.length === 0) return;
@@ -76,7 +77,7 @@ export async function postRequestToSlack(sb: SupabaseClient, input: {
       return names.length > 0 ? [`${label}：${names.join(" ")}`] : [];
     };
     const text = [
-      `${escapeSlack(input.fromName)}さんから依頼が届きました`,
+      escapeSlack(input.headline ?? `${input.fromName}さんから依頼が届きました`),
       ...line("依頼先", assigneeIds),
       ...line("関連", relatedIds),
       `<${input.url}|依頼リストを開く>`,

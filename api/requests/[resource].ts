@@ -6,6 +6,7 @@
 //   POST /api/requests/update  {id, title?, body?, priority?, dueDate?}   … 依頼者だけ
 //   POST /api/requests/members {id, assigneeIds, relatedIds}              … 依頼者だけ。変えたあとの全員を送る
 //   POST /api/requests/status  {id, action, status?}  … action = set / hold / unhold / withdraw / unwithdraw
+//   POST /api/requests/status  {id, action: "reopen", body, dueDate}      … 依頼者だけ。完了の依頼を未対応に戻す（KAIZEN202612-032）
 //   POST /api/requests/log     {id, logId?, body}                         … 依頼者・依頼先・関連の全員
 //   POST /api/requests/delete  {id}                                       … 依頼者だけ
 //   POST /api/requests/bulk    {ids, action}          … action = hold / withdraw / delete
@@ -523,8 +524,51 @@ function statusTitle(me: Me, action: StatusAction, to: Status, count = 1): strin
 
 const eventText = (from: Status, to: Status) => `${STATUS_LABEL[from]} → ${STATUS_LABEL[to]}`;
 
+/**
+ * KAIZEN202612-032 再依頼。依頼者が、完了の依頼に FB を書いて未対応に戻す。
+ * 依頼は同じ行のまま（ID・URL は変わらない）。知らせるのは依頼先だけ（ベルと Slack）
+ */
+async function reopenRequest(ctx: Ctx, loaded: Loaded) {
+  const { sb, req, me, body } = ctx;
+  const { row, members, isRequester } = loaded;
+  if (!isRequester) throw forbidden("再依頼できるのは依頼者だけです");
+  if (row.status !== "done") throw forbidden(`「${STATUS_LABEL[row.status]}」の依頼は再依頼できません`);
+  const html = readHtml(body.body, "FB の内容");
+  if (!html) throw badRequest("FB の内容を入力してください");
+  const dueDate = body.dueDate === undefined ? row.due_date : readDueDate(body.dueDate);
+  // FB の内容は、手で書いたログと同じ決まりで確かめる（@ できる相手・書けないリンク）
+  const participants = new Set([row.requester_id, ...members.map(m => m.profile_id)]);
+  if (mentionedPeople(html).some(id => !participants.has(id))) throw badRequest("FB の内容で @ できるのは、依頼者・依頼先・関連の人だけです");
+  const project = await projectOfRequest(sb, row.project_id);
+  const bad = await findForbiddenLink(sb, html, await linkProjectOf(sb, me, project), appHosts(req));
+  if (bad) throw badRequest(bad);
+
+  // ステータスと期限は1回の更新で変える。完了のままのときだけ通す（ほかの人が先に変えていたら 409）
+  if (!(await updateIfUnchanged(sb, row, { status: "todo", due_date: dueDate, hold_from_status: null }))) throw conflict();
+  // ログは更新が通ったあとに足す。記録が先、FB の内容がその下に並ぶよう、時刻をずらす
+  const now = Date.now();
+  must(await sb.from("work_request_logs").insert([
+    { request_id: row.id, kind: "event", author_id: me.id, author_name: me.name, body: `${eventText(row.status, "todo")}（再依頼）`, created_at: new Date(now).toISOString() },
+    { request_id: row.id, kind: "comment", author_id: me.id, author_name: me.name, body: html, created_at: new Date(now + 1).toISOString() },
+  ]));
+
+  const assigneeIds = idsOf(members, "assignee");
+  await Promise.all([
+    sendBells(sb, me.id, assigneeIds.map((id): BellItem => ({
+      recipientId: id, type: "status", title: `${me.name}さんが再依頼しました`, body: row.title,
+      requestId: row.id, projectSlug: project?.slug ?? "",
+    }))),
+    postRequestToSlack(sb, {
+      projectId: row.project_id, fromName: me.name, url: requestUrl(req, row.id),
+      assigneeIds, relatedIds: [], headline: `${me.name}さんから再依頼が届きました`,
+    }),
+  ]);
+  return { status: "todo" as Status, changed: true };
+}
+
 async function changeStatus(ctx: Ctx) {
   const { sb, me, body } = ctx;
+  if (body.action === "reopen") return reopenRequest(ctx, await loadRequest(ctx));
   const action = body.action as StatusAction;
   if (!["set", "hold", "unhold", "withdraw", "unwithdraw"].includes(action)) throw badRequest("action が正しくありません");
   if (action === "set" && !["todo", "in-progress", "done"].includes(body.status)) {
