@@ -59,8 +59,15 @@ export function TabPane({ tab, active, live }: { tab: Tab; active: boolean; live
   const realLocation = useContext(UNSAFE_LocationContext);
   // 外側の RouteContext はパスを持たないレイアウトの経路の値なので、最初の値を使い続けてよい
   // （実際の URL が変わるたびに作り直される値なので、そのまま渡すと裏のタブが描き直される）
+  // KAIZEN202612-028 ただし params は空にして渡す。react-router はパスの無いレイアウトの経路にも
+  // 末端の経路の params（例 /DEVTICKET/KAIZEN202612-026 の segment）を入れ、内側の Routes は
+  // 「外側の params ＋ 今の経路の params」を useParams にする。最初の値のまま渡すと、
+  // 保存したときの URL の segment が /:projectSlug など segment の無い画面に残ってしまう
   const outerRouteCtx = useContext(UNSAFE_RouteContext);
-  const [stableRouteCtx] = useState(outerRouteCtx);
+  const [stableRouteCtx] = useState<RouteCtx>(() => ({
+    ...outerRouteCtx,
+    matches: outerRouteCtx.matches.map((m) => ({ ...m, params: {} })),
+  }));
 
   // 裏のタブに渡す URL の情報。表で描いていた最後の値をそのまま使い、memo を効かせる。
   // タブの URL が外から変わったとき（切り替え先に指定された等）だけ作り直す
