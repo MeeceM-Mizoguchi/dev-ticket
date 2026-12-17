@@ -578,7 +578,8 @@ type WbsApiResult<T> = { ok: true; data: T } | { ok: false; error: string; code?
  * `api/wbs/[action]` を呼ぶ。認証はログイン中ユーザーのアクセストークン。
  * Vite の開発サーバーは api/ を実行しないため、`npm run dev` ではHTMLが返る（その旨を伝える）。
  */
-async function postWbsApi<T>(action: "snapshot" | "restore" | "archive" | "unarchive" | "purge" | "proposal-apply" | "proposal-reject" | "apply-ops" | "delete" | "undelete" | "proposal-share", body: unknown): Promise<WbsApiResult<T>> {
+async function postWbsApi<T>(action: "snapshot" | "restore" | "archive" | "unarchive" | "purge" | "proposal-apply" | "proposal-reject" | "apply-ops" | "delete" | "undelete" | "proposal-share"
+  | "proposal-review-candidates" | "proposal-review-request" | "proposal-review-answer" | "proposal-review-cancel", body: unknown): Promise<WbsApiResult<T>> {
   if (!isSupabaseEnabled) return { ok: false, error: "Supabase が設定されていません" };
   const { data: { session } } = await supabase!.auth.getSession();
   if (!session?.access_token) return { ok: false, error: "ログインが必要です" };
@@ -694,6 +695,8 @@ export interface WbsProposal {
   apiKeyName: string;
   status: "pending" | "applied" | "rejected";
   createdAt: string;
+  /** KAIZEN202612-027 確認依頼中か（反映待ちの一覧を読んだときだけ入れる。それ以外は false） */
+  reviewing: boolean;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -709,6 +712,7 @@ function mapWbsProposal(r: any): WbsProposal {
     createdByName: String(r.created_by_name ?? ""), apiKeyName: String(r.api_key_name ?? ""),
     status: r.status === "applied" || r.status === "rejected" ? r.status : "pending",
     createdAt: String(r.created_at ?? ""),
+    reviewing: false,
   };
 }
 
@@ -719,7 +723,18 @@ export async function loadWbsPendingProposals(sheetId: string): Promise<WbsPropo
     .eq("wbs_sheet_id", sheetId).eq("status", "pending")
     .order("created_at", { ascending: false }).order("id", { ascending: true });
   if (error) return [];
-  return (data ?? []).map(mapWbsProposal);
+  const list = (data ?? []).map(mapWbsProposal);
+  // KAIZEN202612-027 確認依頼中の案に印を付ける。テーブルが無い環境（SQL 未適用）では付けない
+  if (list.length > 0) {
+    const { data: reviews, error: rvErr } = await supabase!.from("wbs_proposal_reviews").select("proposal_id")
+      .eq("wbs_sheet_id", sheetId).eq("status", "requested")
+      .order("created_at", { ascending: true }).order("id", { ascending: true });
+    if (!rvErr) {
+      const ids = new Set((reviews ?? []).map(r => String((r as { proposal_id: string }).proposal_id)));
+      for (const p of list) p.reviewing = ids.has(p.id);
+    }
+  }
+  return list;
 }
 
 /** 案を1つ読む（反映済み・取り消し済みのものも読む。見られない・無いときは null） */
@@ -808,6 +823,143 @@ export async function loadSharedWbsProposal(token: string): Promise<{ ok: true; 
       createdByName: String(json.createdByName ?? ""), createdAt: String(json.createdAt ?? ""), expiresAt: String(json.expiresAt ?? ""),
     },
   };
+}
+
+/**
+ * KAIZEN202612-027 見るだけのリンクを開いたままの画面が、30秒ごとに案の状態を確かめる（表は受け取らない）。
+ * 反映済みなら code: "applied"。通信の失敗は code: "network"（そのときは表示を変えない）
+ */
+export async function checkSharedWbsProposal(token: string): Promise<{ ok: true } | { ok: false; code: string; error: string }> {
+  let res: Response;
+  try {
+    res = await fetch(`/api/wbs/proposal-shared?token=${encodeURIComponent(token)}&check=1`, { cache: "no-store" });
+  } catch {
+    return { ok: false, code: "network", error: "" };
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let json: any = null;
+  try { json = await res.json(); } catch { /* HTML が返った */ }
+  if (json === null) return { ok: false, code: "network", error: "" };
+  if (!res.ok) return { ok: false, code: String(json?.code ?? ""), error: String(json?.error ?? "") };
+  return { ok: true };
+}
+
+// ── KAIZEN202612-027 案の確認依頼（承認） ─────────────────────────
+// テーブル・関数は supabase/add_wbs_proposal_reviews_KAIZEN202612-027.sql。読めるのは、その WBS を見られる人（RLS）。
+// 依頼・OK・差し戻し・取り下げは api/wbs の proposal-review-* から（DB の関数が権限と状態を確かめる）。
+
+export type WbsReviewAnswer = "pending" | "ok" | "returned";
+
+export interface WbsProposalReview {
+  id: string;
+  proposalId: string;
+  requestedBy: string | null;
+  requestedByName: string;
+  /** 依頼した時点の内容（直した値を重ねた操作）。全員の OK で、これを反映する */
+  ops: WbsDiffOp[];
+  /** 依頼した時点に直していた値（「手で修正」の印に使う） */
+  edits: WbsDiffEdits;
+  status: "requested" | "applied" | "returned" | "cancelled" | "failed";
+  /** 反映できなかったときの理由（DB の reason） */
+  failReason: string;
+  createdAt: string;
+  decidedAt: string | null;
+  answers: { reviewerId: string; reviewerName: string; answer: WbsReviewAnswer; reason: string; answeredAt: string | null }[];
+}
+
+/**
+ * 案のいちばん新しい確認依頼（終わったものも含む）。無い・テーブルが無い環境（SQL 未適用）・読めないときは null
+ */
+export async function loadWbsProposalReview(proposalId: string): Promise<WbsProposalReview | null> {
+  if (!isSupabaseEnabled || !proposalId) return null;
+  const { data, error } = await supabase!.from("wbs_proposal_reviews").select("*")
+    .eq("proposal_id", proposalId)
+    .order("created_at", { ascending: false }).order("id", { ascending: true })
+    .limit(1);
+  if (error || !data || data.length === 0) return null;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const r = data[0] as any;
+  const { data: answers, error: ansErr } = await supabase!.from("wbs_proposal_review_answers").select("*")
+    .eq("review_id", r.id)
+    .order("created_at", { ascending: true }).order("id", { ascending: true });
+  if (ansErr) return null;
+  const status = ["requested", "applied", "returned", "cancelled", "failed"].includes(r.status) ? r.status : "requested";
+  return {
+    id: String(r.id), proposalId: String(r.proposal_id),
+    requestedBy: r.requested_by ? String(r.requested_by) : null, requestedByName: String(r.requested_by_name ?? ""),
+    ops: Array.isArray(r.ops) ? (r.ops as WbsDiffOp[]) : [],
+    edits: r.edits && typeof r.edits === "object" && !Array.isArray(r.edits) ? (r.edits as WbsDiffEdits) : {},
+    status, failReason: String(r.fail_reason ?? ""),
+    createdAt: String(r.created_at ?? ""), decidedAt: r.decided_at ? String(r.decided_at) : null,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    answers: (answers ?? []).map((a: any) => ({
+      reviewerId: String(a.reviewer_id), reviewerName: String(a.reviewer_name ?? ""),
+      answer: a.answer === "ok" || a.answer === "returned" ? a.answer : "pending",
+      reason: String(a.reason ?? ""), answeredAt: a.answered_at ? String(a.answered_at) : null,
+    })),
+  };
+}
+
+/** 依頼先の候補（この WBS を見られるプロジェクトのメンバー。本人は入らない） */
+export async function loadWbsReviewCandidates(proposalId: string): Promise<{ ok: true; candidates: { id: string; name: string }[] } | { ok: false; error: string }> {
+  const r = await postWbsApi<{ candidates: { id: string; name: string }[] }>("proposal-review-candidates", { proposalId });
+  return r.ok ? { ok: true, candidates: Array.isArray(r.data.candidates) ? r.data.candidates : [] } : { ok: false, error: r.error };
+}
+
+/** 確認を依頼する。ops・edits は依頼した時点の内容（固定して保存する） */
+export async function requestWbsProposalReview(proposalId: string, reviewerIds: string[], ops: WbsDiffOp[], edits: WbsDiffEdits): Promise<
+  { ok: true } | { ok: false; error: string; code?: string }
+> {
+  const r = await postWbsApi("proposal-review-request", { proposalId, reviewerIds, ops, edits });
+  return r.ok ? { ok: true } : { ok: false, error: r.error, code: r.code };
+}
+
+/**
+ * OK・差し戻し。result … answered（ほかの人の返事待ち）/ applied（全員の OK で反映した）/ returned（差し戻した）/
+ * failed（全員 OK だが反映できなかった。failText に理由）
+ */
+export async function answerWbsProposalReview(reviewId: string, answer: "ok" | "returned", reason?: string): Promise<
+  { ok: true; result: string; failText: string | null } | { ok: false; error: string; code?: string }
+> {
+  const r = await postWbsApi<{ result: string; failText: string | null }>("proposal-review-answer", { reviewId, answer, reason: reason ?? "" });
+  return r.ok ? { ok: true, result: String(r.data.result ?? ""), failText: r.data.failText ?? null } : { ok: false, error: r.error, code: r.code };
+}
+
+/** 確認依頼を取り下げる（依頼した人だけ） */
+export async function cancelWbsProposalReview(reviewId: string): Promise<{ ok: true } | { ok: false; error: string; code?: string }> {
+  const r = await postWbsApi("proposal-review-cancel", { reviewId });
+  return r.ok ? { ok: true } : { ok: false, error: r.error, code: r.code };
+}
+
+/**
+ * 確認依頼の通知（ベル）の飛び先。mention_context は「wbsproposal:{WBSのid}:{案のid}」（api/_lib/wbsReviewNotify.ts）。
+ * それ以外のお知らせは null
+ */
+export function parseWbsProposalMentionContext(ctx: string | null | undefined): { sheetId: string; proposalId: string } | null {
+  const prefix = "wbsproposal:";
+  if (!ctx || !ctx.startsWith(prefix)) return null;
+  const [sheetId, proposalId] = ctx.slice(prefix.length).split(":");
+  if (!sheetId || !proposalId) return null;
+  return { sheetId, proposalId };
+}
+
+/** 案の画面のパス */
+export function buildWbsProposalPath(projectSlug: string, sheetId: string, proposalId: string): string {
+  return `/${encodeURIComponent(projectSlug)}/wbs/${encodeURIComponent(sheetId)}?proposal=${encodeURIComponent(proposalId)}`;
+}
+
+/** 自動で反映できなかった理由（DB の reason）を、画面に出す文にする */
+export function wbsReviewFailText(reason: string): string {
+  switch (reason) {
+    case "conflict": return "案を作ったあとに WBS が変わっていたため";
+    case "locked": return "WBS がロック中のため";
+    case "archived": return "WBS がアーカイブ済みのため";
+    case "forbidden": return "依頼した人に WBS を編集する権限が無いため";
+    case "decided": return "案がすでに反映・取り消しされていたため";
+    case "invalid": return "案の中に反映できない操作があったため";
+    case "not_found": return "WBS か案が見つからなかったため";
+    default: return "反映の処理でエラーが起きたため";
+  }
 }
 
 // ── KAIZEN202612-012 行ごとのログ ──────────────────────────────

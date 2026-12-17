@@ -15,6 +15,12 @@
 //   POST /api/wbs/apply-ops {sheetId, expectedVersion, ops}  … インポートの「変わったところだけ反映する」（KAIZEN2611-016）
 //   POST /api/wbs/proposal-share {proposalId, snapshot}      … 案の見るだけのリンクを発行する（KAIZEN202612-006）
 //   GET  /api/wbs/proposal-shared?token=…                    … 見るだけのリンクの表を読む（ログイン不要。KAIZEN202612-006）
+//                                  check=1 のときは表を返さず、状態だけを確かめる（開いたままの画面の30秒ごとの確認。KAIZEN202612-027）
+//   POST /api/wbs/proposal-review-candidates {proposalId}    … 確認依頼の依頼先の候補（KAIZEN202612-027）
+//   POST /api/wbs/proposal-review-request {proposalId, reviewerIds, ops, edits} … 確認を依頼する（KAIZEN202612-027）
+//   POST /api/wbs/proposal-review-answer {reviewId, answer, reason?} … OK・差し戻し。全員の OK で反映する（KAIZEN202612-027）
+//   POST /api/wbs/proposal-review-cancel {reviewId}          … 確認依頼を取り下げる（依頼した人だけ。KAIZEN202612-027）
+//                                  確認依頼中の案は、proposal-apply・proposal-reject で 409（code: reviewing）
 //
 // 画面からの呼び出しの認証は、ログイン中の人の Supabase のアクセストークンだけ（APIキーは受けない）。
 // service_role で動くので RLS は効かない。権限（見られるか・編集可か・ロック中でないか）は
@@ -25,6 +31,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import crypto from "crypto";
 import { gunzipSync, gzipSync } from "zlib";
 import { serviceClient, authenticateCaller, assertProjectAccess } from "../_lib/projectAuth.js";
+import { notifyWbsReview, type WbsReviewNotifyTarget } from "../_lib/wbsReviewNotify.js";
 
 /** アーカイブ用の置き場（非公開）。ファイルは {プロジェクトID}/{WBSのID}/ の下に置く */
 const BUCKET = "wbs-archives";
@@ -314,6 +321,14 @@ async function handlePurge(sb: SupabaseClient, userId: string, body: any, res: a
 async function handleProposalDecide(sb: SupabaseClient, userId: string, body: any, res: any, action: "apply" | "reject") {
   const proposalId = typeof body?.proposalId === "string" ? body.proposalId.trim() : "";
   if (!/^[0-9a-f-]{36}$/i.test(proposalId)) return res.status(400).json({ error: "proposalId は必須です" });
+  // KAIZEN202612-027 確認依頼中の案は、反映も取り消しもしない（依頼を取り下げてから）
+  const reviewing = await hasActiveReview(sb, proposalId);
+  if (reviewing === "error") return res.status(500).json({ error: "確認依頼の状態を読めませんでした" });
+  if (reviewing) {
+    return res.status(409).json({
+      error: `この案は確認依頼中のため、${action === "apply" ? "反映" : "取り消し"}できません。依頼を取り下げてから操作してください`, code: "reviewing",
+    });
+  }
   if (action === "apply" && body?.ops !== undefined) return handleProposalApplyEdited(sb, userId, proposalId, body.ops, res);
   const { data: result, error } = await sb.rpc("wbs_proposal_decide", { p_user_id: userId, p_proposal_id: proposalId, p_action: action });
   if (error) {
@@ -535,8 +550,11 @@ async function handleProposalShared(sb: SupabaseClient, req: any, res: any) {
   if (new Date(String(share.expires_at)).getTime() <= Date.now()) {
     return res.status(410).json({ error: "このリンクの有効期限（発行から24時間）が切れています", code: "expired" });
   }
-  if (pr.status === "applied") return res.status(410).json({ error: "この案はすでに反映されたため、見られません", code: "applied" });
+  // KAIZEN202612-027 反映済みのときは「閉じてください」を出す（ページの側からタブは閉じられないため）
+  if (pr.status === "applied") return res.status(410).json({ error: "この内容はすでに WBS に反映されました。このページを閉じてください", code: "applied" });
   if (pr.status === "rejected") return res.status(410).json({ error: "この案は取り消されたため、見られません", code: "rejected" });
+  // KAIZEN202612-027 開いたままの画面が30秒ごとに状態を確かめるときは、表を返さない（軽くするため）
+  if (String(req.query?.check ?? "") === "1") return res.status(200).json({ ok: true, status: pr.status });
 
   const { data: project } = await sb.from("projects").select("name").eq("id", pr.project_id).maybeSingle();
   return res.status(200).json({
@@ -544,6 +562,230 @@ async function handleProposalShared(sb: SupabaseClient, req: any, res: any) {
     projectName: String(project?.name ?? ""), sheetName: String((sheet as any).name ?? ""),
     createdByName: String(share.created_by_name ?? ""), createdAt: share.created_at, expiresAt: share.expires_at,
   });
+}
+
+// ── KAIZEN202612-027 確認依頼（承認） ─────────────────────────
+// 依頼・OK・差し戻し・取り下げは、DB の関数（supabase/add_wbs_proposal_reviews_KAIZEN202612-027.sql）が
+// 権限・状態を確かめてから1回の処理で行う。全員の OK での反映も、同じ関数の中で依頼した人の権限で行う。
+// 通知（ベル・Slack）は関数が成功したあとに送る。通知が失敗しても、依頼・OK・反映は成功のままにする
+const REVIEWS_MISSING = "確認依頼の仕組み（supabase/add_wbs_proposal_reviews_KAIZEN202612-027.sql）が、まだデータベースに作られていません。管理者に SQL の適用を依頼してください";
+const MAX_REVIEWERS = 50;
+
+/** テーブル・関数がまだ無い（SQL 未適用）ときのエラーか */
+function isReviewsMissing(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  if (error.code === "PGRST202" || error.code === "42883" || error.code === "42P01" || error.code === "PGRST205") return true;
+  const m = error.message ?? "";
+  return /wbs_proposal_review/.test(m) && /(does not exist|schema cache)/i.test(m);
+}
+
+/** 案に、依頼中の確認依頼があるか。テーブルが無い環境（SQL 未適用）では「無い」とする */
+async function hasActiveReview(sb: SupabaseClient, proposalId: string): Promise<boolean | "error"> {
+  const { data, error } = await sb.from("wbs_proposal_reviews")
+    .select("id").eq("proposal_id", proposalId).eq("status", "requested").limit(1);
+  if (error) {
+    if (isReviewsMissing(error)) return false;
+    console.error("[wbs review] 依頼の状態を読めませんでした:", error.message);
+    return "error";
+  }
+  return (data ?? []).length > 0;
+}
+
+function appBase(req: any): string {
+  const base = process.env.PUBLIC_URL || process.env.VITE_PUBLIC_APP_ORIGIN || `https://${req?.headers?.host}`;
+  return base.replace(/\/+$/, "");
+}
+
+/** 通知に使う、プロジェクトの slug・WBS の名前・案の画面の URL */
+async function reviewTarget(sb: SupabaseClient, req: any, sheetId: string, projectId: string, proposalId: string): Promise<WbsReviewNotifyTarget> {
+  const [{ data: project }, { data: sheet }] = await Promise.all([
+    sb.from("projects").select("slug").eq("id", projectId).maybeSingle(),
+    sb.from("wbs_sheets").select("name").eq("id", sheetId).maybeSingle(),
+  ]);
+  const slug = String(project?.slug ?? "");
+  return {
+    projectId, projectSlug: slug, sheetId, sheetName: String(sheet?.name ?? ""), proposalId,
+    url: `${appBase(req)}/${encodeURIComponent(slug)}/wbs/${encodeURIComponent(sheetId)}?proposal=${encodeURIComponent(proposalId)}`,
+  };
+}
+
+/** 自動で反映できなかった理由（ベル・Slack・画面に出す文） */
+function reviewFailText(reason: string): string {
+  switch (reason) {
+    case "conflict": return "案を作ったあとに WBS が変わっていたため";
+    case "locked": return "WBS がロック中のため";
+    case "archived": return "WBS がアーカイブ済みのため";
+    case "forbidden": return "依頼した人に WBS を編集する権限が無いため";
+    case "decided": return "案がすでに反映・取り消しされていたため";
+    case "invalid": return "案の中に反映できない操作があったため";
+    case "not_found": return "WBS か案が見つからなかったため";
+    default: return "反映の処理でエラーが起きたため";
+  }
+}
+
+// ── POST /api/wbs/proposal-review-candidates {proposalId} ──
+// 依頼先の候補。プロジェクトのメンバー（projects.members に名前がある）のうち、プロジェクトと同じ組織の人で、
+// この WBS を見られる人（wbs_user_can_view）。依頼する本人は出さない。呼べるのは、この WBS を編集できる人だけ
+async function handleReviewCandidates(sb: SupabaseClient, userId: string, body: any, res: any) {
+  const proposalId = typeof body?.proposalId === "string" ? body.proposalId.trim() : "";
+  if (!/^[0-9a-f-]{36}$/i.test(proposalId)) return res.status(400).json({ error: "proposalId は必須です" });
+  const { data: pr, error: prErr } = await sb.from("wbs_proposals").select("id, wbs_sheet_id, project_id").eq("id", proposalId).maybeSingle();
+  if (prErr) return res.status(500).json({ error: `案を読めませんでした: ${prErr.message}` });
+  if (!pr || !(await canView(sb, userId, String(pr.wbs_sheet_id)))) return res.status(404).json({ error: "案が見つかりません", code: "not_found" });
+  const { data: canEdit, error: editErr } = await sb.rpc("wbs_user_can_edit", { p_user_id: userId, p_sheet_id: pr.wbs_sheet_id });
+  if (editErr) return res.status(500).json({ error: `権限の判定に失敗しました: ${editErr.message}` });
+  if (canEdit !== true) return res.status(403).json({ error: "この WBS を編集する権限が無いため、確認依頼はできません", code: "forbidden" });
+
+  const { data: project, error: pjErr } = await sb.from("projects").select("members, organization_id").eq("id", pr.project_id).maybeSingle();
+  if (pjErr) return res.status(500).json({ error: `プロジェクトを読めませんでした: ${pjErr.message}` });
+  const names = (Array.isArray(project?.members) ? project!.members : []).map((m: unknown) => String(m)).filter(Boolean);
+  if (names.length === 0) return res.status(200).json({ ok: true, candidates: [] });
+  // 公開先の候補（wbsService.ts の loadWbsMemberCandidates）と同じ引き方。無効（inactive）の人は出さない
+  let q = sb.from("profiles").select("id, name").in("name", names).neq("status", "inactive");
+  // 他組織の同姓同名の人を出さない
+  if (project?.organization_id) q = q.eq("organization_id", project.organization_id);
+  const { data: people, error: peopleErr } = await q.order("name", { ascending: true }).order("id", { ascending: true });
+  if (peopleErr) return res.status(500).json({ error: `メンバーを読めませんでした: ${peopleErr.message}` });
+
+  const others = (people ?? []).filter(p => String(p.id) !== userId);
+  const viewable = await Promise.all(others.map(p => canView(sb, String(p.id), String(pr.wbs_sheet_id))));
+  const candidates = others.filter((_, i) => viewable[i]).map(p => ({ id: String(p.id), name: String(p.name ?? "") }));
+  // プロジェクトのメンバーの並び順に合わせる
+  const order = new Map(names.map((n: string, i: number) => [n, i]));
+  candidates.sort((a, b) => (order.get(a.name) ?? 0) - (order.get(b.name) ?? 0));
+  return res.status(200).json({ ok: true, candidates });
+}
+
+// ── POST /api/wbs/proposal-review-request {proposalId, reviewerIds, ops, edits} ──
+// 依頼した時点の内容（画面で直した値を重ねた操作 ops）を固定して、確認を依頼する
+async function handleReviewRequest(sb: SupabaseClient, userId: string, body: any, res: any, req: any) {
+  const proposalId = typeof body?.proposalId === "string" ? body.proposalId.trim() : "";
+  const reviewerIds: string[] = Array.isArray(body?.reviewerIds) ? body.reviewerIds.map((v: unknown) => String(v ?? "").trim()) : [];
+  const ops = body?.ops;
+  const edits = body?.edits && typeof body.edits === "object" && !Array.isArray(body.edits) ? body.edits : {};
+  if (!/^[0-9a-f-]{36}$/i.test(proposalId)) return res.status(400).json({ error: "proposalId は必須です" });
+  if (reviewerIds.length === 0) return res.status(400).json({ error: "依頼する人を1人以上選んでください" });
+  if (reviewerIds.length > MAX_REVIEWERS) return res.status(400).json({ error: `依頼できるのは ${MAX_REVIEWERS} 人までです` });
+  if (reviewerIds.some(id => !/^[0-9a-f-]{36}$/i.test(id))) return res.status(400).json({ error: "依頼する人の指定が正しくありません" });
+  if (!Array.isArray(ops)) return res.status(400).json({ error: "ops は配列で指定してください" });
+  if (ops.length > MAX_APPLY_OPS) return res.status(400).json({ error: `一度に反映できる変更は ${MAX_APPLY_OPS} 件までです` });
+
+  const { data: result, error } = await sb.rpc("wbs_proposal_review_request", {
+    p_user_id: userId, p_proposal_id: proposalId, p_reviewer_ids: reviewerIds, p_ops: ops, p_edits: edits,
+  });
+  if (error) {
+    if (isReviewsMissing(error)) return res.status(503).json({ error: REVIEWS_MISSING, code: "missing" });
+    return res.status(500).json({ error: `確認依頼に失敗しました: ${error.message}` });
+  }
+  if (!result?.ok) {
+    const reason = String(result?.reason ?? "");
+    if (reason === "not_found") return res.status(404).json({ error: "案が見つかりません", code: reason });
+    if (reason === "forbidden") return res.status(403).json({ error: "この WBS を編集する権限が無いため、確認依頼はできません", code: reason });
+    if (reason === "decided") {
+      return res.status(409).json({ error: result?.status === "applied" ? "この案はすでに反映されています" : "この案はすでに取り消されています", code: reason });
+    }
+    if (reason === "reviewing") return res.status(409).json({ error: "この案はすでに確認依頼中です", code: reason });
+    if (reason === "bad_reviewer") return res.status(422).json({ error: "依頼する人に、この WBS を見られない人が入っています。選び直してください", code: reason });
+    return res.status(422).json({ error: String(result?.detail ?? "確認依頼の内容が正しくありません"), code: reason || "invalid" });
+  }
+
+  const { data: pr } = await sb.from("wbs_proposals").select("wbs_sheet_id, project_id").eq("id", proposalId).maybeSingle();
+  if (pr) {
+    const { data: me } = await sb.from("profiles").select("name").eq("id", userId).maybeSingle();
+    const target = await reviewTarget(sb, req, String(pr.wbs_sheet_id), String(pr.project_id), proposalId);
+    const from = String(me?.name ?? "");
+    await notifyWbsReview(sb, userId, reviewerIds, target, {
+      type: "review_request",
+      title: "WBS の更新の案の確認依頼が届きました",
+      body: `${from}さんから、WBS「${target.sheetName}」の AI からの更新の案の確認を依頼されました。案の画面で OK か差し戻しを押してください`,
+      slackText: `${from}さんから、WBS「${target.sheetName}」の AI からの更新の案の確認依頼が届きました。案の画面で OK か差し戻しを押してください`,
+    });
+  }
+  return res.status(200).json({ ok: true, reviewId: result.reviewId ?? null });
+}
+
+// ── POST /api/wbs/proposal-review-answer {reviewId, answer: "ok"|"returned", reason?} ──
+// 全員が OK したら、DB の関数が同じ処理の中で依頼した人の権限で反映する
+async function handleReviewAnswer(sb: SupabaseClient, userId: string, body: any, res: any, req: any) {
+  const reviewId = typeof body?.reviewId === "string" ? body.reviewId.trim() : "";
+  const answer = body?.answer === "ok" || body?.answer === "returned" ? body.answer : "";
+  const reason = typeof body?.reason === "string" ? body.reason.trim().slice(0, 2000) : "";
+  if (!/^[0-9a-f-]{36}$/i.test(reviewId)) return res.status(400).json({ error: "reviewId は必須です" });
+  if (!answer) return res.status(400).json({ error: "answer は ok か returned です" });
+  if (answer === "returned" && !reason) return res.status(400).json({ error: "差し戻しの理由を入力してください" });
+
+  const { data: result, error } = await sb.rpc("wbs_proposal_review_answer", {
+    p_user_id: userId, p_review_id: reviewId, p_answer: answer, p_reason: reason,
+  });
+  if (error) {
+    if (isReviewsMissing(error)) return res.status(503).json({ error: REVIEWS_MISSING, code: "missing" });
+    return res.status(500).json({ error: `返事を送れませんでした: ${error.message}` });
+  }
+  if (!result?.ok) {
+    const r = String(result?.reason ?? "");
+    if (r === "not_found") return res.status(404).json({ error: "確認依頼が見つかりません", code: r });
+    if (r === "not_reviewer") return res.status(403).json({ error: "この確認依頼の依頼先ではないため、返事はできません", code: r });
+    if (r === "closed") return res.status(409).json({ error: "この確認依頼はすでに終わっています（反映・差し戻し・取り下げのどれか）", code: r });
+    if (r === "answered") return res.status(409).json({ error: "すでに返事を送っています", code: r });
+    return res.status(422).json({ error: String(result?.detail ?? "返事の内容が正しくありません"), code: r || "invalid" });
+  }
+
+  const outcome = String(result.result ?? "");
+  if (outcome === "applied" || outcome === "returned" || outcome === "failed") {
+    const { data: rv } = await sb.from("wbs_proposal_reviews")
+      .select("proposal_id, wbs_sheet_id, project_id, requested_by").eq("id", reviewId).maybeSingle();
+    if (rv?.requested_by) {
+      const target = await reviewTarget(sb, req, String(rv.wbs_sheet_id), String(rv.project_id), String(rv.proposal_id));
+      const { data: me } = await sb.from("profiles").select("name").eq("id", userId).maybeSingle();
+      const who = String(me?.name ?? "");
+      const sheet = `WBS「${target.sheetName}」`;
+      const notice = outcome === "applied"
+        ? {
+          type: "review_approved" as const,
+          title: "確認依頼した案を WBS に反映しました",
+          body: `依頼した全員が OK したため、${sheet}に AI からの更新の案を反映しました（反映の前の状態はバックアップに残っています）`,
+          slackText: `依頼した全員が OK したため、${sheet}に AI からの更新の案を反映しました`,
+        }
+        : outcome === "returned"
+          ? {
+            type: "revision_request" as const,
+            title: "確認依頼した案が差し戻されました",
+            body: `${who}さんが ${sheet}の更新の案を差し戻しました。理由：${reason}`,
+            slackText: `${who}さんが ${sheet}の AI からの更新の案を差し戻しました。\n理由：${reason}`,
+          }
+          : {
+            type: "status" as const,
+            title: "確認依頼した案を WBS に反映できませんでした",
+            body: `全員が OK しましたが、${reviewFailText(String(result.reason ?? ""))}、${sheet}に反映できませんでした。案は反映待ちに戻っています`,
+            slackText: `全員が OK しましたが、${reviewFailText(String(result.reason ?? ""))}、${sheet}に AI からの更新の案を反映できませんでした。案は反映待ちに戻っています`,
+          };
+      // 依頼した本人が依頼先に入ることは無い（DB で止めている）ので、actor は返事をした人
+      await notifyWbsReview(sb, userId, [String(rv.requested_by)], target, notice);
+    }
+  }
+  return res.status(200).json({
+    ok: true, result: outcome, reason: result.reason ?? null,
+    failText: outcome === "failed" ? reviewFailText(String(result.reason ?? "")) : null,
+  });
+}
+
+// ── POST /api/wbs/proposal-review-cancel {reviewId} ── 依頼を取り下げる（依頼した人だけ）
+async function handleReviewCancel(sb: SupabaseClient, userId: string, body: any, res: any) {
+  const reviewId = typeof body?.reviewId === "string" ? body.reviewId.trim() : "";
+  if (!/^[0-9a-f-]{36}$/i.test(reviewId)) return res.status(400).json({ error: "reviewId は必須です" });
+  const { data: result, error } = await sb.rpc("wbs_proposal_review_cancel", { p_user_id: userId, p_review_id: reviewId });
+  if (error) {
+    if (isReviewsMissing(error)) return res.status(503).json({ error: REVIEWS_MISSING, code: "missing" });
+    return res.status(500).json({ error: `取り下げに失敗しました: ${error.message}` });
+  }
+  if (!result?.ok) {
+    const r = String(result?.reason ?? "");
+    if (r === "not_found") return res.status(404).json({ error: "確認依頼が見つかりません", code: r });
+    if (r === "forbidden") return res.status(403).json({ error: "取り下げられるのは、依頼した人だけです", code: r });
+    if (r === "closed") return res.status(409).json({ error: "この確認依頼はすでに終わっています（反映・差し戻し・取り下げのどれか）", code: r });
+    return res.status(500).json({ error: "取り下げに失敗しました", code: r || "unknown" });
+  }
+  return res.status(200).json({ ok: true });
 }
 
 // ── GET /api/wbs/cron-backup ────────────────────────────────
@@ -636,12 +878,17 @@ export default async function handler(req: any, res: any) {
     }
   }
 
-  const handlers: Record<string, (sb: SupabaseClient, userId: string, body: any, res: any) => Promise<any>> = {
+  const handlers: Record<string, (sb: SupabaseClient, userId: string, body: any, res: any, req: any) => Promise<any>> = {
     snapshot: handleSnapshot, restore: handleRestore, archive: handleArchive, unarchive: handleUnarchive, purge: handlePurge,
     "proposal-apply": (s, u, b, r) => handleProposalDecide(s, u, b, r, "apply"),
     "proposal-reject": (s, u, b, r) => handleProposalDecide(s, u, b, r, "reject"),
     "apply-ops": handleApplyOps,
     "proposal-share": handleProposalShare,
+    // KAIZEN202612-027 確認依頼
+    "proposal-review-candidates": handleReviewCandidates,
+    "proposal-review-request": handleReviewRequest,
+    "proposal-review-answer": handleReviewAnswer,
+    "proposal-review-cancel": handleReviewCancel,
     delete: handleDelete, undelete: handleUndelete,
   };
   const run = handlers[action];
@@ -661,7 +908,7 @@ export default async function handler(req: any, res: any) {
     if (auth.caller.kind !== "user") {
       return res.status(401).json({ error: "この API は画面からだけ呼べます（APIキーでは呼べません）。ログインしてから操作してください" });
     }
-    return await run(sb, auth.caller.userId, body, res);
+    return await run(sb, auth.caller.userId, body, res, req);
   } catch (e: any) {
     console.error(`[wbs ${action}]`, e?.message);
     return res.status(500).json({ error: e?.message ?? "サーバーでエラーが起きました" });

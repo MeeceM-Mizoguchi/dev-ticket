@@ -19,6 +19,7 @@ import { buildWhiteboardPath, parseWhiteboardMentionContext } from "@/app/lib/wh
 import { buildFileCommentPath, parseFileMentionContext } from "@/app/lib/fileCommentLink";
 import { parseRequestMentionContext } from "@/app/lib/requests";
 import { buildWbsLogPath, parseWbsLogMentionContext } from "@/app/lib/wbsLogNotify";
+import { buildWbsProposalPath, parseWbsProposalMentionContext } from "@/app/lib/wbsService";
 import type { AppNotification, ActionMemoCategory, NotificationType, Announcement, AnnouncementItem } from "@/app/types";
 import { useGoogleAccountLink } from "@/app/hooks/useGoogleAccountLink";
 import { startGoogleOAuth, disconnectGoogle } from "@/app/lib/googleDrive";
@@ -393,8 +394,12 @@ export function Topbar() {
     const fc = parseFileMentionContext(notif.mentionContext);
     // WBS の行のログ宛て（KAIZEN202612-012）。WBS の画面でその行のログを開いて着地する。
     const wl = parseWbsLogMentionContext(notif.mentionContext);
+    // WBS の AI からの更新の案の確認依頼宛て（KAIZEN202612-027）。その案の画面を開く。
+    const wp = parseWbsProposalMentionContext(notif.mentionContext);
     if (wl && notif.projectSlug) {
       navigate(buildWbsLogPath(notif.projectSlug, wl.sheetId, wl.itemId));
+    } else if (wp && notif.projectSlug) {
+      navigate(buildWbsProposalPath(notif.projectSlug, wp.sheetId, wp.proposalId));
     } else if (wb && notif.projectSlug) {
       navigate(buildWhiteboardPath(notif.projectSlug, wb.boardId, null, wb.commentId));
     } else if (fc && notif.projectSlug) {
