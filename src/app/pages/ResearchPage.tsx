@@ -23,7 +23,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import {
-  FolderKanban, ChevronRight, Copy, KeyRound, Loader2, Telescope, Clock, AlertTriangle, Terminal, Lightbulb, FileText, FolderOpen,
+  Copy, KeyRound, Loader2, Telescope, Clock, AlertTriangle, Terminal, Lightbulb, FileText, FolderOpen,
   Globe, Download, ClipboardPaste, CheckCircle2, RefreshCw,
 } from "lucide-react";
 import { backfillFileTexts } from "@/app/lib/projectFiles";
@@ -480,22 +480,9 @@ export function ResearchPage() {
 
   return (
     <div style={{ padding: 24, minWidth: 1100 }}>
-      {/* パンくずと「APIキー管理」 */}
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 18 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-          <button onClick={() => navigate("/projects")}
-            style={{ color: GREEN, fontWeight: 600, background: "none", border: "none", cursor: "pointer", fontSize: 12, display: "flex", alignItems: "center", gap: 4 }}>
-            <FolderKanban style={{ width: 12, height: 12 }} /> プロジェクト
-          </button>
-          <ChevronRight style={{ width: 10, height: 10, color: "#C9C4BB" }} />
-          <button onClick={() => navigate(`/${slug}`)}
-            style={{ color: GREEN, fontWeight: 600, background: "none", border: "none", cursor: "pointer", fontSize: 12 }}>
-            {project?.name ?? projectSlug ?? ""}
-          </button>
-          <ChevronRight style={{ width: 10, height: 10, color: "#C9C4BB" }} />
-          <span style={{ color: "#1A1714", fontWeight: 600 }}>高度検索</span>
-        </div>
-        {isAdmin && project && (
+      {/* 「既存ファイルの文字を取り出す」「APIキー管理」（KAIZEN202612-022 パンくずは消した。ボタンが無い人には行ごと出さない） */}
+      {isAdmin && project && (
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", marginBottom: 18 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <button type="button" onClick={() => void handleBackfill()} disabled={!!backfill}
               title="ファイルボックスに前からあるファイルの中の文字を取り出して、高度検索の対象にします"
@@ -508,8 +495,8 @@ export function ResearchPage() {
               <KeyRound style={{ width: 13, height: 13 }} /> APIキー管理
             </button>
           </div>
-        )}
       </div>
+      )}
 
       <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 18, gap: 16 }}>
         <div style={{ minWidth: 0 }}>

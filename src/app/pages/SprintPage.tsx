@@ -1,6 +1,6 @@
 import { useEffect, useState, useMemo, useRef, type ElementType } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
-import { FolderKanban, ChevronRight, Plus, Layers, LayoutDashboard, BarChart2, Settings2 } from "lucide-react";
+import { Plus, Layers, LayoutDashboard, BarChart2, Settings2 } from "lucide-react";
 import { useToast } from "@/app/contexts/ToastContext";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { usePlan } from "@/app/contexts/PlanContext";
@@ -128,7 +128,7 @@ export function SprintPage() {
   //    「閉じたチケットを強調」する通常処理を飛ばすための目印（移動元のWBSはもう存在しないため）
   const movedAwayRef = useRef(false);
 
-  // 🌟 BRU5-043: 上部ブロック(パンくず〜ビュー切替)を画面上部に固定し、その実高さを測って
+  // 🌟 BRU5-043: 上部ブロック(見出し〜ビュー切替)を画面上部に固定し、その実高さを測って
   //             各ビューの sticky ヘッダーへオフセットとして渡す。高さは環境メモ折返し等で可変のため測定する。
   const headerRef = useRef<HTMLDivElement>(null);
   const [headerH, setHeaderH] = useState(0);
@@ -401,19 +401,11 @@ export function SprintPage() {
 
   return (
     <div ref={scrollRestoreRef} style={{ minWidth: 1100 }}>
-      {/* 🌟 BRU5-043: パンくず〜ビュー切替までを画面上部に固定。下へスクロールしても
+      {/* 🌟 BRU5-043: 見出し〜ビュー切替までを画面上部に固定。下へスクロールしても
           バックログ/ホワイトボード等のタブとビュー切替へ常時アクセスできるようにする。
           headerRef の実高さ(headerH)を各ビューの sticky ヘッダーへオフセットとして渡し段重ねする。 */}
       <div ref={headerRef} style={{ position: "sticky", top: 0, zIndex: 200, background: "#F5F6F8", padding: "24px 24px 12px" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 18, fontSize: 12 }}>
-          <button onClick={() => navigate("/projects")} style={{ color: "#059669", fontWeight: 600, background: "none", border: "none", cursor: "pointer", fontSize: 12, display: "flex", alignItems: "center", gap: 4 }}>
-            <FolderKanban style={{ width: 12, height: 12 }} /> プロジェクト
-          </button>
-          <ChevronRight style={{ width: 10, height: 10, color: "#C9C4BB" }} />
-          <span style={{ color: "#1A1714", fontWeight: 600 }}>{project?.name ?? projectSlug ?? ""}</span>
-        </div>
-
-        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 12 }}>
+        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 0 }}>
           {/* 🌟 BRU13-047: タブ(ProjectSubNav)は固定幅。幅が足りない時はこの見出し側が先に縮む */}
           <div style={{ minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -433,6 +425,8 @@ export function SprintPage() {
               {project && <EnvMemoButton count={envMemos.length} onClick={() => setShowEnvMemos(true)} />}
             </div>
           </div>
+          {/* KAIZEN202612-022 表に使える高さを増やすため、ビュー切替と新規スプリントは独立した行にせず、タブの下に右寄せで置く */}
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 8, flexShrink: 0 }}>
           <ProjectSubNav
             projectSlug={projectSlug ?? project?.slug ?? ""}
             active="sprints" marginBottom={0}
@@ -441,9 +435,7 @@ export function SprintPage() {
             minutesPerm={isAdmin ? "edit" : ((projectPermissions?.minutesPermission as AccessLevel | undefined) ?? (projectPermissionsLoaded ? "none" : "view"))}
             whiteboardPerm={isAdmin ? "edit" : ((projectPermissions?.whiteboardPermission as AccessLevel | undefined) ?? (projectPermissionsLoaded ? "none" : "view"))}
           />
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 8, marginBottom: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 8 }}>
           <div style={{ display: "flex", gap: 2, background: "#F0F0EE", border: "1px solid rgba(26,23,20,0.06)", borderRadius: 9, padding: 3 }}>
             {viewBtns.map(({ mode, label, Icon }) => (
               <button key={mode} onClick={() => setViewMode(mode)}
@@ -457,14 +449,16 @@ export function SprintPage() {
             return (
               <PlanTooltip text="現在のプランではこれ以上作成できません" active={atLimit}>
                 <button onClick={atLimit ? undefined : openNewSprint}
-                  style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", background: atLimit ? "#9CA3AF" : "#059669", color: "#fff", fontSize: 13, fontWeight: 600, borderRadius: 10, border: "none", cursor: atLimit ? "not-allowed" : "pointer", boxShadow: atLimit ? "none" : "0 2px 8px rgba(5,150,105,0.25)", transition: "background 0.15s" }}
+                  style={{ display: "flex", alignItems: "center", gap: 6, padding: "6px 12px", background: atLimit ? "#9CA3AF" : "#059669", color: "#fff", fontSize: 12, fontWeight: 600, borderRadius: 8, border: "none", cursor: atLimit ? "not-allowed" : "pointer", boxShadow: atLimit ? "none" : "0 2px 8px rgba(5,150,105,0.25)", transition: "background 0.15s" }}
                   onMouseEnter={e => { if (!atLimit) (e.currentTarget as HTMLElement).style.background = "#047857"; }}
                   onMouseLeave={e => { if (!atLimit) (e.currentTarget as HTMLElement).style.background = "#059669"; }}>
-                  <Plus style={{ width: 15, height: 15 }} />新規スプリント
+                  <Plus style={{ width: 13, height: 13 }} />新規スプリント
                 </button>
               </PlanTooltip>
             );
           })()}
+        </div>
+          </div>
         </div>
       </div>{/* 🌟 BRU5-043: 固定バー(headerRef)ここまで */}
 

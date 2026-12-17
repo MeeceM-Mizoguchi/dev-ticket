@@ -2,7 +2,7 @@
 // 権限は議事録と同型（owner/admin=edit固定、他は project_member_permissions を参照）。
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { useParams, useNavigate, useSearchParams } from "react-router";
-import { FolderKanban, ChevronRight, PenTool } from "lucide-react";
+import { PenTool } from "lucide-react";
 import { isSupabaseEnabled } from "@/lib/supabase";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
@@ -283,14 +283,6 @@ export function WhiteboardPage() {
 
   return (
     <div style={{ padding: "24px 24px 0", minWidth: 900 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 18, fontSize: 12 }}>
-        <button onClick={() => navigate("/projects")} style={{ color: "#059669", fontWeight: 600, background: "none", border: "none", cursor: "pointer", fontSize: 12, display: "flex", alignItems: "center", gap: 4 }}>
-          <FolderKanban style={{ width: 12, height: 12 }} /> プロジェクト
-        </button>
-        <ChevronRight style={{ width: 10, height: 10, color: "#C9C4BB" }} />
-        <span style={{ color: "#1A1714", fontWeight: 600 }}>{projectName || projectSlug || ""}</span>
-      </div>
-
       <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 12 }}>
         {/* 🌟 BRU13-047: タブ(ProjectSubNav)は固定幅。幅が足りない時はこの見出し側が先に縮む */}
         <div style={{ minWidth: 0 }}>

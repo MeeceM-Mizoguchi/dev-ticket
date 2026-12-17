@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type RefObject } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router";
+import { useParams, useSearchParams } from "react-router";
 import {
-  FolderKanban, ChevronRight, Search, X, Trash2, Upload, Download, Link2,
+  ChevronRight, Search, X, Trash2, Upload, Download, Link2,
   File as FileIcon, FileText, FileSpreadsheet, FileImage, Presentation, Loader2,
   Folder, FolderPlus, FolderUp, FolderInput, Plus, Pencil, Globe, Workflow, Lock, HardDrive, ExternalLink,
 } from "lucide-react";
@@ -325,7 +325,6 @@ function FileListSkeleton() {
 export function FileBoxPage() {
   const { projectSlug } = useParams<{ projectSlug: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
-  const navigate = useNavigate();
   const { userName, userRole, userId, userOrgId } = useAuth();
   const { toast } = useToast();
 
@@ -1228,24 +1227,14 @@ export function FileBoxPage() {
 
   return (
     <div style={{ padding: "24px 24px 0", minWidth: 900 }}>
-      {/* 🌟 パンくず〜アップロード欄までを画面上部に固定する。
+      {/* 🌟 見出し〜アップロード欄までを画面上部に固定する。
           ファイルが増えると下スクロールでタブ・検索・パンくずが見切れ、
           他画面へ移動することも、フォルダを辿ることもできなくなっていた。
           カードは「固定する上半分」と「スクロールする一覧」に分けて、
           角丸と枠線をつなぎ合わせて1枚のカードに見せている。
           margin の -24px は外側の padding を打ち消すため（背景を左右いっぱいに敷く） */}
       <div ref={stickyHeaderRef} style={{ position: "sticky", top: 0, zIndex: 200, background: "#F5F6F8", margin: "-24px -24px 0", padding: "24px 24px 0" }}>
-        {/* パンくず・見出し・サブナビの並びは他のプロジェクト配下の画面（議事録／ナレッジノート等）と揃える。
-            ここだけパンくずが無く、見出しから始まっていたので全体が上にずれていた */}
-        <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 18, fontSize: 12 }}>
-          <button onClick={() => navigate("/projects")}
-            style={{ color: "#059669", fontWeight: 600, background: "none", border: "none", cursor: "pointer", fontSize: 12, display: "flex", alignItems: "center", gap: 4 }}>
-            <FolderKanban style={{ width: 12, height: 12 }} /> プロジェクト
-          </button>
-          <ChevronRight style={{ width: 10, height: 10, color: "#C9C4BB" }} />
-          <span style={{ color: "#1A1714", fontWeight: 600 }}>{project?.name ?? projectSlug ?? ""}</span>
-        </div>
-
+        {/* 見出し・サブナビの並びは他のプロジェクト配下の画面（議事録／ナレッジノート等）と揃える */}
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 12 }}>
           {/* 🌟 BRU13-047: タブ(ProjectSubNav)は固定幅。幅が足りない時はこの見出し側が先に縮む */}
           <div style={{ minWidth: 0 }}>

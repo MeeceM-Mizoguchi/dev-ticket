@@ -4,7 +4,7 @@
 // （黙ってリダイレクトしない＝docs/not-found-page-design.md の方針）。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
-import { ExternalLink, RefreshCw, GitPullRequest, GitBranch, FolderKanban, ChevronRight, Link2 } from "lucide-react";
+import { ExternalLink, RefreshCw, GitPullRequest, GitBranch, Link2 } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { copyText } from "@/lib/clipboard";
 import { useAuth } from "@/app/contexts/AuthContext";
@@ -532,23 +532,15 @@ export function GithubPage() {
 
   const isManager = userPermissions.canAccessAdminSettings;
 
-  // パンくず・見出し・タブの並びは他のプロジェクト内ページ（バックログ／議事録など）に合わせる。
+  // 見出し・タブの並びは他のプロジェクト内ページ（バックログ／議事録など）に合わせる。
   // 読み込み中でも同じ枠を出したいので、先に組み立てて使い回す。
-  // 🌟 パンくず〜プロジェクト内タブを画面上部に固定（スプリント管理と同じ扱い）。
+  // 🌟 見出し〜プロジェクト内タブを画面上部に固定（スプリント管理と同じ扱い）。
   //   PRやIssueが増えると下スクロールでタブが見切れ、他画面へ移動できなくなっていた。
   //   margin の -24px は外側の padding を打ち消すため（背景を左右いっぱいに敷く）。
   //   padding の下 12px は詰めない。0にすると中の marginBottom がはみ出して
   //   背景の外に12pxの隙間ができ、そこをスクロール中の中身が通り抜けて見える。
   const pageHead = (
     <div style={{ position: "sticky", top: 0, zIndex: 200, background: "#F5F6F8", margin: "-24px -24px 0", padding: "24px 24px 12px" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 18, fontSize: 12 }}>
-        <button onClick={() => navigate("/projects")} style={{ color: "#059669", fontWeight: 600, background: "none", border: "none", cursor: "pointer", fontSize: 12, display: "flex", alignItems: "center", gap: 4 }}>
-          <FolderKanban style={{ width: 12, height: 12 }} /> プロジェクト
-        </button>
-        <ChevronRight style={{ width: 10, height: 10, color: "#C9C4BB" }} />
-        <span style={{ color: "#1A1714", fontWeight: 600 }}>{project?.name ?? projectSlug ?? ""}</span>
-      </div>
-
       <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 0 }}>
         {/* 🌟 BRU13-047: タブ(ProjectSubNav)は固定幅。幅が足りない時はこの見出し側が先に縮む */}
         <div style={{ minWidth: 0 }}>
