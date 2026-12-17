@@ -145,8 +145,18 @@ function formatTs(ts: string) {
   return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+// チケット詳細で出すステータスの表示（KAIZEN202612-029）。
+// closed（子チケットの「対応完了」）は TICKET_STATUSES に行が無いため、
+// 親の「子チケット」欄と同じく getTicketStatusMeta で「クローズ」(released) に読み替える。
+// それ以外で行の無い値（done など）は、今までどおり何も出さない（未着手に読み替えない）。
+function detailStatusMeta(status: string) {
+  return status === "closed"
+    ? getTicketStatusMeta("closed")
+    : TICKET_STATUSES.find(x => x.value === status);
+}
+
 function StatusBadge({ status }: { status: string }) {
-  const s = TICKET_STATUSES.find(x => x.value === status);
+  const s = detailStatusMeta(status);
   if (!s) return null;
   return <span style={{ fontSize: 9, fontWeight: 700, padding: "2px 7px", borderRadius: 20, background: s.bg, color: s.color, flexShrink: 0 }}>{s.label}</span>;
 }
@@ -2573,7 +2583,7 @@ export function TicketDetailPanel({
   const todayStr = new Date().toISOString().split("T")[0];
   const isOverdue = status !== "done" && status !== "closed" && status !== "waiting-release" && status !== "released" && !!dueDate && dueDate < todayStr;
   const pm = priorityMeta[priority];
-  const smeta = TICKET_STATUSES.find(s => s.value === status);
+  const smeta = detailStatusMeta(status);
 
   const filesByRound = sourceFiles.reduce<Record<number, TicketSourceFile[]>>((acc, f) => {
     (acc[f.reviewRound] = acc[f.reviewRound] || []).push(f); return acc;
