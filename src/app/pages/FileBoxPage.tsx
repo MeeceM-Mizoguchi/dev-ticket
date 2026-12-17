@@ -22,7 +22,7 @@ import { ProjectSubNav } from "@/app/components/layout/ProjectSubNav";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { projectAccessView } from "@/app/components/shared/NotFoundView";
 import { DialogShell } from "@/app/components/shared/DialogShell";
-import { FolderMoveModal, type DocTreeItem } from "@/app/components/shared/DocTree";
+import { FolderMoveModal, isCyclicMove, type DocTreeItem } from "@/app/components/shared/DocTree";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
 import { FileViewerModal } from "@/app/components/files/FileViewerModal";
 import { FileShareDialog } from "@/app/components/files/FileShareDialog";
@@ -1162,6 +1162,10 @@ export function FileBoxPage() {
     .filter(f => f.isFolder)
     .map(f => ({ id: f.id, parentId: f.parentId ?? null, title: f.fileName, isFolder: true })), [files]);
   const closeMove = useCallback(() => setMoveTarget(null), []);
+  // KAIZEN202612-031 フォルダを掴んでいるとき、自分自身と自分の中のフォルダには落とせない
+  // （階層が輪になる。サーバーも止めるが、落とせる見た目を出さない）
+  const isCyclicFolderDrop = (targetFolderId: string | null) =>
+    !!draggingFile?.isFolder && isCyclicMove(moveFolderItems, draggingFile.id, targetFolderId);
 
   // パンくずをドロップ先にする。上の階層へ戻すのにフォルダ行は使えないので、
   // 一覧の行を掴んでパンくずで離せば、その階層へ移動できるようにする。
@@ -1169,7 +1173,8 @@ export function FileBoxPage() {
   const crumbDropProps = (targetFolderId: string | null) => {
     const key = targetFolderId ?? ROOT_CRUMB;
     // 今いる場所へ落としても何も変わらないので、ドロップ先として扱わない
-    const isSameFolder = !!draggingFile && (draggingFile.parentId ?? null) === targetFolderId;
+    // 検索中は今いる階層の上のフォルダも一覧に出るので、パンくずでも自分の中へは落とさせない
+    const isSameFolder = !!draggingFile && ((draggingFile.parentId ?? null) === targetFolderId || isCyclicFolderDrop(targetFolderId));
     return {
       onDragOver: (e: DragEvent<HTMLElement>) => {
         // 何もしない場所でも preventDefault しないとブラウザがファイルを開いてしまう
@@ -1369,9 +1374,26 @@ export function FileBoxPage() {
             {visible.map(f => {
               if (f.isFolder) {
                 const isFolderHover = dragOverFolderId === f.id;
+                const isInvalidFolderDrop = isCyclicFolderDrop(f.id);
                 return (
                   <div key={f.id} onClick={() => handleOpenFolder(f)}
-                    onDragOver={e => { e.preventDefault(); e.stopPropagation(); setDragOverFolderId(f.id); }}
+                    // KAIZEN202612-031 フォルダの行もファイルの行と同じく掴んで移せる
+                    draggable
+                    onDragStart={e => {
+                      setDraggingFile(f);
+                      e.dataTransfer.setData("text/plain", f.id);
+                    }}
+                    onDragEnd={() => { setDraggingFile(null); setDragOverCrumb(null); setDragOverFolderId(null); }}
+                    onDragOver={e => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!e.dataTransfer.types.includes("Files") && isInvalidFolderDrop) {
+                        e.dataTransfer.dropEffect = "none";
+                        setDragOverFolderId(null);
+                        return;
+                      }
+                      setDragOverFolderId(f.id);
+                    }}
                     onDragLeave={e => { e.preventDefault(); e.stopPropagation(); setDragOverFolderId(null); }}
                     onDrop={e => {
                       e.preventDefault();
@@ -1381,13 +1403,14 @@ export function FileBoxPage() {
                       // 行の移動は text/plain しか持たないので types に "Files" は入らない。
                       if (e.dataTransfer.types.includes("Files")) {
                         handleDropUpload(e, f.id);
-                      } else if (draggingFile) {
+                      } else if (draggingFile && !isInvalidFolderDrop) {
                         handleMoveFile(draggingFile, f.id);
                         setDraggingFile(null);
                       }
                     }}
                     style={{
-                      display: "flex", alignItems: "center", gap: 10, padding: "10px 10px", borderRadius: 8, cursor: "pointer", borderBottom: "1px solid rgba(26,23,20,0.05)",
+                      display: "flex", alignItems: "center", gap: 10, padding: "10px 10px", borderRadius: 8, cursor: "grab", borderBottom: "1px solid rgba(26,23,20,0.05)",
+                      opacity: draggingFile?.id === f.id ? 0.4 : 1,
                       background: isFolderHover ? "#FEF3C7" : "transparent",
                       outline: isFolderHover ? "2px dashed #D97706" : "none",
                       outlineOffset: -2,
