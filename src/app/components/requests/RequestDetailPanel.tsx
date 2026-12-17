@@ -11,10 +11,13 @@ import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type ComponentProps, type CSSProperties, type ReactNode,
 } from "react";
-import { Ban, Copy, Link as LinkIcon, PauseCircle, Pencil, PlayCircle, RotateCcw, Trash2, X } from "lucide-react";
+import { Ban, Copy, Link as LinkIcon, PauseCircle, Pencil, PlayCircle, Repeat2, RotateCcw, Trash2, X } from "lucide-react";
 import { RichEditor, type MentionPerson } from "@/app/components/shared/RichEditor";
 import type { InternalLinkClick } from "@/app/components/shared/InternalLinkChip";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
+import { DialogShell } from "@/app/components/shared/DialogShell";
+import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
+import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { DatePicker } from "@/app/components/shared/DatePicker";
 import { Avatar } from "@/app/components/shared/Avatar";
@@ -25,14 +28,14 @@ import { useLinkSuggestions } from "@/app/hooks/useLinkSuggestions";
 import { isSupabaseEnabled, supabase } from "@/lib/supabase";
 import { copyText } from "@/lib/clipboard";
 import { escStack } from "@/app/lib/escStack";
-import { isBlankRichText } from "@/app/lib/helpers";
+import { isBlankRichText, labelCls } from "@/app/lib/helpers";
 import { mapSprintTicket } from "@/app/lib/mappers";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { parseWhiteboardLink } from "@/app/lib/whiteboardLink";
 import { LINK_BLOCKED_MESSAGE, hasBlockedLink } from "@/app/lib/requestLinkScope";
 import {
   PRIORITY_OPTIONS, REQUEST_PRIORITY, REQUEST_STATUS, addRequestLog, changeRequestMembers, changeRequestStatus,
-  deleteRequest, isAssignee, isFinished, isOverdue, isRequester, loadRequestLogs, newRequestId, requestUrl,
+  deleteRequest, isAssignee, isFinished, isOverdue, isRequester, loadRequestLogs, newRequestId, reopenRequest, requestUrl,
   richTextToLines, slashDate, updateRequest,
   type RequestLog, type RequestPatch, type RequestPerson, type RequestPriority, type RequestProject, type RequestStatus,
   type StatusAction, type WorkRequest,
@@ -108,6 +111,8 @@ export function RequestDetailPanel({
   const showHold = (mineRequester || mineAssignee) && (status === "todo" || status === "in-progress" || status === "on-hold");
   const showWithdraw = mineRequester && status !== "done";
   const canSetStatus = mineAssignee && status !== "withdrawn";
+  // KAIZEN202612-032 完了の依頼を、依頼者が FB を書いて頼み直す
+  const showReopen = mineRequester && status === "done";
 
   // ── Esc：プレビュー → 依頼の詳細 の順に閉じる ──
   useEffect(() => {
@@ -249,6 +254,17 @@ export function RequestDetailPanel({
     else setConfirm("withdraw");
   };
   const doWithdraw = async () => { await run(() => changeRequestStatus(id, "withdraw"), "取り下げました"); };
+  const [reopenOpen, setReopenOpen] = useState(false);
+  // ほかの人が先に変えて完了でなくなったら、再依頼のダイアログを閉じる
+  useEffect(() => { if (!showReopen) setReopenOpen(false); }, [showReopen]);
+  const doReopen = async (fb: string, dueDate: string) => {
+    // 連打は run の busyRef で止める（BUG-05）
+    if (await run(() => reopenRequest(id, fb, dueDate || null), "再依頼しました")) {
+      setReopenOpen(false);
+      scrollToEndRef.current = true;
+      await reloadLogs();
+    }
+  };
   const doDelete = async () => {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -413,6 +429,9 @@ export function RequestDetailPanel({
               <span data-request-project="" style={{ color: "#6B6458", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{projectName}</span>
             </div>
             <div data-request-actions="" style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              {showReopen && (
+                <IconButton action="reopen" title="FB を書いて再依頼する" label="再依頼" hover={["#ECFDF5", "#059669"]} onClick={() => setReopenOpen(true)} disabled={busy}><Repeat2 style={ICON} /></IconButton>
+              )}
               {canEdit && !editing && (
                 <IconButton action="edit" title="依頼を編集" hover={["#ECFDF5", "#059669"]} onClick={startEdit} disabled={busy}><Pencil style={ICON} /></IconButton>
               )}
@@ -582,6 +601,11 @@ export function RequestDetailPanel({
         />
       )}
 
+      {reopenOpen && (
+        <ReopenDialog initialDueDate={request.dueDate ?? ""} busy={busy} linkKeys={linkKeys}
+          mentionPeople={logMentions} suggestions={suggestions} linkScope={linkScope}
+          onSubmit={doReopen} onClose={() => setReopenOpen(false)} />
+      )}
       {confirm === "withdraw" && (
         <ConfirmDialog zIndex={320} title="依頼の取り下げ" confirmLabel="取り下げる" confirmColor="#475569" hasWarningText={false}
           message={"この依頼を取り下げます。\n依頼先・関連の人に知らせます。あとから依頼者が取り消せます。"}
@@ -597,8 +621,11 @@ export function RequestDetailPanel({
 }
 
 /** 見出しのアイコン（チケット詳細と同じ形と色）。説明はマウスを乗せると出る */
-function IconButton({ action, title, hover, onClick, disabled, bubble, children }: {
-  action: string; title: string; hover: [string, string]; onClick: () => void; disabled?: boolean; bubble?: boolean; children: ReactNode;
+function IconButton({ action, title, hover, onClick, disabled, bubble, label, children }: {
+  action: string; title: string; hover: [string, string]; onClick: () => void; disabled?: boolean; bubble?: boolean;
+  /** アイコンの横に出す文字（再依頼のように、押すと何が起きるかを見て分かるようにしたいとき） */
+  label?: string;
+  children: ReactNode;
 }) {
   const rest = bubble ? "#059669" : "#B0A9A4";
   return (
@@ -610,14 +637,62 @@ function IconButton({ action, title, hover, onClick, disabled, bubble, children 
         </div>
       )}
       <button type="button" onClick={onClick} disabled={disabled} title={title} aria-label={title} data-action={action}
-        style={{ display: "flex", padding: 7, borderRadius: 9, border: "none", background: "transparent", cursor: disabled ? "not-allowed" : "pointer", color: rest, opacity: disabled ? 0.5 : 1 }}
+        style={{ display: "flex", alignItems: "center", gap: 4, padding: label ? "7px 10px 7px 8px" : 7, borderRadius: 9, border: "none", background: "transparent", cursor: disabled ? "not-allowed" : "pointer", color: rest, opacity: disabled ? 0.5 : 1, fontSize: 12, fontWeight: 700, fontFamily: "inherit" }}
         onMouseEnter={e => { if (disabled) return; e.currentTarget.style.background = hover[0]; e.currentTarget.style.color = hover[1]; }}
         onMouseLeave={e => { e.currentTarget.style.background = "transparent"; e.currentTarget.style.color = rest; }}>
-        {children}
+        {children}{label}
       </button>
     </div>
   );
 }
+
+/** 再依頼のダイアログ（KAIZEN202612-032）。FB の内容（必須）と期限（今の値から変えてよい・消してもよい） */
+function ReopenDialog({ initialDueDate, busy, linkKeys, mentionPeople, suggestions, linkScope, onSubmit, onClose }: {
+  initialDueDate: string;
+  busy: boolean;
+  linkKeys: string[] | null;
+  mentionPeople: MentionPerson[];
+  suggestions: Pick<ComponentProps<typeof RichEditor>, "tickets" | "backlogItems" | "wikiItems" | "minuteItems" | "fileItems">;
+  linkScope: LinkHandlers["linkScope"];
+  onSubmit: (fb: string, dueDate: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const { toast } = useToast();
+  const [fb, setFb] = useState("");
+  const [dueDate, setDueDate] = useState(initialDueDate);
+  const blank = isBlankRichText(fb);
+  const submit = () => {
+    if (busy || blank) return;
+    if (hasBlockedLink(fb, linkKeys)) { toast(`${LINK_BLOCKED_MESSAGE}。FB の内容から取り除いてください`, "error"); return; }
+    void onSubmit(fb, dueDate);
+  };
+  return (
+    <DialogShell title="再依頼" size="md" zIndex={320} busy={busy} onClose={onClose}
+      footer={<>
+        {blank && <span style={{ fontSize: 11.5, color: "#A09790", marginRight: "auto", alignSelf: "center" }}>FB の内容を入れると再依頼できます</span>}
+        <BtnSecondary onClick={onClose} disabled={busy}>キャンセル</BtnSecondary>
+        <BtnPrimary onClick={submit} disabled={blank} loading={busy}>再依頼する</BtnPrimary>
+      </>}>
+      <p style={{ fontSize: 12, color: "#6B6458", margin: "0 0 12px", lineHeight: 1.7 }}>
+        ステータスを「完了」から「未対応」に戻し、依頼先に知らせます。依頼番号・URL は変わりません。
+      </p>
+      <div data-reopen="fb">
+        <label className={labelCls}>FB の内容 *</label>
+        <RichEditor value={fb} onChange={setFb} minHeight={120} maxHeight={300}
+          placeholder="追加でお願いしたいことや、できていない部分を書いてください。@ で人を、# でチケットを入れられます"
+          mentionPeople={mentionPeople} {...suggestions} linkScope={linkScope}
+          // 書いている途中で別の画面へ移らないよう、リンクを押しても何もしない
+          onTicketClick={noop} onBacklogClick={noop} onWikiClick={noop} onMinuteClick={noop} onFileClick={noop} onInternalLinkClick={noop}
+          onSubmit={submit} />
+      </div>
+      <div data-reopen="due" style={{ marginTop: 14, maxWidth: 240 }}>
+        <DatePicker label="期限" value={dueDate} onChange={setDueDate} placeholder="期限なし" />
+      </div>
+    </DialogShell>
+  );
+}
+
+const noop = () => {};
 
 /** 未対応・対応中・完了。押せるのは依頼先だけで、ほかの人には今の状態の表示だけを出す */
 function StatusSegments({ status, enabled, onSet }: { status: RequestStatus; enabled: boolean; onSet: (s: SetStatus) => void }) {

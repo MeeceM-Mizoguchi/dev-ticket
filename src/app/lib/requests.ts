@@ -231,6 +231,10 @@ export type StatusAction = "set" | "hold" | "unhold" | "withdraw" | "unwithdraw"
 export const changeRequestStatus = (id: string, action: StatusAction, status?: "todo" | "in-progress" | "done") =>
   callApi<{ status: RequestStatus; changed: boolean }>("status", { id, action, status });
 
+/** 再依頼（KAIZEN202612-032）。依頼者だけ。完了の依頼を、FB の内容を添えて未対応に戻す。dueDate は空なら期限なし */
+export const reopenRequest = (id: string, body: string, dueDate: string | null) =>
+  callApi<{ status: RequestStatus; changed: boolean }>("status", { id, action: "reopen", body, dueDate });
+
 /** logId は画面で決める。同じ送信が2回届いても2件にならない */
 export const addRequestLog = (id: string, logId: string, body: string) => callApi<{ id: string }>("log", { id, logId, body });
 
