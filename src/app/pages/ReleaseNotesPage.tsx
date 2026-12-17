@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { useNavigate, useParams } from "react-router";
-import { ChevronLeft, ChevronRight, Info, CheckCircle2, X, GripVertical, FolderKanban, CalendarDays, BarChart2 } from "lucide-react";
+import { useParams } from "react-router";
+import { ChevronLeft, ChevronRight, Info, CheckCircle2, X, GripVertical, CalendarDays, BarChart2 } from "lucide-react";
 import type { ElementType } from "react";
 import { ReleaseGanttView } from "@/app/components/releases/ReleaseGanttView";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
@@ -76,7 +76,6 @@ export function ReleaseNotesPage() {
 
   const { userId, userName, userRole, userOrgId } = useAuth();
   const { selectedOrgId } = useOrg();
-  const navigate = useNavigate();
   // プロジェクト内タブとして開かれているか（URLに :projectSlug があるか）
   const { projectSlug } = useParams<{ projectSlug?: string }>();
   const projectMode = !!projectSlug;
@@ -722,19 +721,10 @@ export function ReleaseNotesPage() {
         </div>
       )}
 
-      {/* Header。プロジェクト内タブ版は、パンくず・見出し・サブナビの並びを他のプロジェクト配下の画面と揃える。
+      {/* Header。プロジェクト内タブ版は、見出し・サブナビの並びを他のプロジェクト配下の画面と揃える。
           対象プロジェクトはURLで決まるので、組織／プロジェクトの切替プルダウンは出さない */}
       {projectMode ? (
       <div style={{ padding: "24px 24px 0", flexShrink: 0 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 18, fontSize: 12 }}>
-          <button onClick={() => navigate("/projects")}
-            style={{ color: "#059669", fontWeight: 600, background: "none", border: "none", cursor: "pointer", fontSize: 12, display: "flex", alignItems: "center", gap: 4 }}>
-            <FolderKanban style={{ width: 12, height: 12 }} /> プロジェクト
-          </button>
-          <ChevronRight style={{ width: 10, height: 10, color: "#C9C4BB" }} />
-          <span style={{ color: "#1A1714", fontWeight: 600 }}>{scopedProject?.name ?? projectSlug ?? ""}</span>
-        </div>
-
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 12 }}>
           {/* 🌟 BRU13-047: タブ(ProjectSubNav)は固定幅。幅が足りない時はこの見出し側が先に縮む */}
           <div style={{ minWidth: 0 }}>

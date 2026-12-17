@@ -10,7 +10,7 @@
 // 「反映」でWBS全体をその時点に戻す。アーカイブしたWBSは、プルダウンの「アーカイブ済み」から戻せる。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
-import { FolderKanban, ChevronRight, GanttChartSquare, Plus, Archive, History, LockKeyhole, Sparkles, Trash2 } from "lucide-react";
+import { GanttChartSquare, Plus, Archive, History, LockKeyhole, Sparkles, Trash2 } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
@@ -549,20 +549,6 @@ export function WbsPage() {
   return (
     <div style={{ height: "100%", minHeight: 0, display: "flex", flexDirection: "column", boxSizing: "border-box", padding: hideChrome ? "12px 24px 16px" : "24px 24px 16px", minWidth: 1280, overflow: "hidden" }}>
       {!hideChrome && (<>
-      <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 18, fontSize: 12, flexShrink: 0 }}>
-        <button onClick={() => navigate("/projects")}
-          style={{ color: "#059669", fontWeight: 600, background: "none", border: "none", cursor: "pointer", fontSize: 12, display: "flex", alignItems: "center", gap: 4 }}>
-          <FolderKanban style={{ width: 12, height: 12 }} /> プロジェクト
-        </button>
-        <ChevronRight style={{ width: 10, height: 10, color: "#C9C4BB" }} />
-        <button onClick={() => navigate(`/${projectSlug}`)}
-          style={{ color: "#059669", fontWeight: 600, background: "none", border: "none", cursor: "pointer", fontSize: 12 }}>
-          {project?.name ?? projectSlug ?? ""}
-        </button>
-        <ChevronRight style={{ width: 10, height: 10, color: "#C9C4BB" }} />
-        <span style={{ color: "#1A1714", fontWeight: 600 }}>WBS</span>
-      </div>
-
       <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 14, flexShrink: 0 }}>
         {/* タブ(ProjectSubNav)は固定幅。幅が足りない時はこの見出し側が先に縮む */}
         <div style={{ minWidth: 0 }}>
