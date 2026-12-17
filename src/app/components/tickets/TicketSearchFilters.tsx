@@ -180,7 +180,7 @@ function DateRangeField({
 
 export function TicketSearchFilters({
   criteria, onChange, onClear, columnFilterActive, statusOptions, priorityOptions, assigneeOptions, categoryOptions, sprintOptions,
-  resultCount, totalCount,
+  resultCount, totalCount, marginBottom = 14,
 }: {
   criteria: TicketSearchCriteria;
   onChange: (next: TicketSearchCriteria) => void;
@@ -195,12 +195,14 @@ export function TicketSearchFilters({
   sprintOptions: FilterOption[];
   resultCount: number;
   totalCount: number;
+  /** 下の余白。固定ヘッダーの中に置くとき（KAIZEN202612-025）は、ヘッダーの padding と二重にならないよう 0 にする */
+  marginBottom?: number;
 }) {
   const patch = (p: Partial<TicketSearchCriteria>) => onChange({ ...criteria, ...p });
   const dirty = hasAnyCriteria(criteria) || columnFilterActive;
 
   return (
-    <div style={{ background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 12, padding: "16px 18px", marginBottom: 14, boxShadow: "0 1px 2px rgba(0,0,0,0.04)" }}>
+    <div style={{ background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 12, padding: "16px 18px", marginBottom, boxShadow: "0 1px 2px rgba(0,0,0,0.04)" }}>
       {/* 1段目: キーワード */}
       <div style={{ display: "flex", flexWrap: "wrap", gap: 14, alignItems: "flex-end" }}>
         <div style={{ flex: "1 1 320px", minWidth: 260 }}>
