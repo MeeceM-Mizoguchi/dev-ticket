@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useLayoutEffect, useRef } from "react";
 import { ChevronDown, ChevronRight, Trash2, Plus, Pencil, GitBranch, X, FolderKanban, Save, Download } from "lucide-react";
 import type { Sprint, SprintTicket, SortCol } from "@/app/types";
 import { formatDate, getSprintStatusMeta, sprintProgress, TICKET_STATUSES, getTicketStatusMeta, computeSprintStatus, sprintHasPending, htmlToText, calcTicketActualHours, formatPersonDays } from "@/app/lib/helpers";
@@ -370,6 +370,32 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
   const [sprintQuickFilters, setSprintQuickFilters] = useState<Record<string, Set<QuickFilterKey>>>({});
   const [openCol, setOpenCol] = useState<string>("");
 
+  // KAIZEN202612-021 絞り込み・開閉で表が短くなると画面が上へ流れ、操作したスプリントが見えなくなる。
+  // 利用者が操作したスプリントだけを覚えておき、描画の直前に、その頭（帯）が固定の見出しより上に
+  // 隠れていれば、見出しのすぐ下に来るようスクロールを戻す。自動の開閉（画面を開いたときなど）は対象外
+  const scrollAnchorRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const id = scrollAnchorRef.current;
+    if (!id) return;
+    scrollAnchorRef.current = null;
+    const el = document.querySelector<HTMLElement>(`[data-sprint-id="${id}"]`);
+    if (!el) return;
+    // スクロールしているのが window か途中の要素かは画面の作りで変わるので、親をたどって探す
+    let scroller: HTMLElement | null = el.parentElement;
+    while (scroller && scroller !== document.body && scroller !== document.documentElement) {
+      const oy = getComputedStyle(scroller).overflowY;
+      if (oy === "auto" || oy === "scroll") break;
+      scroller = scroller.parentElement;
+    }
+    const isWindow = !scroller || scroller === document.body || scroller === document.documentElement;
+    const viewTop = isWindow ? 0 : scroller!.getBoundingClientRect().top;
+    const limit = viewTop + (stickyTop ?? 0);
+    const diff = limit - el.getBoundingClientRect().top;
+    if (diff <= 0) return; // 頭が見えているときは動かさない
+    if (isWindow) window.scrollBy(0, -diff);
+    else scroller!.scrollTop -= diff;
+  });
+
   const [myFilterSprintId, setMyFilterSprintId] = useState<string | null>(null);
 
   const [dbCategories, setDbCategories] = useState<Array<{ id: string; projectId: string; name: string }>>([]);
@@ -386,6 +412,7 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
   }, [sprints]);
 
   const toggle = (id: string) => {
+    scrollAnchorRef.current = id;
     setExpanded(prev => {
       const n = new Set(prev);
       const willBeOpen = !n.has(id);
@@ -514,6 +541,7 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
   };
 
   const setColFilter = (sprintId: string, col: string) => (nextSet: Set<string>) => {
+    scrollAnchorRef.current = sprintId;
     setSprintFilters(prev => ({
       ...prev,
       [sprintId]: {
@@ -556,6 +584,7 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
   };
 
   const toggleQuick = (sprintId: string, key: QuickFilterKey) => {
+    scrollAnchorRef.current = sprintId;
     setSprintQuickFilters(prev => {
       const next = new Set(prev[sprintId] ?? []);
       if (next.has(key)) next.delete(key); else next.add(key);
@@ -831,7 +860,7 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                       </div>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}>
                         {hasAnyFilter && (
-                          <button onClick={() => setSprintFilters(prev => ({ ...prev, [sprint.id]: {} }))} title="このテーブルのフィルタを全解除" style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 22, height: 22, borderRadius: 6, border: "1px solid rgba(220,38,38,0.25)", background: "#FEF2F2", color: "#DC2626", cursor: "pointer", padding: 0, flexShrink: 0 }}>
+                          <button onClick={() => { scrollAnchorRef.current = sprint.id; setSprintFilters(prev => ({ ...prev, [sprint.id]: {} })); }} title="このテーブルのフィルタを全解除" style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 22, height: 22, borderRadius: 6, border: "1px solid rgba(220,38,38,0.25)", background: "#FEF2F2", color: "#DC2626", cursor: "pointer", padding: 0, flexShrink: 0 }}>
                             <X style={{ width: 11, height: 11 }} />
                           </button>
                         )}
@@ -1030,6 +1059,7 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
           cols={COLS.map((col, idx) => ({ col, label: COL_LABELS[idx] }))}
           getColOptions={(col) => getColOptions(sprints.find(s => s.id === myFilterSprintId)!, col)}
           onApply={(filters, sortCol, sortDir) => {
+            scrollAnchorRef.current = myFilterSprintId;
             setSprintFilters(prev => ({ ...prev, [myFilterSprintId]: filters }));
             if (sortCol) {
               setSprintSorts(prev => ({ ...prev, [myFilterSprintId]: { col: sortCol, dir: sortDir } }));
