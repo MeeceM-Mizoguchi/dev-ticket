@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router";
+import { ChevronDown, ChevronUp } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { usePlan } from "@/app/contexts/PlanContext";
@@ -28,7 +29,8 @@ import { needsOperationCheck } from "@/app/components/tickets/OperationCheckChip
 
 // ENHA2-048 チケット一覧検索。
 // プロジェクト配下のスプリントを横断して、条件に合うチケットを1枚の表に並べる。
-// 上部の条件エリアは普通にスクロールして流れ、表の見出し行だけが画面上端で貼り付く
+// KAIZEN202612-025 上部の条件エリアは固定ヘッダーの中に置き、スクロールしても画面の上に残す。
+// 開閉ボタンで閉じれば、表に使える高さが増える。表の見出し行は固定ヘッダーのすぐ下で貼り付く
 // （貼り付き/剥がれは TicketSearchResults の position:sticky が担当）。
 
 const PRIORITY_OPTIONS: FilterOption[] = [
@@ -64,6 +66,8 @@ export function TicketSearchPage() {
   const [columnFilters, setColumnFilters] = useState<ColumnFilters>({});
   const [sortCol, setSortCol] = useState<SearchSortCol | "">("");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
+  // KAIZEN202612-025 検索条件のエリアの開閉。画面を開いたときは開いた状態。閉じても条件は消えない
+  const [filtersOpen, setFiltersOpen] = useState(true);
 
   const [selectedWbs, setSelectedWbs] = useState<string | null>(null);
   // パネルを閉じた直後、どの行を見ていたか分かるように残す目印
@@ -330,21 +334,46 @@ export function TicketSearchPage() {
             whiteboardPerm={subNavPerm("whiteboardPermission")}
           />
         </div>
-      </div>{/* 固定ヘッダーここまで */}
 
-      <TicketSearchFilters
-        criteria={criteria}
-        onChange={setCriteria}
-        onClear={() => { setCriteria(emptyCriteria()); setColumnFilters({}); }}
-        columnFilterActive={hasColumnFilters(columnFilters)}
-        statusOptions={STATUS_OPTIONS}
-        priorityOptions={PRIORITY_OPTIONS}
-        assigneeOptions={assigneeOptions}
-        categoryOptions={categoryOptions}
-        sprintOptions={sprintOptions}
-        resultCount={visibleRows.length}
-        totalCount={rows.length}
-      />
+        {/* KAIZEN202612-025 検索条件の開閉。固定ヘッダーの中なので、どこまでスクロールしていても押せる */}
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 12 }}>
+          <button type="button" onClick={() => setFiltersOpen(o => !o)} aria-expanded={filtersOpen}
+            style={{ display: "flex", alignItems: "center", gap: 5, padding: "5px 10px", fontSize: 12, fontWeight: 600, borderRadius: 8, cursor: "pointer", border: "1px solid rgba(5,150,105,0.25)", background: "#ECFDF5", color: "#059669" }}>
+            {filtersOpen ? <ChevronUp style={{ width: 13, height: 13 }} /> : <ChevronDown style={{ width: 13, height: 13 }} />}
+            {filtersOpen ? "検索条件を閉じる" : "検索条件を開く"}
+          </button>
+          {!filtersOpen && (
+            <>
+              <span style={{ fontSize: 12, color: "#6B6458" }}>
+                <strong style={{ fontSize: 15, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)" }}>{visibleRows.length}</strong>
+                <span style={{ color: "#B0A9A4" }}> / {rows.length} 件</span>
+              </span>
+              {(hasAnyCriteria(criteria) || hasColumnFilters(columnFilters)) && (
+                <span style={{ fontSize: 11, fontWeight: 700, padding: "2px 9px", borderRadius: 20, background: "#FFFBEB", color: "#D97706", border: "1px solid rgba(217,119,6,0.25)", whiteSpace: "nowrap" }}>条件で絞り込み中</span>
+              )}
+            </>
+          )}
+        </div>
+
+        {filtersOpen && (
+          <div style={{ marginTop: 10 }}>
+            <TicketSearchFilters
+              criteria={criteria}
+              onChange={setCriteria}
+              onClear={() => { setCriteria(emptyCriteria()); setColumnFilters({}); }}
+              columnFilterActive={hasColumnFilters(columnFilters)}
+              statusOptions={STATUS_OPTIONS}
+              priorityOptions={PRIORITY_OPTIONS}
+              assigneeOptions={assigneeOptions}
+              categoryOptions={categoryOptions}
+              sprintOptions={sprintOptions}
+              resultCount={visibleRows.length}
+              totalCount={rows.length}
+              marginBottom={0}
+            />
+          </div>
+        )}
+      </div>{/* 固定ヘッダーここまで */}
 
       <TicketSearchResults
         rows={visibleRows}
