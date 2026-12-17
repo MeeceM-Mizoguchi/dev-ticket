@@ -438,6 +438,15 @@ interface TicketInput {
   actualHours?: unknown;
   startedAt?: unknown;
   completedAt?: unknown;
+  pullRequests?: unknown;
+}
+
+/** 登録と同時に紐づけるPR（KAIZEN202612-026）。形だけ確かめた段階で、リポジトリはまだ見ていない */
+interface PullRequestInput {
+  url: string;
+  number: number;
+  title: string;
+  state: "open" | "merged" | "closed";
 }
 
 interface NormalizedTicket {
@@ -471,6 +480,11 @@ interface NormalizedTicket {
   actualHours: number | null;
   startedAt: string | null;
   completedAt: string | null;
+  /**
+   * 登録と同時に紐づけるPR（KAIZEN202612-026）。指定なしは空の配列。
+   * 形の読めないものは warnings に出して外してある。リポジトリと番号の確かめは登録のあと
+   */
+  pullRequests: PullRequestInput[];
 }
 
 /** 既存チケットの子を足すときに引いてくる親チケットの行 */
@@ -617,6 +631,21 @@ function normalizeTicket(input: TicketInput, ctx: NormalizeCtx, isChild: boolean
     completedAt = null;
   }
 
+  // ── 登録と同時に紐づけるPR（KAIZEN202612-026）。形の読めないものはそのPRだけ外し、登録は止めない
+  const pullRequests: PullRequestInput[] = [];
+  if (given(input.pullRequests)) {
+    if (!Array.isArray(input.pullRequests)) {
+      warn("pullRequests は配列で指定してください。PRは紐づけていません");
+    } else {
+      for (const p of input.pullRequests) {
+        const parsed = parsePullRequestInput(p);
+        if ("error" in parsed) { warn(`pullRequests の ${parsed.error}。このPRは紐づけていません`); continue; }
+        if (parsed.stateIgnored) warn(`PR #${parsed.pull.number} の state「${parsed.stateIgnored}」は open / merged / closed ではないため open にしました`);
+        pullRequests.push(parsed.pull);
+      }
+    }
+  }
+
   const children: NormalizedTicket[] = [];
   if (!isChild && (parentWbs || parentId)) {
     // 既存チケットの子として作るものに、さらに子は付けられない（階層は1段まで）
@@ -639,8 +668,37 @@ function normalizeTicket(input: TicketInput, ctx: NormalizeCtx, isChild: boolean
   return {
     title, status, priority, categoryId, assignee, startDate, dueDate,
     estimatedHours, descriptionHtml, children, parentWbs, parentId, prLinkWaived,
-    actualHours, startedAt, completedAt,
+    actualHours, startedAt, completedAt, pullRequests,
   };
+}
+
+/**
+ * pullRequests の1件を読む（KAIZEN202612-026）。url・number・title は必須、state は省略で open。
+ * state が候補に無いときは open にして stateIgnored に元の値を返す（warnings に出すため）
+ */
+function parsePullRequestInput(raw: unknown):
+  | { pull: PullRequestInput; stateIgnored: string | null }
+  | { error: string } {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return { error: "要素はオブジェクトで指定してください" };
+  const v = raw as Record<string, unknown>;
+  const url = typeof v.url === "string" ? v.url.trim() : "";
+  const title = typeof v.title === "string" ? v.title.trim() : "";
+  const number = typeof v.number === "number" ? v.number
+    : typeof v.number === "string" && /^\d+$/.test(v.number.trim()) ? Number(v.number.trim()) : NaN;
+  const label = url || (Number.isInteger(number) ? `#${number}` : "PR");
+  if (!Number.isInteger(number) || number <= 0) return { error: `${label}: number（プルリクエストの番号）は正の整数で指定してください` };
+  if (!url) return { error: `#${number}: url（プルリクエストのURL）は必須です` };
+  if (!title) return { error: `${url}: title（プルリクエストのタイトル）は必須です` };
+  if (title.length > MAX_TITLE_LENGTH) return { error: `${url}: title が長すぎます（${MAX_TITLE_LENGTH}文字まで）` };
+
+  let state: PullRequestInput["state"] = "open";
+  let stateIgnored: string | null = null;
+  if (v.state !== undefined && v.state !== null && v.state !== "") {
+    const s = String(v.state).trim().toLowerCase();
+    if (s === "open" || s === "merged" || s === "closed") state = s;
+    else stateIgnored = String(v.state);
+  }
+  return { pull: { url, number, title, state }, stateIgnored };
 }
 
 function newTicketId(): string {
@@ -1449,6 +1507,33 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
 // state は open で保存する。マージ済みなどへの更新は PR一覧・Webhook・マージ時の autoLink が行う。
 const PULL_URL_RE = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)\/?$/i;
 
+/**
+ * URL がプロジェクトに登録したリポジトリ（repos）のPRで、番号が number と一致するかを確かめる。
+ * 合っていれば登録してある綴りのリポジトリ名（"owner/name"）を返す。
+ * ticket-pull と、チケット登録の pullRequests（KAIZEN202612-026）の両方で使う
+ */
+function verifyPullTarget(repos: string[], url: string, number: number): { repo: string } | { error: string } {
+  if (!repos.length) {
+    return { error: "このプロジェクトには GitHub リポジトリが登録されていないため、PRを紐づけできません" };
+  }
+  const m = url.match(PULL_URL_RE);
+  const repo = m ? repos.find(r => r.toLowerCase() === `${m[1]}/${m[2]}`.toLowerCase()) : undefined;
+  if (!m || !repo) {
+    return {
+      error: `url がこのプロジェクトのリポジトリ（${repos.join(", ")}）のプルリクエストではありません。https://github.com/${repos[0]}/pull/<番号> の形で指定してください`,
+    };
+  }
+  if (Number(m[3]) !== number) {
+    return { error: `number（${number}）と url の番号（${m[3]}）が一致しません` };
+  }
+  return { repo };
+}
+
+/** 紐付けの表に repo 列があるか（add_project_github_repos.sql）。あれば repo と番号の組で見分ける */
+async function linksHaveRepo(sb: SupabaseClient): Promise<boolean> {
+  return !(await sb.from("ticket_github_links").select("repo").limit(1)).error;
+}
+
 async function handleLinkPull(sb: SupabaseClient, key: ApiKeyRow, body: any, res: any) {
   const wbs = typeof body?.wbs === "string" ? body.wbs.trim() : "";
   const id = typeof body?.id === "string" ? body.id.trim() : "";
@@ -1465,27 +1550,15 @@ async function handleLinkPull(sb: SupabaseClient, key: ApiKeyRow, body: any, res
   if (title.length > MAX_TITLE_LENGTH) return res.status(400).json({ error: `title が長すぎます（${MAX_TITLE_LENGTH}文字まで）` });
 
   const repos = await registeredRepos(sb, key.project_id);
-  if (!repos.length) {
-    return res.status(400).json({ error: "このプロジェクトには GitHub リポジトリが登録されていないため、PRを紐づけできません" });
-  }
-
-  const m = url.match(PULL_URL_RE);
-  const repo = m ? repos.find(r => r.toLowerCase() === `${m[1]}/${m[2]}`.toLowerCase()) : undefined;
-  if (!m || !repo) {
-    return res.status(400).json({
-      error: `url がこのプロジェクトのリポジトリ（${repos.join(", ")}）のプルリクエストではありません。https://github.com/${repos[0]}/pull/<番号> の形で指定してください`,
-    });
-  }
-  if (Number(m[3]) !== number) {
-    return res.status(400).json({ error: `number（${number}）と url の番号（${m[3]}）が一致しません` });
-  }
+  const target = verifyPullTarget(repos, url, number);
+  if ("error" in target) return res.status(400).json({ error: target.error });
+  const repo = target.repo;
 
   const found = await lookupTicket(sb, key, { wbs, id }, "id, wbs");
   if (!found.ok) return res.status(found.status).json({ error: found.error });
   const row = found.row;
 
-  // 紐付けの表に repo 列があるか（add_project_github_repos.sql）。あれば repo と番号の組で見分ける
-  const hasRepo = !(await sb.from("ticket_github_links").select("repo").limit(1)).error;
+  const hasRepo = await linksHaveRepo(sb);
   let prevQ = sb
     .from("ticket_github_links").select("id, auto_linked, state, title, url")
     .eq("project_id", key.project_id).eq("ticket_id", row.id).eq("kind", "pull").eq("number", number);
@@ -1514,6 +1587,67 @@ async function handleLinkPull(sb: SupabaseClient, key: ApiKeyRow, body: any, res
   if (upsertError) return res.status(500).json({ error: `PRの紐づけに失敗しました: ${upsertError.message}` });
 
   return res.status(200).json({ ok: true, changed: true, wbs: row.wbs, number, url });
+}
+
+/** チケット登録で作ったチケットと、そこへ紐づけるPR（KAIZEN202612-026） */
+interface CreatedPullSource {
+  id: string;
+  wbs: string;
+  title: string;
+  pulls: PullRequestInput[];
+}
+
+/**
+ * POST /api/v1/tickets の pullRequests を、登録したチケットへ紐づける（KAIZEN202612-026）。
+ * 完了済みの作業を後から登録するとき、先に作ったPRはタイトル・ブランチ名に WBS が無く、自動の紐づけが効かないため。
+ * リポジトリと番号は ticket-pull と同じ verifyPullTarget で確かめる。state は送られた値（省略で open）で保存する。
+ * チケットは登録済みなので、確かめに通らなかったPR・保存の失敗は warnings に出すだけで、応答は落とさない
+ */
+async function linkCreatedPulls(
+  sb: SupabaseClient,
+  projectId: string,
+  sources: CreatedPullSource[],
+  warnings: string[],
+): Promise<void> {
+  const repos = await registeredRepos(sb, projectId);
+  const hasRepo = await linksHaveRepo(sb);
+
+  const rows: Record<string, unknown>[] = [];
+  const linked: string[] = [];
+  for (const src of sources) {
+    // 同じPRが同じチケットに2回書かれていたら1件にまとめる（1回の upsert に同じ行を2回入れるとエラーになるため）
+    const seen = new Set<string>();
+    for (const p of src.pulls) {
+      const target = verifyPullTarget(repos, p.url, p.number);
+      if ("error" in target) {
+        warnings.push(`「${src.wbs}」: PR ${p.url} は紐づけていません（${target.error}）`);
+        continue;
+      }
+      const dedupeKey = hasRepo ? `${target.repo.toLowerCase()}#${p.number}` : `#${p.number}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      rows.push({
+        project_id: projectId,
+        ticket_id: src.id,
+        kind: "pull",
+        number: p.number,
+        title: p.title,
+        state: p.state,
+        url: p.url,
+        auto_linked: true,
+        auto_reason: "チケット作成（APIから登録）",
+        // 紐付けの表に repo 列が無い環境（SQL 未適用）では列ごと送らない（handleLinkPull と同じ）
+        ...(hasRepo ? { repo: target.repo } : {}),
+      });
+      linked.push(`「${src.wbs}」の PR #${p.number}`);
+    }
+  }
+  if (rows.length === 0) return;
+
+  const { error } = await sb.from("ticket_github_links").upsert(rows, {
+    onConflict: hasRepo ? "project_id,ticket_id,kind,repo,number" : "project_id,ticket_id,kind,number",
+  });
+  if (error) warnings.push(`PRの紐づけに失敗しました（${linked.join("、")}）: ${error.message}`);
 }
 
 /**
@@ -2850,6 +2984,11 @@ async function handleCreateTickets(sb: SupabaseClient, key: ApiKeyRow, body: any
   const rows: Record<string, unknown>[] = [];
   const created: { wbs: string; title: string; id: string; parentWbs: string | null }[] = [];
   const notifySource: { assignee: string; id: string; wbs: string; title: string }[] = [];
+  // 登録と同時に紐づけるPR（KAIZEN202612-026）。登録のあとに確かめて保存する
+  const pullSource: CreatedPullSource[] = [];
+  const addPulls = (t: NormalizedTicket, id: string, wbs: string) => {
+    if (t.pullRequests.length > 0) pullSource.push({ id, wbs, title: t.title, pulls: t.pullRequests });
+  };
 
   const toRow = (t: NormalizedTicket, wbs: string, id: string, parentId: string | null, targetSprintId: string) => ({
     id, sprint_id: targetSprintId, wbs,
@@ -2887,6 +3026,7 @@ async function handleCreateTickets(sb: SupabaseClient, key: ApiKeyRow, body: any
       const id = newTicketId();
       rows.push(toRow(t, wbs, id, existingParent.id, existingParent.sprint_id));
       created.push({ wbs, title: t.title, id, parentWbs: existingParent.wbs });
+      addPulls(t, id, wbs);
       if (t.assignee) notifySource.push({ assignee: t.assignee, id, wbs, title: t.title });
       continue;
     }
@@ -2896,6 +3036,7 @@ async function handleCreateTickets(sb: SupabaseClient, key: ApiKeyRow, body: any
     const parentId = newTicketId();
     rows.push(toRow(t, parentWbs, parentId, null, targetSprintId));
     created.push({ wbs: parentWbs, title: t.title, id: parentId, parentWbs: null });
+    addPulls(t, parentId, parentWbs);
     if (t.assignee) notifySource.push({ assignee: t.assignee, id: parentId, wbs: parentWbs, title: t.title });
 
     // 新規作成した親なので既存の子は存在しない。枝番は1から振れる（既存仕様と同形式）
@@ -2905,6 +3046,7 @@ async function handleCreateTickets(sb: SupabaseClient, key: ApiKeyRow, body: any
       const childId = newTicketId();
       rows.push(toRow(child, childWbs, childId, parentId, targetSprintId));
       created.push({ wbs: childWbs, title: child.title, id: childId, parentWbs });
+      addPulls(child, childId, childWbs);
       if (child.assignee) notifySource.push({ assignee: child.assignee, id: childId, wbs: childWbs, title: child.title });
     }
   }
@@ -2913,6 +3055,9 @@ async function handleCreateTickets(sb: SupabaseClient, key: ApiKeyRow, body: any
   if (insertError) {
     return res.status(500).json({ error: `チケットの登録に失敗しました: ${insertError.message}` });
   }
+
+  // チケットは登録済みなので、PRの紐づけの失敗は warnings に出すだけにする（登録は止めない）
+  if (pullSource.length > 0) await linkCreatedPulls(sb, key.project_id, pullSource, ctx.warnings);
 
   if (notifySource.length > 0) {
     await sb.from("notifications").insert(

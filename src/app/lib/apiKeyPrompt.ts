@@ -162,6 +162,20 @@ const ACTUAL_NOTE = `
 - 親チケットをクローズで登録すると、\`completedAt\` の日（無ければ登録した日。日本時間）がリリース日に入る。`;
 
 /**
+ * 登録と同時に紐づけるPR（KAIZEN202612-026）の項目表の行。親向け・子向けの2つの表で同じものを使う。
+ * ⚠️ api/v1/[resource].ts の parsePullRequestInput と一致させること
+ */
+const PULL_REQUESTS_TABLE_ROW = `
+| pullRequests | | 紐づける作成済みのPRの配列。1件は \`{ "url": "https://github.com/<owner>/<repo>/pull/<番号>", "number": <番号>, "title": "<PRのタイトル>", "state": "open" / "merged" / "closed" }\`。url・number・title は必須、state は省略すると open | なし |`;
+
+/** pullRequests の書き方の指示。親向け・子向けの2つの手順書で同じものを使う */
+const PULL_REQUESTS_NOTE = `
+- **完了済みの作業を後から登録するとき、利用者がPR（番号かURL）を伝えていれば、\`pullRequests\` に入れて登録と同時に紐づける。**
+- **紐づけるのは利用者が伝えたPRだけ。**ブランチやコミットから推測して紐づけない。伝えられていなければ \`pullRequests\` はキーごと省略する。
+- \`title\` と \`state\` は \`gh pr view <番号> --json title,state,url\` で確かめて入れる（マージ済みなら \`merged\`。\`gh\` の \`MERGED\` / \`OPEN\` / \`CLOSED\` は小文字にする）。
+- URL がプロジェクトに登録したリポジトリのPRでない・\`number\` と URL の番号が違うときは、そのPRだけ紐づかず、チケットは登録されて \`warnings\` に理由が出る。`;
+
+/**
  * 既存チケットの修正（POST /api/v1/ticket-update。ENHA2-057）で送れる項目と決まりごと。
  * 「AIで修正」の手順書と、「AIから使う」の補足の両方に入れる。
  * ⚠️ api/v1/[resource].ts の handleUpdateTicket と一致させること。
@@ -289,11 +303,12 @@ ${buildKeySection(ctx.plainKey)}
 | estimatedHours | | 時間数（整数） | 0 |${ACTUAL_TABLE_ROWS}
 | description | | 本文（Markdown 文字列） | 空欄 |
 | children | | 子チケットの配列（同じ形・1階層まで） | なし |
-| parentWbs | | **既に登録されているチケット**のWBS（例: \`T-012\`）。指定するとその子として登録される | 新しい親チケットとして登録 |${prLinkWaivedTableRow(ctx)}
+| parentWbs | | **既に登録されているチケット**のWBS（例: \`T-012\`）。指定するとその子として登録される | 新しい親チケットとして登録 |${PULL_REQUESTS_TABLE_ROW}${prLinkWaivedTableRow(ctx)}
 
 - 上の項目は**できる限りすべて埋める**。ただし**根拠なく推測しない**。判断材料が無い項目は**キーごと省略**する（空文字や「未定」とは書かない）。
 - 表に無いキーは送らない（送っても無視される）。
-- assignee / category は上に挙げた名前のいずれかを書く。該当が無ければキーごと省略する。${ACTUAL_NOTE}
+- assignee / category は上に挙げた名前のいずれかを書く。該当が無ければキーごと省略する。${ACTUAL_NOTE}${PULL_REQUESTS_NOTE}
+- \`pullRequests\` は親・\`children\` の子・\`parentWbs\` 付きのどの要素にも書ける。PRを書いた要素のチケットに紐づく。
 - 1回のリクエストで送れる \`tickets\` は 200 件まで、親1件あたりの子は 50 件まで。${prLinkWaivedNote(ctx)}
 
 ## 既に登録されているチケットに子チケットを足す
@@ -492,11 +507,11 @@ function childCreateSpec(
 | startDate | | \`YYYY/MM/DD\` | 空欄 |
 | dueDate | | \`YYYY/MM/DD\` | 空欄 |
 | estimatedHours | | 時間数（整数） | 0 |${ACTUAL_TABLE_ROWS}
-| description | | 本文（Markdown 文字列） | 空欄 |${prLinkWaivedTableRow(ctx)}
+| description | | 本文（Markdown 文字列） | 空欄 |${PULL_REQUESTS_TABLE_ROW}${prLinkWaivedTableRow(ctx)}
 
 - 上の項目は**できる限りすべて埋める**。ただし**根拠なく推測しない**。判断材料が無い項目は**キーごと省略**する（空文字や「未定」とは書かない）。
 - 表に無いキーは送らない（送っても無視される）。
-- assignee / category は上に挙げた名前のいずれかを書く。該当が無ければキーごと省略する。${ACTUAL_NOTE}
+- assignee / category は上に挙げた名前のいずれかを書く。該当が無ければキーごと省略する。${ACTUAL_NOTE}${PULL_REQUESTS_NOTE}
 - 1回のリクエストで足せる子チケットは 50 件まで。超えるときはリクエストを分ける。${prLinkWaivedNote(ctx)}
 
 ${DESCRIPTION_SPEC}
