@@ -275,6 +275,8 @@ export function WbsPage() {
       return next;
     }, { replace: true });
   }, [setSearchParams]);
+  // KAIZEN202612-027 確認依頼の状態が変わったら、帯の「確認依頼中」の印を読み直す
+  const reloadProposalsQuietly = useCallback(() => { reloadProposals().catch(() => { }); }, [reloadProposals]);
   const handleProposalDecided = (applied: boolean) => {
     closeProposal();
     reloadProposals().catch(() => { });
@@ -674,6 +676,10 @@ export function WbsPage() {
                     style={{ ...wbsToolBtn, color: "#5B21B6", borderColor: "#C4B5FD" }}>
                     {`${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`}
                     {p.createdByName ? `（${p.createdByName}）` : ""} の案を開く
+                    {/* KAIZEN202612-027 確認依頼中の案の印 */}
+                    {p.reviewing && (
+                      <span style={{ fontSize: 10, fontWeight: 700, padding: "1px 6px", borderRadius: 10, background: "#D1FAE5", color: "#065F46" }}>確認依頼中</span>
+                    )}
                   </button>
                 );
               })}
@@ -683,8 +689,8 @@ export function WbsPage() {
 
           {/* KAIZEN2611-015 案を開いているときは、表の代わりに比べる画面を出す */}
           {!currentAway && !viewing && proposalId && current && (
-            <WbsProposalPanel key={proposalId} sheet={current} proposalId={proposalId} canEdit={canEdit}
-              tickets={tickets} members={project?.members ?? []} onDecided={handleProposalDecided} onClose={closeProposal} />
+            <WbsProposalPanel key={proposalId} sheet={current} proposalId={proposalId} userId={userId} canEdit={canEdit}
+              tickets={tickets} members={project?.members ?? []} onDecided={handleProposalDecided} onChanged={reloadProposalsQuietly} onClose={closeProposal} />
           )}
 
           {/* 表とガントの領域。画面の残りの高さいっぱいを使う */}

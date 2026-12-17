@@ -3,11 +3,17 @@
 // リンクを発行した時点の表（画面で直している途中の値を含む）を、比べる画面（WbsDiffView）で見るだけの形で出す。
 // 反映・取り消し・編集・閉じるのボタンは出さない。「PDFで保存」は使える。
 // 期限切れ・反映済み・取り消し済み・リンクが違うときは、表の代わりに理由を出す。
+//
+// KAIZEN202612-027 開いたままの画面も、30秒ごとに案の状態を確かめ、反映されたら表を消して「閉じてください」を出す。
+// ブラウザの決まりで、利用者が開いたタブをページの側から閉じることはできないため、文言で閉じてもらう。
 import { useEffect, useState } from "react";
 import { useParams } from "react-router";
 import { Eye } from "lucide-react";
 import { WbsDiffView } from "@/app/components/wbs/WbsDiffView";
-import { loadSharedWbsProposal, type SharedWbsProposal } from "@/app/lib/wbsService";
+import { checkSharedWbsProposal, loadSharedWbsProposal, type SharedWbsProposal } from "@/app/lib/wbsService";
+
+/** 開いたままの画面が、案の状態を確かめる間隔 */
+const CHECK_INTERVAL_MS = 30_000;
 
 function stampText(iso: string): string {
   if (!iso) return "";
@@ -25,7 +31,7 @@ function fullStampText(iso: string): string {
 function reasonText(code: string, error: string): string {
   switch (code) {
     case "expired": return "このリンクの有効期限（発行から24時間）が切れています。発行した人に、もう一度リンクを発行してもらってください";
-    case "applied": return "この案はすでに反映されたため、見られません";
+    case "applied": return "この内容はすでに WBS に反映されました。このページを閉じてください";
     case "rejected": return "この案は取り消されたため、見られません";
     case "not_found": return "リンクが見つかりません";
     default: return error || "読み込みに失敗しました";
@@ -46,6 +52,22 @@ export function WbsSharePage() {
     });
     return () => { alive = false; };
   }, [token]);
+
+  // KAIZEN202612-027 表を出している間だけ、30秒ごとに案の状態を確かめる。反映されたら表を消して文言に切り替える
+  // （期限切れ・取り消し・通信の失敗では表示を変えない）
+  const showing = !!data;
+  useEffect(() => {
+    if (!showing) return;
+    let alive = true;
+    const timer = window.setInterval(() => {
+      checkSharedWbsProposal(token).then(r => {
+        if (!alive || r.ok || r.code !== "applied") return;
+        setData(null);
+        setFailed(reasonText("applied", ""));
+      });
+    }, CHECK_INTERVAL_MS);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [token, showing]);
 
   const place = data ? [data.projectName, data.sheetName].filter(Boolean).join(" / ") : "";
   const pdfTitle = data ? `AIからの更新の案（${data.sheetName}）` : "";

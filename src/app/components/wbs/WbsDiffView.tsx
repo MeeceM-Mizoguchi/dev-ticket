@@ -10,6 +10,7 @@
 //     大項目・中項目は項目名だけを直せる。直したセルには「手で修正」の印を付ける。渡さなければ表示だけ
 //   ・「PDFで保存」「リンク発行」（KAIZEN202612-006）… printInfo・share を渡したときだけ出す。
 //     readOnly のとき（見るだけのリンクの画面）は、反映・取り消し・閉じるを出さない
+//   ・確認依頼（KAIZEN202612-027）… actions（反映の左に並べるボタン）と banner（帯の下に出す依頼の状態）を渡す
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
 import { Sparkles, AlertTriangle } from "lucide-react";
@@ -70,7 +71,7 @@ const FIXED_EDITOR_WIDTH: Partial<Record<WbsDiffEditField, number>> = { progress
 
 export function WbsDiffView({
   title, meta, model, warnings, notice, canApply, disabledReason, busy, onApply, onReject, onClose, applyLabel = "この内容で反映", edit,
-  printInfo, share, readOnly, marks: marksProp, logs = [],
+  printInfo, share, readOnly, marks: marksProp, logs = [], actions, banner,
 }: {
   title: string;
   /** 受け取った日時・送った人など、帯の2行目に出すもの */
@@ -100,6 +101,10 @@ export function WbsDiffView({
   marks?: WbsDiffEdits;
   /** KAIZEN202612-015 反映したときに書き込む行のログ（AI からの更新の案）。あれば表の上に一覧で出す */
   logs?: { itemId: string; name: string; text: string }[];
+  /** KAIZEN202612-027 「この内容で反映」の左に並べるボタン（確認依頼・OK・差し戻し など）。readOnly のときは出さない */
+  actions?: ReactNode;
+  /** KAIZEN202612-027 帯のすぐ下に出すもの（確認依頼の状態） */
+  banner?: ReactNode;
 }) {
   const [onlyChanged, setOnlyChanged] = useState(true);
   const [printing, setPrinting] = useState(false);
@@ -162,6 +167,7 @@ export function WbsDiffView({
           </span>
         )}
         {!readOnly && (<>
+        {actions}
         {/* 押せないボタンにはマウスを乗せても説明が出ないブラウザがあるので、外側の span に持たせる */}
         <span title={applyDisabled && disabledReason ? disabledReason : undefined} style={{ display: "inline-flex" }}>
           <button type="button" onClick={onApply} disabled={applyDisabled}
@@ -180,6 +186,8 @@ export function WbsDiffView({
         <button type="button" onClick={onClose} disabled={busy} style={busy ? wbsToolBtnDisabled : wbsToolBtn}>閉じる</button>
         </>)}
       </div>
+
+      {banner}
 
       {printing && printInfo && (
         <WbsDiffPrint docTitle={printInfo.docTitle} heading={printInfo.heading} lines={printInfo.lines}

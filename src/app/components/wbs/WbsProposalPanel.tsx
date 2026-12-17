@@ -9,7 +9,11 @@
 //
 // KAIZEN202612-006 「PDFで保存」と「リンク発行」。リンクは見るだけ（ログイン不要・発行から24時間）で、
 // 発行した時点の表（直している途中の値を含む）を保存する。発行できるのは、この WBS を編集できる人だけ。
-import { useEffect, useMemo, useRef, useState } from "react";
+//
+// KAIZEN202612-027 「確認依頼」。編集できる人が、WBS を見られるメンバーを選んで確認を依頼する。
+// 依頼した時点の内容（直した値を重ねた操作）は DB に固定して保存し、依頼中はその内容を表に出す（値は直せない・反映も取り消しもできない）。
+// 依頼された人には「OK」「差し戻し」、依頼した人には「依頼を取り下げる」を出す。全員の OK での反映は DB の関数が行う。
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useToast } from "@/app/contexts/ToastContext";
 import type { WbsItem, WbsSheet, WbsStatus } from "@/app/types";
 import type { WbsTicketRef } from "@/app/components/wbs/WbsTicketLinkDialog";
@@ -17,10 +21,15 @@ import { WbsDiffView } from "@/app/components/wbs/WbsDiffView";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
+import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
+import { WbsReviewRequestDialog } from "@/app/components/wbs/WbsReviewRequestDialog";
+import { wbsToolBtn, wbsToolBtnDisabled } from "@/app/components/wbs/wbsStyles";
+import { submitOnModEnter } from "@/app/lib/submitKey";
 import { appOrigin } from "@/app/lib/appOrigin";
 import { applyWbsDiffEdits, buildWbsDiff, type WbsDiffEditPatch, type WbsDiffEdits } from "@/app/lib/wbsDiff";
 import {
   decideWbsProposal, loadWbsEditVersion, loadWbsItemTickets, loadWbsItems, loadWbsProposal, loadWbsStatuses, shareWbsProposal, type WbsProposal,
+  loadWbsProposalReview, requestWbsProposalReview, answerWbsProposalReview, cancelWbsProposalReview, wbsReviewFailText, type WbsProposalReview,
 } from "@/app/lib/wbsService";
 
 function receivedAtText(iso: string): string {
@@ -29,15 +38,26 @@ function receivedAtText(iso: string): string {
   return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, members, onDecided, onClose }: {
+/** 1人ずつの返事の見た目 */
+const ANSWER_STYLE: Record<string, { label: string; bg: string; color: string }> = {
+  ok: { label: "OK", bg: "#DCFCE7", color: "#15803D" },
+  pending: { label: "まだ", bg: "#F4F5F6", color: "#6B6458" },
+  returned: { label: "差し戻し", bg: "#FEE2E2", color: "#B91C1C" },
+};
+
+export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, members, onDecided, onChanged, onClose }: {
   sheet: WbsSheet;
   proposalId: string;
+  /** KAIZEN202612-027 ログイン中の人の id（依頼した人・依頼された人かを見分ける） */
+  userId: string;
   canEdit: boolean;
   tickets: WbsTicketRef[];
   /** 担当者の選択肢（プロジェクトのメンバー。KAIZEN202612-005） */
   members: string[];
   /** 反映した（applied = true）・取り消した（false）あと。いつもの表に戻す */
   onDecided: (applied: boolean) => void;
+  /** KAIZEN202612-027 確認依頼の状態が変わったあと（帯の「確認依頼中」の印を読み直す） */
+  onChanged?: () => void;
   onClose: () => void;
 }) {
   const { toast } = useToast();
@@ -57,27 +77,51 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, members,
   const [sharing, setSharing] = useState(false);
   // BUG-05 発行は await を含むので ref で二重送信を止める
   const sharingRef = useRef(false);
+  /** KAIZEN202612-027 いちばん新しい確認依頼（終わったものも含む）。無い・SQL 未適用のときは null */
+  const [review, setReview] = useState<WbsProposalReview | null>(null);
+  /** 確認依頼のダイアログ */
+  const [requesting, setRequesting] = useState(false);
+  /** 差し戻しの理由を入れるダイアログ（null なら閉じている） */
+  const [returnReason, setReturnReason] = useState<string | null>(null);
+  const [reviewBusy, setReviewBusy] = useState(false);
+  // BUG-05 依頼・OK・差し戻し・取り下げは await を含むので ref で二重送信を止める
+  const reviewBusyRef = useRef(false);
 
   useEffect(() => {
     let alive = true;
-    setProposal(null); setData(null); setLoadError(null); setNotice(null); setEdits({});
+    setProposal(null); setData(null); setLoadError(null); setNotice(null); setEdits({}); setReview(null);
     (async () => {
       // 版の番号は画面が持っている値だと古いことがあるので、開いたときに読み直す
-      const [p, items, statuses, links, version] = await Promise.all([
+      const [p, items, statuses, links, version, rv] = await Promise.all([
         loadWbsProposal(proposalId), loadWbsItems(sheet.id), loadWbsStatuses(sheet.id), loadWbsItemTickets(sheet.id), loadWbsEditVersion(sheet.id),
+        loadWbsProposalReview(proposalId),
       ]);
       if (!alive) return;
       if (!p || p.sheetId !== sheet.id) { setLoadError("案が見つかりません（URL が違うか、見られない WBS の案です）"); return; }
       setProposal(p);
       setData({ items, statuses, links, version });
+      setReview(rv);
+      // 差し戻された・取り下げた・反映できなかった依頼で直していた値は、直して依頼し直せるよう、入れた状態で開く
+      if (rv && p.status === "pending" && rv.status !== "requested" && rv.status !== "applied" && rv.requestedBy === userId) setEdits(rv.edits);
     })().catch(e => { if (alive) setLoadError(String(e?.message ?? e)); });
     return () => { alive = false; };
-  }, [proposalId, sheet.id]);
+  }, [proposalId, sheet.id, userId]);
+
+  /** 確認依頼の状態と案を読み直す（返事・取り下げ・ほかの人の操作のあと） */
+  const reloadReview = useCallback(async () => {
+    const [p, rv] = await Promise.all([loadWbsProposal(proposalId), loadWbsProposalReview(proposalId)]);
+    if (p) setProposal(p);
+    setReview(rv);
+    onChanged?.();
+  }, [proposalId, onChanged]);
 
   const ticketWbs = useMemo(() => new Map(tickets.map(t => [t.ticket.id, t.ticket.wbs])), [tickets]);
-  const hasEdits = Object.keys(edits).length > 0;
+  // KAIZEN202612-027 確認依頼中は、依頼した時点の内容（固定した操作と直した値）を出す
+  const activeReview = review && review.status === "requested" && proposal?.status === "pending" ? review : null;
+  const hasEdits = !activeReview && Object.keys(edits).length > 0;
   // 直した値を重ねた操作。直していなければ AI の案のまま
-  const ops = useMemo(() => (proposal && data ? applyWbsDiffEdits(data.items, proposal.ops, edits) : []), [proposal, data, edits]);
+  const editedOps = useMemo(() => (proposal && data ? applyWbsDiffEdits(data.items, proposal.ops, edits) : []), [proposal, data, edits]);
+  const ops = activeReview ? activeReview.ops : editedOps;
   const model = useMemo(() => (proposal && data
     ? buildWbsDiff({ items: data.items, statuses: data.statuses, levels: sheet.levels, links: data.links, ticketWbs, ops })
     : null), [proposal, data, sheet.levels, ticketWbs, ops]);
@@ -102,6 +146,70 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, members,
     });
   };
 
+  // ── KAIZEN202612-027 確認依頼 ─────────────────────────────
+  /** await を含む確認依頼の操作を、二重に送らないように包む */
+  const runReview = async (fn: () => Promise<void>) => {
+    if (reviewBusyRef.current) return;
+    reviewBusyRef.current = true;
+    setReviewBusy(true);
+    try { await fn(); } finally {
+      reviewBusyRef.current = false;
+      setReviewBusy(false);
+    }
+  };
+
+  const submitReviewRequest = async (reviewerIds: string[]): Promise<boolean> => {
+    if (!proposal || reviewBusyRef.current) return false;
+    let done = false;
+    await runReview(async () => {
+      const r = await requestWbsProposalReview(proposal.id, reviewerIds, editedOps, edits);
+      if (!r.ok) {
+        toast(r.error, "error");
+        if (r.code === "reviewing" || r.code === "decided") { setRequesting(false); await reloadReview(); }
+        return;
+      }
+      done = true;
+      setRequesting(false);
+      setNotice(null);
+      toast(`${reviewerIds.length}人に確認を依頼しました。全員が OK すると、自動で WBS に反映します`);
+      await reloadReview();
+    });
+    return done;
+  };
+
+  const cancelReview = () => runReview(async () => {
+    if (!activeReview) return;
+    const r = await cancelWbsProposalReview(activeReview.id);
+    if (!r.ok) { toast(r.error, "error"); await reloadReview(); return; }
+    // 依頼の前に直していた値に戻す（もう一度直して依頼し直せるように）
+    setEdits(activeReview.edits);
+    toast("確認依頼を取り下げました");
+    await reloadReview();
+  });
+
+  const answerReview = (answer: "ok" | "returned", reason?: string) => runReview(async () => {
+    if (!activeReview) return;
+    const r = await answerWbsProposalReview(activeReview.id, answer, reason);
+    if (!r.ok) { toast(r.error, "error"); await reloadReview(); return; }
+    if (answer === "returned") {
+      setReturnReason(null);
+      toast("差し戻しました。依頼した人に理由を知らせました");
+      await reloadReview();
+      return;
+    }
+    if (r.result === "applied") {
+      toast("全員が OK したため、WBS に反映しました（反映の前の状態はバックアップに残っています）");
+      onDecided(true);
+      return;
+    }
+    if (r.result === "failed") {
+      toast(`全員が OK しましたが、${r.failText ?? "エラーのため"}反映できませんでした。依頼した人に知らせました`, "error");
+    } else {
+      toast("OK を送りました。ほかの人の返事を待っています");
+    }
+    await reloadReview();
+  });
+
   const decide = async (action: "apply" | "reject") => {
     if (!proposal || busyRef.current) return;
     busyRef.current = true;
@@ -124,6 +232,8 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, members,
         return;
       }
       setNotice(r.code === "conflict" ? "案のあとに WBS が変わったため反映できません。AI にもう一度案を作ってもらってください" : r.error);
+      // KAIZEN202612-027 ほかの人が確認依頼をしていた
+      if (r.code === "reviewing") await reloadReview();
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -149,7 +259,8 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, members,
     setSharing(true);
     try {
       const r = await shareWbsProposal(proposal.id, {
-        format: 1, model, edits, warnings: proposal.warnings, receivedAt: proposal.createdAt, source,
+        // KAIZEN202612-027 確認依頼中は、依頼した時点に直していた値を印にする
+        format: 1, model, edits: activeReview ? activeReview.edits : edits, warnings: proposal.warnings, receivedAt: proposal.createdAt, source,
       });
       if (!r.ok) { toast(r.error, "error"); return; }
       const url = `${origin}/wbs-share/${r.token}`;
@@ -175,19 +286,88 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, members,
   }
 
   const decided = proposal.status !== "pending";
+  const reviewing = !!activeReview;
   const disabledReason = decided
     ? (proposal.status === "applied" ? "この案はすでに反映されています" : "この案はすでに取り消されています")
+    : reviewing ? "確認依頼中のため、反映・取り消しはできません。依頼した人が取り下げると、操作できるようになります"
     : !canEdit ? "この WBS を編集する権限が無いため、反映・取り消しはできません" : undefined;
   const source = [proposal.apiKeyName && `API連携「${proposal.apiKeyName}」`, proposal.createdByName && `キーの発行者：${proposal.createdByName}`]
     .filter(Boolean).join("・");
 
-  const editable = canEdit && !decided;
+  const editable = canEdit && !decided && !reviewing;
   const shareDisabledReason = decided
     ? (proposal.status === "applied" ? "この案はすでに反映されているため、リンクは発行できません" : "この案はすでに取り消されているため、リンクは発行できません")
     : !canEdit ? "この WBS を編集する権限が無いため、リンクは発行できません" : undefined;
   const pdfTitle = `AIからの更新の案（${sheet.name}）`;
   // KAIZEN202612-015 ログだけの案は版の番号を比べずに書き込むので、出さない
   const versionChanged = data?.version !== null && data?.version !== undefined && data.version !== proposal.baseVersion && !decided && ops.length > 0;
+
+  // ── KAIZEN202612-027 確認依頼のボタンと状態 ──
+  const nothing = model.changedCount === 0 && model.addedCount === 0 && proposal.logs.length === 0;
+  const myAnswer = activeReview?.answers.find(a => a.reviewerId === userId) ?? null;
+  const isRequester = !!activeReview && activeReview.requestedBy === userId;
+  const requestDisabledReason = !canEdit ? "この WBS を編集する権限が無いため、確認依頼はできません"
+    : nothing ? "変わるところが無いため、確認依頼はできません" : undefined;
+  const reviewBtn = (label: string, onClick: () => void, opts?: { disabledReason?: string; tone?: "primary" | "danger" }) => {
+    const disabled = !!opts?.disabledReason || reviewBusy || busy;
+    const style = disabled ? { ...wbsToolBtnDisabled, pointerEvents: "none" as const }
+      : opts?.tone === "primary" ? { ...wbsToolBtn, color: "#FFFFFF", background: "#059669", border: "1px solid #059669" }
+      : opts?.tone === "danger" ? { ...wbsToolBtn, color: "#B91C1C" }
+      : wbsToolBtn;
+    return (
+      // 押せないボタンにはマウスを乗せても説明が出ないブラウザがあるので、外側の span に持たせる
+      <span key={label} title={opts?.disabledReason} style={{ display: "inline-flex" }}>
+        <button type="button" onClick={onClick} disabled={disabled} style={style}>{label}</button>
+      </span>
+    );
+  };
+  const actions = decided ? null : !reviewing ? (
+    reviewBtn("確認依頼", () => setRequesting(true), { disabledReason: requestDisabledReason })
+  ) : (
+    <>
+      {myAnswer?.answer === "pending" && reviewBtn(reviewBusy ? "処理中…" : "OK", () => { void answerReview("ok"); }, { tone: "primary" })}
+      {myAnswer?.answer === "pending" && reviewBtn("差し戻し", () => setReturnReason(""), { tone: "danger" })}
+      {isRequester && reviewBtn("依頼を取り下げる", () => { void cancelReview(); })}
+    </>
+  );
+  const okCount = activeReview ? activeReview.answers.filter(a => a.answer === "ok").length : 0;
+  const lastReturned = review && !activeReview && !decided && review.status === "returned"
+    ? review.answers.find(a => a.answer === "returned") ?? null : null;
+  const banner = activeReview ? (
+    <div style={{ flexShrink: 0, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", padding: "8px 12px", background: "#ECFDF5", border: "1px solid #A7F3D0", borderRadius: 8 }}>
+      <span style={{ fontSize: 13, fontWeight: 800, color: "#065F46" }}>
+        確認依頼中（{activeReview.answers.length}人中{okCount}人 OK）
+      </span>
+      <span style={{ fontSize: 11, color: "#4B4640" }}>
+        {activeReview.requestedByName || "(名前なし)"} さんが {receivedAtText(activeReview.createdAt)} に依頼
+      </span>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        {activeReview.answers.map(a => {
+          const st = ANSWER_STYLE[a.answer] ?? ANSWER_STYLE.pending;
+          return (
+            <span key={a.reviewerId} title={a.answeredAt ? `${receivedAtText(a.answeredAt)} に返事` : "まだ返事がありません"}
+              style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, padding: "2px 8px", borderRadius: 20, background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.08)" }}>
+              <span style={{ color: "#1A1714", fontWeight: 600 }}>{a.reviewerName || "(名前なし)"}</span>
+              <span style={{ fontWeight: 700, padding: "0 6px", borderRadius: 10, background: st.bg, color: st.color }}>{st.label}</span>
+            </span>
+          );
+        })}
+      </div>
+      <span style={{ flexBasis: "100%", fontSize: 11, color: "#6B6458" }}>
+        依頼した時点の内容で固定しています（値は直せません）。全員が OK すると、自動で WBS に反映します。
+        {myAnswer?.answer === "pending" ? "あなたの返事を待っています。" : ""}
+      </span>
+    </div>
+  ) : lastReturned ? (
+    <div style={{ flexShrink: 0, padding: "7px 12px", background: "#FEF2F2", border: "1px solid #FECACA", borderRadius: 8, fontSize: 12, color: "#991B1B", lineHeight: 1.7 }}>
+      確認依頼が差し戻されました（{lastReturned.reviewerName || "(名前なし)"} さん：{lastReturned.reason}）。直して、もう一度依頼できます。
+    </div>
+  ) : review && !activeReview && !decided && review.status === "failed" ? (
+    <div style={{ flexShrink: 0, padding: "7px 12px", background: "#FEF2F2", border: "1px solid #FECACA", borderRadius: 8, fontSize: 12, color: "#991B1B", lineHeight: 1.7 }}>
+      確認依頼で全員が OK しましたが、{wbsReviewFailText(review.failReason)}、WBS に反映できませんでした。案は反映待ちに戻っています。
+    </div>
+  ) : null;
+
   return (
     <>
     <WbsDiffView
@@ -197,13 +377,16 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, members,
       warnings={proposal.warnings}
       notice={notice ?? (versionChanged ? "案を作ったあとに WBS が変わっています。このまま反映しようとしても反映されません" : null)}
       logs={proposal.logs}
-      canApply={canEdit && !decided}
+      canApply={canEdit && !decided && !reviewing}
       disabledReason={disabledReason}
-      busy={busy}
+      busy={busy || reviewBusy}
       onApply={() => { void decide("apply"); }}
       onReject={() => { if (hasEdits) setConfirming("reject"); else void decide("reject"); }}
       onClose={() => { if (hasEdits) setConfirming("close"); else onClose(); }}
       edit={editable ? { statuses: data?.statuses ?? [], members, edits, onEdit: handleEdit } : undefined}
+      marks={activeReview ? activeReview.edits : edits}
+      actions={actions}
+      banner={banner}
       printInfo={{
         docTitle: pdfTitle, heading: pdfTitle,
         lines: [`受け取った日時：${receivedAtText(proposal.createdAt)}`, source ? `送った API 連携：${source}` : ""],
@@ -228,6 +411,26 @@ export function WbsProposalPanel({ sheet, proposalId, canEdit, tickets, members,
           <li>発行した時点の表です。このあと直した値は入りません（入れるときは、もう一度発行してください）。</li>
           <li>案を反映・取り消しすると、リンクは見られなくなります。</li>
         </ul>
+      </DialogShell>
+    )}
+    {requesting && (
+      <WbsReviewRequestDialog proposalId={proposal.id} onSubmit={submitReviewRequest} onClose={() => setRequesting(false)} />
+    )}
+    {returnReason !== null && (
+      <DialogShell title="差し戻し" size="md" minHeight={0} busy={reviewBusy} onClose={() => setReturnReason(null)}
+        footer={<>
+          <BtnSecondary onClick={() => setReturnReason(null)}>キャンセル</BtnSecondary>
+          <BtnPrimary onClick={() => { void answerReview("returned", returnReason.trim()); }} disabled={!returnReason.trim()} loading={reviewBusy}>差し戻す</BtnPrimary>
+        </>}>
+        <p style={{ fontSize: 13, color: "#1A1714", lineHeight: 1.7 }}>
+          差し戻すと、この確認依頼は終わり、案は反映待ちに戻ります。理由は依頼した人に届きます。
+        </p>
+        <textarea autoFocus value={returnReason} maxLength={2000} rows={4} aria-label="差し戻しの理由"
+          placeholder="差し戻しの理由（必須）"
+          onChange={e => setReturnReason(e.target.value)}
+          onKeyDown={submitOnModEnter<HTMLTextAreaElement>(() => { void answerReview("returned", returnReason.trim()); }, { enabled: !!returnReason.trim() })}
+          title="⌘/Ctrl+Enter で差し戻す"
+          style={{ width: "100%", marginTop: 10, padding: "8px 10px", fontSize: 13, lineHeight: 1.6, border: "1px solid rgba(26,23,20,0.15)", borderRadius: 8, boxSizing: "border-box", resize: "vertical", fontFamily: "inherit", outline: "none" }} />
       </DialogShell>
     )}
     {confirming && (
