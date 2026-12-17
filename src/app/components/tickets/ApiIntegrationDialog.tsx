@@ -928,6 +928,7 @@ export function ApiIntegrationDialog({
         { k: "children", req: false, v: "子チケットの配列（同じ形・1階層まで）", def: "なし" },
         { k: "parentWbs", req: false, v: "既存チケットのWBS（例: T-012）。指定するとその子として登録され、枝番は既存の子の続きから自動で振られる。親は GET /api/v1/tickets で探せる", def: "新しい親として登録" },
         { k: "prLinkWaived", req: false, v: "true / false。true で「PR不要」として登録し、リリース待ち以降でも「プルリクエストが紐付いていません」の警告を出さない。リクエスト直下に書くと子チケットも含めて全件の既定値になり、1件ずつの指定がそれより優先される", def: "false" },
+        { k: "pullRequests", req: false, v: "登録と同時に紐づける作成済みのPRの配列。1件は { url, number, title, state }。url（https://github.com/<owner>/<repo>/pull/<番号>）・number・title は必須、state は open / merged / closed。プロジェクトに登録したリポジトリのPRで、number と URL の番号が一致するものだけが紐づき、合わないものは warnings に理由が出る（チケットは登録される）。親・子・parentWbs 付きのどれにも書ける", def: "なし（state は省略で open）" },
       ];
 
     return (
