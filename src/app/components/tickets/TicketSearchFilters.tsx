@@ -254,6 +254,21 @@ export function TicketSearchFilters({
           子チケットを含む
         </label>
 
+        {/* KAIZEN202612-024 */}
+        <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#4B4744", cursor: "pointer", paddingBottom: 9, userSelect: "none" }}>
+          <input type="checkbox" checked={criteria.unackedOnly}
+            onChange={e => patch({ unackedOnly: e.target.checked })}
+            style={{ width: 14, height: 14, accentColor: "#059669", cursor: "pointer" }} />
+          未確認コメントあり
+        </label>
+
+        <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#4B4744", cursor: "pointer", paddingBottom: 9, userSelect: "none" }}>
+          <input type="checkbox" checked={criteria.operationCheckOnly}
+            onChange={e => patch({ operationCheckOnly: e.target.checked })}
+            style={{ width: 14, height: 14, accentColor: "#059669", cursor: "pointer" }} />
+          動作確認待ち
+        </label>
+
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 10, paddingBottom: 7 }}>
           <span style={{ fontSize: 12, color: "#6B6458" }}>
             <strong style={{ fontSize: 15, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)" }}>{resultCount}</strong>
