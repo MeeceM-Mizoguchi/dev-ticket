@@ -23,6 +23,8 @@ import { applySprintOrder, fetchSprintOrder } from "@/app/lib/sprintOrder";
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
 import { useScrollRestore } from "@/app/hooks/useScrollRestore";
+import { useUnackedCommentCounts } from "@/app/lib/commentAck";
+import { needsOperationCheck } from "@/app/components/tickets/OperationCheckChip";
 
 // ENHA2-048 チケット一覧検索。
 // プロジェクト配下のスプリントを横断して、条件に合うチケットを1枚の表に並べる。
@@ -176,9 +178,31 @@ export function TicketSearchPage() {
     [orderedSprints],
   );
 
+  // KAIZEN202612-024 未確認のコメントの件数（スプリント一覧と同じく、ログイン中の人宛てのものだけ）。
+  // 定期更新（sprints が変わる）ときも取り直す
+  const allTicketIds = useMemo(() => allTickets.map(t => t.id), [allTickets]);
+  const unackedCounts = useUnackedCommentCounts(allTicketIds, sprints, userName);
+  // チケット自身と子チケットの未確認コメントの合計（スプリント一覧の親の行の印と同じ数え方）
+  const unackedWithChildren = useMemo(() => {
+    const m = new Map<string, number>();
+    allTickets.forEach(t => {
+      const n = unackedCounts.get(t.id) ?? 0;
+      if (n === 0) return;
+      m.set(t.id, (m.get(t.id) ?? 0) + n);
+      if (t.parentId) m.set(t.parentId, (m.get(t.parentId) ?? 0) + n);
+    });
+    return m;
+  }, [allTickets, unackedCounts]);
+
   // 上部の条件エリアで絞ったところ。列見出しの候補はこの一覧から作る
   // （列で絞ったあとの一覧から作ると、選んだ値しか候補に残らず選び直せなくなる）
-  const criteriaRows = useMemo(() => filterRows(rows, criteria), [rows, criteria]);
+  const criteriaRows = useMemo(() => {
+    const base = filterRows(rows, criteria);
+    if (!criteria.unackedOnly && !criteria.operationCheckOnly) return base;
+    return base.filter(r =>
+      (!criteria.unackedOnly || (unackedWithChildren.get(r.ticket.id) ?? 0) > 0)
+      && (!criteria.operationCheckOnly || needsOperationCheck(r.ticket)));
+  }, [rows, criteria, unackedWithChildren]);
 
   const visibleRows = useMemo(
     () => sortRows(applyColumnFilters(criteriaRows, columnFilters), sortCol, sortDir, sprintOrderIndex),

@@ -41,6 +41,12 @@ export interface TicketSearchCriteria {
   sprintIds: string[];
   /** 子チケットも1行として並べるか */
   includeChildren: boolean;
+  /**
+   * KAIZEN202612-024 未確認コメントのある（子チケットの分も含む）チケットだけ／動作確認待ちのチケットだけ。
+   * 未確認の件数は画面で取るので、filterRows では見ずに画面（TicketSearchPage）で絞る
+   */
+  unackedOnly: boolean;
+  operationCheckOnly: boolean;
 }
 
 /** まっさらな条件。中に入れ子のオブジェクトを持つので、使うたびに作り直す。 */
@@ -58,6 +64,8 @@ export function emptyCriteria(): TicketSearchCriteria {
     categories: [],
     sprintIds: [],
     includeChildren: true,
+    unackedOnly: false,
+    operationCheckOnly: false,
   };
 }
 
@@ -70,7 +78,8 @@ export function hasAnyCriteria(c: TicketSearchCriteria): boolean {
   const anySpan = c.span.from !== "" || c.span.to !== "";
   return c.keyword.trim() !== "" || anySpan || anyDate
     || c.statuses.length > 0 || c.priorities.length > 0 || c.assignees.length > 0
-    || c.categories.length > 0 || c.sprintIds.length > 0 || !c.includeChildren;
+    || c.categories.length > 0 || c.sprintIds.length > 0 || !c.includeChildren
+    || c.unackedOnly || c.operationCheckOnly;
 }
 
 /** 表の1行。チケット単体では出せない情報（スプリント名・分類名・実績）を添えて持ち回る。 */
