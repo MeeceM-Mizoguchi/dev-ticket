@@ -117,6 +117,21 @@ export function ColumnFilter<C extends string>({
     };
   }, [portal, open, onClose]);
 
+  // KAIZEN202612-023 Esc で一覧を閉じる。後ろのモーダル・詳細パネルまで閉じないよう capture で先に受けて止める。
+  // 日本語入力の変換を取り消す Esc では閉じない（isComposing / keyCode 229）
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      onClose();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open, onClose]);
+
   const isSorted = sortable && sortCol === col;
   const isFiltered = selected.size > 0;
   const active = isSorted || isFiltered;
