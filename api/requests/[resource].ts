@@ -511,10 +511,13 @@ function statusRecipients({ row, members, isRequester }: Loaded, action: StatusA
   return row.requester_id ? [row.requester_id] : [];
 }
 
+/** KAIZEN202612-034 依頼先が完了にしたときの、依頼者への知らせ（ベルと Slack の1行目） */
+const doneTitle = (me: Me) => `${me.name}さんが依頼を完了にしました。内容を確認してください`;
+
 function statusTitle(me: Me, action: StatusAction, to: Status, count = 1): string {
   const target = count > 1 ? `依頼${count}件` : "依頼";
   switch (action) {
-    case "set": return `${me.name}さんが${target}を「${STATUS_LABEL[to]}」にしました`;
+    case "set": return to === "done" ? doneTitle(me) : `${me.name}さんが${target}を「${STATUS_LABEL[to]}」にしました`;
     case "hold": return `${me.name}さんが${target}を保留にしました`;
     case "unhold": return `${me.name}さんが${target}の保留を解除しました`;
     case "withdraw": return `${me.name}さんが${target}を取り下げました`;
@@ -567,7 +570,7 @@ async function reopenRequest(ctx: Ctx, loaded: Loaded) {
 }
 
 async function changeStatus(ctx: Ctx) {
-  const { sb, me, body } = ctx;
+  const { sb, req, me, body } = ctx;
   if (body.action === "reopen") return reopenRequest(ctx, await loadRequest(ctx));
   const action = body.action as StatusAction;
   if (!["set", "hold", "unhold", "withdraw", "unwithdraw"].includes(action)) throw badRequest("action が正しくありません");
@@ -583,10 +586,20 @@ async function changeStatus(ctx: Ctx) {
     addEvents(sb, me, [{ requestId: row.id, body: eventText(row.status, patch.status) }]),
     projectOfRequest(sb, row.project_id),
   ]);
-  await sendBells(sb, me.id, statusRecipients(loaded, action).map((id): BellItem => ({
-    recipientId: id, type: "status", title: statusTitle(me, action, patch.status), body: row.title,
-    requestId: row.id, projectSlug: project?.slug ?? "",
-  })));
+  await Promise.all([
+    sendBells(sb, me.id, statusRecipients(loaded, action).map((id): BellItem => ({
+      recipientId: id, type: "status", title: statusTitle(me, action, patch.status), body: row.title,
+      requestId: row.id, projectSlug: project?.slug ?? "",
+    }))),
+    // KAIZEN202612-034 依頼先が完了にしたら、Slack でも依頼者に確かめてもらう。
+    // 完了にできるのは依頼先だけなので、宛先は依頼者1人。依頼者がいない（メンバーから外れた）ときは投稿しない
+    action === "set" && patch.status === "done" && row.requester_id
+      ? postRequestToSlack(sb, {
+        projectId: row.project_id, fromName: me.name, url: requestUrl(req, row.id),
+        assigneeIds: [row.requester_id], relatedIds: [], headline: doneTitle(me), assigneeLabel: "依頼者",
+      })
+      : null,
+  ]);
   return { status: patch.status, changed: true };
 }
 
