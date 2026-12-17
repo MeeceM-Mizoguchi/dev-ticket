@@ -620,6 +620,13 @@ async function addLog(ctx: Ctx) {
       recipientId: pid, type: "mention", title: `${me.name}さんが依頼のログであなたをメンションしました`, body: row.title,
       requestId: row.id, projectSlug: project?.slug ?? "",
     }))),
+    // KAIZEN202612-033 Slack でも気づけるよう、@ された人をメンションして1件だけ投稿する。
+    // 自分は宛先に入れない（宛先が1人もいなければ投稿しない）。ログの本文・依頼名は載せない
+    postRequestToSlack(sb, {
+      projectId: row.project_id, fromName: me.name, url: requestUrl(req, row.id),
+      assigneeIds: mentioned.filter(pid => pid !== me.id), relatedIds: [],
+      headline: `${me.name}さんが依頼のログでメンションしました`, assigneeLabel: "宛先",
+    }),
   ]);
   return { id };
 }
