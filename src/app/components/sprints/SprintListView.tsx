@@ -89,6 +89,18 @@ const BASE_CATEGORY_MAP: Record<string, string> = {
 
 const LOCAL_STORAGE_KEY = "sprint_accordion_states";
 
+// KAIZEN202612-020 スプリントの帯に置く、ボタン1つの絞り込み。
+// always が false のものは、当てはまる親チケットがあるとき・押している間だけ出す
+type QuickFilterKey = "notClosed" | "notOnHold" | "notWithdrawn" | "unacked" | "opCheck" | "aiImpl";
+const QUICK_FILTERS: Array<{ key: QuickFilterKey; label: string; always: boolean }> = [
+  { key: "notClosed", label: "クローズ以外", always: true },
+  { key: "notOnHold", label: "保留以外", always: true },
+  { key: "notWithdrawn", label: "取下以外", always: true },
+  { key: "unacked", label: "未確認", always: false },
+  { key: "opCheck", label: "動作確認待ち", always: false },
+  { key: "aiImpl", label: "AI実装中", always: false },
+];
+
 function SkeletonBlock({ w, h, radius }: { w: number | string; h: number; radius?: number }) {
   return <div className="skeleton-shimmer" style={{ width: w, height: h, borderRadius: radius ?? 6, flexShrink: 0 }} />;
 }
@@ -353,6 +365,9 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
 
   const [sprintSorts, setSprintSorts] = useState<Record<string, { col: SortCol | "closedDate" | ""; dir: "asc" | "desc" }>>({});
   const [sprintFilters, setSprintFilters] = useState<Record<string, Record<string, Set<string>>>>({});
+  // KAIZEN202612-020 帯のボタンの絞り込み。Myフィルタ（sprintFilters を保存する）に内部のキーが
+  // 混ざらないよう、列のフィルタとは別に持つ。スプリントごとに独立
+  const [sprintQuickFilters, setSprintQuickFilters] = useState<Record<string, Set<QuickFilterKey>>>({});
   const [openCol, setOpenCol] = useState<string>("");
 
   const [myFilterSprintId, setMyFilterSprintId] = useState<string | null>(null);
@@ -525,11 +540,36 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
     });
   };
 
+  // 親チケット自身と子チケットの未確認コメントの合計（親の行の未確認の印と同じ数え方）
+  const unackedWithChildren = (t: SprintTicket, tickets: SprintTicket[]) =>
+    (unackedCounts.get(t.id) ?? 0) + tickets.reduce((n, c) => n + (c.parentId === t.id ? (unackedCounts.get(c.id) ?? 0) : 0), 0);
+
+  const matchesQuick = (key: QuickFilterKey, t: SprintTicket, tickets: SprintTicket[]): boolean => {
+    switch (key) {
+      case "notClosed": return t.status !== "released" && t.status !== "closed";
+      case "notOnHold": return t.status !== "on-hold";
+      case "notWithdrawn": return t.status !== "withdrawn";
+      case "unacked": return unackedWithChildren(t, tickets) > 0;
+      case "opCheck": return needsOperationCheck(t);
+      case "aiImpl": return isAiImplementing(t);
+    }
+  };
+
+  const toggleQuick = (sprintId: string, key: QuickFilterKey) => {
+    setSprintQuickFilters(prev => {
+      const next = new Set(prev[sprintId] ?? []);
+      if (next.has(key)) next.delete(key); else next.add(key);
+      return { ...prev, [sprintId]: next };
+    });
+  };
+
   const processTickets = (sprintId: string, tickets: SprintTicket[]) => {
     const parents = tickets.filter(t => !t.parentId);
     const activeFilters = sprintFilters[sprintId] || {};
+    const quick = sprintQuickFilters[sprintId];
 
     const filtered = parents.filter(t => {
+      if (quick && quick.size > 0 && ![...quick].every(k => matchesQuick(k, t, tickets))) return false;
       const catName = getCategoryLabel(t);
       const checks: Record<string, string> = {
         wbs: t.wbs,
@@ -656,6 +696,8 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
           const actualHours = Math.round(sprint.tickets.reduce((s, t) => s + calcTicketActualHours(t), 0) * 10) / 10;
 
           const displayTickets = processTickets(sprint.id, sprint.tickets);
+          const sprintParents = sprint.tickets.filter(t => !t.parentId);
+          const activeQuick = sprintQuickFilters[sprint.id] ?? new Set<QuickFilterKey>();
           const currentFilters = sprintFilters[sprint.id] || {};
           const hasAnyFilter = Object.values(currentFilters).some(set => set && set.size > 0);
 
@@ -668,8 +710,9 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                   style={{ display: "flex", alignItems: "center", gap: 10, padding: "13px 16px", background: "#F9F8F6", cursor: "pointer", borderBottom: isExp ? "1px solid rgba(26,23,20,0.06)" : "none", borderRadius: isExp ? "12px 12px 0 0" : 12 }}
                   onClick={() => toggle(sprint.id)}>
                   <ChevronDown style={{ width: 13, height: 13, color: "#B0A9A4", transform: isExp ? "rotate(0deg)" : "rotate(-90deg)", transition: "transform 0.2s", flexShrink: 0 }} />
+                  <div style={{ flex: 1, minWidth: 0 }}>
                   {/* KAIZEN2611-028 ボタンの上で出ると邪魔なので、名前・ゴール・進捗バーの左ブロックだけで反応させる */}
-                  <div style={{ flex: 1, minWidth: 0 }} {...sprintTip.bind(sprint.id)}>
+                  <div {...sprintTip.bind(sprint.id)}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 2, minWidth: 0, overflow: "hidden" }}>
                       {/* 全文は上のツールチップで出すので、見切れツールチップ（TruncatedText）は重ねない */}
                       <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 14, fontWeight: 700, color: "#1A1714", fontFamily: "var(--font-heading)" }}>{sprint.name}</span>
@@ -683,6 +726,22 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                     </div>
                     {sprint.goal && <p style={{ fontSize: 11, color: "#A09790", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{sprint.goal}</p>}
                     <div style={{ marginTop: 6 }}><ProgressBar value={progress} /></div>
+                  </div>
+                  {/* KAIZEN202612-020 ボタン1つの絞り込み。ツールチップの範囲の外に置き、押しても開閉しない */}
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }} onClick={e => e.stopPropagation()}>
+                    {QUICK_FILTERS.map(({ key, label, always }) => {
+                      const on = activeQuick.has(key);
+                      const count = sprintParents.filter(t => matchesQuick(key, t, sprint.tickets)).length;
+                      if (!always && !on && count === 0) return null;
+                      return (
+                        <button key={key} type="button" onClick={() => toggleQuick(sprint.id, key)} aria-pressed={on}
+                          style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "3px 9px", fontSize: 11, fontWeight: 600, borderRadius: 20, cursor: "pointer", whiteSpace: "nowrap" as const, color: on ? "#FFFFFF" : "#57534E", background: on ? "#059669" : "#FFFFFF", border: `1px solid ${on ? "#059669" : "rgba(26,23,20,0.14)"}` }}>
+                          {label}
+                          <span style={{ fontSize: 10, fontWeight: 700, fontFamily: "var(--font-mono)", color: on ? "rgba(255,255,255,0.9)" : "#A09790" }}>{count}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 20, flexShrink: 0, marginLeft: 16 }}>
                     {[{ label: "チケット", value: sprint.tickets.length }, { label: "完了", value: done }, { label: "工数(h)", value: totalHours }, { label: "進捗", value: `${progress}%` }].map(({ label, value }) => (
