@@ -825,4 +825,62 @@ export const WBS_MANUAL: WbsManualGroup[] = [
       },
     ],
   },
+  {
+    title: "AI からの更新の案",
+    items: [
+      {
+        // KAIZEN202612-037
+        id: "review-edit",
+        title: "確認依頼で、依頼先が直して OK する",
+        lead: "AI からの更新の案の確認依頼で「依頼先が直して OK できるようにする」を付けると、依頼を受けた人が値を直して OK できます。差し戻して直してもらう往復が要りません。",
+        illustration: (
+          <Frame style={{ padding: 10 }}>
+            <div style={{ position: "relative", display: "flex", alignItems: "center", gap: 6, marginBottom: 10, padding: "6px 8px", border: BORDER, borderRadius: 7 }}>
+              <Mark n={1} style={{ top: -8, left: 8 }} />
+              <Box on /><span style={{ fontSize: 10, fontWeight: 700 }}>依頼先が直して OK できるようにする</span>
+            </div>
+            <div style={{ position: "relative", display: "flex", alignItems: "center", gap: 6, marginBottom: 10, padding: "6px 8px", border: BORDER, borderRadius: 7 }}>
+              <Mark n={2} style={{ top: -8, right: 8 }} />
+              <span style={{ fontSize: 10 }}>画面設計</span>
+              <span style={{ fontSize: 10, color: "#A09790", textDecoration: "line-through" }}>6/10</span><span style={{ fontSize: 10 }}>→ 6/12</span>
+              <span style={{ fontSize: 9, fontWeight: 700, padding: "1px 6px", borderRadius: 10, background: "#FFEDD5", color: "#C2410C", whiteSpace: "nowrap" }}>手で修正</span>
+              <span style={{ flex: 1 }} /><ToolBtn primary>直して OK</ToolBtn>
+            </div>
+            <div style={{ position: "relative", display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 10, padding: "6px 8px", background: "#ECFDF5", border: "1px solid #A7F3D0", borderRadius: 7 }}>
+              <Mark n={3} style={{ top: -8, right: 8 }} />
+              <span style={{ fontSize: 10, fontWeight: 800, color: "#065F46" }}>確認依頼中（3人中1人 OK）</span>
+              <span style={{ fontSize: 10 }}>佐藤 <span style={{ fontSize: 9, fontWeight: 700, padding: "1px 6px", borderRadius: 10, background: "#DCFCE7", color: "#15803D", whiteSpace: "nowrap" }}>OK</span></span>
+              <span style={{ fontSize: 10 }}>鈴木 <span style={{ fontSize: 9, fontWeight: 700, padding: "1px 6px", borderRadius: 10, background: "#FEF3C7", color: "#92400E", whiteSpace: "nowrap" }}>確認し直し中</span></span>
+              <span style={{ flexBasis: "100%", fontSize: 9.5, fontWeight: 600, color: "#C2410C" }}>佐藤 さんが直しました</span>
+            </div>
+            <div style={{ position: "relative", display: "flex", alignItems: "center", gap: 6, padding: "6px 8px", background: "#FEF9C3", border: BORDER, borderRadius: 7 }}>
+              <Mark n={4} style={{ top: -8, left: 8 }} />
+              <span style={{ fontSize: 9, fontWeight: 700, padding: "1px 6px", borderRadius: 10, background: "#FDE68A", color: "#92400E", whiteSpace: "nowrap" }}>確認し直し</span><span style={{ fontSize: 10 }}>画面設計</span>
+              <span style={{ flex: 1 }} /><ToolBtn primary>OK</ToolBtn>
+            </div>
+            <div style={{ position: "relative", display: "flex", alignItems: "center", gap: 6, marginTop: 10, padding: "6px 8px", border: BORDER, borderRadius: 7 }}>
+              <Mark n={5} style={{ top: -8, left: 8 }} />
+              <span style={{ fontSize: 10 }}>画面設計</span><span style={{ fontSize: 9, fontWeight: 700, padding: "1px 6px", borderRadius: 10, background: "#DC2626", color: "#FFFFFF", whiteSpace: "nowrap" }}>New</span>
+            </div>
+          </Frame>
+        ),
+        steps: [
+          "① 案の画面の「確認依頼」で依頼先を選び、「依頼先が直して OK できるようにする」を付けて依頼します（既定は付いていません。付けないときは、依頼先は OK と差し戻しだけができます）。",
+          "② 依頼を受けた人は、案の画面で値（項目名・担当・開始日・終了日・進捗率・ステータス・備考）を直し、「直して OK」を押します。直した内容が依頼の新しい内容になります。",
+          "③ 担当の行が直された人のうち、すでに OK していた人は「確認し直し中」に戻ります。返事の一覧には「○○さんが直しました」「確認し直し中」が出ます。",
+          "④ 確認し直しの人が案の画面を開くと「担当の項目が変更されたので、再度確認してください」と出て、変わった自分の行に「確認し直し」の印が付きます。確かめて OK を押します。",
+          "⑤ 全員が OK すると WBS に反映し、担当の人の WBS の表で、変わった自分の行に「New」の印が付きます。",
+        ],
+        notes: [
+          "直せるのは、まだ返事をしていない依頼先のうち、WBS の権限が「編集可」の人だけです。「閲覧のみ」の人は、OK か差し戻しだけができます。行の追加・削除はできません。",
+          "OK を押したあとは直せません。確認し直しで返事が「まだ」に戻ったら、また直せます。差し戻すときは、直していた値は送られません。",
+          "確認し直しになるのは、担当の欄が自分の名前の行（担当が変わったときは、変える前と変えたあとの両方の人）が変わったときだけです。確認し直しの通知（ベル・Slack）は送られません。",
+          "画面を開いている間にほかの人が直したときは、OK を押したときに知らせます。自分も直していたときは「ほかの人が先に直しました。最新の内容を表示します」と出て、直していた値は消えます。",
+          "「New」は、担当が自分の行が追加された・自分の担当になった・項目やチケットの紐づけ・場所が変わったときに付きます。自分が確認依頼の中で直した値だけが変わった行・担当が別の人に変わった行には付きません。",
+          "「New」は WBS の表にだけ出ます（ガント・マスタースケジュールには出ません）。ほかの画面に移る・ブラウザで再読み込みすると消えます。ほかのタブから戻っただけでは消えません。",
+          "担当は名前で見ているので、同じ名前の人が2人いると、両方が確認し直し・New の対象になります。",
+        ],
+      },
+    ],
+  },
 ];

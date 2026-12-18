@@ -71,7 +71,7 @@ const FIXED_EDITOR_WIDTH: Partial<Record<WbsDiffEditField, number>> = { progress
 
 export function WbsDiffView({
   title, meta, model, warnings, notice, canApply, disabledReason, busy, onApply, onReject, onClose, applyLabel = "この内容で反映", edit,
-  printInfo, share, readOnly, marks: marksProp, logs = [], actions, banner,
+  printInfo, share, readOnly, marks: marksProp, logs = [], actions, banner, highlights,
 }: {
   title: string;
   /** 受け取った日時・送った人など、帯の2行目に出すもの */
@@ -105,6 +105,8 @@ export function WbsDiffView({
   actions?: ReactNode;
   /** KAIZEN202612-027 帯のすぐ下に出すもの（確認依頼の状態） */
   banner?: ReactNode;
+  /** KAIZEN202612-037 確認し直しの対象の行（自分の担当の行で、ほかの人が直した行）。印を付け、「変わる行だけ」でも出す */
+  highlights?: Set<string>;
 }) {
   const [onlyChanged, setOnlyChanged] = useState(true);
   const [printing, setPrinting] = useState(false);
@@ -118,14 +120,14 @@ export function WbsDiffView({
     const ctx = new Set<string>();
     for (const r of model.rows) {
       // 直した行は、今の値に戻して「変わる」でなくなっても、直している途中で消えないよう残す
-      if (r.kind === "same" && !edits?.[r.id]) continue;
+      if (r.kind === "same" && !edits?.[r.id] && !highlights?.has(r.id)) continue;
       keep.add(r.id);
       for (let p = r.parentId; p; p = byId.get(p)?.parentId ?? null) ctx.add(p);
     }
     return model.rows
       .filter(r => keep.has(r.id) || ctx.has(r.id))
       .map(r => ({ row: r, context: !keep.has(r.id) }));
-  }, [model.rows, onlyChanged, edits]);
+  }, [model.rows, onlyChanged, edits, highlights]);
 
   // KAIZEN202612-015 ログだけの案も反映できる
   const nothing = model.changedCount === 0 && model.addedCount === 0 && logs.length === 0;
@@ -240,7 +242,7 @@ export function WbsDiffView({
                 : model.changedCount === 0 && model.addedCount === 0 ? "変わる行はありません（ログの追加だけです）" : "表示する行がありません"}
             </div>
           ) : visible.map(({ row, context }) => (
-            <DiffRow key={row.id} row={row} context={context} edit={edit} marks={edits} />
+            <DiffRow key={row.id} row={row} context={context} edit={edit} marks={edits} recheck={!!highlights?.has(row.id)} />
           ))}
         </div>
       </div>
@@ -248,9 +250,10 @@ export function WbsDiffView({
   );
 }
 
-function DiffRow({ row, context, edit, marks }: { row: WbsDiffRow; context: boolean; edit?: WbsDiffEditProps; marks?: WbsDiffEdits }) {
+function DiffRow({ row, context, edit, marks, recheck }: { row: WbsDiffRow; context: boolean; edit?: WbsDiffEditProps; marks?: WbsDiffEdits; recheck?: boolean }) {
   const isAdded = row.kind === "added";
-  const bg = isAdded ? GREEN_BG : "#FFFFFF";
+  // KAIZEN202612-037 確認し直しの行は薄い黄色にする
+  const bg = recheck ? "#FEF9C3" : isAdded ? GREEN_BG : "#FFFFFF";
   const cellBase = {
     padding: "6px 8px", fontSize: 12, color: WBS_COLORS.text, borderBottom: `1px solid ${WBS_COLORS.border}`,
     background: bg, opacity: context ? 0.45 : 1, minWidth: 0, display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" as const,
@@ -278,6 +281,10 @@ function DiffRow({ row, context, edit, marks }: { row: WbsDiffRow; context: bool
             <div key={f} style={{ ...cellBase, paddingLeft: 8 + (row.level - 1) * 16, flexWrap: "nowrap" }}>
               {isAdded && (
                 <span style={{ fontSize: 9.5, fontWeight: 700, padding: "1px 6px", borderRadius: 10, background: "#DCFCE7", color: GREEN, flexShrink: 0 }}>追加・{levelLabel}</span>
+              )}
+              {recheck && (
+                <span title="あなたの担当の行が、ほかの人に直されました。確認してください"
+                  style={{ fontSize: 9.5, fontWeight: 700, padding: "1px 6px", borderRadius: 10, background: "#FDE68A", color: "#92400E", flexShrink: 0, whiteSpace: "nowrap" }}>確認し直し</span>
               )}
               {row.moved && (
                 <span style={{ fontSize: 9.5, fontWeight: 700, padding: "1px 6px", borderRadius: 10, background: PURPLE_BG, color: PURPLE, flexShrink: 0 }}>並べ替え</span>

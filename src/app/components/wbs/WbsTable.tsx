@@ -190,6 +190,11 @@ interface WbsTableProps {
   onInsert: (afterId: string | null, level: number) => void;
   /** 見出し行の開閉をブラウザへ保存するときの名前（WBSごと・利用者ごとに変える） */
   collapseKey: string;
+  /**
+   * KAIZEN202612-037 「New」の印を付ける行（確認依頼の全員の OK で反映したときに、自分の担当になった・変わった行）。
+   * 一番下の段の行の「項目」セルに出す
+   */
+  newIds?: ReadonlySet<string>;
   /** いちばん下の空の行に入力したとき。新しい大項目を足す */
   onAddNew: (name: string) => void;
   /** 右の枠の末尾に出すガント */
@@ -391,6 +396,8 @@ interface RowCtx {
   onToggle: (id: string) => void;
   checkedIds: ReadonlySet<string>;
   onToggleCheck: (id: string) => void;
+  /** KAIZEN202612-037 「New」の印を付ける行 */
+  newIds?: ReadonlySet<string>;
 }
 
 /** 自前のチェックボックス（標準の input はOSごとに見た目が変わるため）。some = 一部だけ選ばれている */
@@ -452,6 +459,11 @@ function renderCell(key: WbsColKey, row: WbsRow, ctx: RowCtx): ReactNode {
           {/* 閉じているときは、隠れている行の数を出す */}
           {closed && row.descendantCount > 0 && (
             <span style={{ fontSize: 10, fontWeight: 700, color: WBS_COLORS.subText, flexShrink: 0 }}>{row.descendantCount}行</span>
+          )}
+          {/* KAIZEN202612-037 確認依頼で反映した、自分の担当の行 */}
+          {!heading && ctx.newIds?.has(item.id) && (
+            <span title="確認依頼で反映した、あなたの担当の行です"
+              style={{ fontSize: 9.5, fontWeight: 800, padding: "1px 6px", borderRadius: 10, background: "#DC2626", color: "#FFFFFF", flexShrink: 0, letterSpacing: 0.3 }}>New</span>
           )}
           {/* KAIZEN202612-012 一番下の段の行だけ、右端にログのボタン */}
           {!heading && ctx.renderLog?.(row)}
@@ -669,7 +681,7 @@ function WbsTableRow({ row, cols, side, template, selected, highlighted, flashed
 export function WbsTable({
   rows, levels, statuses, members, holidays, canEdit, freezeKey, checkedIds, onToggleCheck, onToggleAll, allCheckState, editing, onEditingChange,
   highlightIds, scrollTo, flashId = null, focusGroupId = null, onUpdate, onMove, gantt, renderTickets, renderLog, onFreezeChange, onInsert, onAddNew, collapseKey,
-  filters, filterOptions, onFilterChange, shownIds, colOrder, onColOrderChange,
+  filters, filterOptions, onFilterChange, shownIds, colOrder, onColOrderChange, newIds,
 }: WbsTableProps) {
   // 絞り込み中は、行の追加（境目のボタン）とドラッグでの並べ替えを止める
   const filtering = shownIds !== null;
@@ -979,7 +991,7 @@ export function WbsTable({
 
   const ctx: RowCtx = {
     levels, statuses, members, holidays, canEdit, canDrag: canArrange, editing, onEditingChange, onUpdate, renderTickets, renderLog,
-    collapsed, onToggle: toggleCollapsed, checkedIds, onToggleCheck,
+    collapsed, onToggle: toggleCollapsed, checkedIds, onToggleCheck, newIds,
     onDragStart: (e, id) => {
       e.dataTransfer.effectAllowed = "move";
       e.dataTransfer.setData("text/plain", id);

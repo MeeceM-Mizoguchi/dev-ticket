@@ -17,8 +17,8 @@
 //   GET  /api/wbs/proposal-shared?token=…                    … 見るだけのリンクの表を読む（ログイン不要。KAIZEN202612-006）
 //                                  check=1 のときは表を返さず、状態だけを確かめる（開いたままの画面の30秒ごとの確認。KAIZEN202612-027）
 //   POST /api/wbs/proposal-review-candidates {proposalId}    … 確認依頼の依頼先の候補（KAIZEN202612-027）
-//   POST /api/wbs/proposal-review-request {proposalId, reviewerIds, ops, edits} … 確認を依頼する（KAIZEN202612-027）
-//   POST /api/wbs/proposal-review-answer {reviewId, answer, reason?} … OK・差し戻し。全員の OK で反映する（KAIZEN202612-027）
+//   POST /api/wbs/proposal-review-request {proposalId, reviewerIds, ops, edits, allowReviewerEdit?} … 確認を依頼する（KAIZEN202612-027・037）
+//   POST /api/wbs/proposal-review-answer {reviewId, answer, reason?, version?, ops?, edits?} … OK（直して OK を含む）・差し戻し。全員の OK で反映する（KAIZEN202612-027・037）
 //   POST /api/wbs/proposal-review-cancel {reviewId}          … 確認依頼を取り下げる（依頼した人だけ。KAIZEN202612-027）
 //                                  確認依頼中の案は、proposal-apply・proposal-reject で 409（code: reviewing）
 //
@@ -570,6 +570,8 @@ async function handleProposalShared(sb: SupabaseClient, req: any, res: any) {
 // 通知（ベル・Slack）は関数が成功したあとに送る。通知が失敗しても、依頼・OK・反映は成功のままにする
 const REVIEWS_MISSING = "確認依頼の仕組み（supabase/add_wbs_proposal_reviews_KAIZEN202612-027.sql）が、まだデータベースに作られていません。管理者に SQL の適用を依頼してください";
 const MAX_REVIEWERS = 50;
+/** KAIZEN202612-037 依頼先が直して OK する仕組みが、まだデータベースに無いとき */
+const REVIEW_EDIT_MISSING = "依頼先が直して OK する仕組み（supabase/add_wbs_review_edit_KAIZEN202612-037.sql）が、まだデータベースに作られていません。管理者に SQL の適用を依頼してください";
 
 /** テーブル・関数がまだ無い（SQL 未適用）ときのエラーか */
 function isReviewsMissing(error: { code?: string; message?: string } | null): boolean {
@@ -656,13 +658,16 @@ async function handleReviewCandidates(sb: SupabaseClient, userId: string, body: 
   return res.status(200).json({ ok: true, candidates });
 }
 
-// ── POST /api/wbs/proposal-review-request {proposalId, reviewerIds, ops, edits} ──
-// 依頼した時点の内容（画面で直した値を重ねた操作 ops）を固定して、確認を依頼する
+// ── POST /api/wbs/proposal-review-request {proposalId, reviewerIds, ops, edits, allowReviewerEdit?} ──
+// 依頼した時点の内容（画面で直した値を重ねた操作 ops）を固定して、確認を依頼する。
+// KAIZEN202612-037 allowReviewerEdit が true なら、依頼先（WBS を編集できる人）が直して OK できる依頼にする
+// （SQL を流す前は、この依頼だけが「SQL が未適用」のエラーになる。false のときは今と同じ関数を呼ぶ）
 async function handleReviewRequest(sb: SupabaseClient, userId: string, body: any, res: any, req: any) {
   const proposalId = typeof body?.proposalId === "string" ? body.proposalId.trim() : "";
   const reviewerIds: string[] = Array.isArray(body?.reviewerIds) ? body.reviewerIds.map((v: unknown) => String(v ?? "").trim()) : [];
   const ops = body?.ops;
   const edits = body?.edits && typeof body.edits === "object" && !Array.isArray(body.edits) ? body.edits : {};
+  const allowReviewerEdit = body?.allowReviewerEdit === true;
   if (!/^[0-9a-f-]{36}$/i.test(proposalId)) return res.status(400).json({ error: "proposalId は必須です" });
   if (reviewerIds.length === 0) return res.status(400).json({ error: "依頼する人を1人以上選んでください" });
   if (reviewerIds.length > MAX_REVIEWERS) return res.status(400).json({ error: `依頼できるのは ${MAX_REVIEWERS} 人までです` });
@@ -670,11 +675,13 @@ async function handleReviewRequest(sb: SupabaseClient, userId: string, body: any
   if (!Array.isArray(ops)) return res.status(400).json({ error: "ops は配列で指定してください" });
   if (ops.length > MAX_APPLY_OPS) return res.status(400).json({ error: `一度に反映できる変更は ${MAX_APPLY_OPS} 件までです` });
 
-  const { data: result, error } = await sb.rpc("wbs_proposal_review_request", {
-    p_user_id: userId, p_proposal_id: proposalId, p_reviewer_ids: reviewerIds, p_ops: ops, p_edits: edits,
-  });
+  const { data: result, error } = await sb.rpc("wbs_proposal_review_request", allowReviewerEdit
+    ? { p_user_id: userId, p_proposal_id: proposalId, p_reviewer_ids: reviewerIds, p_ops: ops, p_edits: edits, p_allow_reviewer_edit: true }
+    : { p_user_id: userId, p_proposal_id: proposalId, p_reviewer_ids: reviewerIds, p_ops: ops, p_edits: edits });
   if (error) {
-    if (isReviewsMissing(error)) return res.status(503).json({ error: REVIEWS_MISSING, code: "missing" });
+    if (isReviewsMissing(error)) {
+      return res.status(503).json({ error: allowReviewerEdit ? REVIEW_EDIT_MISSING : REVIEWS_MISSING, code: "missing" });
+    }
     return res.status(500).json({ error: `確認依頼に失敗しました: ${error.message}` });
   }
   if (!result?.ok) {
@@ -704,8 +711,12 @@ async function handleReviewRequest(sb: SupabaseClient, userId: string, body: any
   return res.status(200).json({ ok: true, reviewId: result.reviewId ?? null });
 }
 
-// ── POST /api/wbs/proposal-review-answer {reviewId, answer: "ok"|"returned", reason?} ──
-// 全員が OK したら、DB の関数が同じ処理の中で依頼した人の権限で反映する
+// ── POST /api/wbs/proposal-review-answer {reviewId, answer: "ok"|"returned", reason?, version?, ops?, edits?} ──
+// 全員が OK したら、DB の関数が同じ処理の中で依頼した人の権限で反映する。
+// KAIZEN202612-037 version … 画面が読んだ依頼の版の番号。ops・edits … 直して OK のときの新しい内容と、自分が直した値。
+//   version・ops のどちらかがあれば、版の番号を比べる関数（wbs_proposal_review_answer_v2）を呼ぶ。
+//   SQL を流す前は、そのときだけ「SQL が未適用」のエラーになる（今の OK・差し戻しは今の関数のまま）。
+//   確認し直しになった人には通知を送らない
 async function handleReviewAnswer(sb: SupabaseClient, userId: string, body: any, res: any, req: any) {
   const reviewId = typeof body?.reviewId === "string" ? body.reviewId.trim() : "";
   const answer = body?.answer === "ok" || body?.answer === "returned" ? body.answer : "";
@@ -713,12 +724,23 @@ async function handleReviewAnswer(sb: SupabaseClient, userId: string, body: any,
   if (!/^[0-9a-f-]{36}$/i.test(reviewId)) return res.status(400).json({ error: "reviewId は必須です" });
   if (!answer) return res.status(400).json({ error: "answer は ok か returned です" });
   if (answer === "returned" && !reason) return res.status(400).json({ error: "差し戻しの理由を入力してください" });
+  const version = Number.isInteger(body?.version) ? Number(body.version) : null;
+  // 差し戻しのときは、直していた値を送らない
+  const editOps = answer === "ok" && Array.isArray(body?.ops) ? body.ops : null;
+  const editValues = editOps && body?.edits && typeof body.edits === "object" && !Array.isArray(body.edits) ? body.edits : {};
+  if (editOps && editOps.length > MAX_APPLY_OPS) return res.status(400).json({ error: `一度に反映できる変更は ${MAX_APPLY_OPS} 件までです` });
+  const useV2 = version !== null || editOps !== null;
 
-  const { data: result, error } = await sb.rpc("wbs_proposal_review_answer", {
-    p_user_id: userId, p_review_id: reviewId, p_answer: answer, p_reason: reason,
-  });
+  const { data: result, error } = useV2
+    ? await sb.rpc("wbs_proposal_review_answer_v2", {
+      p_user_id: userId, p_review_id: reviewId, p_answer: answer, p_reason: reason,
+      p_version: version, p_ops: editOps, p_edits: editOps ? editValues : null,
+    })
+    : await sb.rpc("wbs_proposal_review_answer", {
+      p_user_id: userId, p_review_id: reviewId, p_answer: answer, p_reason: reason,
+    });
   if (error) {
-    if (isReviewsMissing(error)) return res.status(503).json({ error: REVIEWS_MISSING, code: "missing" });
+    if (isReviewsMissing(error)) return res.status(503).json({ error: useV2 ? REVIEW_EDIT_MISSING : REVIEWS_MISSING, code: "missing" });
     return res.status(500).json({ error: `返事を送れませんでした: ${error.message}` });
   }
   if (!result?.ok) {
@@ -727,6 +749,17 @@ async function handleReviewAnswer(sb: SupabaseClient, userId: string, body: any,
     if (r === "not_reviewer") return res.status(403).json({ error: "この確認依頼の依頼先ではないため、返事はできません", code: r });
     if (r === "closed") return res.status(409).json({ error: "この確認依頼はすでに終わっています（反映・差し戻し・取り下げのどれか）", code: r });
     if (r === "answered") return res.status(409).json({ error: "すでに返事を送っています", code: r });
+    // KAIZEN202612-037
+    if (r === "not_editable") return res.status(403).json({ error: "この確認依頼では、値を直せません（依頼先が直せる依頼で、WBS を編集できる人だけが直せます）", code: r });
+    if (r === "version_changed") {
+      return res.status(409).json({ error: "ほかの人が先に直しました。最新の内容を表示します", code: r, version: result?.version ?? null });
+    }
+    if (r === "recheck") {
+      return res.status(409).json({
+        error: "担当の項目が変更されたので、再度確認してください", code: r,
+        items: Array.isArray(result?.items) ? result.items.map((v: unknown) => String(v)) : [], version: result?.version ?? null,
+      });
+    }
     return res.status(422).json({ error: String(result?.detail ?? "返事の内容が正しくありません"), code: r || "invalid" });
   }
 

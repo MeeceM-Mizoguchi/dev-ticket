@@ -900,7 +900,21 @@ export interface WbsProposalReview {
   failReason: string;
   createdAt: string;
   decidedAt: string | null;
-  answers: { reviewerId: string; reviewerName: string; answer: WbsReviewAnswer; reason: string; answeredAt: string | null }[];
+  /** KAIZEN202612-037 依頼先（WBS を編集できる人）が直して OK できる依頼か。SQL 未適用の環境では false */
+  allowReviewerEdit: boolean;
+  /** KAIZEN202612-037 依頼の内容の版の番号。依頼先が直して OK するたびに1つ上がる（SQL 未適用の環境では null） */
+  version: number | null;
+  /** KAIZEN202612-037 行の id → 項目 → 直した人（依頼した人の直しも入る）。SQL 未適用の環境では空 */
+  editedBy: Record<string, Record<string, { id: string; name: string }>>;
+  answers: {
+    reviewerId: string; reviewerName: string; answer: WbsReviewAnswer; reason: string; answeredAt: string | null;
+    /** KAIZEN202612-037 担当の行がほかの人に直されたため、確認し直しになっている */
+    recheck: boolean;
+    /** KAIZEN202612-037 確認し直しの対象になった行の id */
+    recheckItems: string[];
+    /** KAIZEN202612-037 直して OK した日時 */
+    editedAt: string | null;
+  }[];
 }
 
 /**
@@ -927,11 +941,17 @@ export async function loadWbsProposalReview(proposalId: string): Promise<WbsProp
     edits: r.edits && typeof r.edits === "object" && !Array.isArray(r.edits) ? (r.edits as WbsDiffEdits) : {},
     status, failReason: String(r.fail_reason ?? ""),
     createdAt: String(r.created_at ?? ""), decidedAt: r.decided_at ? String(r.decided_at) : null,
+    allowReviewerEdit: r.allow_reviewer_edit === true,
+    version: Number.isInteger(r.version) ? Number(r.version) : null,
+    editedBy: r.edited_by && typeof r.edited_by === "object" && !Array.isArray(r.edited_by) ? r.edited_by : {},
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     answers: (answers ?? []).map((a: any) => ({
       reviewerId: String(a.reviewer_id), reviewerName: String(a.reviewer_name ?? ""),
       answer: a.answer === "ok" || a.answer === "returned" ? a.answer : "pending",
       reason: String(a.reason ?? ""), answeredAt: a.answered_at ? String(a.answered_at) : null,
+      recheck: a.recheck === true,
+      recheckItems: Array.isArray(a.recheck_items) ? a.recheck_items.map((v: unknown) => String(v)) : [],
+      editedAt: a.edited_at ? String(a.edited_at) : null,
     })),
   };
 }
@@ -942,23 +962,64 @@ export async function loadWbsReviewCandidates(proposalId: string): Promise<{ ok:
   return r.ok ? { ok: true, candidates: Array.isArray(r.data.candidates) ? r.data.candidates : [] } : { ok: false, error: r.error };
 }
 
-/** 確認を依頼する。ops・edits は依頼した時点の内容（固定して保存する） */
-export async function requestWbsProposalReview(proposalId: string, reviewerIds: string[], ops: WbsDiffOp[], edits: WbsDiffEdits): Promise<
+/**
+ * 確認を依頼する。ops・edits は依頼した時点の内容（固定して保存する）。
+ * KAIZEN202612-037 allowReviewerEdit … 依頼先（WBS を編集できる人）が直して OK できる依頼にする
+ */
+export async function requestWbsProposalReview(proposalId: string, reviewerIds: string[], ops: WbsDiffOp[], edits: WbsDiffEdits, allowReviewerEdit = false): Promise<
   { ok: true } | { ok: false; error: string; code?: string }
 > {
-  const r = await postWbsApi("proposal-review-request", { proposalId, reviewerIds, ops, edits });
+  const r = await postWbsApi("proposal-review-request", allowReviewerEdit
+    ? { proposalId, reviewerIds, ops, edits, allowReviewerEdit: true }
+    : { proposalId, reviewerIds, ops, edits });
   return r.ok ? { ok: true } : { ok: false, error: r.error, code: r.code };
 }
 
 /**
  * OK・差し戻し。result … answered（ほかの人の返事待ち）/ applied（全員の OK で反映した）/ returned（差し戻した）/
  * failed（全員 OK だが反映できなかった。failText に理由）
+ *
+ * KAIZEN202612-037 opts（依頼先が直せる依頼のときだけ渡す）
+ *   version … 画面が読んだ依頼の版の番号。ops・edits … 直して OK のときの新しい内容と、自分が直した値（差し戻しでは送らない）
+ *   失敗の code … version_changed（直して OK で、ほかの人が先に直した）/ recheck（担当の行が変わった。items に行の id）
  */
-export async function answerWbsProposalReview(reviewId: string, answer: "ok" | "returned", reason?: string): Promise<
-  { ok: true; result: string; failText: string | null } | { ok: false; error: string; code?: string }
+export async function answerWbsProposalReview(reviewId: string, answer: "ok" | "returned", reason?: string, opts?: {
+  version?: number | null; ops?: WbsDiffOp[]; edits?: WbsDiffEdits;
+}): Promise<
+  { ok: true; result: string; failText: string | null } | { ok: false; error: string; code?: string; items?: string[] }
 > {
-  const r = await postWbsApi<{ result: string; failText: string | null }>("proposal-review-answer", { reviewId, answer, reason: reason ?? "" });
-  return r.ok ? { ok: true, result: String(r.data.result ?? ""), failText: r.data.failText ?? null } : { ok: false, error: r.error, code: r.code };
+  const body: Record<string, unknown> = { reviewId, answer, reason: reason ?? "" };
+  if (opts?.version !== undefined && opts.version !== null) body.version = opts.version;
+  if (answer === "ok" && opts?.ops) { body.ops = opts.ops; body.edits = opts.edits ?? {}; }
+  const r = await postWbsApi<{ result: string; failText: string | null }>("proposal-review-answer", body);
+  if (r.ok) return { ok: true, result: String(r.data.result ?? ""), failText: r.data.failText ?? null };
+  const items = Array.isArray(r.detail?.items) ? (r.detail!.items as unknown[]).map(v => String(v)) : undefined;
+  return { ok: false, error: r.error, code: r.code, items };
+}
+
+// ── KAIZEN202612-037 New の印 ─────────────────────────────────
+// 確認依頼の全員の OK で反映したときに、担当の人ごとに行へ付く（wbs_item_news。読めるのは本人だけ）。
+// WBS の画面に出したら「見た」として消す。画面はこの関数で読んだ印を出し続け、自動の読み直しでは読み直さない。
+
+/**
+ * そのWBSで自分に付いている New の行を読み、読んだ印を消す。テーブルが無い環境（SQL 未適用）・読めないときは空
+ */
+export async function takeWbsItemNews(sheetId: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (!isSupabaseEnabled || !sheetId) return out;
+  const { data, error } = await supabase!.from("wbs_item_news").select("id, wbs_item_id").eq("wbs_sheet_id", sheetId)
+    .order("created_at", { ascending: true }).order("id", { ascending: true });
+  if (error || !data || data.length === 0) return out;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  for (const r of data as any[]) out.add(String(r.wbs_item_id));
+  // id を並べすぎるとURLが長くなりすぎるので、分けて消す
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const ids = (data as any[]).map(r => String(r.id));
+  for (let i = 0; i < ids.length; i += 100) {
+    const { error: delErr } = await supabase!.from("wbs_item_news").delete().in("id", ids.slice(i, i + 100));
+    if (delErr) { console.error("[wbs] delete item news failed:", delErr.message); break; }
+  }
+  return out;
 }
 
 /** 確認依頼を取り下げる（依頼した人だけ） */

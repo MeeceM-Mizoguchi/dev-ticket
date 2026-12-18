@@ -3,6 +3,8 @@
 // 依頼先の候補は、この WBS を見られるプロジェクトのメンバー（api/wbs の proposal-review-candidates）。
 // 依頼する本人・WBS を見られない人・他組織の人は、サーバーが候補から外す。
 // チェックを付けて「依頼する」を押すと onSubmit を呼ぶ。1人も選んでいないときは押せない。
+// KAIZEN202612-037 「依頼先が直して OK できるようにする」（既定は付けない）。付けると、依頼先のうち
+// WBS を編集できる人が、案の値を直して OK できる。直した値は、ほかの依頼先にも見え、担当の行が変わった人は確認し直しになる。
 import { useEffect, useRef, useState } from "react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
@@ -13,12 +15,13 @@ import { loadWbsReviewCandidates } from "@/app/lib/wbsService";
 export function WbsReviewRequestDialog({ proposalId, onSubmit, onClose }: {
   proposalId: string;
   /** 依頼する。成功したら true（ダイアログは呼び出し側が閉じる） */
-  onSubmit: (reviewerIds: string[]) => Promise<boolean>;
+  onSubmit: (reviewerIds: string[], allowReviewerEdit: boolean) => Promise<boolean>;
   onClose: () => void;
 }) {
   const [candidates, setCandidates] = useState<{ id: string; name: string }[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [allowEdit, setAllowEdit] = useState(false);
   const [sending, setSending] = useState(false);
   // BUG-05 依頼は await を含むので ref で二重送信を止める
   const sendingRef = useRef(false);
@@ -46,7 +49,7 @@ export function WbsReviewRequestDialog({ proposalId, onSubmit, onClose }: {
     setSending(true);
     try {
       // 候補の並び順（プロジェクトのメンバーの順）で送る
-      await onSubmit(all.filter(c => selected.has(c.id)).map(c => c.id));
+      await onSubmit(all.filter(c => selected.has(c.id)).map(c => c.id), allowEdit);
     } finally {
       sendingRef.current = false;
       setSending(false);
@@ -95,6 +98,16 @@ export function WbsReviewRequestDialog({ proposalId, onSubmit, onClose }: {
           </>
         )}
       </div>
+
+      <label style={{ display: "flex", alignItems: "flex-start", gap: 8, marginTop: 12, fontSize: 13, color: "#1A1714", cursor: "pointer", lineHeight: 1.6 }}>
+        <input type="checkbox" checked={allowEdit} onChange={e => setAllowEdit(e.target.checked)} style={{ marginTop: 3 }} />
+        <span>
+          依頼先が直して OK できるようにする
+          <span style={{ display: "block", fontSize: 12, color: "#6B6458" }}>
+            WBS を編集できる依頼先が、案の値を直して OK できます。担当の行が直された人は、確認し直しになります。
+          </span>
+        </span>
+      </label>
     </DialogShell>
   );
 }
