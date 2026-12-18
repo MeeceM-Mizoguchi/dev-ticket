@@ -12,6 +12,7 @@ import { useMemo, useState } from "react";
 import { Check, Info, Trash2, TriangleAlert, UserPlus, Users } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
+import { MemberListSkeleton } from "@/app/components/shared/MemberListSkeleton";
 import type { ShareCandidate } from "@/app/lib/whiteboardService";
 import type { Whiteboard, WhiteboardShareMember } from "@/app/types";
 
@@ -127,7 +128,7 @@ export function WhiteboardShareDialog({ board, candidates, loadingCandidates, on
         </p>
 
         {loadingCandidates ? (
-          <p style={{ fontSize: 11.5, color: "#A09790", margin: 0 }}>メンバーを読み込み中…</p>
+          <MemberListSkeleton framed rows={4} rowPadding="9px 12px" />
         ) : available.length === 0 ? (
           <p style={{ fontSize: 11.5, color: "#A09790", margin: 0 }}>
             {candidates.length === 0

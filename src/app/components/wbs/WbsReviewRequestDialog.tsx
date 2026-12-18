@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
+import { MemberListSkeleton } from "@/app/components/shared/MemberListSkeleton";
 import { loadWbsReviewCandidates } from "@/app/lib/wbsService";
 
 export function WbsReviewRequestDialog({ proposalId, onSubmit, onClose }: {
@@ -71,7 +72,7 @@ export function WbsReviewRequestDialog({ proposalId, onSubmit, onClose }: {
         {loadError ? (
           <p style={{ padding: "16px 12px", fontSize: 12, color: "#B91C1C" }}>{loadError}</p>
         ) : !candidates ? (
-          <p style={{ padding: "16px 12px", fontSize: 12, color: "#A09790" }}>メンバーを読み込み中...</p>
+          <MemberListSkeleton withSelectAll rows={4} rowPadding="8px 12px" boxSize={13} gap={8} lineHeight={18} />
         ) : all.length === 0 ? (
           <p style={{ padding: "16px 12px", fontSize: 12, color: "#6B6458", lineHeight: 1.7 }}>
             依頼できる人がいません（この WBS を見られる、ほかのプロジェクトのメンバーがいません）
