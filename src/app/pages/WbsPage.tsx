@@ -31,7 +31,7 @@ import {
   WBS_FOCUS_STATE_KEY, WBS_LEVEL_LABELS, createWbsSheet, deleteWbsSheet, loadWbsItemsBelowLevel, loadWbsPermission, loadWbsSheets, updateWbsSheet,
   archiveWbsSheet, loadWbsEditVersion, loadWbsSnapshotContent, loadWbsSnapshots, purgeWbsSheetFiles, restoreWbsSnapshot, unarchiveWbsSheet,
   wbsSnapshotLabel, type WbsRestoreConflict, loadWbsPendingProposals, type WbsProposal, softDeleteWbsSheet, undeleteWbsSheet,
-  wbsWriteFailMessage,
+  wbsWriteFailMessage, takeWbsItemNews,
 } from "@/app/lib/wbsService";
 import { WbsDeletedView } from "@/app/components/wbs/WbsDeletedView";
 import { WbsProposalPanel } from "@/app/components/wbs/WbsProposalPanel";
@@ -182,6 +182,30 @@ export function WbsPage() {
   useCanonicalSlugRedirect(projectSlug, aliasCanonicalSlug);
 
   const current = sheets.find(s => s.id === wbsId) ?? null;
+
+  // KAIZEN202612-037 New の印（確認依頼の全員の OK で反映した、自分の担当の行）。
+  // WBS を開いたとき・案を反映したあとに読み、読んだ印は DB から消す（＝見た）。画面を出している間は読んだ印を出し続け、
+  // ほかのタブから戻ったときの自動の読み直しでは読み直さない。ほかの画面に移る・再読み込みで消える
+  const [news, setNews] = useState<{ sheetId: string; ids: Set<string> } | null>(null);
+  const currentSheetId = current?.id ?? null;
+  const currentSheetIdRef = useRef<string | null>(null);
+  currentSheetIdRef.current = currentSheetId;
+  useEffect(() => {
+    if (!currentSheetId) return;
+    takeWbsItemNews(currentSheetId).then(ids => {
+      // 読んでいる間にほかの WBS へ切り替えたときは出さない
+      if (currentSheetIdRef.current !== currentSheetId) return;
+      // 同じ WBS で読み直したとき（反映のあと・開発時の二重実行）は、前に読んだ印に足す
+      setNews(prev => {
+        if (prev && prev.sheetId === currentSheetId) {
+          if (ids.size === 0) return prev;
+          return { sheetId: currentSheetId, ids: new Set([...prev.ids, ...ids]) };
+        }
+        return { sheetId: currentSheetId, ids };
+      });
+    }).catch(() => { });
+  }, [currentSheetId, liveKey]);
+  const newIds = news && news.sheetId === currentSheetId && news.ids.size > 0 ? news.ids : undefined;
   // アーカイブしたWBSは切り替えの候補に出さず、「アーカイブ済み」の一覧にまとめる
   // KAIZEN2611-022 削除済み（論理削除）のWBSも切り替えの候補に出さず、「削除済み」の一覧にまとめる。
   // 削除済みの一覧を見られるのは、今「削除」を押せる人（そのWBSの作成者とオーナー）だけ
@@ -707,6 +731,7 @@ export function WbsPage() {
                 // KAIZEN202612-004 画面のタブで同じWBSの画面が残っていても、来るたびに強調し直すための目印
                 focusKey={focusItemId ? location.key : null}
                 openLogItemId={logItemId} onOpenLogDone={clearLogParam}
+                newIds={newIds}
                 fullscreen={hideChrome} onFullscreenChange={setFullscreen}
                 openDialog={workspaceDialog}
                 onOpenSettings={canEdit ? () => setSettingsOpen(true) : undefined}

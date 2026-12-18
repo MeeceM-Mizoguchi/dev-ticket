@@ -59,8 +59,10 @@ function readColOrder(userId: string, sheetId: string): WbsColKey[] {
   return [];
 }
 
-export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, highlightIds, onHighlightChange, focusItemId = null, focusKey = null, onFocusDone, onExternalChange, snapshot = null, fullscreen = false, onFullscreenChange, openDialog = null, onOpenSettings, openLogItemId = null, onOpenLogDone }: {
+export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, highlightIds, onHighlightChange, focusItemId = null, focusKey = null, onFocusDone, onExternalChange, snapshot = null, fullscreen = false, onFullscreenChange, openDialog = null, onOpenSettings, openLogItemId = null, onOpenLogDone, newIds }: {
   sheet: WbsSheet;
+  /** KAIZEN202612-037 「New」の印を付ける行（表にだけ出す。ガント・マスタースケジュールには出さない） */
+  newIds?: ReadonlySet<string>;
   /**
    * KAIZEN202612-012 お知らせ（ログでのメンション）から来たときの行。最初の読み込みのあと、
    * その行まで表を送ってログのポップアップを開き、onOpenLogDone を呼ぶ
@@ -862,6 +864,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
           onUpdate={handleUpdate} onMove={handleMove}
           onInsert={handleInsert} onAddNew={handleAddNew}
           collapseKey={`devticket:wbs:collapsed:${userId}:${sheet.id}`}
+          newIds={snapshot ? undefined : newIds}
           gantt={gantt} renderTickets={renderTickets}
           renderLog={logsEnabled ? renderLog : undefined}
         />
