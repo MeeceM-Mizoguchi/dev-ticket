@@ -8,6 +8,8 @@
 //   POST /api/requests/status  {id, action, status?}  … action = set / hold / unhold / withdraw / unwithdraw
 //   POST /api/requests/status  {id, action: "reopen", body, dueDate}      … 依頼者だけ。完了の依頼を未対応に戻す（KAIZEN202612-032）
 //   POST /api/requests/log     {id, logId?, body}                         … 依頼者・依頼先・関連の全員
+//   POST /api/requests/log-update {id, logId, body}                       … 自分が書いたログだけ（KAIZEN202612-038）
+//   POST /api/requests/log-delete {id, logId}                             … 自分が書いたログだけ（KAIZEN202612-038）
 //   POST /api/requests/delete  {id}                                       … 依頼者だけ
 //   POST /api/requests/bulk    {ids, action}          … action = hold / withdraw / delete
 //
@@ -644,6 +646,69 @@ async function addLog(ctx: Ctx) {
   return { id };
 }
 
+interface OwnLog { id: string; body: string }
+
+/**
+ * KAIZEN202612-038 編集・削除できるログ。その依頼の、人が書いたログ（comment）で、書いたのが自分のものだけ。
+ * 自動の記録・ほかの人のログ・書いた人がいなくなったログ（author_id が null）は、ロールに関係なく 403
+ */
+async function loadOwnLog({ sb, me, body }: Ctx, row: RequestRow): Promise<OwnLog> {
+  const denied = () => forbidden("編集・削除できるのは、自分が書いたログだけです");
+  const logId = body.logId;
+  if (typeof logId !== "string" || !UUID_RE.test(logId)) throw denied();
+  const log = must(await sb.from("work_request_logs").select("id, request_id, kind, author_id, body").eq("id", logId).maybeSingle());
+  if (!log || log.request_id !== row.id || log.kind !== "comment" || !log.author_id || log.author_id !== me.id) throw denied();
+  return { id: String(log.id), body: String(log.body ?? "") };
+}
+
+async function updateLog(ctx: Ctx) {
+  const { sb, req, me, body } = ctx;
+  const { row, members } = await loadRequest(ctx);
+  const log = await loadOwnLog(ctx, row);
+  const html = readHtml(body.body, "ログ");
+  if (!html) throw badRequest("ログを入力してください");
+  if (html === log.body) return { changed: false };
+  // 前の本文は DB から読む（画面から送られた値は信用しない）。前から @ していた人は数えない
+  const before = new Set(mentionedPeople(log.body));
+  const added = mentionedPeople(html).filter(id => !before.has(id));
+  const participants = new Set([row.requester_id, ...members.map(m => m.profile_id)]);
+  if (added.some(id => !participants.has(id))) throw badRequest("ログで @ できるのは、依頼者・依頼先・関連の人だけです");
+  const project = await projectOfRequest(sb, row.project_id);
+  const bad = await findForbiddenLink(sb, html, await linkProjectOf(sb, me, project), appHosts(req), log.body);
+  if (bad) throw badRequest(bad);
+
+  // 読んだあとに消されていたら、何もしない
+  const updated = must(await sb.from("work_request_logs").update({ body: html })
+    .eq("id", log.id).eq("request_id", row.id).eq("kind", "comment").eq("author_id", me.id).select("id"));
+  if ((updated ?? []).length === 0) throw forbidden("このログは削除されています");
+
+  // 新しく @ した人にだけ、登録のときと同じ知らせを送る。自動の記録（event）は足さない
+  await Promise.all([
+    touch(sb, row.id),
+    sendBells(sb, me.id, added.map((pid): BellItem => ({
+      recipientId: pid, type: "mention", title: `${me.name}さんが依頼のログであなたをメンションしました`, body: row.title,
+      requestId: row.id, projectSlug: project?.slug ?? "",
+    }))),
+    postRequestToSlack(sb, {
+      projectId: row.project_id, fromName: me.name, url: requestUrl(req, row.id),
+      assigneeIds: added.filter(pid => pid !== me.id), relatedIds: [],
+      headline: `${me.name}さんが依頼のログでメンションしました`, assigneeLabel: "宛先",
+    }),
+  ]);
+  return { changed: true };
+}
+
+async function deleteLog(ctx: Ctx) {
+  const { sb, me } = ctx;
+  const { row } = await loadRequest(ctx);
+  const log = await loadOwnLog(ctx, row);
+  // 通知は送らない（すでに送ったベルは残る）。自動の記録（event）も足さない
+  must(await sb.from("work_request_logs").delete()
+    .eq("id", log.id).eq("request_id", row.id).eq("kind", "comment").eq("author_id", me.id));
+  await touch(sb, row.id);
+  return { deleted: true };
+}
+
 async function deleteRequest(ctx: Ctx) {
   const { row, isRequester } = await loadRequest(ctx);
   if (!isRequester) throw forbidden("削除できるのは依頼者だけです");
@@ -721,6 +786,8 @@ const ROUTES: Record<string, { method: "GET" | "POST"; run: (ctx: Ctx) => Promis
   members: { method: "POST", run: changeMembers },
   status: { method: "POST", run: changeStatus },
   log: { method: "POST", run: addLog },
+  "log-update": { method: "POST", run: updateLog },
+  "log-delete": { method: "POST", run: deleteLog },
   delete: { method: "POST", run: deleteRequest },
   bulk: { method: "POST", run: bulk },
 };

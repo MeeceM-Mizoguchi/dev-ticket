@@ -35,8 +35,8 @@ import { parseWhiteboardLink } from "@/app/lib/whiteboardLink";
 import { LINK_BLOCKED_MESSAGE, hasBlockedLink } from "@/app/lib/requestLinkScope";
 import {
   PRIORITY_OPTIONS, REQUEST_PRIORITY, REQUEST_STATUS, addRequestLog, changeRequestMembers, changeRequestStatus,
-  deleteRequest, isAssignee, isFinished, isOverdue, isRequester, loadRequestLogs, newRequestId, reopenRequest, requestUrl,
-  richTextToLines, slashDate, updateRequest,
+  deleteRequest, deleteRequestLog, isAssignee, isFinished, isLogEdited, isOverdue, isRequester, loadRequestLogs, newRequestId,
+  reopenRequest, requestUrl, richTextToLines, slashDate, updateRequest, updateRequestLog,
   type RequestLog, type RequestPatch, type RequestPerson, type RequestPriority, type RequestProject, type RequestStatus,
   type StatusAction, type WorkRequest,
 } from "@/app/lib/requests";
@@ -396,6 +396,68 @@ export function RequestDetailPanel({
       setLogPosting(false);
     }
   };
+  // ── 自分が書いたログの編集・削除（KAIZEN202612-038。WBS の行のログと同じ動き） ──
+  const [editingLogId, setEditingLogId] = useState<string | null>(null);
+  const [editLogText, setEditLogText] = useState("");
+  const [confirmLogId, setConfirmLogId] = useState<string | null>(null);
+  // BUG-05 保存・削除は await を含むので ref で二重送信を止める。state はボタンの表示用
+  const logEditRef = useRef(false);
+  const [logEditBusy, setLogEditBusy] = useState(false);
+  const isMyLog = (l: RequestLog) => l.kind === "comment" && !!userId && !!l.authorId && l.authorId === userId;
+  const startLogEdit = (l: RequestLog) => { setConfirmLogId(null); setEditingLogId(l.id); setEditLogText(l.body); };
+  const cancelLogEdit = useCallback(() => { setEditingLogId(null); setConfirmLogId(null); }, []);
+  // ほかの画面で消されたログは、編集・削除の確認をやめる
+  useEffect(() => {
+    if (!logs) return;
+    if (editingLogId && !logs.some(l => l.id === editingLogId)) setEditingLogId(null);
+    if (confirmLogId && !logs.some(l => l.id === confirmLogId)) setConfirmLogId(null);
+  }, [logs, editingLogId, confirmLogId]);
+  // ログの編集中・削除の確認中の Esc は、それをやめるだけにする
+  const logEditing = editingLogId !== null || confirmLogId !== null;
+  useEffect(() => {
+    if (!logEditing) return;
+    const h = () => { if (!suggestionOpen()) cancelLogEdit(); };
+    escStack.push(h);
+    return () => escStack.pop(h);
+  }, [logEditing, cancelLogEdit]);
+  const saveLogEdit = async (l: RequestLog) => {
+    if (logEditRef.current || isBlankRichText(editLogText)) return;
+    if (editLogText === l.body) { setEditingLogId(null); return; }
+    if (hasBlockedLink(editLogText, linkKeys)) { toast(`${LINK_BLOCKED_MESSAGE}。ログから取り除いてください`, "error"); return; }
+    logEditRef.current = true;
+    setLogEditBusy(true);
+    try {
+      await updateRequestLog(id, l.id, editLogText);
+      setEditingLogId(null);
+      await reloadLogs();
+      void onChanged();
+    } catch (e) {
+      // 入力していた内容は残す
+      toast(e instanceof Error ? e.message : "ログを保存できませんでした", "error");
+    } finally {
+      logEditRef.current = false;
+      setLogEditBusy(false);
+    }
+  };
+  const removeLog = async (l: RequestLog) => {
+    if (logEditRef.current) return;
+    logEditRef.current = true;
+    setLogEditBusy(true);
+    try {
+      await deleteRequestLog(id, l.id);
+      setConfirmLogId(null);
+      if (editingLogId === l.id) setEditingLogId(null);
+      toast("ログを削除しました");
+      await reloadLogs();
+      void onChanged();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "ログを削除できませんでした", "error");
+    } finally {
+      logEditRef.current = false;
+      setLogEditBusy(false);
+    }
+  };
+
   // 自分で登録したら、いちばん下まで送る
   useLayoutEffect(() => {
     if (!scrollToEndRef.current || !scrollRef.current) return;
@@ -566,7 +628,12 @@ export function RequestDetailPanel({
               <div data-log-list="" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {logs.map(l => (l.kind === "event"
                   ? <EventLog key={l.id} log={l} />
-                  : <CommentLog key={l.id} log={l} linkHandlers={linkHandlers} />))}
+                  : <CommentLog key={l.id} log={l} linkHandlers={linkHandlers}
+                    mine={isMyLog(l)} editing={editingLogId === l.id} confirming={confirmLogId === l.id} busy={logEditBusy}
+                    editText={editLogText} onEditText={setEditLogText}
+                    mentionPeople={logMentions} suggestions={suggestions}
+                    onStartEdit={() => startLogEdit(l)} onCancel={cancelLogEdit} onSave={() => void saveLogEdit(l)}
+                    onAskDelete={() => { setEditingLogId(null); setConfirmLogId(l.id); }} onDelete={() => void removeLog(l)} />))}
               </div>
             )}
           </section>
@@ -728,17 +795,79 @@ function EventLog({ log }: { log: RequestLog }) {
   );
 }
 
-/** 人が書いたログ（チケット詳細のコメントと同じ形） */
-function CommentLog({ log, linkHandlers }: { log: RequestLog; linkHandlers: LinkHandlers }) {
+const LOG_LINK_BTN: CSSProperties = { padding: 0, fontSize: 11, fontWeight: 600, color: "#9E9690", background: "transparent", border: "none", cursor: "pointer", fontFamily: "inherit" };
+const LOG_SMALL_BTN: CSSProperties = {
+  height: 26, padding: "0 12px", fontSize: 11.5, fontWeight: 700, borderRadius: 7, cursor: "pointer", fontFamily: "inherit",
+  border: "1px solid rgba(26,23,20,0.14)", background: "#FFF", color: "#3F3A33",
+};
+
+/**
+ * 人が書いたログ（チケット詳細のコメントと同じ形）。
+ * KAIZEN202612-038 自分が書いたログ（mine）にだけ「編集」「削除」を出す。編集はその場で入力欄に変わる（Ctrl+Enter で保存）
+ */
+function CommentLog({
+  log, linkHandlers, mine, editing, confirming, busy, editText, onEditText, mentionPeople, suggestions,
+  onStartEdit, onCancel, onSave, onAskDelete, onDelete,
+}: {
+  log: RequestLog;
+  linkHandlers: LinkHandlers;
+  mine: boolean;
+  editing: boolean;
+  confirming: boolean;
+  busy: boolean;
+  editText: string;
+  onEditText: (html: string) => void;
+  mentionPeople: MentionPerson[];
+  suggestions: Pick<ComponentProps<typeof RichEditor>, "tickets" | "backlogItems" | "wikiItems" | "minuteItems" | "fileItems">;
+  onStartEdit: () => void;
+  onCancel: () => void;
+  onSave: () => void;
+  onAskDelete: () => void;
+  onDelete: () => void;
+}) {
+  const saveDisabled = busy || isBlankRichText(editText);
   return (
-    <div data-log-kind="comment" style={{ display: "flex", gap: 10 }}>
+    <div data-log-kind="comment" data-log-id={log.id} style={{ display: "flex", gap: 10 }}>
       <Avatar name={log.authorName || "?"} size="xs" />
       <div style={{ flex: 1, minWidth: 0 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 5 }}>
           <span style={{ fontSize: 12, fontWeight: 700, color: "#1A1714" }}>{log.authorName || "（削除された人）"}</span>
           <span style={{ fontSize: 10, color: "#C9C4BB" }}>{formatTs(log.createdAt)}</span>
+          {isLogEdited(log) && <span data-log-edited="" style={{ fontSize: 10, color: "#C9C4BB" }}>（編集済み）</span>}
+          <div style={{ flex: 1 }} />
+          {mine && !editing && (
+            <>
+              <button type="button" onClick={onStartEdit} disabled={busy} data-log-action="edit" style={LOG_LINK_BTN}>編集</button>
+              <button type="button" onClick={onAskDelete} disabled={busy} data-log-action="delete" style={{ ...LOG_LINK_BTN, color: "#DC2626" }}>削除</button>
+            </>
+          )}
         </div>
-        <RichEditor value={log.body} readOnly toolbar={false} minHeight={20} {...linkHandlers} />
+        {editing ? (
+          <div data-log-edit="">
+            <RichEditor value={editText} onChange={onEditText} onSubmit={onSave} autoFocus toolbar={false} minHeight={44} maxHeight={180}
+              mentionPeople={mentionPeople} {...suggestions} {...linkHandlers} />
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 6, marginTop: 6 }}>
+              <span style={{ fontSize: 10.5, color: "#A09790", marginRight: "auto" }}>Ctrl / ⌘ + Enter で保存、Esc でキャンセル</span>
+              <button type="button" onClick={onCancel} disabled={busy} data-log-edit="cancel" style={LOG_SMALL_BTN}>キャンセル</button>
+              <button type="button" onClick={onSave} disabled={saveDisabled} data-log-edit="save"
+                style={{ ...LOG_SMALL_BTN, color: "#FFF", borderColor: "transparent", background: saveDisabled ? "#C9C4BB" : "#059669", cursor: saveDisabled ? "not-allowed" : "pointer" }}>
+                {busy ? "保存中..." : "保存"}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <RichEditor value={log.body} readOnly toolbar={false} minHeight={20} {...linkHandlers} />
+        )}
+        {confirming && (
+          <div data-log-confirm="" style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6, padding: "6px 8px", background: "#FEF2F2", borderRadius: 7 }}>
+            <span style={{ flex: 1, fontSize: 12, color: "#991B1B" }}>このログを削除しますか？</span>
+            <button type="button" onClick={onCancel} disabled={busy} style={LOG_SMALL_BTN}>キャンセル</button>
+            <button type="button" onClick={onDelete} disabled={busy} data-log-confirm="delete"
+              style={{ ...LOG_SMALL_BTN, color: "#FFF", background: "#DC2626", borderColor: "transparent" }}>
+              {busy ? "削除中..." : "削除する"}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
