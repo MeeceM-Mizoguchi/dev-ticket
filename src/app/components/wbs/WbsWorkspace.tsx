@@ -13,7 +13,7 @@ import { PageLoader } from "@/app/components/shared/PageLoader";
 import { computeSortOrder } from "@/app/lib/sortOrder";
 import {
   WBS_SORT_GAP, addWbsItemTickets, createWbsItem, deleteWbsItems, loadWbsEditVersion, loadWbsHolidays, loadWbsItemTickets, loadWbsItems,
-  loadWbsStatuses, removeWbsItemTickets, renumberWbsItems, updateWbsItem, applyWbsOps, loadWbsItemLogCounts,
+  loadWbsStatuses, removeWbsItemTickets, renumberWbsItems, updateWbsItem, applyWbsOps, loadWbsItemLogCounts, wbsWriteFailMessage,
 } from "@/app/lib/wbsService";
 import { WbsItemLogPopover, WBS_LOG_BTN_ATTR } from "./WbsItemLogPopover";
 import { WbsDiffView } from "./WbsDiffView";
@@ -398,7 +398,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
   ), [linkedTicketsOf, canEdit, onOpenTicket]);
 
   // ── KAIZEN202612-012 行ごとのログ ───────────────────────────
-  // ログは閲覧のみの人も書ける（その WBS を見られる人が読み書きできる）ので、canEdit では出し分けない。
+  // KAIZEN202612-036 ログを書けるのは WBS が「編集」の人だけ。閲覧のみの人は読むだけ（canEdit をポップアップへ渡す）。
   // 過去の時点の表示では出さない（今のログは、その時点の内容ではないため）
   const logsEnabled = !snapshot && logCounts !== null;
   const renderLog = useCallback((row: (typeof rows)[number]) => {
@@ -531,7 +531,8 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
     // 先に画面へ反映してから保存する。失敗したら読み直して元へ戻す
     setItems(prev => prev.map(i => (i.id === id ? { ...i, ...patch } : i)));
     updateWbsItem(id, patch).then(ok => {
-      if (!ok) { toast("保存できませんでした", "error"); load().catch(() => { }); }
+      // KAIZEN202612-036 権限で止められたときは「権限がありません」と出す。読み直して元の値へ戻す
+      if (!ok) { toast(wbsWriteFailMessage("保存できませんでした"), "error"); load().catch(() => { }); }
     });
   }, [load, toast]);
 
@@ -552,7 +553,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
       const created = await createWbsItem({
         sheetId: sheet.id, parentId, level, name, statusId: statuses[0]?.id ?? null, sortOrder: tailOrder(parentId),
       });
-      if (!created) { toast("行を追加できませんでした", "error"); return false; }
+      if (!created) { toast(wbsWriteFailMessage("行を追加できませんでした"), "error"); return false; }
       setItems(prev => [...prev, created]);
       // 足した行は選択しない。入力は空の行で続いているので、選択まで移すと
       // 「行を削除」の対象が、いま打っている場所と食い違う
@@ -609,7 +610,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
     try {
       // 新しい行の初期値は先頭のステータス（既定では「未着手」）
       const created = await createWbsItem({ sheetId: sheet.id, parentId, level, name: "", statusId: statuses[0]?.id ?? null, sortOrder: order });
-      if (!created) { toast("行を追加できませんでした", "error"); return; }
+      if (!created) { toast(wbsWriteFailMessage("行を追加できませんでした"), "error"); return; }
       setItems(prev => [...prev, created]);
       // 足した行で、そのまま名前を打てるようにする
       setEditing({ id: created.id, field: "name" });
@@ -652,7 +653,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
         }));
         const okParent = await updateWbsItem(dragId, { parentId });
         const okOrder = await renumberWbsItems(ids);
-        if (!okParent || !okOrder) { toast("並べ替えを保存できませんでした", "error"); load().catch(() => { }); }
+        if (!okParent || !okOrder) { toast(wbsWriteFailMessage("並べ替えを保存できませんでした"), "error"); load().catch(() => { }); }
         return;
       }
     }
@@ -727,7 +728,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
       return !pid || !checkedIds.has(pid);
     });
     const ok = await deleteWbsItems(tops);
-    if (!ok) { toast("行を削除できませんでした", "error"); load().catch(() => { }); return; }
+    if (!ok) { toast(wbsWriteFailMessage("行を削除できませんでした"), "error"); load().catch(() => { }); return; }
     // 下の行は DB 側で一緒に消える。画面からも同じ範囲を外す
     const gone = new Set(tops.flatMap(id => [id, ...descendantsOf(id)]));
     setItems(prev => prev.filter(i => !gone.has(i.id)));
@@ -757,7 +758,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
     const results = await Promise.all(patches.map(p => updateWbsItem(p.id, { parentId: p.parentId, sortOrder: p.sortOrder })));
     if (results.some(ok => !ok)) {
       // 一部だけ通った場合もあるので、DB の状態を読み直して合わせる
-      toast("移動を保存できませんでした", "error");
+      toast(wbsWriteFailMessage("移動を保存できませんでした"), "error");
       load().catch(() => { });
       return false;
     }
@@ -874,6 +875,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
           members={project.members}
           onOpenTicket={handleLogTicket}
           onCountChange={handleLogCount}
+          canEdit={canEdit}
           onClose={() => setLogItemId(null)} />
       )}
 

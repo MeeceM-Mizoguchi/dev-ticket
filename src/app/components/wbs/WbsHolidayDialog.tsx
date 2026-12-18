@@ -16,7 +16,7 @@ import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { DatePicker } from "@/app/components/shared/DatePicker";
 import { submitOnEnter } from "@/app/lib/submitKey";
-import { createWbsHolidays, deleteWbsHoliday } from "@/app/lib/wbsService";
+import { createWbsHolidays, deleteWbsHoliday, wbsWriteFailMessage } from "@/app/lib/wbsService";
 import { decodeCsvBytes, parseHolidayCsv, type HolidayCsvRow } from "@/app/lib/wbsHolidayCsv";
 import type { WbsHoliday } from "@/app/types";
 
@@ -71,7 +71,7 @@ export function WbsHolidayDialog({ projectId, projectName, sheetId, sheetName, h
     setError(null);
     try {
       const ok = await fn();
-      if (!ok) setError(failMessage);
+      if (!ok) setError(wbsWriteFailMessage(failMessage));
       await onChanged();
       return ok;
     } finally {

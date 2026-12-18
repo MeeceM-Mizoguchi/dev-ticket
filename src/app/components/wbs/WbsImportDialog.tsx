@@ -15,7 +15,7 @@ import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { downloadBlob } from "@/app/lib/articleExport/download";
 import { buildWbsTemplateXlsx, readWbsFile } from "@/app/lib/wbsExcel";
 import { parseWbsTable, type WbsImportResult } from "@/app/lib/wbsImport";
-import { importWbsItems, loadWbsEditVersion } from "@/app/lib/wbsService";
+import { importWbsItems, loadWbsEditVersion, wbsWriteFailMessage } from "@/app/lib/wbsService";
 import type { WbsImportItem } from "@/app/lib/wbsImport";
 import type { WbsSheet, WbsStatus } from "@/app/types";
 
@@ -137,7 +137,7 @@ export function WbsImportDialog({ sheet, statuses, existingRowCount, tailSortOrd
     });
     await onImported();
     if (ok) onClose();
-    else setMessage("取り込みの途中で失敗しました。一部だけ入っている可能性があるので、表を確かめてください。");
+    else setMessage(wbsWriteFailMessage("取り込みの途中で失敗しました。一部だけ入っている可能性があるので、表を確かめてください。"));
   });
 
   return (

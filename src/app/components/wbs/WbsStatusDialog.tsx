@@ -11,7 +11,7 @@ import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { PickerCell } from "@/app/components/shared/PickerCell";
-import { WBS_SORT_GAP, createWbsStatus, deleteWbsStatus, reorderWbsStatuses, updateWbsStatus } from "@/app/lib/wbsService";
+import { WBS_SORT_GAP, createWbsStatus, deleteWbsStatus, reorderWbsStatuses, updateWbsStatus, wbsWriteFailMessage } from "@/app/lib/wbsService";
 import { isWbsDefaultStatusName } from "@/app/lib/wbsCalc";
 import type { WbsItem, WbsStatus } from "@/app/types";
 
@@ -124,7 +124,7 @@ export function WbsStatusDialog({ sheetId, statuses, items, onChanged, onClose }
     setFailed(null);
     try {
       const ok = await fn();
-      if (!ok) setFailed(failMessage);
+      if (!ok) setFailed(wbsWriteFailMessage(failMessage));
       await onChanged();
       return ok;
     } finally {

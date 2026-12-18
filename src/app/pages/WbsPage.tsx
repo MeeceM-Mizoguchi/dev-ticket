@@ -31,6 +31,7 @@ import {
   WBS_FOCUS_STATE_KEY, WBS_LEVEL_LABELS, createWbsSheet, deleteWbsSheet, loadWbsItemsBelowLevel, loadWbsPermission, loadWbsSheets, updateWbsSheet,
   archiveWbsSheet, loadWbsEditVersion, loadWbsSnapshotContent, loadWbsSnapshots, purgeWbsSheetFiles, restoreWbsSnapshot, unarchiveWbsSheet,
   wbsSnapshotLabel, type WbsRestoreConflict, loadWbsPendingProposals, type WbsProposal, softDeleteWbsSheet, undeleteWbsSheet,
+  wbsWriteFailMessage,
 } from "@/app/lib/wbsService";
 import { WbsDeletedView } from "@/app/components/wbs/WbsDeletedView";
 import { WbsProposalPanel } from "@/app/components/wbs/WbsProposalPanel";
@@ -399,7 +400,7 @@ export function WbsPage() {
     if (!project) return false;
     const maxSortOrder = sheets.length ? Math.max(...sheets.map(s => s.sortOrder)) : null;
     const created = await createWbsSheet({ projectId: project.id, name, userId, userName, maxSortOrder });
-    if (!created) { toast("WBSを作成できませんでした", "error"); return false; }
+    if (!created) { toast(wbsWriteFailMessage("WBSを作成できませんでした"), "error"); return false; }
     setSheets(prev => [...prev, created]);
     navigate(`/${projectSlug}/wbs/${created.id}`);
     toast(`「${created.name}」を作成しました`);
@@ -410,7 +411,7 @@ export function WbsPage() {
     if (!current) return false;
     if (name === current.name) return true;
     const ok = await updateWbsSheet(current.id, { name });
-    if (!ok) { toast("名前を変更できませんでした", "error"); return false; }
+    if (!ok) { toast(wbsWriteFailMessage("名前を変更できませんでした"), "error"); return false; }
     setSheets(prev => prev.map(s => (s.id === current.id ? { ...s, name } : s)));
     return true;
   };
@@ -503,7 +504,7 @@ export function WbsPage() {
     lockingRef.current = true;
     try {
       const ok = await updateWbsSheet(current.id, { isLocked });
-      if (!ok) { toast(isLocked ? "ロックできませんでした" : "ロックを解除できませんでした", "error"); return; }
+      if (!ok) { toast(wbsWriteFailMessage(isLocked ? "ロックできませんでした" : "ロックを解除できませんでした"), "error"); return; }
       setSheets(prev => prev.map(s => (s.id === current.id ? { ...s, isLocked } : s)));
       toast(isLocked
         ? `「${current.name}」をロックしました。ロックを解除するまで削除できません`
@@ -530,7 +531,7 @@ export function WbsPage() {
         }
       }
       const ok = await updateWbsSheet(current.id, { levels });
-      if (!ok) { toast("段数を変更できませんでした", "error"); return; }
+      if (!ok) { toast(wbsWriteFailMessage("段数を変更できませんでした"), "error"); return; }
       setSheets(prev => prev.map(s => (s.id === current.id ? { ...s, levels } : s)));
     } finally {
       levelChangingRef.current = false;

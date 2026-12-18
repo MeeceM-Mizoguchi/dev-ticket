@@ -5,7 +5,7 @@ import { Globe, Lock, Check } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
-import { loadWbsMemberCandidates, loadWbsSheetMemberIds, saveWbsVisibility, type WbsMemberCandidate } from "@/app/lib/wbsService";
+import { loadWbsMemberCandidates, loadWbsSheetMemberIds, saveWbsVisibility, wbsWriteFailMessage, type WbsMemberCandidate } from "@/app/lib/wbsService";
 import type { WbsSheet, WbsVisibility } from "@/app/types";
 
 export function WbsVisibilityDialog({ sheet, orgId, onSaved, onClose }: {
@@ -19,7 +19,7 @@ export function WbsVisibilityDialog({ sheet, orgId, onSaved, onClose }: {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
   const savingRef = useRef(false);
 
   useEffect(() => {
@@ -48,12 +48,12 @@ export function WbsVisibilityDialog({ sheet, orgId, onSaved, onClose }: {
     if (savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
-    setFailed(false);
+    setFailed(null);
     try {
       // 候補から外れた人（プロジェクトから外れた人）は公開先にも残さない
       const ids = candidates.filter(c => selected.has(c.id)).map(c => c.id);
       const ok = await saveWbsVisibility(sheet.id, visibility, ids);
-      if (!ok) { setFailed(true); return; }
+      if (!ok) { setFailed(wbsWriteFailMessage("保存できませんでした。時間をおいて、もう一度お試しください。")); return; }
       await onSaved();
       onClose();
     } finally {
@@ -113,7 +113,7 @@ export function WbsVisibilityDialog({ sheet, orgId, onSaved, onClose }: {
           </div>
         </div>
       )}
-      {failed && <p style={{ fontSize: 12, color: "#DC2626" }}>保存できませんでした。時間をおいて、もう一度お試しください。</p>}
+      {failed && <p style={{ fontSize: 12, color: "#DC2626" }}>{failed}</p>}
     </DialogShell>
   );
 }
