@@ -14,6 +14,7 @@ import { useMemo, useState } from "react";
 import { Check, Info, Lock, Trash2, UserPlus, Users } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
+import { MemberListSkeleton } from "@/app/components/shared/MemberListSkeleton";
 import { PRIVATE_BG, PRIVATE_BORDER, PRIVATE_COLOR } from "@/app/components/whiteboard/PrivateBadge";
 import { isGoogleFile } from "@/app/lib/projectFiles";
 import type { FileShareMember, ProjectFile } from "@/app/types";
@@ -160,7 +161,7 @@ export function FileShareDialog({
               </p>
 
               {loadingCandidates ? (
-                <p style={{ fontSize: 11.5, color: "#A09790", margin: 0 }}>メンバーを読み込み中…</p>
+                <MemberListSkeleton framed rows={4} rowPadding="9px 12px" />
               ) : available.length === 0 ? (
                 <p style={{ fontSize: 11.5, color: "#A09790", margin: 0 }}>
                   {candidates.length === 0
