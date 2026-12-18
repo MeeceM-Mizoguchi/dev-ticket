@@ -17,7 +17,7 @@ import { useLinkSuggestions } from "@/app/hooks/useLinkSuggestions";
 import { RichEditor } from "@/app/components/shared/RichEditor";
 import { isBlankRichText } from "@/app/lib/helpers";
 import {
-  createWbsItemLog, deleteWbsItemLog, loadWbsItemLogs, updateWbsItemLog, type WbsItemLog,
+  createWbsItemLog, deleteWbsItemLog, loadWbsItemLogs, updateWbsItemLog, wbsWriteFailMessage, type WbsItemLog,
 } from "@/app/lib/wbsService";
 import { notifyWbsLogMentions, type WbsLogNotifyBase } from "@/app/lib/wbsLogNotify";
 import { WBS_COLORS } from "./wbsStyles";
@@ -72,7 +72,7 @@ const linkBtn = {
   padding: 0, fontSize: 11, color: WBS_COLORS.subText, background: "transparent", border: "none", cursor: "pointer",
 } as const;
 
-export function WbsItemLogPopover({ projectId, projectSlug, sheetId, sheetName, itemId, itemName, members, onOpenTicket, onCountChange, onClose }: {
+export function WbsItemLogPopover({ projectId, projectSlug, sheetId, sheetName, itemId, itemName, members, onOpenTicket, onCountChange, canEdit, onClose }: {
   projectId: string;
   projectSlug: string;
   sheetId: string;
@@ -85,6 +85,11 @@ export function WbsItemLogPopover({ projectId, projectSlug, sheetId, sheetName, 
   onOpenTicket: (wbs: string) => void;
   /** 件数が変わったとき（読んだ・登録した・削除した） */
   onCountChange: (itemId: string, count: number) => void;
+  /**
+   * KAIZEN202612-036 WBS が「編集」の人か。false（閲覧のみ）のときは入力欄と編集・削除のボタンを出さず、読むだけにする
+   * （DB の決まりでも、ログを書けるのは WBS を編集できる人だけ）
+   */
+  canEdit: boolean;
   onClose: () => void;
 }) {
   const { userId, userName } = useAuth();
@@ -228,14 +233,14 @@ export function WbsItemLogPopover({ projectId, projectSlug, sheetId, sheetName, 
   // ── 登録・編集・削除 ──────────────────────────────────────
   const notifyBase: WbsLogNotifyBase = { projectSlug, sheetId, sheetName, itemId, itemName, fromUserName: userName };
 
-  const canSubmit = !posting && !isBlankRichText(draft) && !!userId && !loadError;
+  const canSubmit = canEdit && !posting && !isBlankRichText(draft) && !!userId && !loadError;
   const handleSubmit = async () => {
-    if (postingRef.current || isBlankRichText(draft) || !userId || loadError) return;
+    if (!canEdit || postingRef.current || isBlankRichText(draft) || !userId || loadError) return;
     postingRef.current = true;
     setPosting(true);
     try {
       const created = await createWbsItemLog({ sheetId, itemId, body: draft, authorId: userId, authorName: userName });
-      if (!created) { toast("ログを登録できませんでした", "error"); return; }
+      if (!created) { toast(wbsWriteFailMessage("ログを登録できませんでした"), "error"); return; }
       stickBottomRef.current = true;
       setLogs(prev => [...(prev ?? []), created]);
       setDraft("");
@@ -259,7 +264,7 @@ export function WbsItemLogPopover({ projectId, projectSlug, sheetId, sheetName, 
     setPosting(true);
     try {
       const updated = await updateWbsItemLog(log.id, editDraft);
-      if (!updated) { toast("ログを保存できませんでした", "error"); return; }
+      if (!updated) { toast(wbsWriteFailMessage("ログを保存できませんでした"), "error"); return; }
       setLogs(prev => (prev ?? []).map(l => (l.id === log.id ? updated : l)));
       setEditingId(null);
       // 新しく足したメンションの人にだけ知らせる
@@ -276,7 +281,7 @@ export function WbsItemLogPopover({ projectId, projectSlug, sheetId, sheetName, 
     setPosting(true);
     try {
       const ok = await deleteWbsItemLog(log.id);
-      if (!ok) { toast("ログを削除できませんでした", "error"); return; }
+      if (!ok) { toast(wbsWriteFailMessage("ログを削除できませんでした"), "error"); return; }
       setLogs(prev => (prev ?? []).filter(l => l.id !== log.id));
       setConfirmDeleteId(null);
       if (editingId === log.id) setEditingId(null);
@@ -324,10 +329,11 @@ export function WbsItemLogPopover({ projectId, projectSlug, sheetId, sheetName, 
         {logs === null && <div style={{ padding: "16px 0", textAlign: "center", fontSize: 12, color: WBS_COLORS.subText }}>読み込み中...</div>}
         {loadError && <div style={{ padding: "16px 0", textAlign: "center", fontSize: 12, color: "#DC2626" }}>ログを読み込めませんでした</div>}
         {logs && !loadError && logs.length === 0 && (
-          <div style={{ padding: "16px 0", textAlign: "center", fontSize: 12, color: WBS_COLORS.subText }}>まだログはありません。下の欄に書いて登録してください</div>
+          <div style={{ padding: "16px 0", textAlign: "center", fontSize: 12, color: WBS_COLORS.subText }}>{canEdit ? "まだログはありません。下の欄に書いて登録してください" : "まだログはありません"}</div>
         )}
         {logs && !loadError && logs.map(log => {
-          const mine = !!userId && log.authorId === userId;
+          // 編集・削除は自分が書いたログだけ。閲覧のみの人には出さない
+          const mine = canEdit && !!userId && log.authorId === userId;
           const editing = editingId === log.id;
           return (
             <div key={log.id} style={{ padding: "8px 0", borderBottom: "1px solid #F0F2F5" }}>
@@ -374,7 +380,7 @@ export function WbsItemLogPopover({ projectId, projectSlug, sheetId, sheetName, 
       </div>
 
       {/* 入力欄。Enter は改行、Ctrl/⌘+Enter か「登録」で登録する */}
-      {!loadError && (
+      {!loadError && canEdit && (
         <div style={{ flexShrink: 0, padding: "8px 12px 10px", borderTop: "1px solid #E2E6EC", background: "#FAFBFC" }}>
           <RichEditor value={draft} onChange={setDraft} onSubmit={() => { void handleSubmit(); }}
             placeholder="ログを入力...（@ でメンション、% でファイル、$ でバックログ・Wiki・議事録）"

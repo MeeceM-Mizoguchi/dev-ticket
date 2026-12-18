@@ -3,6 +3,8 @@
 // ここでいう「WBS」は作業分解表のこと。チケット番号（SprintTicket.wbs）とは別物。
 // テーブルと RLS は supabase/add_wbs.sql。可視範囲（公開設定）は RLS が絞るので、
 // ここに組織やメンバーの条件は要らない。「閲覧のみ／編集可」の出し分けは画面側で行う。
+// KAIZEN202612-036 DB（RLS）でも WBS の権限（wbsPermission）を効かせた
+// （supabase/fix_wbs_permission_rls_KAIZEN202612-036.sql）。止められた書き込みは下の「権限のエラー」で見分ける。
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { mapWbsHoliday, mapWbsItem, mapWbsSheet, mapWbsSnapshotMeta, mapWbsStatus } from "@/app/lib/mappers";
 import type { WbsImportItem } from "@/app/lib/wbsImport";
@@ -48,6 +50,52 @@ export const DEFAULT_WBS_STATUSES: { name: string; color: string }[] = [
   { name: "取下", color: "#767E8E" },
   { name: "保留", color: "#FDF3C6" },
 ];
+
+// ── 権限のエラー（KAIZEN202612-036） ─────────────────────────
+// RLS に止められた insert は 42501 のエラーになるが、update・delete はエラーにならず 0 件で終わる。
+// 件数を確かめないと、画面には保存できたように見える。止められたら印を立て、
+// 呼び出し側は wbsWriteFailMessage で「権限がありません」の文に差し替える。
+
+export const WBS_NO_EDIT_PERMISSION_MESSAGE = "WBS を編集する権限がありません。画面を読み直してください";
+
+let wbsWriteDenied = false;
+
+/** 権限で止められた印を立てて false を返す */
+function markWbsDenied(what: string): false {
+  console.error(`[wbs] ${what} failed: no permission`);
+  wbsWriteDenied = true;
+  return false;
+}
+
+/**
+ * update・delete の結果を確かめる。エラーなら false（42501 は権限のエラー）。
+ * count を頼んだ書き込みで 0 件なら、権限で止められたものとして false
+ */
+function checkWbsWrite(what: string, error: { code?: string; message: string } | null, count?: number | null): boolean {
+  if (error) {
+    if (error.code === "42501") return markWbsDenied(what);
+    console.error(`[wbs] ${what} failed:`, error.message);
+    return false;
+  }
+  if (count === 0) return markWbsDenied(what);
+  return true;
+}
+
+/** insert のエラーを記録する（42501 は権限のエラー） */
+function logWbsInsertError(what: string, error: { code?: string; message: string } | null | undefined): void {
+  if (error?.code === "42501") markWbsDenied(what);
+  else console.error(`[wbs] ${what} failed:`, error?.message);
+}
+
+/**
+ * 保存の失敗をトーストに出す文。直前の書き込みが権限で止められていたら権限の文、そうでなければ fallback。
+ * 印は読んだら消す
+ */
+export function wbsWriteFailMessage(fallback: string): string {
+  const denied = wbsWriteDenied;
+  wbsWriteDenied = false;
+  return denied ? WBS_NO_EDIT_PERMISSION_MESSAGE : fallback;
+}
 
 // ── 権限 ──────────────────────────────────────────────────────
 
@@ -97,13 +145,13 @@ export async function createWbsSheet(input: {
     created_by_name: input.userName,
     sort_order: input.maxSortOrder == null ? 0 : input.maxSortOrder + WBS_SORT_GAP,
   }).select().single();
-  if (error || !data) { console.error("[wbs] insert sheet failed:", error?.message); return null; }
+  if (error || !data) { logWbsInsertError("insert sheet", error); return null; }
 
   const { error: stErr } = await supabase!.from("wbs_statuses").insert(
     DEFAULT_WBS_STATUSES.map((s, i) => ({ wbs_sheet_id: data.id, name: s.name, color: s.color, sort_order: i * WBS_SORT_GAP })),
   );
   if (stErr) {
-    console.error("[wbs] insert default statuses failed:", stErr.message);
+    logWbsInsertError("insert default statuses", stErr);
     await supabase!.from("wbs_sheets").delete().eq("id", data.id);
     return null;
   }
@@ -118,9 +166,8 @@ export async function updateWbsSheet(id: string, patch: { name?: string; levels?
   if (patch.levels !== undefined) row.levels = patch.levels;
   // BRU22-008 ロック。指定したときだけ送る（列が無い環境で、名前変更などまで失敗しないように）
   if (patch.isLocked !== undefined) row.is_locked = patch.isLocked;
-  const { error } = await supabase!.from("wbs_sheets").update(row).eq("id", id);
-  if (error) { console.error("[wbs] update sheet failed:", error.message); return false; }
-  return true;
+  const { error, count } = await supabase!.from("wbs_sheets").update(row, { count: "exact" }).eq("id", id);
+  return checkWbsWrite("update sheet", error, count);
 }
 
 /**
@@ -207,10 +254,9 @@ export async function saveWbsVisibility(sheetId: string, visibility: WbsVisibili
       if (error) { console.error("[wbs] add sheet members failed:", error.message); return false; }
     }
   }
-  const { error } = await supabase!.from("wbs_sheets")
-    .update({ visibility, updated_at: new Date().toISOString() }).eq("id", sheetId);
-  if (error) { console.error("[wbs] update visibility failed:", error.message); return false; }
-  return true;
+  const { error, count } = await supabase!.from("wbs_sheets")
+    .update({ visibility, updated_at: new Date().toISOString() }, { count: "exact" }).eq("id", sheetId);
+  return checkWbsWrite("update visibility", error, count);
 }
 
 // ── ステータス ────────────────────────────────────────────────
@@ -230,7 +276,7 @@ export async function createWbsStatus(input: { sheetId: string; name: string; co
   const { data, error } = await supabase!.from("wbs_statuses").insert({
     wbs_sheet_id: input.sheetId, name: input.name, color: input.color, sort_order: input.sortOrder,
   }).select().single();
-  if (error || !data) { console.error("[wbs] insert status failed:", error?.message); return null; }
+  if (error || !data) { logWbsInsertError("insert status", error); return null; }
   return mapWbsStatus(data);
 }
 
@@ -240,20 +286,17 @@ export async function updateWbsStatus(id: string, patch: { name?: string; color?
   const row: Record<string, any> = {};
   if (patch.name !== undefined) row.name = patch.name;
   if (patch.color !== undefined) row.color = patch.color;
-  const { error } = await supabase!.from("wbs_statuses").update(row).eq("id", id);
-  if (error) { console.error("[wbs] update status failed:", error.message); return false; }
-  return true;
+  const { error, count } = await supabase!.from("wbs_statuses").update(row, { count: "exact" }).eq("id", id);
+  return checkWbsWrite("update status", error, count);
 }
 
 /** ステータスの並び順を、渡した順に振り直す */
 export async function reorderWbsStatuses(orderedIds: string[]): Promise<boolean> {
   if (!isSupabaseEnabled) return true;
   const results = await Promise.all(orderedIds.map((id, i) =>
-    supabase!.from("wbs_statuses").update({ sort_order: i * WBS_SORT_GAP }).eq("id", id),
+    supabase!.from("wbs_statuses").update({ sort_order: i * WBS_SORT_GAP }, { count: "exact" }).eq("id", id),
   ));
-  const failed = results.find(r => r.error);
-  if (failed?.error) { console.error("[wbs] reorder statuses failed:", failed.error.message); return false; }
-  return true;
+  return results.every(r => checkWbsWrite("reorder statuses", r.error, r.count));
 }
 
 /**
@@ -269,16 +312,15 @@ export async function deleteWbsStatus(input: {
   if (input.moveToId) {
     const { error } = await supabase!.from("wbs_items")
       .update({ status_id: input.moveToId }).eq("wbs_sheet_id", input.sheetId).eq("status_id", input.statusId);
-    if (error) { console.error("[wbs] move items to status failed:", error.message); return false; }
+    if (!checkWbsWrite("move items to status", error)) return false;
     if (input.includeUnset) {
       const { error: e2 } = await supabase!.from("wbs_items")
         .update({ status_id: input.moveToId }).eq("wbs_sheet_id", input.sheetId).is("status_id", null);
-      if (e2) { console.error("[wbs] move unset items to status failed:", e2.message); return false; }
+      if (!checkWbsWrite("move unset items to status", e2)) return false;
     }
   }
-  const { error } = await supabase!.from("wbs_statuses").delete().eq("id", input.statusId);
-  if (error) { console.error("[wbs] delete status failed:", error.message); return false; }
-  return true;
+  const { error, count } = await supabase!.from("wbs_statuses").delete({ count: "exact" }).eq("id", input.statusId);
+  return checkWbsWrite("delete status", error, count);
 }
 
 // ── 行 ────────────────────────────────────────────────────────
@@ -306,7 +348,7 @@ export async function createWbsItem(input: {
     status_id: input.statusId,
     sort_order: input.sortOrder,
   }).select().single();
-  if (error || !data) { console.error("[wbs] insert item failed:", error?.message); return null; }
+  if (error || !data) { logWbsInsertError("insert item", error); return null; }
   return mapWbsItem(data);
 }
 
@@ -324,17 +366,15 @@ export async function updateWbsItem(id: string, patch: Partial<WbsItem>): Promis
   if (patch.note !== undefined)      row.note = patch.note;
   if (patch.parentId !== undefined)  row.parent_id = patch.parentId;
   if (patch.sortOrder !== undefined) row.sort_order = patch.sortOrder;
-  const { error } = await supabase!.from("wbs_items").update(row).eq("id", id);
-  if (error) { console.error("[wbs] update item failed:", error.message); return false; }
-  return true;
+  const { error, count } = await supabase!.from("wbs_items").update(row, { count: "exact" }).eq("id", id);
+  return checkWbsWrite("update item", error, count);
 }
 
 /** 行を消す。下の行と紐づけは on delete cascade で一緒に消える */
 export async function deleteWbsItem(id: string): Promise<boolean> {
   if (!isSupabaseEnabled) return true;
-  const { error } = await supabase!.from("wbs_items").delete().eq("id", id);
-  if (error) { console.error("[wbs] delete item failed:", error.message); return false; }
-  return true;
+  const { error, count } = await supabase!.from("wbs_items").delete({ count: "exact" }).eq("id", id);
+  return checkWbsWrite("delete item", error, count);
 }
 
 /** 行をまとめて消す。それぞれの下の行と紐づけは on delete cascade で一緒に消える */
@@ -342,8 +382,8 @@ export async function deleteWbsItems(ids: string[]): Promise<boolean> {
   if (!isSupabaseEnabled || ids.length === 0) return true;
   // id を並べすぎるとURLが長くなりすぎるので、分けて送る
   for (let i = 0; i < ids.length; i += 100) {
-    const { error } = await supabase!.from("wbs_items").delete().in("id", ids.slice(i, i + 100));
-    if (error) { console.error("[wbs] delete items failed:", error.message); return false; }
+    const { error, count } = await supabase!.from("wbs_items").delete({ count: "exact" }).in("id", ids.slice(i, i + 100));
+    if (!checkWbsWrite("delete items", error, count)) return false;
   }
   return true;
 }
@@ -352,11 +392,9 @@ export async function deleteWbsItems(ids: string[]): Promise<boolean> {
 export async function renumberWbsItems(orderedIds: string[]): Promise<boolean> {
   if (!isSupabaseEnabled) return true;
   const results = await Promise.all(orderedIds.map((id, i) =>
-    supabase!.from("wbs_items").update({ sort_order: i * WBS_SORT_GAP }).eq("id", id),
+    supabase!.from("wbs_items").update({ sort_order: i * WBS_SORT_GAP }, { count: "exact" }).eq("id", id),
   ));
-  const failed = results.find(r => r.error);
-  if (failed?.error) { console.error("[wbs] renumber items failed:", failed.error.message); return false; }
-  return true;
+  return results.every(r => checkWbsWrite("renumber items", r.error, r.count));
 }
 
 // ── 休日（土日のほかに休みにする日） ──────────────────────────
@@ -384,15 +422,14 @@ export async function createWbsHolidays(
   if (!isSupabaseEnabled || rows.length === 0) return true;
   const { error } = await supabase!.from("wbs_holidays")
     .insert(rows.map(r => ({ project_id: projectId, wbs_sheet_id: sheetId, holiday_date: r.date, name: r.name })));
-  if (error) { console.error("[wbs] insert holidays failed:", error.message); return false; }
+  if (error) { logWbsInsertError("insert holidays", error); return false; }
   return true;
 }
 
 export async function deleteWbsHoliday(id: string): Promise<boolean> {
   if (!isSupabaseEnabled) return true;
-  const { error } = await supabase!.from("wbs_holidays").delete().eq("id", id);
-  if (error) { console.error("[wbs] delete holiday failed:", error.message); return false; }
-  return true;
+  const { error, count } = await supabase!.from("wbs_holidays").delete({ count: "exact" }).eq("id", id);
+  return checkWbsWrite("delete holiday", error, count);
 }
 
 // ── 行とチケットの紐づけ ──────────────────────────────────────
@@ -423,16 +460,15 @@ export async function addWbsItemTickets(itemId: string, ticketIds: string[]): Pr
   if (!isSupabaseEnabled || ticketIds.length === 0) return true;
   const { error } = await supabase!.from("wbs_item_tickets")
     .upsert(ticketIds.map(id => ({ wbs_item_id: itemId, ticket_id: id })), { onConflict: "wbs_item_id,ticket_id", ignoreDuplicates: true });
-  if (error) { console.error("[wbs] add item tickets failed:", error.message); return false; }
+  if (error) { logWbsInsertError("add item tickets", error); return false; }
   return true;
 }
 
 /** 紐づけを外す。行もチケットも残る */
 export async function removeWbsItemTickets(itemId: string, ticketIds: string[]): Promise<boolean> {
   if (!isSupabaseEnabled || ticketIds.length === 0) return true;
-  const { error } = await supabase!.from("wbs_item_tickets").delete().eq("wbs_item_id", itemId).in("ticket_id", ticketIds);
-  if (error) { console.error("[wbs] remove item tickets failed:", error.message); return false; }
-  return true;
+  const { error, count } = await supabase!.from("wbs_item_tickets").delete({ count: "exact" }).eq("wbs_item_id", itemId).in("ticket_id", ticketIds);
+  return checkWbsWrite("remove item tickets", error, count);
 }
 
 // ── インポート（Excel / CSV から行をまとめて取り込む） ────────
@@ -465,7 +501,7 @@ export async function importWbsItems(input: {
 
   if (input.replace) {
     const { error } = await supabase!.from("wbs_items").delete().eq("wbs_sheet_id", sheetId);
-    if (error) { console.error("[wbs] import: clear items failed:", error.message); return false; }
+    if (!checkWbsWrite("import: clear items", error)) return false;
   }
 
   // ステータスの名前 → id。足りないものは末尾に追加する
@@ -476,7 +512,7 @@ export async function importWbsItems(input: {
       .insert(input.newStatuses.map((name, i) => ({
         wbs_sheet_id: sheetId, name, color: IMPORTED_STATUS_COLOR, sort_order: last + (i + 1) * WBS_SORT_GAP,
       }))).select();
-    if (error) { console.error("[wbs] import: insert statuses failed:", error.message); return false; }
+    if (error) { logWbsInsertError("import: insert statuses", error); return false; }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     for (const r of (data ?? []) as any[]) statusIdByName.set(r.name, r.id);
   }
@@ -501,7 +537,7 @@ export async function importWbsItems(input: {
     const batch = rows.filter(r => r.level === level);
     for (let i = 0; i < batch.length; i += IMPORT_CHUNK) {
       const { error } = await supabase!.from("wbs_items").insert(batch.slice(i, i + IMPORT_CHUNK));
-      if (error) { console.error("[wbs] import: insert items failed:", error.message); return false; }
+      if (error) { logWbsInsertError("import: insert items", error); return false; }
     }
   }
 
@@ -514,7 +550,7 @@ export async function importWbsItems(input: {
   for (let i = 0; i < links.length; i += IMPORT_CHUNK) {
     const { error } = await supabase!.from("wbs_item_tickets")
       .upsert(links.slice(i, i + IMPORT_CHUNK), { onConflict: "wbs_item_id,ticket_id", ignoreDuplicates: true });
-    if (error) { console.error("[wbs] import: insert item tickets failed:", error.message); return false; }
+    if (error) { logWbsInsertError("import: insert item tickets", error); return false; }
   }
   return true;
 }
@@ -1021,22 +1057,24 @@ export async function createWbsItemLog(input: {
     wbs_sheet_id: input.sheetId, wbs_item_id: input.itemId, body: input.body,
     author_id: input.authorId, author_name: input.authorName,
   }).select("*").single();
-  if (error || !data) { console.error("[wbs] create item log failed:", error?.message); return null; }
+  if (error || !data) { logWbsInsertError("create item log", error); return null; }
   return mapWbsItemLog(data);
 }
 
-/** ログの本文を直す。更新日時は DB のトリガーが入れる。本人以外のログは RLS で 0 件になり、null を返す */
+/**
+ * ログの本文を直す。更新日時は DB のトリガーが入れる。本人以外のログは RLS で 0 件になり、null を返す。
+ * 画面は自分のログにだけ「編集」を出すので、0 件は WBS の権限で止められたもの（KAIZEN202612-036）として扱う
+ */
 export async function updateWbsItemLog(id: string, body: string): Promise<WbsItemLog | null> {
   if (!isSupabaseEnabled) return null;
   const { data, error } = await supabase!.from("wbs_item_logs").update({ body }).eq("id", id).select("*").maybeSingle();
-  if (error || !data) { console.error("[wbs] update item log failed:", error?.message ?? "not found"); return null; }
+  if (error || !data) { checkWbsWrite("update item log", error, error ? undefined : 0); return null; }
   return mapWbsItemLog(data);
 }
 
-/** ログを消す。本人以外のログは RLS で 0 件になり、false を返す */
+/** ログを消す。本人以外のログは RLS で 0 件になり、false を返す（0 件は更新と同じく権限のエラーとして扱う） */
 export async function deleteWbsItemLog(id: string): Promise<boolean> {
   if (!isSupabaseEnabled) return false;
   const { data, error } = await supabase!.from("wbs_item_logs").delete().eq("id", id).select("id");
-  if (error) { console.error("[wbs] delete item log failed:", error.message); return false; }
-  return (data ?? []).length > 0;
+  return checkWbsWrite("delete item log", error, error ? undefined : (data ?? []).length);
 }

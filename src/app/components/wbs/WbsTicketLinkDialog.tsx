@@ -15,6 +15,7 @@ import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { PickerCell } from "@/app/components/shared/PickerCell";
 import type { SprintTicket } from "@/app/types";
+import { wbsWriteFailMessage } from "@/app/lib/wbsService";
 
 /** 紐づけの候補にするチケット（スプリント名つき） */
 export interface WbsTicketRef { ticket: SprintTicket; sprintId: string; sprintName: string }
@@ -34,7 +35,7 @@ export function WbsTicketLinkDialog({ itemName, tickets, linkedIds, onSubmit, on
   const [sprintId, setSprintId] = useState("");
   const [checked, setChecked] = useState<Set<string>>(() => new Set(linkedIds));
   const [saving, setSaving] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
   // 連打で同じ紐づけを2回登録しないためのガード（state だけだとすり抜ける）
   const savingRef = useRef(false);
 
@@ -77,10 +78,10 @@ export function WbsTicketLinkDialog({ itemName, tickets, linkedIds, onSubmit, on
     if (!changed || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
-    setFailed(false);
+    setFailed(null);
     try {
       if (await onSubmit(addIds, removeIds)) onClose();
-      else setFailed(true);
+      else setFailed(wbsWriteFailMessage("保存できませんでした。時間をおいて、もう一度お試しください。"));
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -161,7 +162,7 @@ export function WbsTicketLinkDialog({ itemName, tickets, linkedIds, onSubmit, on
           </div>
         ))}
       </div>
-      {failed && <p style={{ fontSize: 12, color: "#DC2626" }}>保存できませんでした。時間をおいて、もう一度お試しください。</p>}
+      {failed && <p style={{ fontSize: 12, color: "#DC2626" }}>{failed}</p>}
     </DialogShell>
   );
 }
