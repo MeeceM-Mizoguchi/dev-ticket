@@ -238,6 +238,12 @@ export const reopenRequest = (id: string, body: string, dueDate: string | null) 
 /** logId は画面で決める。同じ送信が2回届いても2件にならない */
 export const addRequestLog = (id: string, logId: string, body: string) => callApi<{ id: string }>("log", { id, logId, body });
 
+/** KAIZEN202612-038 自分が書いたログの本文を直す。新しく @ した人にだけ知らせる */
+export const updateRequestLog = (id: string, logId: string, body: string) =>
+  callApi<{ changed: boolean }>("log-update", { id, logId, body });
+/** KAIZEN202612-038 自分が書いたログを消す（知らせは送らない） */
+export const deleteRequestLog = (id: string, logId: string) => callApi<{ deleted: boolean }>("log-delete", { id, logId });
+
 export const deleteRequest = (id: string) => callApi<{ deleted: boolean }>("delete", { id });
 
 // ── ログ ──────────────────────────────────────────────────────
@@ -250,24 +256,57 @@ export interface RequestLog {
   authorName: string;
   body: string;
   createdAt: string;
+  /** 最後に本文を直した日時（KAIZEN202612-038）。列が無い DB では createdAt と同じ */
+  updatedAt: string;
 }
 
-/** 古い順 */
-export async function loadRequestLogs(requestId: string): Promise<RequestLog[]> {
-  if (!isSupabaseEnabled) return [];
+/** 登録したあとに直したか（同じ登録の中でのずれは数えない。WBS のログの isEdited と同じ） */
+export function isLogEdited(log: RequestLog): boolean {
+  const c = new Date(log.createdAt).getTime();
+  const u = new Date(log.updatedAt).getTime();
+  return Number.isFinite(c) && Number.isFinite(u) && u - c > 1000;
+}
+
+const LOG_COLUMNS = "id, kind, author_id, author_name, body, created_at";
+/**
+ * updated_at の列が無い DB（KAIZEN202612-038 の SQL を流す前）では、列を読まずに続ける。
+ * 一度失敗したら、画面を読み直すまでは列なしで読む
+ */
+let logsWithoutUpdatedAt = false;
+
+async function readLogRows(requestId: string, columns: string): Promise<any[]> {
   const rows: any[] = [];
   for (let from = 0; ; from += PAGE_SIZE) {
     const { data, error } = await supabase!.from("work_request_logs")
-      .select("id, kind, author_id, author_name, body, created_at").eq("request_id", requestId)
+      .select(columns).eq("request_id", requestId)
       .order("created_at", { ascending: true }).order("id", { ascending: true })
       .range(from, from + PAGE_SIZE - 1);
     if (error) throw new Error(error.message);
     rows.push(...(data ?? []));
     if ((data?.length ?? 0) < PAGE_SIZE) break;
   }
+  return rows;
+}
+
+/** 古い順 */
+export async function loadRequestLogs(requestId: string): Promise<RequestLog[]> {
+  if (!isSupabaseEnabled) return [];
+  let rows: any[];
+  if (logsWithoutUpdatedAt) {
+    rows = await readLogRows(requestId, LOG_COLUMNS);
+  } else {
+    try {
+      rows = await readLogRows(requestId, `${LOG_COLUMNS}, updated_at`);
+    } catch (e) {
+      if (!(e instanceof Error) || !e.message.includes("updated_at")) throw e;
+      logsWithoutUpdatedAt = true;
+      rows = await readLogRows(requestId, LOG_COLUMNS);
+    }
+  }
   return rows.map(r => ({
     id: r.id, kind: r.kind === "event" ? "event" : "comment", authorId: r.author_id ?? null,
     authorName: r.author_name ?? "", body: r.body ?? "", createdAt: r.created_at,
+    updatedAt: r.updated_at ?? r.created_at,
   }));
 }
 
