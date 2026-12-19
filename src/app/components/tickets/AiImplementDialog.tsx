@@ -25,6 +25,7 @@ import { copyText as copyToClipboard } from "@/lib/clipboard";
 import { escStack } from "@/app/lib/escStack";
 import { fetchProjectRepos, mainRepoOf } from "@/app/lib/githubRepos";
 import { RepoSelect } from "@/app/components/github/RepoSelect";
+import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import type { ProjectGithubRepo } from "@/app/types";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
@@ -334,19 +335,11 @@ export function AiImplementPanel({
 
     return (
       <div>
-        <select
+        <CustomSelect
           value={selectedKeyId}
-          onChange={e => setSelectedKeyId(e.target.value)}
-          style={{
-            width: "100%", padding: "10px 12px", fontSize: 12.5, color: "#1A1714",
-            background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.14)", borderRadius: 9, cursor: "pointer",
-          }}>
-          {readableKeys.map(k => (
-            <option key={k.id} value={k.id}>
-              {maskedKey(k.keyPrefix)}（{k.name}） ／ 権限: {scopeLabel(k.scope)}
-            </option>
-          ))}
-        </select>
+          onChange={setSelectedKeyId}
+          options={readableKeys.map(k => ({ value: k.id, label: `${maskedKey(k.keyPrefix)}（${k.name}） ／ 権限: ${scopeLabel(k.scope)}` }))}
+        />
         <p style={{ fontSize: 10.5, marginTop: 6, lineHeight: 1.7, color: keyProblem || revealError ? "#DC2626" : keyEmbedded ? GREEN : "#B0A9A4", display: "flex", alignItems: "flex-start", gap: 5 }}>
           {revealing
             ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます…</>
@@ -461,18 +454,16 @@ export function AiImplementPanel({
                 {s.id === "status" && checked && canChooseFinal && (
                   <div style={{ padding: "0 14px 12px 41px", background: "#F0FDF4" }}>
                     <p style={{ fontSize: 11, fontWeight: 700, color: "#4B4640", marginBottom: 5 }}>最後に進めるステータス</p>
-                    <select
-                      value={selection.finalStatus}
-                      onChange={e => setSelection(prev => setFinalStatus(prev, e.target.value as FinalStatus))}
-                      style={{
-                        width: "100%", maxWidth: 280, padding: "7px 10px", fontSize: 12, color: "#1A1714",
-                        background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.14)", borderRadius: 8, cursor: "pointer",
-                      }}>
-                      {FINAL_STATUSES.map(st => {
-                        const why = finalStatusLockedReason(st, selection);
-                        return <option key={st} value={st} disabled={!!why}>{why ? `${st}（${why}）` : st}</option>;
-                      })}
-                    </select>
+                    <div style={{ maxWidth: 280 }}>
+                      <CustomSelect
+                        value={selection.finalStatus}
+                        onChange={v => setSelection(prev => setFinalStatus(prev, v as FinalStatus))}
+                        options={FINAL_STATUSES.map(st => {
+                          const why = finalStatusLockedReason(st, selection);
+                          return { value: st, label: why ? `${st}（${why}）` : st, disabled: !!why };
+                        })}
+                      />
+                    </div>
                     <p style={{ fontSize: 10.5, color: "#9E9690", marginTop: 4, lineHeight: 1.6 }}>
                       作業のチェックを付け外しすると、範囲に合わせて切り替わります（マージ → クローズ／PR作成 → レビュー中）。
                       {bulk && bulk.some(t => t.isChild) ? "子チケットは「対応完了」までです。" : ""}

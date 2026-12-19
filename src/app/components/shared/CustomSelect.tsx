@@ -7,6 +7,8 @@ export interface SelectOption {
   label: string;
   color?: string;
   bg?: string;
+  // 選べない項目（灰色で出し、押しても選ばれない）。label に理由を書いておく
+  disabled?: boolean;
 }
 
 interface Props {
@@ -190,19 +192,23 @@ export function CustomSelect({ value, options, onChange, placeholder = "選択�
           <div style={{ overflowY: "auto", flex: "1 1 auto", minHeight: 0 }}>
             {options.map(opt => {
               const isSel = opt.value === value;
+              const off = !!opt.disabled;
               return (
                 <button
                   key={opt.value}
                   type="button"
-                  onClick={() => { onChange(opt.value); setOpen(false); }}
+                  disabled={off}
+                  aria-disabled={off || undefined}
+                  onClick={() => { if (off) return; onChange(opt.value); setOpen(false); }}
                   style={{
                     width: "100%", display: "flex", alignItems: "center", gap: 8,
                     padding: "9px 12px",
                     background: isSel ? "#ECFDF5" : "transparent",
-                    border: "none", cursor: "pointer", textAlign: "left" as const,
+                    border: "none", cursor: off ? "not-allowed" : "pointer", textAlign: "left" as const,
                     transition: "background 0.1s",
+                    opacity: off ? 0.45 : 1,
                   }}
-                  onMouseEnter={e => { if (!isSel) (e.currentTarget as HTMLElement).style.background = "#F4F5F6"; }}
+                  onMouseEnter={e => { if (!isSel && !off) (e.currentTarget as HTMLElement).style.background = "#F4F5F6"; }}
                   onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = isSel ? "#ECFDF5" : "transparent"; }}
                 >
                   {opt.color ? (
