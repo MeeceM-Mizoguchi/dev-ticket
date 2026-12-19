@@ -11,10 +11,23 @@ import { Avatar } from "@/app/components/shared/Avatar";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
 import { useInteractiveTip } from "@/app/components/shared/HoverTip";
 import {
-  REQUEST_PRIORITY, REQUEST_STATUS, isOverdue, richTextToLines, slashDate,
+  REQUEST_PRIORITY, REQUEST_STATUS, hasSchedule, hasSendError, isOverdue, richTextToLines, scheduleLabel, slashDate,
   type MemberKind, type RequestPerson, type WorkRequest,
 } from "@/app/lib/requests";
 import { KIND_META } from "./PeopleBoxes";
+import { ScheduleChip } from "./ScheduleSend";
+
+/**
+ * KAIZEN202612-039 予約中のもの（何をいつ送るか）。一覧のラベルのツールチップに並べる。
+ * 予約中のログ・再依頼は、DB の権限で予約した本人にしか読めないので、ほかの人には出ない
+ */
+function scheduleLines(r: WorkRequest): { text: string; error: string | null }[] {
+  return [
+    ...(r.scheduledAt ? [{ text: `依頼を予約中：${scheduleLabel(r.scheduledAt)}`, error: r.sendError }] : []),
+    ...r.scheduledLogs.map(l => ({ text: `ログを予約中：${scheduleLabel(l.scheduledAt)}`, error: l.sendError })),
+    ...(r.reopenSchedule ? [{ text: `再依頼を予約中：${scheduleLabel(r.reopenSchedule.scheduledAt)}`, error: r.reopenSchedule.sendError }] : []),
+  ];
+}
 
 export const REQUEST_GRID =
   "28px 64px 40px minmax(120px, 1.2fr) minmax(180px, 3.2fr) minmax(76px, 0.7fr) 84px minmax(96px, 0.8fr) minmax(96px, 0.8fr) 78px 40px";
@@ -102,9 +115,12 @@ export function RequestTable({ rows, selected, onToggle, onToggleAll, onOpen, op
             <span style={{ justifySelf: "start", fontSize: 10.5, fontWeight: 700, color: pr.color, background: pr.bg, border: `1px solid ${pr.border}`, borderRadius: 6, padding: "1px 7px" }}>
               {pr.label}
             </span>
-            <span data-col="title" {...bindClipped(`${r.id}|title`)}
-              style={{ fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
-              {r.title}
+            <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+              {hasSchedule(r) && <ScheduleChip failed={hasSendError(r)} {...tip.bind(`${r.id}|schedule`)} />}
+              <span data-col="title" {...bindClipped(`${r.id}|title`)}
+                style={{ fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+                {r.title}
+              </span>
             </span>
             <span data-col="body" {...bindClipped(`${r.id}|body`)}
               style={{ color: text ? "#6B6458" : "#C9C4BB", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
@@ -130,6 +146,16 @@ export function RequestTable({ rows, selected, onToggle, onToggleAll, onOpen, op
 
       {shownRow && shown && tip.render(
         shown[1] === "title" ? <span data-request-tip="title">{shownRow.title}</span>
+        : shown[1] === "schedule" ? (
+          <div data-request-tip="schedule" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            {scheduleLines(shownRow).map((l, i) => (
+              <span key={i} style={{ display: "flex", flexDirection: "column" }}>
+                {l.text}
+                {l.error && <span style={{ fontWeight: 500, color: "#FCA5A5" }}>送信できませんでした：{l.error}</span>}
+              </span>
+            ))}
+          </div>
+        )
         : shown[1] === "body" ? (
           <div data-request-tip="body" style={{ maxHeight: "min(40vh, 420px)", overflowY: "auto", whiteSpace: "pre-wrap", fontWeight: 500, minWidth: 240 }}>
             {texts.get(shownRow.id)}

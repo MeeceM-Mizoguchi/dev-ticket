@@ -29,7 +29,19 @@ export interface WorkRequest {
   assignees: RequestPerson[];
   related: RequestPerson[];
   logCount: number;
+  /** KAIZEN202612-039 送信の日時（予約中の依頼だけ。見えるのは依頼者だけ） */
+  scheduledAt: string | null;
+  /** 予約を送れなかった理由 */
+  sendError: string | null;
+  /** 自分が予約しているログ（送信の日時の順） */
+  scheduledLogs: ScheduledItem[];
+  /** 自分が予約している再依頼 */
+  reopenSchedule: ReopenSchedule | null;
 }
+
+/** 予約中のもの（KAIZEN202612-039）。予約した本人にだけ見える */
+export interface ScheduledItem { id: string; scheduledAt: string; sendError: string | null }
+export interface ReopenSchedule extends ScheduledItem { body: string; dueDate: string | null }
 
 export interface RequestProject {
   id: string; name: string; slug: string;
@@ -74,10 +86,11 @@ export const isFinished = (r: WorkRequest) => r.status === "done" || r.status ==
 export const isRequester = (r: WorkRequest, userId: string) => !!userId && r.requesterId === userId;
 export const isAssignee = (r: WorkRequest, userId: string) => r.assignees.some(p => p.id === userId);
 
+// KAIZEN202612-039 予約中の依頼は、送るまでステータスを変えられず、一括の操作の対象にもならない
 export const canHold = (r: WorkRequest, userId: string) =>
-  (isRequester(r, userId) || isAssignee(r, userId)) && (r.status === "todo" || r.status === "in-progress");
-export const canWithdraw = (r: WorkRequest, userId: string) => isRequester(r, userId) && !isFinished(r);
-export const canDelete = (r: WorkRequest, userId: string) => isRequester(r, userId);
+  !r.scheduledAt && (isRequester(r, userId) || isAssignee(r, userId)) && (r.status === "todo" || r.status === "in-progress");
+export const canWithdraw = (r: WorkRequest, userId: string) => !r.scheduledAt && isRequester(r, userId) && !isFinished(r);
+export const canDelete = (r: WorkRequest, userId: string) => !r.scheduledAt && isRequester(r, userId);
 
 /** 今日の日付（端末の時刻。YYYY-MM-DD） */
 function today(): string {
@@ -86,6 +99,61 @@ function today(): string {
 }
 /** 期限を過ぎた未完了の依頼。完了・取り下げは過ぎていても数えない */
 export const isOverdue = (r: WorkRequest) => !!r.dueDate && !isFinished(r) && r.dueDate < today();
+
+// ── 予約送信の日時（KAIZEN202612-039。時刻は日本時間。サーバーも同じ決まりで確かめている） ──
+
+/** 送信の時刻の刻み（分） */
+export const SCHEDULE_STEP_MINUTES = 5;
+const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+/** 日時を日本時間の日付（YYYY-MM-DD）と時刻（H:MM）に分ける */
+export function jstParts(iso: string): { date: string; time: string } {
+  const d = new Date(new Date(iso).getTime() + JST_OFFSET_MS);
+  return {
+    date: `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`,
+    time: `${d.getUTCHours()}:${pad2(d.getUTCMinutes())}`,
+  };
+}
+
+/** 予約の日時の表示（日本時間。例 12/20 9:00） */
+export function scheduleLabel(iso: string): string {
+  const { date, time } = jstParts(iso);
+  const [, m, d] = date.split("-").map(Number);
+  return `${m}/${d} ${time}`;
+}
+
+/** 手で入れた時刻を H:MM にする（例 9:05・09:05・905・0905・9時5分）。読めなければ null */
+export function parseTimeInput(text: string): { hour: number; minute: number } | null {
+  const s = text.normalize("NFKC").replace(/\s/g, "").replace(/時/, ":").replace(/分$/, "");
+  const m = /^(\d{1,2}):(\d{1,2})$/.exec(s) ?? /^(\d{1,2})(\d{2})$/.exec(s);
+  if (!m) return /^\d{1,2}$/.test(s) && Number(s) < 24 ? { hour: Number(s), minute: 0 } : null;
+  const hour = Number(m[1]), minute = Number(m[2]);
+  return hour < 24 && minute < 60 ? { hour, minute } : null;
+}
+export const formatTime = (hour: number, minute: number) => `${hour}:${pad2(minute)}`;
+
+/** 5分刻みの時刻の候補（0:00〜23:55） */
+export const TIME_OPTIONS: string[] = Array.from({ length: (24 * 60) / SCHEDULE_STEP_MINUTES }, (_, i) =>
+  formatTime(Math.floor((i * SCHEDULE_STEP_MINUTES) / 60), (i * SCHEDULE_STEP_MINUTES) % 60));
+
+/**
+ * 日付と時刻（日本時間）から送信の日時を作る。予約できないときは error に理由を入れる。
+ * dueDate を渡すと、送信の日が期限より後なら止める（依頼・再依頼）
+ */
+export function buildSchedule(date: string, time: string, dueDate: string | null): { iso: string | null; error: string | null } {
+  if (!date) return { iso: null, error: "日付を選んでください" };
+  const t = parseTimeInput(time);
+  if (!t) return { iso: null, error: "時刻を 9:05 のように入れてください" };
+  if (t.minute % SCHEDULE_STEP_MINUTES !== 0) return { iso: null, error: `時刻は${SCHEDULE_STEP_MINUTES}分刻みで選んでください（例 9:05）` };
+  const iso = new Date(`${date}T${pad2(t.hour)}:${pad2(t.minute)}:00+09:00`).toISOString();
+  if (new Date(iso).getTime() <= Date.now()) return { iso: null, error: "過去の日時には予約できません" };
+  if (dueDate && date > dueDate) return { iso: null, error: `期限（${dueDate.replace(/-/g, "/")}）より後の日には予約できません` };
+  return { iso, error: null };
+}
+
+/** 今の日本時間の日付（YYYY-MM-DD）。日付を選ぶ欄の下限に使う */
+export const jstToday = () => jstParts(new Date().toISOString()).date;
 
 // ── 表示の文字 ────────────────────────────────────────────────
 
@@ -150,10 +218,42 @@ export async function loadRequests(): Promise<WorkRequest[]> {
     rows.push(...(data ?? []));
     if ((data?.length ?? 0) < PAGE_SIZE) break;
   }
-  return rows.map(toRequest);
+  const { logs, reopens } = await loadMySchedules();
+  return rows.map(r => toRequest(r, logs.get(r.id) ?? [], reopens.get(r.id) ?? null));
 }
 
-function toRequest(r: any): WorkRequest {
+/**
+ * KAIZEN202612-039 自分が予約しているログ・再依頼。ほかの人の予約は、DB の権限（RLS）で読めない。
+ * 予約の列・テーブルが無い DB（SQL を流す前）では読まずに続ける。一度失敗したら、画面を読み直すまでは読まない
+ */
+let schedulesUnavailable = false;
+async function loadMySchedules(): Promise<{ logs: Map<string, ScheduledItem[]>; reopens: Map<string, ReopenSchedule> }> {
+  const logs = new Map<string, ScheduledItem[]>();
+  const reopens = new Map<string, ReopenSchedule>();
+  if (schedulesUnavailable) return { logs, reopens };
+  const [l, r] = await Promise.all([
+    supabase!.from("work_request_logs").select("id, request_id, scheduled_at, send_error")
+      .not("scheduled_at", "is", null)
+      .order("scheduled_at", { ascending: true }).order("id", { ascending: true }),
+    supabase!.from("work_request_reopen_schedules").select("id, request_id, body, due_date, scheduled_at, send_error")
+      .order("scheduled_at", { ascending: true }).order("id", { ascending: true }),
+  ]);
+  if (l.error || r.error) {
+    schedulesUnavailable = true;
+    return { logs, reopens };
+  }
+  for (const x of l.data ?? []) {
+    const list = logs.get(x.request_id) ?? [];
+    list.push({ id: x.id, scheduledAt: x.scheduled_at, sendError: x.send_error ?? null });
+    logs.set(x.request_id, list);
+  }
+  for (const x of r.data ?? []) {
+    reopens.set(x.request_id, { id: x.id, scheduledAt: x.scheduled_at, sendError: x.send_error ?? null, body: x.body ?? "", dueDate: x.due_date ?? null });
+  }
+  return { logs, reopens };
+}
+
+function toRequest(r: any, scheduledLogs: ScheduledItem[], reopenSchedule: ReopenSchedule | null): WorkRequest {
   const members = ([...(r.work_request_members ?? [])] as MemberRow[])
     .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.profile_id.localeCompare(b.profile_id));
   const of = (kind: MemberKind) => members.filter(m => m.kind === kind).map(m => ({ id: m.profile_id, name: m.name }));
@@ -164,8 +264,16 @@ function toRequest(r: any): WorkRequest {
     createdAt: r.created_at, updatedAt: r.updated_at,
     assignees: of("assignee"), related: of("related"),
     logCount: r.work_request_logs?.[0]?.count ?? 0,
+    scheduledAt: r.scheduled_at ?? null, sendError: r.send_error ?? null,
+    scheduledLogs, reopenSchedule,
   };
 }
+
+/** 予約中のもの（依頼・ログ・再依頼）があるか。一覧の「予約中」のラベルに使う */
+export const hasSchedule = (r: WorkRequest) => !!r.scheduledAt || r.scheduledLogs.length > 0 || !!r.reopenSchedule;
+/** 予約中のもののうち、送れなかったものがあるか */
+export const hasSendError = (r: WorkRequest) =>
+  (!!r.scheduledAt && !!r.sendError) || r.scheduledLogs.some(l => !!l.sendError) || !!r.reopenSchedule?.sendError;
 
 // ── API ───────────────────────────────────────────────────────
 
@@ -199,6 +307,8 @@ export interface NewRequest {
   id: string;
   title: string; projectId: string | null; assigneeIds: string[]; relatedIds: string[];
   priority: RequestPriority; dueDate: string | null; body: string;
+  /** KAIZEN202612-039 送信の日時。渡すと予約になり、その日時まで依頼先・関連の人には見えない */
+  scheduledAt?: string | null;
 }
 export type BulkAction = "hold" | "withdraw" | "delete";
 
@@ -216,7 +326,7 @@ export function newRequestId(): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
-export const createRequest = (input: NewRequest) => callApi<{ id: string }>("create", input);
+export const createRequest = (input: NewRequest) => callApi<{ id: string; scheduledAt?: string }>("create", input);
 
 /** 依頼名・依頼内容・期限・優先度の変更。変えた項目だけを送る（依頼者だけ） */
 export interface RequestPatch { title?: string; body?: string; dueDate?: string | null; priority?: RequestPriority }
@@ -232,11 +342,29 @@ export const changeRequestStatus = (id: string, action: StatusAction, status?: "
   callApi<{ status: RequestStatus; changed: boolean }>("status", { id, action, status });
 
 /** 再依頼（KAIZEN202612-032）。依頼者だけ。完了の依頼を、FB の内容を添えて未対応に戻す。dueDate は空なら期限なし */
-export const reopenRequest = (id: string, body: string, dueDate: string | null) =>
-  callApi<{ status: RequestStatus; changed: boolean }>("status", { id, action: "reopen", body, dueDate });
+export const reopenRequest = (id: string, body: string, dueDate: string | null, scheduledAt?: string | null) =>
+  callApi<{ status: RequestStatus; changed: boolean; scheduledAt?: string }>("status", { id, action: "reopen", body, dueDate, scheduledAt });
 
-/** logId は画面で決める。同じ送信が2回届いても2件にならない */
-export const addRequestLog = (id: string, logId: string, body: string) => callApi<{ id: string }>("log", { id, logId, body });
+/** logId は画面で決める。同じ送信が2回届いても2件にならない。scheduledAt を渡すと予約になる（KAIZEN202612-039） */
+export const addRequestLog = (id: string, logId: string, body: string, scheduledAt?: string | null) =>
+  callApi<{ id: string; scheduledAt?: string }>("log", { id, logId, body, scheduledAt });
+
+/** KAIZEN202612-039 予約の種類。request = 新しい依頼、log = ログ、reopen = 再依頼 */
+export type ScheduleKind = "request" | "log" | "reopen";
+export const SCHEDULE_KIND_LABEL: Record<ScheduleKind, string> = { request: "依頼", log: "ログ", reopen: "再依頼" };
+
+/** 予約の送信日時を変える（予約した本人だけ） */
+export const rescheduleSend = (kind: ScheduleKind, id: string, scheduledAt: string, logId?: string) =>
+  callApi<{ scheduledAt: string }>("schedule", { kind, action: "reschedule", id, logId, scheduledAt });
+/** 予約を今すぐ送る。送れないときは理由がエラーで返る */
+export const sendScheduleNow = (kind: ScheduleKind, id: string, logId?: string) =>
+  callApi<{ sent: boolean }>("schedule", { kind, action: "send-now", id, logId });
+/** 予約を取り消す（依頼は削除、ログと再依頼は予約ごと削除） */
+export const cancelSchedule = (kind: ScheduleKind, id: string, logId?: string) =>
+  callApi<{ deleted: boolean }>("schedule", { kind, action: "cancel", id, logId });
+/** 予約中の再依頼の FB・期限を直す */
+export const updateReopenSchedule = (id: string, body: string, dueDate: string | null) =>
+  callApi<{ changed: boolean }>("schedule", { kind: "reopen", action: "update", id, body, dueDate });
 
 /** KAIZEN202612-038 自分が書いたログの本文を直す。新しく @ した人にだけ知らせる */
 export const updateRequestLog = (id: string, logId: string, body: string) =>
@@ -258,6 +386,10 @@ export interface RequestLog {
   createdAt: string;
   /** 最後に本文を直した日時（KAIZEN202612-038）。列が無い DB では createdAt と同じ */
   updatedAt: string;
+  /** KAIZEN202612-039 送信の日時（予約中のログだけ。見えるのは書いた本人だけ） */
+  scheduledAt: string | null;
+  /** 予約を送れなかった理由 */
+  sendError: string | null;
 }
 
 /** 登録したあとに直したか（同じ登録の中でのずれは数えない。WBS のログの isEdited と同じ） */
@@ -288,26 +420,38 @@ async function readLogRows(requestId: string, columns: string): Promise<any[]> {
   return rows;
 }
 
-/** 古い順 */
-export async function loadRequestLogs(requestId: string): Promise<RequestLog[]> {
-  if (!isSupabaseEnabled) return [];
-  let rows: any[];
-  if (logsWithoutUpdatedAt) {
-    rows = await readLogRows(requestId, LOG_COLUMNS);
-  } else {
+/** KAIZEN202612-039 予約の列（scheduled_at・send_error）が無い DB では、列を読まずに続ける */
+let logsWithoutSchedule = false;
+
+/** 読めない列があったら、その列を外して読み直す */
+async function readLogRowsTolerant(requestId: string): Promise<any[]> {
+  for (;;) {
+    const columns = [LOG_COLUMNS, logsWithoutUpdatedAt ? "" : "updated_at", logsWithoutSchedule ? "" : "scheduled_at, send_error"]
+      .filter(Boolean).join(", ");
     try {
-      rows = await readLogRows(requestId, `${LOG_COLUMNS}, updated_at`);
+      return await readLogRows(requestId, columns);
     } catch (e) {
-      if (!(e instanceof Error) || !e.message.includes("updated_at")) throw e;
-      logsWithoutUpdatedAt = true;
-      rows = await readLogRows(requestId, LOG_COLUMNS);
+      const message = e instanceof Error ? e.message : "";
+      if (!logsWithoutSchedule && /scheduled_at|send_error/.test(message)) { logsWithoutSchedule = true; continue; }
+      if (!logsWithoutUpdatedAt && message.includes("updated_at")) { logsWithoutUpdatedAt = true; continue; }
+      throw e;
     }
   }
-  return rows.map(r => ({
+}
+
+/** 古い順。予約中のログ（自分のものだけ見える）は、送ったログのあとに、送信の日時の順で並べる */
+export async function loadRequestLogs(requestId: string): Promise<RequestLog[]> {
+  if (!isSupabaseEnabled) return [];
+  const rows = await readLogRowsTolerant(requestId);
+  const logs: RequestLog[] = rows.map(r => ({
     id: r.id, kind: r.kind === "event" ? "event" : "comment", authorId: r.author_id ?? null,
     authorName: r.author_name ?? "", body: r.body ?? "", createdAt: r.created_at,
     updatedAt: r.updated_at ?? r.created_at,
+    scheduledAt: r.scheduled_at ?? null, sendError: r.send_error ?? null,
   }));
+  const sent = logs.filter(l => !l.scheduledAt);
+  const scheduled = logs.filter(l => l.scheduledAt).sort((a, b) => a.scheduledAt!.localeCompare(b.scheduledAt!) || a.id.localeCompare(b.id));
+  return [...sent, ...scheduled];
 }
 
 export async function bulkRequests(ids: string[], action: BulkAction): Promise<{ done: number; skipped: number }> {

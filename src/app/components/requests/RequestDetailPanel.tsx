@@ -11,7 +11,7 @@ import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type ComponentProps, type CSSProperties, type ReactNode,
 } from "react";
-import { Ban, Copy, Link as LinkIcon, PauseCircle, Pencil, PlayCircle, Repeat2, RotateCcw, Trash2, X } from "lucide-react";
+import { Ban, Clock, Copy, Link as LinkIcon, PauseCircle, Pencil, PlayCircle, Repeat2, RotateCcw, Send, Trash2, X } from "lucide-react";
 import { RichEditor, type MentionPerson } from "@/app/components/shared/RichEditor";
 import type { InternalLinkClick } from "@/app/components/shared/InternalLinkChip";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
@@ -34,14 +34,16 @@ import { submitOnEnter } from "@/app/lib/submitKey";
 import { parseWhiteboardLink } from "@/app/lib/whiteboardLink";
 import { LINK_BLOCKED_MESSAGE, hasBlockedLink } from "@/app/lib/requestLinkScope";
 import {
-  PRIORITY_OPTIONS, REQUEST_PRIORITY, REQUEST_STATUS, addRequestLog, changeRequestMembers, changeRequestStatus,
-  deleteRequest, deleteRequestLog, isAssignee, isFinished, isLogEdited, isOverdue, isRequester, loadRequestLogs, newRequestId,
-  reopenRequest, requestUrl, richTextToLines, slashDate, updateRequest, updateRequestLog,
-  type RequestLog, type RequestPatch, type RequestPerson, type RequestPriority, type RequestProject, type RequestStatus,
-  type StatusAction, type WorkRequest,
+  PRIORITY_OPTIONS, REQUEST_PRIORITY, REQUEST_STATUS, SCHEDULE_KIND_LABEL, addRequestLog, cancelSchedule, changeRequestMembers,
+  changeRequestStatus, deleteRequest, deleteRequestLog, isAssignee, isFinished, isLogEdited, isOverdue, isRequester,
+  loadRequestLogs, newRequestId, reopenRequest, requestUrl, rescheduleSend, richTextToLines, scheduleLabel, sendScheduleNow,
+  slashDate, jstParts, updateReopenSchedule, updateRequest, updateRequestLog,
+  type ReopenSchedule, type RequestLog, type RequestPatch, type RequestPerson, type RequestPriority, type RequestProject,
+  type RequestStatus, type ScheduleKind, type StatusAction, type WorkRequest,
 } from "@/app/lib/requests";
 import type { SprintTicket } from "@/app/types";
 import { PeopleBoxes, type PeopleValue } from "./PeopleBoxes";
+import { ScheduleChip, ScheduleDialog, SendSplitButton } from "./ScheduleSend";
 
 const MAX_TITLE_LENGTH = 200;
 const NO_ITEMS: never[] = [];
@@ -107,12 +109,14 @@ export function RequestDetailPanel({
   // ── 立場と、できること（サーバーも同じ決まりで確かめている） ──
   const mineRequester = isRequester(request, userId);
   const mineAssignee = isAssignee(request, userId);
+  // KAIZEN202612-039 予約中の依頼（見えるのは依頼者だけ）は、送るまでステータスを変えられない
+  const scheduled = !!request.scheduledAt;
   const canEdit = mineRequester && !isFinished(request);
-  const showHold = (mineRequester || mineAssignee) && (status === "todo" || status === "in-progress" || status === "on-hold");
-  const showWithdraw = mineRequester && status !== "done";
-  const canSetStatus = mineAssignee && status !== "withdrawn";
-  // KAIZEN202612-032 完了の依頼を、依頼者が FB を書いて頼み直す
-  const showReopen = mineRequester && status === "done";
+  const showHold = !scheduled && (mineRequester || mineAssignee) && (status === "todo" || status === "in-progress" || status === "on-hold");
+  const showWithdraw = !scheduled && mineRequester && status !== "done";
+  const canSetStatus = !scheduled && mineAssignee && status !== "withdrawn";
+  // KAIZEN202612-032 完了の依頼を、依頼者が FB を書いて頼み直す。再依頼を予約しているあいだは出さない（1件まで）
+  const showReopen = mineRequester && status === "done" && !request.reopenSchedule;
 
   // ── Esc：プレビュー → 依頼の詳細 の順に閉じる ──
   useEffect(() => {
@@ -265,6 +269,70 @@ export function RequestDetailPanel({
       await reloadLogs();
     }
   };
+
+  // ── 予約（KAIZEN202612-039） ──
+  /** 再依頼の予約の日時を選んでいる間の、FB と期限 */
+  const [reopenDraft, setReopenDraft] = useState<{ fb: string; dueDate: string } | null>(null);
+  /** 予約中の再依頼の FB・期限を直している */
+  const [reopenEditing, setReopenEditing] = useState(false);
+  /** 送信の日時を変えている予約 */
+  const [rescheduling, setRescheduling] = useState<{ kind: ScheduleKind; logId?: string; at: string; due: string | null } | null>(null);
+  /** 取り消しを確かめている予約 */
+  const [cancelling, setCancelling] = useState<{ kind: ScheduleKind; logId?: string } | null>(null);
+  /** 失敗したら投げる（日時のダイアログを開いたままにするため。トーストは run が出す） */
+  const runOrThrow = async (fn: () => Promise<unknown>, done: string) => {
+    if (!(await run(fn, done))) throw new Error("failed");
+  };
+  const scheduleReopen = async (iso: string) => {
+    if (!reopenDraft) return;
+    const { fb, dueDate } = reopenDraft;
+    await runOrThrow(() => reopenRequest(id, fb, dueDate || null, iso), `再依頼を予約しました（${scheduleLabel(iso)} に送ります）`);
+    setReopenDraft(null);
+    setReopenOpen(false);
+    scrollToEndRef.current = true;
+    await reloadLogs();
+  };
+  const saveReopenEdit = async (fb: string, dueDate: string) => {
+    if (await run(() => updateReopenSchedule(id, fb, dueDate || null), "予約中の再依頼を保存しました")) setReopenEditing(false);
+  };
+  const reschedule = async (iso: string) => {
+    if (!rescheduling) return;
+    const { kind, logId } = rescheduling;
+    await runOrThrow(() => rescheduleSend(kind, id, iso, logId), `送信日時を ${scheduleLabel(iso)} に変更しました`);
+    setRescheduling(null);
+    await reloadLogs();
+  };
+  const sendNow = async (kind: ScheduleKind, logId?: string) => {
+    // 送れなかったときは、理由がトーストに出る（予約は残り、「送信できませんでした」になる）
+    if (await run(() => sendScheduleNow(kind, id, logId), `${SCHEDULE_KIND_LABEL[kind]}を送りました`)) {
+      scrollToEndRef.current = true;
+    }
+    await reloadLogs();
+  };
+  const doCancel = async () => {
+    if (!cancelling) return;
+    const { kind, logId } = cancelling;
+    if (kind === "request") {
+      // 予約中の依頼の取り消しは、依頼の削除
+      if (busyRef.current) return;
+      busyRef.current = true;
+      setBusy(true);
+      try {
+        await cancelSchedule("request", id);
+        logDrafts.delete(draftKey(userId, id));
+        toast("予約を取り消し、依頼を削除しました");
+        onDeleted();
+      } catch (e) {
+        toast(e instanceof Error ? e.message : "取り消せませんでした", "error");
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+      }
+      return;
+    }
+    await run(() => cancelSchedule(kind, id, logId), `${SCHEDULE_KIND_LABEL[kind]}の予約を取り消しました`);
+    await reloadLogs();
+  };
   const doDelete = async () => {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -375,27 +443,38 @@ export function RequestDetailPanel({
   const logSentRef = useRef<{ key: string; id: string } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const scrollToEndRef = useRef(false);
-  const postLog = async () => {
-    if (logPostingRef.current || isBlankRichText(logText)) return;
-    if (hasBlockedLink(logText, linkKeys)) { toast(`${LINK_BLOCKED_MESSAGE}。ログから取り除いてください`, "error"); return; }
+  /** 送る前に止める理由があれば出して false。投稿と予約で同じ決まり */
+  const canPostLog = () => {
+    if (isBlankRichText(logText)) return false;
+    if (hasBlockedLink(logText, linkKeys)) { toast(`${LINK_BLOCKED_MESSAGE}。ログから取り除いてください`, "error"); return false; }
+    return true;
+  };
+  /** scheduledAt を渡すと予約（KAIZEN202612-039）。予約は失敗を投げる（日時のダイアログを開いたままにするため） */
+  const postLog = async (scheduledAt?: string) => {
+    if (logPostingRef.current || !canPostLog()) return;
     logPostingRef.current = true;
     setLogPosting(true);
     try {
-      if (logSentRef.current?.key !== logText) logSentRef.current = { key: logText, id: newRequestId() };
-      await addRequestLog(id, logSentRef.current.id, logText);
+      const key = `${scheduledAt ?? ""}|${logText}`;
+      if (logSentRef.current?.key !== key) logSentRef.current = { key, id: newRequestId() };
+      await addRequestLog(id, logSentRef.current.id, logText, scheduledAt);
       logSentRef.current = null;
       setLogText("");
       logDrafts.delete(draftId);
+      setLogScheduling(false);
+      if (scheduledAt) toast(`ログを予約しました（${scheduleLabel(scheduledAt)} に送ります）`);
       scrollToEndRef.current = true;
       await reloadLogs();
       void onChanged();
     } catch (e) {
       toast(e instanceof Error ? e.message : "ログを登録できませんでした", "error");
+      if (scheduledAt) throw e;
     } finally {
       logPostingRef.current = false;
       setLogPosting(false);
     }
   };
+  const [logScheduling, setLogScheduling] = useState(false);
   // ── 自分が書いたログの編集・削除（KAIZEN202612-038。WBS の行のログと同じ動き） ──
   const [editingLogId, setEditingLogId] = useState<string | null>(null);
   const [editLogText, setEditLogText] = useState("");
@@ -468,7 +547,6 @@ export function RequestDetailPanel({
   const st = REQUEST_STATUS[pendingStatus ?? status];
   const pr = REQUEST_PRIORITY[request.priority];
   const overdue = isOverdue(request);
-  const logEmpty = isBlankRichText(logText) || logPosting;
   const saveDisabled = busy || !draft?.title.trim();
 
   return (
@@ -531,6 +609,23 @@ export function RequestDetailPanel({
 
           <StatusSegments status={pendingStatus ?? status} enabled={canSetStatus && !busy && !editing} onSet={setStatus} />
         </div>
+
+        {scheduled && request.scheduledAt && (
+          <div data-request-banner="scheduled"
+            style={{ flexShrink: 0, padding: "9px 24px", fontSize: 12, lineHeight: 1.6, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap",
+              color: request.sendError ? "#B91C1C" : "#6D28D9", background: request.sendError ? "#FEF2F2" : "#F5F3FF",
+              borderBottom: `1px solid ${request.sendError ? "#FECACA" : "#DDD6FE"}` }}>
+            <ScheduleChip failed={!!request.sendError} tip={`送信の日時：${scheduleLabel(request.scheduledAt)}`} />
+            <span style={{ flex: 1, minWidth: 200 }}>
+              {request.sendError
+                ? <><b>送信できませんでした：{request.sendError}</b> 直してから「今すぐ送る」か、取り消してください。</>
+                : <><b>{scheduleLabel(request.scheduledAt)} に送ります。</b>それまでは、あなたのほかには見えず、ベル・Slack も届きません。</>}
+            </span>
+            <ScheduleActions busy={busy}
+              onReschedule={() => setRescheduling({ kind: "request", at: request.scheduledAt!, due: request.dueDate })}
+              onSendNow={() => void sendNow("request")} onCancel={() => setCancelling({ kind: "request" })} />
+          </div>
+        )}
 
         {(status === "on-hold" || status === "withdrawn") && (
           <div data-request-banner={status}
@@ -622,18 +717,26 @@ export function RequestDetailPanel({
               </p>
             ) : !logs ? (
               <p style={{ fontSize: 12, color: "#A09790", margin: 0 }}>読み込み中...</p>
-            ) : logs.length === 0 ? (
+            ) : logs.length === 0 && !request.reopenSchedule ? (
               <p style={{ fontSize: 12, color: "#A09790", margin: 0 }}>まだログはありません</p>
             ) : (
               <div data-log-list="" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {logs.map(l => (l.kind === "event"
                   ? <EventLog key={l.id} log={l} />
                   : <CommentLog key={l.id} log={l} linkHandlers={linkHandlers}
-                    mine={isMyLog(l)} editing={editingLogId === l.id} confirming={confirmLogId === l.id} busy={logEditBusy}
+                    mine={isMyLog(l)} editing={editingLogId === l.id} confirming={confirmLogId === l.id} busy={logEditBusy || busy}
                     editText={editLogText} onEditText={setEditLogText}
                     mentionPeople={logMentions} suggestions={suggestions}
                     onStartEdit={() => startLogEdit(l)} onCancel={cancelLogEdit} onSave={() => void saveLogEdit(l)}
-                    onAskDelete={() => { setEditingLogId(null); setConfirmLogId(l.id); }} onDelete={() => void removeLog(l)} />))}
+                    onAskDelete={() => { setEditingLogId(null); setConfirmLogId(l.id); }} onDelete={() => void removeLog(l)}
+                    onReschedule={() => l.scheduledAt && setRescheduling({ kind: "log", logId: l.id, at: l.scheduledAt, due: null })}
+                    onSendNow={() => void sendNow("log", l.id)} />))}
+                {request.reopenSchedule && (
+                  <ReopenScheduleLog schedule={request.reopenSchedule} authorName={request.requesterName} busy={busy} linkHandlers={linkHandlers}
+                    onEdit={() => setReopenEditing(true)}
+                    onReschedule={() => setRescheduling({ kind: "reopen", at: request.reopenSchedule!.scheduledAt, due: request.reopenSchedule!.dueDate })}
+                    onSendNow={() => void sendNow("reopen")} onCancel={() => setCancelling({ kind: "reopen" })} />
+                )}
               </div>
             )}
           </section>
@@ -647,10 +750,11 @@ export function RequestDetailPanel({
                 placeholder="ログを入力...（@ で人を、# でチケットを入れられます。Ctrl+Enter で登録）"
                 mentionPeople={logMentions} {...suggestions} {...linkHandlers} />
             </div>
-            <button type="button" onClick={() => void postLog()} disabled={logEmpty} data-log-submit=""
-              style={{ flexShrink: 0, padding: "9px 16px", background: logEmpty ? "#F4F5F6" : "#059669", color: logEmpty ? "#B0A9A4" : "#FFF", fontSize: 12, fontWeight: 700, borderRadius: 8, border: "none", cursor: logEmpty ? "not-allowed" : "pointer", fontFamily: "inherit" }}>
-              {logPosting ? "登録中..." : "登録"}
-            </button>
+            <span data-log-submit="">
+              <SendSplitButton size="sm" label="登録" busyLabel="登録中..." loading={logPosting} disabled={isBlankRichText(logText)}
+                onClick={() => void postLog()} onSchedule={() => { if (!logPostingRef.current && canPostLog()) setLogScheduling(true); }}
+                scheduleDisabledReason={scheduled ? "予約中の依頼には、ログを予約できません（依頼を送ったあとに予約できます）" : undefined} />
+            </span>
           </div>
         </div>
       </div>
@@ -671,7 +775,34 @@ export function RequestDetailPanel({
       {reopenOpen && (
         <ReopenDialog initialDueDate={request.dueDate ?? ""} busy={busy} linkKeys={linkKeys}
           mentionPeople={logMentions} suggestions={suggestions} linkScope={linkScope}
-          onSubmit={doReopen} onClose={() => setReopenOpen(false)} />
+          onSubmit={doReopen} onSchedule={(fb, dueDate) => setReopenDraft({ fb, dueDate })} onClose={() => setReopenOpen(false)} />
+      )}
+      {reopenEditing && request.reopenSchedule && (
+        <ReopenDialog initialDueDate={request.reopenSchedule.dueDate ?? ""} initialBody={request.reopenSchedule.body} busy={busy} linkKeys={linkKeys}
+          mentionPeople={logMentions} suggestions={suggestions} linkScope={linkScope} editingSchedule={request.reopenSchedule}
+          onSubmit={saveReopenEdit} onClose={() => setReopenEditing(false)} />
+      )}
+      {reopenDraft && (
+        <ScheduleDialog title="再依頼を予約して送信" submitLabel="予約する" dueDate={reopenDraft.dueDate || null}
+          note="選んだ日時に再依頼を送ります。それまで依頼は「完了」のままで、依頼先には見えず、ベル・Slack も届きません。"
+          onSubmit={scheduleReopen} onClose={() => setReopenDraft(null)} />
+      )}
+      {logScheduling && (
+        <ScheduleDialog title="ログを予約して送信" submitLabel="予約する"
+          note="選んだ日時にログを送ります。それまでは、あなたのほかには見えず、@ した人へのベル・Slack も届きません。"
+          onSubmit={iso => postLog(iso)} onClose={() => setLogScheduling(false)} />
+      )}
+      {rescheduling && (
+        <ScheduleDialog title="送信日時を変更" submitLabel="変更する" initial={rescheduling.at} dueDate={rescheduling.due}
+          note={`予約中の${SCHEDULE_KIND_LABEL[rescheduling.kind]}を送る日時を変えます。`}
+          onSubmit={reschedule} onClose={() => setRescheduling(null)} />
+      )}
+      {cancelling && (
+        <ConfirmDialog zIndex={340} title="予約の取り消し" confirmLabel="取り消す" hasWarningText={false}
+          message={cancelling.kind === "request"
+            ? "予約を取り消し、この依頼を削除します。\n依頼先・関連の人には、何も届いていません。元に戻せません。"
+            : `予約中の${SCHEDULE_KIND_LABEL[cancelling.kind]}を削除します。\n誰にも届いていません。元に戻せません。`}
+          onConfirm={doCancel} onClose={() => setCancelling(null)} />
       )}
       {confirm === "withdraw" && (
         <ConfirmDialog zIndex={320} title="依頼の取り下げ" confirmLabel="取り下げる" confirmColor="#475569" hasWarningText={false}
@@ -714,8 +845,14 @@ function IconButton({ action, title, hover, onClick, disabled, bubble, label, ch
 }
 
 /** 再依頼のダイアログ（KAIZEN202612-032）。FB の内容（必須）と期限（今の値から変えてよい・消してもよい） */
-function ReopenDialog({ initialDueDate, busy, linkKeys, mentionPeople, suggestions, linkScope, onSubmit, onClose }: {
+function ReopenDialog({ initialDueDate, initialBody = "", busy, linkKeys, mentionPeople, suggestions, linkScope, onSubmit, onSchedule, editingSchedule, onClose }: {
   initialDueDate: string;
+  /** KAIZEN202612-039 予約中の再依頼を直すときの、今の FB */
+  initialBody?: string;
+  /** 予約中の再依頼を直すとき。期限は送信の日より前にできない */
+  editingSchedule?: ReopenSchedule;
+  /** 「予約して送信…」を選んだとき（予約の日時は呼び出し側で選ぶ） */
+  onSchedule?: (fb: string, dueDate: string) => void;
   busy: boolean;
   linkKeys: string[] | null;
   mentionPeople: MentionPerson[];
@@ -725,23 +862,29 @@ function ReopenDialog({ initialDueDate, busy, linkKeys, mentionPeople, suggestio
   onClose: () => void;
 }) {
   const { toast } = useToast();
-  const [fb, setFb] = useState("");
+  const [fb, setFb] = useState(initialBody);
   const [dueDate, setDueDate] = useState(initialDueDate);
   const blank = isBlankRichText(fb);
-  const submit = () => {
-    if (busy || blank) return;
-    if (hasBlockedLink(fb, linkKeys)) { toast(`${LINK_BLOCKED_MESSAGE}。FB の内容から取り除いてください`, "error"); return; }
-    void onSubmit(fb, dueDate);
+  const checked = () => {
+    if (busy || blank) return false;
+    if (hasBlockedLink(fb, linkKeys)) { toast(`${LINK_BLOCKED_MESSAGE}。FB の内容から取り除いてください`, "error"); return false; }
+    return true;
   };
+  const submit = () => { if (checked()) void onSubmit(fb, dueDate); };
+  const schedule = () => { if (checked()) onSchedule?.(fb, dueDate); };
   return (
-    <DialogShell title="再依頼" size="md" zIndex={320} busy={busy} onClose={onClose}
+    <DialogShell title={editingSchedule ? "予約中の再依頼を編集" : "再依頼"} size="md" zIndex={320} busy={busy} onClose={onClose}
       footer={<>
         {blank && <span style={{ fontSize: 11.5, color: "#A09790", marginRight: "auto", alignSelf: "center" }}>FB の内容を入れると再依頼できます</span>}
         <BtnSecondary onClick={onClose} disabled={busy}>キャンセル</BtnSecondary>
-        <BtnPrimary onClick={submit} disabled={blank} loading={busy}>再依頼する</BtnPrimary>
+        {editingSchedule || !onSchedule
+          ? <BtnPrimary onClick={submit} disabled={blank} loading={busy}>{editingSchedule ? "保存する" : "再依頼する"}</BtnPrimary>
+          : <SendSplitButton label="再依頼する" onClick={submit} onSchedule={schedule} disabled={blank} loading={busy} />}
       </>}>
       <p style={{ fontSize: 12, color: "#6B6458", margin: "0 0 12px", lineHeight: 1.7 }}>
-        ステータスを「完了」から「未対応」に戻し、依頼先に知らせます。依頼番号・URL は変わりません。
+        {editingSchedule
+          ? `${scheduleLabel(editingSchedule.scheduledAt)} に送る再依頼の内容を直します。送るまでは、依頼先には見えません。`
+          : "ステータスを「完了」から「未対応」に戻し、依頼先に知らせます。依頼番号・URL は変わりません。"}
       </p>
       <div data-reopen="fb">
         <label className={labelCls}>FB の内容 *</label>
@@ -753,7 +896,8 @@ function ReopenDialog({ initialDueDate, busy, linkKeys, mentionPeople, suggestio
           onSubmit={submit} />
       </div>
       <div data-reopen="due" style={{ marginTop: 14, maxWidth: 240 }}>
-        <DatePicker label="期限" value={dueDate} onChange={setDueDate} placeholder="期限なし" />
+        <DatePicker label="期限" value={dueDate} onChange={setDueDate} placeholder="期限なし"
+          min={editingSchedule ? jstDateOf(editingSchedule.scheduledAt) : undefined} />
       </div>
     </DialogShell>
   );
@@ -807,8 +951,11 @@ const LOG_SMALL_BTN: CSSProperties = {
  */
 function CommentLog({
   log, linkHandlers, mine, editing, confirming, busy, editText, onEditText, mentionPeople, suggestions,
-  onStartEdit, onCancel, onSave, onAskDelete, onDelete,
+  onStartEdit, onCancel, onSave, onAskDelete, onDelete, onReschedule, onSendNow,
 }: {
+  /** KAIZEN202612-039 予約中のログ（自分のものだけ見える）の、送信日時の変更・今すぐ送る */
+  onReschedule: () => void;
+  onSendNow: () => void;
   log: RequestLog;
   linkHandlers: LinkHandlers;
   mine: boolean;
@@ -826,22 +973,46 @@ function CommentLog({
   onDelete: () => void;
 }) {
   const saveDisabled = busy || isBlankRichText(editText);
+  const scheduledAt = log.scheduledAt;
   return (
-    <div data-log-kind="comment" data-log-id={log.id} style={{ display: "flex", gap: 10 }}>
+    <div data-log-kind="comment" data-log-id={log.id} data-log-scheduled={scheduledAt ? "" : undefined}
+      style={{ display: "flex", gap: 10, ...(scheduledAt ? SCHEDULED_LOG_BOX : {}) }}>
       <Avatar name={log.authorName || "?"} size="xs" />
       <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 5 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 5, flexWrap: "wrap" }}>
           <span style={{ fontSize: 12, fontWeight: 700, color: "#1A1714" }}>{log.authorName || "（削除された人）"}</span>
-          <span style={{ fontSize: 10, color: "#C9C4BB" }}>{formatTs(log.createdAt)}</span>
-          {isLogEdited(log) && <span data-log-edited="" style={{ fontSize: 10, color: "#C9C4BB" }}>（編集済み）</span>}
+          {scheduledAt ? (
+            <>
+              <ScheduleChip failed={!!log.sendError} tip={`送信の日時：${scheduleLabel(scheduledAt)}`} />
+              <span style={{ fontSize: 10.5, color: "#7C3AED", fontWeight: 600 }}>{scheduleLabel(scheduledAt)} に送ります</span>
+            </>
+          ) : (
+            <>
+              <span style={{ fontSize: 10, color: "#C9C4BB" }}>{formatTs(log.createdAt)}</span>
+              {isLogEdited(log) && <span data-log-edited="" style={{ fontSize: 10, color: "#C9C4BB" }}>（編集済み）</span>}
+            </>
+          )}
           <div style={{ flex: 1 }} />
           {mine && !editing && (
             <>
               <button type="button" onClick={onStartEdit} disabled={busy} data-log-action="edit" style={LOG_LINK_BTN}>編集</button>
-              <button type="button" onClick={onAskDelete} disabled={busy} data-log-action="delete" style={{ ...LOG_LINK_BTN, color: "#DC2626" }}>削除</button>
+              {scheduledAt && (
+                <>
+                  <button type="button" onClick={onReschedule} disabled={busy} data-log-action="reschedule" style={LOG_LINK_BTN}>日時を変更</button>
+                  <button type="button" onClick={onSendNow} disabled={busy} data-log-action="send-now" style={{ ...LOG_LINK_BTN, color: "#059669" }}>今すぐ送る</button>
+                </>
+              )}
+              <button type="button" onClick={onAskDelete} disabled={busy} data-log-action="delete" style={{ ...LOG_LINK_BTN, color: "#DC2626" }}>
+                {scheduledAt ? "取り消し" : "削除"}
+              </button>
             </>
           )}
         </div>
+        {scheduledAt && log.sendError && (
+          <p data-log-send-error="" style={{ fontSize: 11.5, fontWeight: 700, color: "#DC2626", margin: "0 0 5px" }}>
+            送信できませんでした：{log.sendError}
+          </p>
+        )}
         {editing ? (
           <div data-log-edit="">
             <RichEditor value={editText} onChange={onEditText} onSubmit={onSave} autoFocus toolbar={false} minHeight={44} maxHeight={180}
@@ -860,7 +1031,7 @@ function CommentLog({
         )}
         {confirming && (
           <div data-log-confirm="" style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6, padding: "6px 8px", background: "#FEF2F2", borderRadius: 7 }}>
-            <span style={{ flex: 1, fontSize: 12, color: "#991B1B" }}>このログを削除しますか？</span>
+            <span style={{ flex: 1, fontSize: 12, color: "#991B1B" }}>{scheduledAt ? "予約を取り消して、このログを削除しますか？" : "このログを削除しますか？"}</span>
             <button type="button" onClick={onCancel} disabled={busy} style={LOG_SMALL_BTN}>キャンセル</button>
             <button type="button" onClick={onDelete} disabled={busy} data-log-confirm="delete"
               style={{ ...LOG_SMALL_BTN, color: "#FFF", background: "#DC2626", borderColor: "transparent" }}>
@@ -868,6 +1039,75 @@ function CommentLog({
             </button>
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+// ── 予約（KAIZEN202612-039） ──
+
+/** 予約中のログ・再依頼の枠（送ったログと見分けられるよう、薄い紫で囲む） */
+const SCHEDULED_LOG_BOX: CSSProperties = { background: "#FAF8FF", border: "1px dashed #DDD6FE", borderRadius: 10, padding: "8px 10px" };
+
+/** 送信の日時の、日本時間の日付（期限の下限に使う） */
+const jstDateOf = (iso: string) => jstParts(iso).date;
+
+/** 予約中の依頼の帯の、送信日時の変更・今すぐ送る・取り消し */
+function ScheduleActions({ busy, onReschedule, onSendNow, onCancel }: {
+  busy: boolean; onReschedule: () => void; onSendNow: () => void; onCancel: () => void;
+}) {
+  const btn = (color: string): CSSProperties => ({
+    display: "inline-flex", alignItems: "center", gap: 4, height: 26, padding: "0 10px", fontSize: 11.5, fontWeight: 700,
+    borderRadius: 7, border: "1px solid rgba(26,23,20,0.14)", background: "#FFF", color, cursor: busy ? "not-allowed" : "pointer",
+    fontFamily: "inherit", opacity: busy ? 0.6 : 1,
+  });
+  return (
+    <span data-schedule-actions="" style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
+      <button type="button" onClick={onReschedule} disabled={busy} data-schedule-action="reschedule" style={btn("#3F3A33")}>
+        <Clock style={{ width: 12, height: 12 }} />日時を変更
+      </button>
+      <button type="button" onClick={onSendNow} disabled={busy} data-schedule-action="send-now" style={btn("#059669")}>
+        <Send style={{ width: 12, height: 12 }} />今すぐ送る
+      </button>
+      <button type="button" onClick={onCancel} disabled={busy} data-schedule-action="cancel" style={btn("#DC2626")}>取り消し</button>
+    </span>
+  );
+}
+
+/** 予約中の再依頼（見えるのは依頼者だけ）。ログの欄のいちばん下に出す */
+function ReopenScheduleLog({ schedule, authorName, busy, linkHandlers, onEdit, onReschedule, onSendNow, onCancel }: {
+  schedule: ReopenSchedule;
+  authorName: string;
+  busy: boolean;
+  linkHandlers: LinkHandlers;
+  onEdit: () => void;
+  onReschedule: () => void;
+  onSendNow: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div data-log-kind="reopen-schedule" style={{ display: "flex", gap: 10, ...SCHEDULED_LOG_BOX }}>
+      <Avatar name={authorName || "?"} size="xs" />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 5, flexWrap: "wrap" }}>
+          <span style={{ fontSize: 12, fontWeight: 700, color: "#1A1714" }}>再依頼</span>
+          <ScheduleChip failed={!!schedule.sendError} tip={`送信の日時：${scheduleLabel(schedule.scheduledAt)}`} />
+          <span style={{ fontSize: 10.5, color: "#7C3AED", fontWeight: 600 }}>{scheduleLabel(schedule.scheduledAt)} に送ります</span>
+          <div style={{ flex: 1 }} />
+          <button type="button" onClick={onEdit} disabled={busy} data-log-action="edit" style={LOG_LINK_BTN}>編集</button>
+          <button type="button" onClick={onReschedule} disabled={busy} data-log-action="reschedule" style={LOG_LINK_BTN}>日時を変更</button>
+          <button type="button" onClick={onSendNow} disabled={busy} data-log-action="send-now" style={{ ...LOG_LINK_BTN, color: "#059669" }}>今すぐ送る</button>
+          <button type="button" onClick={onCancel} disabled={busy} data-log-action="delete" style={{ ...LOG_LINK_BTN, color: "#DC2626" }}>取り消し</button>
+        </div>
+        {schedule.sendError && (
+          <p data-log-send-error="" style={{ fontSize: 11.5, fontWeight: 700, color: "#DC2626", margin: "0 0 5px" }}>
+            送信できませんでした：{schedule.sendError}
+          </p>
+        )}
+        <p style={{ fontSize: 11, color: "#6B6458", margin: "0 0 4px" }}>
+          送ると「完了」から「未対応」に戻ります。期限：{schedule.dueDate ? slashDate(schedule.dueDate) : "なし"}
+        </p>
+        <RichEditor key={schedule.body} value={schedule.body} readOnly toolbar={false} minHeight={20} {...linkHandlers} />
       </div>
     </div>
   );

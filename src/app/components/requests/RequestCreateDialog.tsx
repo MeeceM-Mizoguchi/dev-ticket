@@ -8,7 +8,6 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
-import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { DatePicker } from "@/app/components/shared/DatePicker";
@@ -20,10 +19,11 @@ import {
   LINK_BLOCKED_MESSAGE, hasBlockedLink, mentionedIds, stripBlockedLinks, unmentionPeople,
 } from "@/app/lib/requestLinkScope";
 import {
-  OTHER_PROJECT_LABEL, PRIORITY_OPTIONS, createRequest, duplicateEmails, newRequestId,
+  OTHER_PROJECT_LABEL, PRIORITY_OPTIONS, createRequest, duplicateEmails, newRequestId, scheduleLabel,
   type RequestOptions, type RequestPerson, type RequestPriority,
 } from "@/app/lib/requests";
 import { PeopleBoxes, type PeopleValue } from "./PeopleBoxes";
+import { ScheduleDialog, SendSplitButton } from "./ScheduleSend";
 
 /** 対象プロジェクトの選択肢で「その他（プロジェクトなし）」を表す値 */
 const OTHER = "__other__";
@@ -130,13 +130,19 @@ export function RequestCreateDialog({ options, userName, onClose, onCreated }: {
     if (dirtyRef.current) setAskClose(true); else onCloseRef.current();
   }, []);
 
-  const submit = async () => {
-    if (postingRef.current || !canSubmit) return;
-    const keys = keysOf(project);
-    if (!blankBody && hasBlockedLink(body, keys)) {
+  /** 送る前に止める理由があれば出して false。登録と予約で同じ決まり */
+  const canSend = () => {
+    if (!canSubmit) return false;
+    if (!blankBody && hasBlockedLink(body, keysOf(project))) {
       toast(`${LINK_BLOCKED_MESSAGE}。依頼内容から取り除いてください`, "error");
-      return;
+      return false;
     }
+    return true;
+  };
+
+  /** scheduledAt を渡すと予約（KAIZEN202612-039）。予約は失敗を投げる（日時のダイアログを開いたままにするため） */
+  const submit = async (scheduledAt?: string) => {
+    if (postingRef.current || !canSend()) return;
     postingRef.current = true;
     setPosting(true);
     try {
@@ -144,19 +150,24 @@ export function RequestCreateDialog({ options, userName, onClose, onCreated }: {
         title: title.trim(), projectId: project === OTHER ? null : project,
         assigneeIds: people.assignees.map(p => p.id), relatedIds: people.related.map(p => p.id),
         priority, dueDate: dueDate || null, body: blankBody ? "" : body,
+        ...(scheduledAt ? { scheduledAt } : {}),
       };
       const key = JSON.stringify(input);
       if (sentRef.current?.key !== key) sentRef.current = { key, id: newRequestId() };
       const { id } = await createRequest({ id: sentRef.current.id, ...input });
-      toast("依頼を登録しました");
+      toast(scheduledAt ? `依頼を予約しました（${scheduleLabel(scheduledAt)} に送ります）` : "依頼を登録しました");
+      setScheduling(false);
       onCreated(id);
     } catch (e) {
       toast(e instanceof Error ? e.message : "登録に失敗しました", "error");
+      if (scheduledAt) throw e;
     } finally {
       postingRef.current = false;
       setPosting(false);
     }
   };
+  const [scheduling, setScheduling] = useState(false);
+  const openSchedule = () => { if (!postingRef.current && canSend()) setScheduling(true); };
 
   const projectOptions = [
     ...options.projects.map(p => ({ value: p.id, label: p.name })),
@@ -173,7 +184,8 @@ export function RequestCreateDialog({ options, userName, onClose, onCreated }: {
             </span>
           )}
           <BtnSecondary onClick={requestClose} disabled={posting}>キャンセル</BtnSecondary>
-          <BtnPrimary onClick={submit} disabled={!canSubmit} loading={posting}>登録する</BtnPrimary>
+          <SendSplitButton label="登録する" onClick={() => void submit()} onSchedule={openSchedule}
+            disabled={!canSubmit} loading={posting} />
         </>}>
         <div data-request-create="">
           <label className={labelCls}>依頼名 *</label>
@@ -221,9 +233,15 @@ export function RequestCreateDialog({ options, userName, onClose, onCreated }: {
             // 登録の途中で別の画面へ移らないよう、リンクを押しても何もしない
             onTicketClick={noop} onBacklogClick={noop} onWikiClick={noop} onMinuteClick={noop} onFileClick={noop}
             onInternalLinkClick={noop}
-            onSubmit={submit} />
+            onSubmit={() => void submit()} />
         </div>
       </DialogShell>
+
+      {scheduling && (
+        <ScheduleDialog title="予約して送信" submitLabel="予約する" dueDate={dueDate || null}
+          note="選んだ日時に、依頼先・関連の人へ届けます。それまでは、あなたのほかには見えず、ベル・Slack も届きません。"
+          onSubmit={iso => submit(iso)} onClose={() => setScheduling(false)} />
+      )}
 
       {pendingProject && (
         <ConfirmDialog title="対象プロジェクトの変更" confirmLabel="変更する" confirmColor="#059669" hasWarningText={false}

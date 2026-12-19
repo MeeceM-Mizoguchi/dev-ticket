@@ -3,7 +3,8 @@
   "ignoreCommand": "node scripts/skip-superseded-build.mjs",
   "crons": [
     { "path": "/api/github/sync-released", "schedule": "*/15 * * * *" },
-    { "path": "/api/wbs/cron-backup", "schedule": "0 18 * * *" }
+    { "path": "/api/wbs/cron-backup", "schedule": "0 18 * * *" },
+    { "path": "/api/requests/cron-send", "schedule": "*/5 * * * *" }
   ],
   "functions": {
     "api/github/[resource].ts": {
