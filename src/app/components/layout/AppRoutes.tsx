@@ -10,7 +10,7 @@ import { ClientNotesPage } from "@/app/pages/ClientNotesPage";
 import { MembersPage } from "@/app/pages/MembersPage";
 import { PermissionsPage } from "@/app/pages/PermissionsPage";
 import { RolesPage } from "@/app/pages/RolesPage";
-import { AdminSettingsPage } from "@/app/pages/AdminSettingsPage";
+
 import { MyActionsPage } from "@/app/pages/MyActionsPage";
 import { RequestsPage } from "@/app/pages/RequestsPage";
 import { ReleaseNotesPage } from "@/app/pages/ReleaseNotesPage";
@@ -45,8 +45,9 @@ export const PROTECTED_ROUTES: { path: string; element: ReactElement }[] = [
   { path: "/members", element: <MembersPage /> },
   { path: "/permissions", element: <PermissionsPage /> },
   { path: "/roles", element: <RolesPage /> },
-  { path: "/settings", element: <Navigate to="/admin-settings" replace /> },
-  { path: "/admin-settings", element: <AdminSettingsPage /> },
+  // 「外部連携」の画面は無くし、プロジェクトの設定へまとめた（KAIZEN202612-049）。古いリンクはプロジェクト管理へ移す
+  { path: "/settings", element: <Navigate to="/projects" replace /> },
+  { path: "/admin-settings", element: <Navigate to="/projects" replace /> },
   { path: "/announcement-settings", element: <AnnouncementSettingsPage /> },
   { path: "/my-actions", element: <MyActionsPage /> },
   { path: "/requests", element: <RequestsPage /> },

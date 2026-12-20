@@ -119,7 +119,7 @@ const PAGE_TITLES: Record<string, string> = {
   "/members": "メンバー",
   "/permissions": "アサイン計画",
   "/roles": "ロール設定",
-  "/admin-settings": "外部連携",
+
   "/announcement-settings": "お知らせ設定",
   "/organization": "組織管理",
   "/bug-reports": "バグ報告",

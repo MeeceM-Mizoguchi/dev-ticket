@@ -382,7 +382,7 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
           {failedCount > 0 && result.merged === 0 && skippedCount === 0 && !blocked && (
             <p style={{ fontSize: 11, color: "#A09790", lineHeight: 1.7 }}>
               1件も通っていないため、PRごとの事情ではなく設定側が原因の可能性があります。
-              上の理由が全件で同じ場合は、管理者に「外部連携」画面の確認を依頼してください。
+              上の理由が全件で同じ場合は、管理者に、プロジェクトの「設定」の「GitHub」の確認を依頼してください。
             </p>
           )}
           {refreshFailed && (

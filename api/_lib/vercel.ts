@@ -124,7 +124,7 @@ export async function loadConnection(sb: SupabaseClient, organizationId: string 
 
 /** つなぎ直してもらうときの文 */
 export function reconnectMessage(state: ConnectionState): string {
-  return `${state === "expired" ? "Vercel のキーの期限が切れています。" : "保存してある Vercel のキーが使えなくなっています。"}外部連携の「Vercel連携」で、つなぎ直してください。`;
+  return `${state === "expired" ? "Vercel のキーの期限が切れています。" : "保存してある Vercel のキーが使えなくなっています。"}プロジェクトの「設定」の「インフラ」で、つなぎ直してください。`;
 }
 
 /** 保存した接続で Vercel を呼ぶ。キーが使えなくなっていたら、そう記録して画面に「つなぎ直してください」を出す */
@@ -248,7 +248,7 @@ export async function readProjectNow(sb: SupabaseClient, link: VercelLink): Prom
   const project = await callSaved(sb, link.conn, projectPath(link));
   const repo = project?.link?.type === "github" ? `${project.link.org}/${project.link.repo}` : "";
   if (repo.toLowerCase() !== link.repo.toLowerCase()) {
-    throw new VercelError("input", `Vercel の「${link.projectName}」は、リポジトリ「${link.repo}」につながっていません。外部連携の「Vercel連携」で、結びつけを確かめてください。`);
+    throw new VercelError("input", `Vercel の「${link.projectName}」は、リポジトリ「${link.repo}」につながっていません。プロジェクトの「設定」の「インフラ」で、結びつけを確かめてください。`);
   }
   const prod = toProd(project);
   link.prodInfo = prod;

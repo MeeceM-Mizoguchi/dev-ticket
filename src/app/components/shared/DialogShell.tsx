@@ -3,16 +3,17 @@ import { X } from "lucide-react";
 import { escStack } from "@/app/lib/escStack";
 import { BtnSecondary } from "./BtnSecondary";
 
-type DialogSize = "sm" | "md" | "lg" | "xl";
+type DialogSize = "sm" | "md" | "lg" | "xl" | "xxl";
 
 const sizeConfig: Record<DialogSize, { maxWidth: number; minHeight?: number }> = {
   sm: { maxWidth: 420 },
   md: { maxWidth: 580, minHeight: 320 },
   lg: { maxWidth: 720, minHeight: 400 },
   xl: { maxWidth: 940 },
+  xxl: { maxWidth: 1080 },
 };
 
-export function DialogShell({ title, onClose, children, footer, size = "md", zIndex = 300, minHeight: minHeightProp, busy = false, confirmClose = false }: { title: string; onClose: () => void; children: ReactNode; footer: ReactNode; size?: DialogSize; zIndex?: number;
+export function DialogShell({ title, onClose, children, footer, size = "md", zIndex = 300, minHeight: minHeightProp, busy = false, confirmClose = false, flush = false }: { title: string; onClose: () => void; children: ReactNode; footer: ReactNode; size?: DialogSize; zIndex?: number;
   /** サイズ既定の最低高さを上書きする。中身が短いのに縦に間延びさせたくないダイアログで 0 を渡す */
   minHeight?: number;
   /**
@@ -30,7 +31,9 @@ export function DialogShell({ title, onClose, children, footer, size = "md", zIn
    * 押しただけで流れごと消えて、最初から押し直しになるのを防ぐ。
    * フッターの「キャンセル」等は自分で押した操作なので対象外（呼び出し側の onClose がそのまま走る）。
    */
-  confirmClose?: boolean }) {
+  confirmClose?: boolean;
+  /** 本文の余白とスクロールを付けず、決まった高さの枠だけを渡す（左メニューつきの設定など、中で分けてスクロールするもの） */
+  flush?: boolean }) {
   const { maxWidth } = sizeConfig[size];
   const minHeight = minHeightProp ?? sizeConfig[size].minHeight;
   const [askingClose, setAskingClose] = useState(false);
@@ -88,7 +91,9 @@ export function DialogShell({ title, onClose, children, footer, size = "md", zIn
             </button>
           </div>
         </div>
-        <div style={{ padding: "24px 24px 20px", display: "flex", flexDirection: "column", gap: 14, maxHeight: "80vh", ...(minHeight ? { minHeight } : {}), overflowY: "auto" }}>{children}</div>
+        <div style={flush
+          ? { height: "min(680px, calc(100vh - 190px))", overflow: "hidden" }
+          : { padding: "24px 24px 20px", display: "flex", flexDirection: "column", gap: 14, maxHeight: "80vh", ...(minHeight ? { minHeight } : {}), overflowY: "auto" }}>{children}</div>
         <div style={{ padding: "14px 24px 20px", display: "flex", justifyContent: "flex-end", gap: 8, borderTop: "1px solid rgba(26,23,20,0.07)", borderRadius: "0 0 20px 20px", background: "#FFFFFF" }}>{footer}</div>
       </div>
     </div>

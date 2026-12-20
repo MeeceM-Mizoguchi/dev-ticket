@@ -7,6 +7,7 @@ import {
 } from "@/app/lib/googleDrive";
 import { pickSharedFolder, isPickerConfigured } from "@/app/lib/googlePicker";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { ReadOnlyNote } from "./parts";
 
 // Googleドライブ連携の組織設定（docs/google-drive-integration-design.md 5.3）
 
@@ -26,11 +27,15 @@ const MODES: { value: GoogleDriveMode; label: string; desc: string }[] = [
 ];
 
 interface Props {
+  /** 接続の設定を変えられる人か（canAccessAdminSettings）。違えば今の状態だけを見せる */
   isAdmin: boolean;
   orgId?: string | null;
+  /** Google の画面から戻す場所（このプロジェクトの設定の「ファイル保存先」） */
+  returnPath: string;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
-export function GoogleDriveSetting({ isAdmin, orgId }: Props) {
+export function GoogleDriveSetting({ isAdmin, orgId, returnPath, onDirtyChange }: Props) {
   const [loading, setLoading] = useState(true);
   const [connected, setConnected] = useState(false);
   const [googleEmail, setGoogleEmail] = useState<string | null>(null);
@@ -50,6 +55,10 @@ export function GoogleDriveSetting({ isAdmin, orgId }: Props) {
 
   // BUG-05 保存は接続テスト(Drive への往復)を挟むので、ref でガードする
   const savingRef = useRef(false);
+  /** 保存済みの値（変えたかどうかを見る） */
+  const [savedValue, setSavedValue] = useState<{ mode: GoogleDriveMode; folderId: string | null }>({ mode: "off", folderId: null });
+  const dirty = !loading && (mode !== savedValue.mode || (mode === "shared_drive" && folderId !== savedValue.folderId));
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const reload = useCallback(async () => {
     if (!isSupabaseEnabled) { setLoading(false); return; }
@@ -66,6 +75,7 @@ export function GoogleDriveSetting({ isAdmin, orgId }: Props) {
       const { data } = await supabase!.from("organizations")
         .select("google_drive_mode, google_shared_drive_id, google_shared_folder_id, google_shared_drive_name")
         .eq("id", orgId).maybeSingle();
+      setSavedValue({ mode: (data?.google_drive_mode as GoogleDriveMode) ?? "off", folderId: data?.google_shared_folder_id ?? null });
       setMode((data?.google_drive_mode as GoogleDriveMode) ?? "off");
       setDriveId(data?.google_shared_drive_id ?? null);
       setFolderId(data?.google_shared_folder_id ?? null);
@@ -108,13 +118,15 @@ export function GoogleDriveSetting({ isAdmin, orgId }: Props) {
         await testGoogleConnection(folderId);
       }
 
-      const { error: dbErr } = await supabase!.from("organizations").update({
+      const { data: changed, error: dbErr } = await supabase!.from("organizations").update({
         google_drive_mode: mode,
         google_shared_drive_id: mode === "shared_drive" ? driveId : null,
         google_shared_folder_id: mode === "shared_drive" ? folderId : null,
         google_shared_drive_name: mode === "shared_drive" ? folderName : null,
-      }).eq("id", orgId);
+      }).eq("id", orgId).select("id");
       if (dbErr) throw new Error(dbErr.message);
+      if (!changed?.length) throw new Error("保存できませんでした。編集権限をご確認ください。");
+      setSavedValue({ mode, folderId: mode === "shared_drive" ? folderId : null });
 
       setSaved(true);
       setTimeout(() => setSaved(false), 2400);
@@ -138,9 +150,20 @@ export function GoogleDriveSetting({ isAdmin, orgId }: Props) {
     }
   }, [reload]);
 
-  if (!isAdmin) return <p style={{ fontSize: 12, color: "#A09790" }}>管理者のみ変更できます。</p>;
   if (!isSupabaseEnabled) return <p style={{ fontSize: 12, color: "#A09790" }}>Supabase未接続のため利用できません。</p>;
   if (loading) return <p style={{ fontSize: 12, color: "#A09790" }}><InlineLoading /></p>;
+
+  if (!isAdmin) {
+    return (
+      <div>
+        <ReadOnlyNote>ファイルの保存先を変える権限がありません。変更が必要なときは、管理者に依頼してください。</ReadOnlyNote>
+        <dl style={{ display: "grid", gridTemplateColumns: "max-content minmax(0,1fr)", gap: "8px 18px", fontSize: 13, color: "#1A1714" }}>
+          <dt style={{ color: "#6B6458" }}>保存先</dt><dd>{MODES.find(m => m.value === mode)?.label}</dd>
+          {mode === "shared_drive" && <><dt style={{ color: "#6B6458" }}>フォルダ</dt><dd style={{ wordBreak: "break-all" }}>{folderName ?? "未設定"}</dd></>}
+        </dl>
+      </div>
+    );
+  }
 
   // サーバー側の環境変数が未設定なら、設定してもらうまで何も操作させない
   if (!configured) {
@@ -194,7 +217,7 @@ export function GoogleDriveSetting({ isAdmin, orgId }: Props) {
             共有ドライブの選択と設定の保存には、Googleアカウントの連携が必要です。<br />
             DevTicket が作成したファイルのみにアクセスします（他のファイルは見えません）。
           </p>
-          <button onClick={() => { void startGoogleOAuth("/admin-settings?tab=google"); }}
+          <button onClick={() => { void startGoogleOAuth(returnPath); }}
             style={{ display: "inline-flex", alignItems: "center", gap: 9, padding: "11px 26px", fontSize: 13, fontWeight: 600, borderRadius: 10, border: "1px solid rgba(26,23,20,0.12)", cursor: "pointer", background: "#fff", color: "#1A1714" }}>
             {GOOGLE_ICON} Googleに接続する
           </button>
@@ -274,7 +297,7 @@ export function GoogleDriveSetting({ isAdmin, orgId }: Props) {
             )}
             <button onClick={handleSave} disabled={!canSave}
               style={{ padding: "9px 22px", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: canSave ? "pointer" : "not-allowed", background: canSave ? "linear-gradient(135deg,#059669,#047857)" : "#E5E7EB", color: canSave ? "#fff" : "#9CA3AF", letterSpacing: "-0.01em" }}>
-              {saved ? "✓ 保存しました" : "設定を保存"}{saving && <BtnSpinner />}
+              {saved ? "✓ 保存しました" : "保存する"}{saving && <BtnSpinner />}
             </button>
           </div>
 

@@ -14,6 +14,7 @@ import { useToast } from "@/app/contexts/ToastContext";
 import { useGithubAccess } from "@/app/hooks/useGithubAccess";
 import { fetchProjectRepos, mainRepoOf, repoLabel } from "@/app/lib/githubRepos";
 import { getTicketStatusMeta } from "@/app/lib/helpers";
+import type { ProjectSettingsItem } from "@/app/lib/projectSettingsLink";
 import { flowLines, prevParents, type FlowBranchNode, type FlowEnvDb, type FlowKind, type FlowNode, type FlowStopped } from "@/app/lib/githubFlow";
 import type { ProjectGithubRepo, SprintTicket } from "@/app/types";
 import { FlowMergeDialog, type FlowMergeRequest } from "./FlowMergeDialog";
@@ -50,6 +51,8 @@ export interface BranchBoardProps {
   onAiImplement?: (t: SprintTicket, at: { repo: string; target: string }) => void;
   /** マージでチケットのステータスが変わったかもしれないとき */
   onUpdated: () => void;
+  /** プロジェクトの設定を開く */
+  onOpenSettings: (item: ProjectSettingsItem) => void;
 }
 
 export function BranchBoard(props: BranchBoardProps) {
@@ -85,7 +88,7 @@ const Empty = ({ children }: { children: ReactNode }) => (
   <div style={{ background: C.card, border: `1px solid ${C.line}`, borderRadius: 12, padding: "36px 24px", textAlign: "center", fontSize: 12.5, color: C.sub, lineHeight: 1.8 }}>{children}</div>
 );
 
-function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplement, onUpdated, repo, repos, onRepo }: BranchBoardProps & {
+function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplement, onUpdated, onOpenSettings, repo, repos, onRepo }: BranchBoardProps & {
   repo: string; repos: ProjectGithubRepo[]; onRepo: (repo: string) => void;
 }) {
   const { toast } = useToast();
@@ -477,8 +480,8 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
           <Notice tone="amber">
             {VERCEL_STATE_TEXT[flow.vercel.state]}
             {isAdmin
-              ? <a href="/admin-settings?tab=vercel" target="_blank" rel="noreferrer" style={{ color: C.blue, textDecoration: "underline" }}>外部連携の「Vercel連携」で、つなぎ直してください</a>
-              : "オーナーか管理者に、外部連携の「Vercel連携」でつなぎ直すよう依頼してください。"}
+              ? <LinkBtn onClick={() => onOpenSettings("infra")}>プロジェクトの設定の「インフラ」で、つなぎ直してください</LinkBtn>
+              : "オーナーか管理者に、プロジェクトの設定の「インフラ」でつなぎ直すよう依頼してください。"}
           </Notice>
         )}
         {perms && !canMerge && <Notice tone="amber">ブランチをマージするには、GitHub の「プルリクエストの作成」と「マージ」の権限が必要です。今は見るだけです。</Notice>}

@@ -1,4 +1,4 @@
-// 外部連携の「Vercel連携」（ENHA2-063-2）。
+// Vercel連携（ENHA2-063-2）。プロジェクトの設定の「インフラ」に出す（KAIZEN202612-049）。
 // 番号つきの案内に沿って、①キーを作る画面を開く ②名前・範囲・期限を入れる ③キーを貼って確かめる
 // ④リポジトリと Vercel のプロジェクトを結びつける、の順に進める。
 // 貼ったキーはサーバーで暗号化して保存し、画面には二度と出さない。
@@ -35,7 +35,7 @@ Dev Ticket と Vercel をつなぐため、Vercel のキー（Access Token）を
 2. 名前に「${TOKEN_NAME}」と入れる
 3. 範囲（Scope）で、対象のプロジェクトがあるチームだけを選ぶ
 4. 期限（Expiration）を選んで、作成する
-5. 表示されたキーを、Dev Ticket の「外部連携」＞「Vercel連携」に貼って、［接続を確かめる］を押す
+5. 表示されたキーを、Dev Ticket のプロジェクトの「設定」＞「インフラ」に貼って、［接続を確かめる］を押す
 
 キーはパスワードと同じものです。チャットやメールに貼らないでください。`;
 
@@ -74,7 +74,7 @@ function Step({ no, title, done = false, waiting = false, last = false, children
 const fieldLabel = { display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 6 } as const;
 const linkBtn = { display: "inline-flex", alignItems: "center", gap: 5, background: "none", border: "none", padding: 0, color: "#2563EB", fontSize: 12, cursor: "pointer", textDecoration: "underline" } as const;
 
-export function VercelSetting({ orgId }: { orgId?: string | null }) {
+export function VercelSetting({ orgId, onDirtyChange }: { orgId?: string | null; onDirtyChange?: (dirty: boolean) => void }) {
   const { userRole } = useAuth();
   const allowed = userRole === "owner" || userRole === "admin";
   const { toast } = useToast();
@@ -97,6 +97,8 @@ export function VercelSetting({ orgId }: { orgId?: string | null }) {
   const [linkErrors, setLinkErrors] = useState<Record<string, string>>({});
   const [askDisconnect, setAskDisconnect] = useState(false);
   const busyRef = useRef(false); // BUG-05 連打で二重に送らない
+  const dirty = !!token.trim();
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty]); // eslint-disable-line react-hooks/exhaustive-deps
   // 組織を切り替えたあとに、前の組織の応答を出さない
   const orgRef = useRef(orgId);
   orgRef.current = orgId;
@@ -204,7 +206,7 @@ export function VercelSetting({ orgId }: { orgId?: string | null }) {
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
       <p>選ぶと、すぐに保存します。プロジェクトは、Vercel の設定でそのリポジトリにつながっているものだけが出ます。</p>
       {projectsError && <Box tone="red" title="Vercel のプロジェクトを読めませんでした">{projectsError}</Box>}
-      {!repos.length && <Box tone="amber">プロジェクトに登録した GitHub のリポジトリがありません。先に「GitHub連携」で、プロジェクトにリポジトリを紐付けてください。</Box>}
+      {!repos.length && <Box tone="amber">プロジェクトに登録した GitHub のリポジトリがありません。先に「GitHub」で、プロジェクトにリポジトリを紐付けてください。</Box>}
       {repos.map(r => {
         const found = (projects ?? []).filter(p => p.repo?.toLowerCase() === r.repo.toLowerCase());
         const gone = !!r.vercelProjectId && !!projects && !found.some(p => p.id === r.vercelProjectId);

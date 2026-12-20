@@ -144,7 +144,7 @@ function stateSecret(): string {
   return process.env.DAV_TOKEN_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || "";
 }
 // r … 連携後に戻る画面（BRU17-028）。右上メニューやファイルボックスから連携した一般メンバーを、
-//     管理者しか開けない外部連携画面ではなく元の画面へ戻すため。署名の中に入れるので書き換えられない。
+//     決まった画面ではなく元の画面へ戻すため。署名の中に入れるので書き換えられない。
 type StatePayload = { u: string; o: string; e: number; r?: string };
 function signState(payload: StatePayload): string {
   const body = b64url(JSON.stringify(payload));
@@ -209,7 +209,8 @@ function redirectUri(req: any): string {
   return `${publicUrl(req)}/api/google/oauth-callback`;
 }
 
-const DEFAULT_RETURN = "/admin-settings?tab=google";
+/** 戻り先が分からないとき。結果は GoogleLinkReturnHandler がどの画面でも出す（KAIZEN202612-049） */
+const DEFAULT_RETURN = "/projects";
 
 /**
  * 連携後に戻す画面のパス。自サイト内のパスだけを受け付ける。
@@ -1213,7 +1214,7 @@ export default async function handler(req: any, res: any) {
     // 管理者に限っていたが、既存の Googleファイルの取り込み（import-files）で一般メンバーも使う。
     // 渡るのは本人の drive.file トークン（本人が Picker で選んだものしか触れない）で、
     // 約1時間で失効するため、ログインしていれば誰にでも発行してよい。
-    // （保存先フォルダの選択ボタンは、管理者だけが開ける外部連携画面にしか無い）
+    // （保存先フォルダの選択ボタンは、プロジェクトの設定の「ファイル保存先」にしか無い）
     if (action === "picker-token") {
       const accessToken = await getAccessToken(sb, profile.id);
       return res.json({ accessToken });
@@ -1298,7 +1299,7 @@ export default async function handler(req: any, res: any) {
       const cfg = await orgConfig(sb, project.organization_id ? String(project.organization_id) : null);
       if (cfg.mode === "off") return res.status(403).json({ error: "この組織ではGoogleドライブ連携が有効になっていません" });
       if (cfg.mode === "shared_drive" && !cfg.sharedFolderId) {
-        return res.status(400).json({ error: "保存先フォルダが設定されていません。外部連携の設定を確認してください" });
+        return res.status(400).json({ error: "保存先フォルダが設定されていません。プロジェクトの「設定」の「ファイル保存先」を確認してください" });
       }
 
       const parentId = await resolveParent(sb, projectId, body.parentId ?? null);
@@ -1391,7 +1392,7 @@ export default async function handler(req: any, res: any) {
       const cfg = await orgConfig(sb, project.organization_id ? String(project.organization_id) : null);
       if (cfg.mode === "off") return res.status(403).json({ error: "この組織ではGoogleドライブ連携が有効になっていません" });
       if (cfg.mode === "shared_drive" && !cfg.sharedFolderId) {
-        return res.status(400).json({ error: "保存先フォルダが設定されていません。外部連携の設定を確認してください" });
+        return res.status(400).json({ error: "保存先フォルダが設定されていません。プロジェクトの「設定」の「ファイル保存先」を確認してください" });
       }
 
       const parentId = await resolveParent(sb, projectId, body.parentId ?? null);
@@ -1487,7 +1488,7 @@ export default async function handler(req: any, res: any) {
       const cfg = await orgConfig(sb, project.organization_id ? String(project.organization_id) : null);
       if (cfg.mode === "off") return res.status(403).json({ error: "この組織ではGoogleドライブ連携が有効になっていません" });
       if (cfg.mode === "shared_drive" && !cfg.sharedFolderId) {
-        return res.status(400).json({ error: "保存先フォルダが設定されていません。外部連携の設定を確認してください" });
+        return res.status(400).json({ error: "保存先フォルダが設定されていません。プロジェクトの「設定」の「ファイル保存先」を確認してください" });
       }
 
       const { data: blob, error: dlErr } = await sb.storage.from(STAGING_BUCKET).download(String(src.file_path));
@@ -1749,7 +1750,7 @@ export default async function handler(req: any, res: any) {
       const cfg = await orgConfig(sb, project.organization_id ? String(project.organization_id) : null);
       if (cfg.mode === "off") return res.status(403).json({ error: "この組織ではGoogleドライブ連携が有効になっていません" });
       if (cfg.mode === "shared_drive" && !cfg.sharedFolderId) {
-        return res.status(400).json({ error: "保存先フォルダが設定されていません。外部連携の設定を確認してください" });
+        return res.status(400).json({ error: "保存先フォルダが設定されていません。プロジェクトの「設定」の「ファイル保存先」を確認してください" });
       }
 
       const parentId = await resolveParent(sb, projectId, body.parentId ?? null);

@@ -52,6 +52,7 @@ import {
   saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
 } from "../_lib/githubFlow.js";
 import { applyEnvDb, DbError, deleteTarget, listTargets, loadEnvDbs, refreshEnvDb, releaseEnvDb, saveTarget } from "../_lib/vercelDb.js";
+import { PROJECTS_PATH, projectSettingsPath, withResult } from "../_lib/projectSettingsUrl.js";
 import { changeProdBranch, loadLink, prodPending, reconnectMessage, vercelProd, VercelError, vercelUrls, type VercelLink } from "../_lib/vercel.js";
 
 const GITHUB_API = "https://api.github.com";
@@ -258,7 +259,7 @@ function jaMessage(e: unknown): { status: number; message: string } {
     if (e.status === 403) {
       return {
         status: 403,
-        message: "GitHub App の権限が足りないため実行できませんでした。管理者に「外部連携」画面の確認を依頼してください。",
+        message: "GitHub App の権限が足りないため実行できませんでした。管理者に、プロジェクトの「設定」の「GitHub」の確認を依頼してください。",
       };
     }
     // ブランチ保護（必須チェック・必須レビュー）に弾かれた場合も 405 で返る。
@@ -1061,7 +1062,7 @@ async function getInstallationId(sb: SupabaseClient, orgId: string | null, repo?
   // 接続が1つしか無ければ選びようがないので、従来どおりそれを使う。
   if (live.length === 1) return live[0].installation_id;
 
-  throw new HttpError(409, `${repo} を扱えるGitHubアカウント（${owner}）が接続されていません。外部連携の設定から ${owner} を追加してください。`);
+  throw new HttpError(409, `${repo} を扱えるGitHubアカウント（${owner}）が接続されていません。プロジェクトの「設定」の「GitHub」から ${owner} を追加してください。`);
 }
 
 /** 1つのリポジトリに向けた GitHub の呼び出し（api/_lib/githubFlow.ts に渡す形） */
@@ -2042,8 +2043,8 @@ async function handleDeployCheck(sb: SupabaseClient, caller: Caller, req: any, r
 }
 
 /**
- * 外部連携画面の診断。組織のプロジェクトを横に並べて
- * 「未保護」「反映確認 未設定」「遅延中」を1画面で見せる。
+ * プロジェクトの設定の「GitHub」に出す診断。「未保護」「反映確認 未設定」「遅延中」を見せる。
+ * projectId を渡すと、そのプロジェクトだけを見る（渡さなければ組織のプロジェクトを横に並べる）。
  *
  * ブランチ保護の判定はリポジトリ1件につき1リクエストなので、件数に上限を置く。
  * 打ち切った場合は黙って隠さず、件数を返して画面に出す。
@@ -2058,6 +2059,8 @@ async function handleDeployOverview(sb: SupabaseClient, caller: Caller, req: any
 
   let q = sb.from("projects").select(`${DEPLOY_PROJECT_COLUMNS}, github_enabled`).order("name");
   if (orgId) q = q.eq("organization_id", orgId);
+  const only = String(req.query?.projectId ?? "");
+  if (only) q = q.eq("id", only);
   const { data: all } = await q;
   const projects = ((all ?? []) as any[]).filter(p => p.github_enabled && p.github_repo_full_name);
 
@@ -2974,14 +2977,15 @@ async function applyPullRequestEvent(sb: SupabaseClient, project: any, repo: str
  * state は「どのDev Ticket組織の接続か」を GitHub 経由で持ち回るために使う。
  * 改ざんされると別組織に接続情報を書き込めてしまうため HMAC で署名する。
  */
-function signState(orgId: string, userId: string): string {
+function signState(orgId: string, userId: string, projectId: string): string {
   const secret = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
-  const payload = Buffer.from(JSON.stringify({ o: orgId, u: userId, t: Date.now() })).toString("base64url");
+  // p … 接続を始めたプロジェクト。終わったら、そのプロジェクトの設定へ戻す（KAIZEN202612-049）
+  const payload = Buffer.from(JSON.stringify({ o: orgId, u: userId, t: Date.now(), ...(projectId ? { p: projectId } : {}) })).toString("base64url");
   const sig = crypto.createHmac("sha256", `dev-ticket:github-state:${secret}`).update(payload).digest("base64url");
   return `${payload}.${sig}`;
 }
 
-function verifyState(state: string): { orgId: string; userId: string } | null {
+function verifyState(state: string): { orgId: string; userId: string; projectId: string } | null {
   const [payload, sig] = String(state).split(".");
   if (!payload || !sig) return null;
   const secret = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
@@ -2991,7 +2995,7 @@ function verifyState(state: string): { orgId: string; userId: string } | null {
     const json = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
     // 30分で失効させる（放置されたタブからの着地を防ぐ）
     if (Date.now() - Number(json.t) > 30 * 60_000) return null;
-    return { orgId: String(json.o ?? ""), userId: String(json.u ?? "") };
+    return { orgId: String(json.o ?? ""), userId: String(json.u ?? ""), projectId: String(json.p ?? "") };
   } catch { return null; }
 }
 
@@ -3010,12 +3014,12 @@ function targetOrgId(caller: Caller, req: any): string {
   return String(caller.organizationId ?? "");
 }
 
-/** 組織の外部連携を書き換えてよい人か（画面側の canAccessAdminSettings と同じ判定） */
+/** 組織の接続の設定を書き換えてよい人か（画面側の canAccessAdminSettings と同じ判定） */
 async function requireOrgAdmin(sb: SupabaseClient, caller: Caller) {
   if (caller.role === "owner" || caller.role === "admin") return;
   const { data } = await sb.from("roles").select("base_permissions").eq("name", caller.role).maybeSingle();
   if ((data?.base_permissions as any)?.canAccessAdminSettings === true) return;
-  throw new HttpError(403, "外部連携の設定を変更する権限がありません。");
+  throw new HttpError(403, "接続の設定を変更する権限がありません。");
 }
 
 async function installStart(sb: SupabaseClient, caller: Caller, req: any, res: any) {
@@ -3024,28 +3028,33 @@ async function installStart(sb: SupabaseClient, caller: Caller, req: any, res: a
   const orgId = targetOrgId(caller, req);
   if (!orgId) throw new HttpError(400, "組織が特定できません。");
 
-  const state = signState(orgId, caller.id);
+  const state = signState(orgId, caller.id, String(req.query?.projectId ?? "").slice(0, 100));
   const url = `https://github.com/apps/${encodeURIComponent(process.env.GITHUB_APP_SLUG!)}/installations/new`
     + `?state=${encodeURIComponent(state)}`;
   return res.status(200).json({ url });
 }
 
 async function installCallback(req: any, res: any) {
-  const back = `${publicUrl()}/admin-settings?tab=github`;
-  const fail = (msg: string) => res.redirect(302, `${back}&github=error&message=${encodeURIComponent(msg)}`);
-
-  const { installation_id: installationId, state, setup_action: setupAction } = req.query ?? {};
-  if (!installationId) return fail("インストールがキャンセルされました");
-
-  if (!appConfigured()) return fail("サーバーに GitHub App が設定されていません（GITHUB_APP_ID / GITHUB_APP_SLUG / GITHUB_APP_PRIVATE_KEY）");
+  let path = PROJECTS_PATH;
+  const back = (params: Record<string, string>) => res.redirect(302, `${publicUrl()}${withResult(path, params)}`);
+  const fail = (message: string) => back({ github: "error", message });
 
   let sb: SupabaseClient;
   try { sb = admin(); } catch { return fail("サーバー設定エラーが発生しました"); }
 
+  const { installation_id: installationId, state, setup_action: setupAction } = req.query ?? {};
   // 「リポジトリを追加・変更」→ Save で戻ってきた場合（Redirect on update）、
   // この着地は Dev Ticket 側の接続ボタンを経由していないので state が付かない。
   // 接続済みのインストールなら、これは新規接続ではなく更新なので正常系として扱う。
   const parsed = verifyState(String(state ?? ""));
+  // 戻り先は、接続を始めたプロジェクトの設定の「GitHub」。分からなければプロジェクト管理（KAIZEN202612-049）
+  if (parsed?.projectId) {
+    path = await projectSettingsPath(sb, parsed.projectId, "github", parsed.orgId).catch(() => PROJECTS_PATH);
+  }
+
+  if (!installationId) return fail("インストールがキャンセルされました");
+  if (!appConfigured()) return fail("サーバーに GitHub App が設定されていません（GITHUB_APP_ID / GITHUB_APP_SLUG / GITHUB_APP_PRIVATE_KEY）");
+
   let orgId = parsed?.orgId ?? "";
   const connectedBy = parsed?.userId ?? null;
 
@@ -3125,7 +3134,7 @@ async function installCallback(req: any, res: any) {
   }
 
   const kind = isUpdate ? "updated" : "success";
-  return res.redirect(302, `${back}&github=${kind}&repos=${repoCount}&action=${encodeURIComponent(String(setupAction ?? "install"))}`);
+  return back({ github: kind, repos: String(repoCount), action: String(setupAction ?? "install") });
 }
 
 // ── 参照系 ───────────────────────────────────────────────────
@@ -5382,7 +5391,7 @@ async function handleFlowUrl(sb: SupabaseClient, caller: Caller, req: any, res: 
   });
 }
 
-const NOT_LINKED = "このリポジトリは、Vercel のプロジェクトに結びつけていません。外部連携の「Vercel連携」で結びつけてください。";
+const NOT_LINKED = "このリポジトリは、Vercel のプロジェクトに結びつけていません。プロジェクトの「設定」の「インフラ」で結びつけてください。";
 
 /** 使える Vercel のつなぎ先。無ければ理由を付けて止める */
 async function requireLink(sb: SupabaseClient, ctx: ProjectCtx): Promise<VercelLink> {
