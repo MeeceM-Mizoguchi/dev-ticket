@@ -21,6 +21,7 @@ import { C, Chip, LinkBtn, MONO, Notice, PrimaryBtn, SmallBtn, radioLabel } from
 import { ProdUnknownDialog, prodHelpLabel } from "./ProdUnknownDialog";
 import { EnvAddDialog, EnvEditDialog } from "./EnvDialogs";
 import { EnvUrlDialog } from "./EnvUrlDialog";
+import { ProdChangeDialog } from "./ProdChangeDialog";
 import { useFlowState } from "./useFlowState";
 
 /** 左の「まだ dev・stg に入っていない」（名前は、最初に入れられる環境で変わる） */
@@ -109,6 +110,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const [peek, setPeek] = useState(false);
   /** 環境の URL を登録・編集しているブランチ */
   const [urlOf, setUrlOf] = useState<string | null>(null);
+  const [prodChange, setProdChange] = useState(false);
   const [envDialog, setEnvDialog] = useState<"add" | "edit" | null>(null);
   const boardRef = useRef<HTMLDivElement>(null);
 
@@ -163,6 +165,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
             ? <code style={{ fontFamily: MONO, color: C.prod }}>{flow.prod.branch}</code>
             : <span style={{ color: C.red }}>分かりません</span>}
           <span style={{ fontSize: 11, color: C.sub }}>（{flow.layerB ? "反映の確認あり" : "反映の確認なし"}）</span>
+          {isAdmin && flow.vercel?.canChangeProd && <span style={{ marginLeft: 4 }}><SmallBtn onClick={() => setProdChange(true)} title="本番に出すブランチを選びます（Vercel の設定を変えます）">変更する</SmallBtn></span>}
         </span>
       )}
     </div>
@@ -457,6 +460,12 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
             <LinkBtn onClick={() => setProdHelp(true)}>{prodHelpLabel(flow.prod.help)}</LinkBtn>
           </Notice>
         )}
+        {flow.prod.pending && (
+          <Notice tone="amber">
+            本番のブランチは <code style={{ fontFamily: MONO }}>{flow.prod.branch}</code> ですが、まだ反映されていません。今公開されているのは <code style={{ fontFamily: MONO }}>{flow.prod.live}</code> の内容です。
+            次に <code style={{ fontFamily: MONO }}>{flow.prod.branch}</code> へ変更が入ったときに、本番へ反映されます。
+          </Notice>
+        )}
         {flow.vercel && flow.vercel.state !== "ok" && (
           <Notice tone="amber">
             {VERCEL_STATE_TEXT[flow.vercel.state]}
@@ -552,6 +561,10 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
             {trunk(L, trunkBody(L, "left", true))}
           </div>
         </DialogShell>
+      )}
+      {prodChange && (
+        <ProdChangeDialog projectId={projectId} repo={repo} flow={flow} wbsOf={wbsOf} onClose={() => setProdChange(false)}
+          onChanged={m => { toast(m); void load({ fresh: true }); }} />
       )}
       {urlOf && flow.envUrls && (
         <EnvUrlDialog projectId={projectId} repo={repo} branch={urlOf} saved={flow.envUrls[urlOf] ?? ""} shown={flow.urls[urlOf] ?? ""} auto={flow.vercel?.urls[urlOf] ?? ""}

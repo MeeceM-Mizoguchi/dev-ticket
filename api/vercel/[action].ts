@@ -14,7 +14,7 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { encryptSecret } from "../_lib/secretBox.js";
 import {
-  callSaved, callVercel, listProjects, loadConnection, reconnectMessage, teamsOf, tokenExpiry, vercelReady, VercelError,
+  callSaved, callVercel, isMissingTable, listProjects, loadConnection, reconnectMessage, teamsOf, tokenExpiry, vercelReady, VercelError,
 } from "../_lib/vercel.js";
 
 // @vercel/node の型チェックが auth.getUser を解決できないケースがあるため型だけ緩める
@@ -65,6 +65,17 @@ async function orgRepos(sb: SupabaseClient, orgId: string): Promise<{ repo: stri
     }
   }
   return [...out].map(([repo, names]) => ({ repo, projects: [...names] }));
+}
+
+/** 結びつけを変えたあと、本番のブランチを決め直させる（github_flow_repos の控えを古いものとして扱わせる） */
+async function forgetProd(sb: SupabaseClient, orgId: string, repo?: string) {
+  const { data } = await sb.from("projects").select("id").eq("organization_id", orgId).order("id", { ascending: true });
+  const ids = ((data ?? []) as any[]).map(p => String(p.id));
+  if (!ids.length) return;
+  let q = sb.from("github_flow_repos").update({ prod_checked_at: null }).in("project_id", ids);
+  if (repo) q = q.eq("repo", repo);
+  const { error } = await q;
+  if (error && !isMissingTable(error)) console.error("[vercel] forget prod", error.message);
 }
 
 async function handleStatus(sb: SupabaseClient, orgId: string, res: any) {
@@ -129,6 +140,7 @@ async function handleLink(sb: SupabaseClient, caller: Caller, orgId: string, bod
   if (!projectId) {
     const { error } = await sb.from("vercel_links").delete().eq("organization_id", orgId).eq("repo", repo);
     if (error) throw new Error(error.message);
+    await forgetProd(sb, orgId, repo);
     return res.status(200).json({ ok: true, vercelProjectId: null });
   }
   if (!/^[\w-]{1,100}$/.test(projectId)) throw new HttpError(400, "Vercel のプロジェクトの指定が不正です。");
@@ -144,6 +156,7 @@ async function handleLink(sb: SupabaseClient, caller: Caller, orgId: string, bod
     prod_info: null, url_info: null, linked_by_name: caller.name, linked_at: new Date().toISOString(),
   }, { onConflict: "organization_id,repo" });
   if (error) throw new Error(error.message);
+  await forgetProd(sb, orgId, repo);
   return res.status(200).json({ ok: true, vercelProjectId: String(p.id), vercelProjectName: String(p.name) });
 }
 
@@ -153,6 +166,7 @@ async function handleDisconnect(sb: SupabaseClient, orgId: string, res: any) {
     const { error } = await sb.from(table).delete().eq("organization_id", orgId);
     if (error) throw new Error(error.message);
   }
+  await forgetProd(sb, orgId);
   return res.status(200).json({ ok: true });
 }
 

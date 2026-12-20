@@ -63,7 +63,8 @@ export interface FlowState {
   defaultBranch: string;
   /** 親が1本だけ（main だけ など）。今までと同じ流れで扱う */
   simple: boolean;
-  prod: { branch: string | null; help: FlowProdHelp | null };
+  /** live … 今公開しているブランチ（Vercel 連携のときだけ）。pending … branch に変えたあと、まだ公開されていない */
+  prod: { branch: string | null; help: FlowProdHelp | null; live?: string | null; pending?: boolean };
   /** リリースの判定に使うブランチ（本番のブランチ。分からなければ既定ブランチ） */
   releaseBranch: string;
   /** 親のブランチ → 環境のURL。登録したもの・Vercel から読み取ったもの・GitHub のデプロイの記録のもの、の順に優先する */
@@ -75,6 +76,8 @@ export interface FlowState {
     state: VercelState;
     /** Vercel から読み取った URL（親のブランチ → URL） */
     urls: Record<string, string>;
+    /** Vercel の設定を読めていて、本番のブランチを変えられる */
+    canChangeProd: boolean;
   } | null;
   layerB: boolean;
   /** キーはチケットの id */
@@ -144,6 +147,20 @@ export type FlowUrls = { urls: Record<string, string>; envUrls: Record<string, s
  */
 export function addFlowEnv(p: FlowAt & { name: string; from: string; next: string; adopt?: boolean }) {
   return callGithub<{ ok: true; exists?: boolean; name?: string; created?: boolean }>("flow-env-add", { body: p });
+}
+
+/** 本番のブランチを変える前に出す、今の設定と中身の差。ahead … 新しく入るコミット／behind … 無くなるコミット */
+export interface FlowProdPreview {
+  current: string; live: string | null; pending: boolean; projectName: string;
+  ahead: number | null; behind: number | null;
+  last: { by: string; detail: string; at: string } | null;
+}
+export function previewFlowProd(p: FlowAt & { branch: string }) {
+  return callGithub<FlowProdPreview>("flow-prod-preview", { body: p });
+}
+/** 本番のブランチを変える（オーナー・管理者だけ）。before … 画面で見ていた値。Vercel の今の設定と違えば止まる */
+export function changeFlowProd(p: FlowAt & { branch: string; before: string }) {
+  return callGithub<{ ok: true; branch: string; live: string | null; pending: boolean }>("flow-prod", { body: p });
 }
 
 /** 環境の設定をまとめて書き換える（オーナー・管理者だけ）。before … 画面で見ていた設定（ほかの人の変更を消さないため） */

@@ -51,7 +51,7 @@ import {
   markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
   saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
 } from "../_lib/githubFlow.js";
-import { loadLink, vercelUrls } from "../_lib/vercel.js";
+import { changeProdBranch, loadLink, prodPending, reconnectMessage, vercelProd, VercelError, vercelUrls, type VercelLink } from "../_lib/vercel.js";
 
 const GITHUB_API = "https://api.github.com";
 const UA = "dev-ticket";
@@ -1680,12 +1680,13 @@ async function evaluateDeploy(sb: SupabaseClient, project: any): Promise<DeployE
     gh(token, `/repos/${repo}`).catch(() => null),
   ]);
 
-  let branch: string;
+  let prod: { branch: string; pending: boolean };
   try {
-    branch = await prodBranchOf(sb, token, project.id, repo, repoInfo?.default_branch || project.github_default_branch || "main");
+    prod = await prodBranchOf(sb, token, project.id, repo, repoInfo?.default_branch || project.github_default_branch || "main");
   } catch (e) {
     return { ...base, state: "error", message: "本番のブランチを確認できませんでした。", error: String((e as Error)?.message ?? e).slice(0, 200) };
   }
+  const { branch } = prod;
   base.branch = branch;
   const headCommit = await gh(token, `/repos/${repo}/commits/${encodeURIComponent(branch)}`).catch(() => null);
   const headSha = String(headCommit?.sha ?? "");
@@ -1788,10 +1789,13 @@ async function evaluateDeploy(sb: SupabaseClient, project: any): Promise<DeployE
   return {
     ...common,
     state: "behind", ok: false, deployedRef: ref, deployedSha,
-    behindBy, behindSince, pendingShas,
+    // 本番のブランチを変えたあとは、次の変更が入るまで反映されないのが正しい動き。遅れの知らせは出さない
+    behindBy, behindSince: prod.pending ? null : behindSince, pendingShas,
     pendingPulls: Array.from(pullMap.values()).sort((a, b) => a.number - b.number),
     pendingTickets,
-    message: `本番は ${short} で動いており、${branch} より ${behindBy}コミット遅れています。`,
+    message: prod.pending
+      ? `本番のブランチを ${branch} に変えたあと、まだ反映されていません（未反映 ${behindBy}コミット）。次に ${branch} へ変更が入ったときに、本番へ反映されます。`
+      : `本番は ${short} で動いており、${branch} より ${behindBy}コミット遅れています。`,
     error: null,
   };
 }
@@ -2200,6 +2204,8 @@ export default async function handler(req: any, res: any) {
       case "flow-state": return await handleFlowState(sb, caller, req, res);
       case "flow-url":   return await handleFlowUrl(sb, caller, req, res);
       case "flow-envs":  return await handleFlowEnvs(sb, caller, req, res);
+      case "flow-prod-preview": return await handleFlowProdPreview(sb, caller, req, res);
+      case "flow-prod":  return await handleFlowProd(sb, caller, req, res);
       case "flow-env-add": return await handleFlowEnvAdd(sb, caller, req, res);
       case "flow-reserve": return await handleFlowReserve(sb, caller, req, res);
       case "flow-bundle": return await handleFlowBundle(sb, caller, req, res);
@@ -2612,7 +2618,7 @@ async function evaluateRepoReleases(
   // 「マージ済み」と数えるのは、本番のブランチに入ったものだけ（ENHA2-061-2）。
   // GitHub のデプロイの記録から決め、分からないリポジトリは今までどおり既定ブランチ。
   // 確かめられなかったときは例外になり、この回はこのプロジェクトのチケットを進めない
-  const releaseBranch = await prodBranchOf(sb, token, project.id, repo, repoInfo?.default_branch
+  const { branch: releaseBranch, pending } = await prodBranchOf(sb, token, project.id, repo, repoInfo?.default_branch
     || (entry.isMain ? project.github_default_branch : entry.defaultBranch) || "main");
 
   // ② 明示的に紐付いているのに走査範囲の外だったPRは、番号を指定して引き直す。
@@ -2654,6 +2660,9 @@ async function evaluateRepoReleases(
     // 1件でも本番のブランチへ入っていればリリース済みとして良い
     const merged = (states as PrState[]).filter(s => s.merged && s.base === releaseBranch);
     if (!merged.length) continue;
+    // 本番のブランチを変えたあと、その内容はまだ公開されていない（ENHA2-063-4）。
+    // 層B があれば、実際に公開されているコミットと突き合わせて決める
+    if (pending && !gate) { out.set(t.id, blocked); continue; }
 
     // マージ済みでも、そのマージコミットがまだ本番に入っていなければ進めない（層B）。
     // マージコミットが分からないものも「確認できていない」として見送る。
@@ -5274,13 +5283,15 @@ async function defaultBranchOf(token: string, repo: string, saved: string): Prom
 }
 
 /**
- * 本番のブランチ（ENHA2-061-2）。GitHub のデプロイの記録から決め、分からなければ既定ブランチ。
+ * 本番のブランチ（ENHA2-061-2）。Vercel の設定か GitHub のデプロイの記録から決め、分からなければ既定ブランチ。
+ * pending … 本番のブランチを変えたあとで、その内容がまだ公開されていない（ENHA2-063-4）
  * GitHub を読めず、前に分かった値も無いときは例外を投げる（本番を取り違えたまま先へ進めない）
  */
 async function prodBranchOf(
   sb: SupabaseClient, token: string, projectId: string, repo: string, defaultBranch: string,
-): Promise<string> {
-  return (await prodBranchFor(sb, repoGh(token, repo), projectId, repo, defaultBranch)).branch ?? defaultBranch;
+): Promise<{ branch: string; pending: boolean }> {
+  const p = await prodBranchFor(sb, repoGh(token, repo), projectId, repo, defaultBranch, { strict: true });
+  return { branch: p.branch ?? defaultBranch, pending: p.pending };
 }
 
 /**
@@ -5296,6 +5307,7 @@ async function prodBranchOf(
  * envs・next・entry・base … 親のうちの環境・親ごとの「次に進む先」・最初に入れられる親・環境の先の親（main）。マージできる組み合わせは next で決まる
  * envSettings … 環境の設定（ENHA2-062）。null なら DB の準備がまだなので、画面は環境を追加・編集する入口を出さない
  * vercel  … Vercel 連携（ENHA2-063）。結びつけていなければ null。state が ok 以外なら、画面に「つなぎ直してください」を出す
+ * prod.pending … 本番のブランチを変えたあとで、まだ公開されていない（公開しているのは prod.live）
  * prod.branch が null … デプロイの記録からは分からない。判定には既定ブランチを使い（releaseBranch）、
  *                       画面は prod.help から直し方か理由を出す
  */
@@ -5320,10 +5332,10 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
     ready: true, repo: ctx.repo, parents: topo.parents, defaultBranch,
     envs: topo.envs, next: topo.next, entry: topo.entry, base: topo.base, configured: topo.configured,
     simple: topo.parents.length === 1,
-    prod: { branch: prod.branch, help: prod.help }, releaseBranch: prod.branch ?? defaultBranch,
+    prod: { branch: prod.branch, help: prod.help, live: prod.live, pending: prod.pending }, releaseBranch: prod.branch ?? defaultBranch,
     urls: { ...prod.urls, ...autoUrls, ...envUrls }, envUrls,
     envSettings: topo.ready ? topo.settings : null,
-    vercel: vercel && { state: vercel.conn.state, urls: autoUrls },
+    vercel: vercel && { state: vercel.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel },
     // 本番のブランチに入ったあと、反映を確かめてからクローズにするか（層B）
     layerB: ctx.deployCheckMode === "gate",
     ...flow.view, stopped: flow.stopped, partial: flow.partial,
@@ -5359,6 +5371,66 @@ async function handleFlowUrl(sb: SupabaseClient, caller: Caller, req: any, res: 
   return res.status(200).json({
     ok: true, envUrls: saved.envUrls, urls: { ...saved.recordUrls, ...autoUrls, ...saved.envUrls }, changedAt: saved.changedAt,
   });
+}
+
+/** 本番のブランチを変える操作で共通の準備（ENHA2-063-4）。オーナー・管理者だけ */
+async function flowProdContext(sb: SupabaseClient, caller: Caller, req: any) {
+  if (caller.role !== "owner" && caller.role !== "admin") throw new HttpError(403, "本番のブランチを変えられるのは、オーナーと管理者だけです。");
+  const c = await flowContext(sb, caller, req, "view");
+  const [topo, link] = await Promise.all([readTopo(sb, c.f, c.ctx.id, c.ctx.repo, c.defaultBranch), loadLink(sb, c.ctx.organizationId, c.ctx.repo)]);
+  if (!link) throw new HttpError(409, "このリポジトリは、Vercel のプロジェクトに結びつけていません。外部連携の「Vercel連携」で結びつけてください。");
+  if (link.conn.state !== "ok") throw new HttpError(409, reconnectMessage(link.conn.state));
+  const branch = String(c.body.branch ?? "").trim();
+  if (!topo.parents.includes(branch)) throw new HttpError(400, `「${branch}」は、このリポジトリの親のブランチではありません。`);
+  return { ...c, link: link as VercelLink, branch };
+}
+
+/** Vercel の失敗を、画面に出す理由にする */
+const vercelHttpError = (e: unknown) => (e instanceof VercelError ? new HttpError(e.status, e.message) : e);
+
+/**
+ * POST /api/github/flow-prod-preview { projectId, repo?, branch }
+ *
+ * 本番のブランチを branch に変えたときの、中身の差（コミットの数）を返す。チケットの差は画面が flow-state から出す。
+ * current … Vercel の今の設定。画面はこれを flow-prod の before に渡す
+ * ahead … 新しく本番に入るコミット／behind … 本番から無くなるコミット。比べられなければ null
+ */
+async function handleFlowProdPreview(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const { ctx, f, link, branch } = await flowProdContext(sb, caller, req);
+  const prod = await vercelProd(sb, link, { fresh: true });
+  if (!prod?.branch) throw new HttpError(409, link.conn.state === "ok" ? "Vercel から、本番のブランチの設定を読めませんでした。時間をおいて、もう一度お試しください。" : reconnectMessage(link.conn.state));
+  const cmp = prod.branch === branch ? null
+    : await f(`/compare/${encodeURIComponent(prod.branch)}...${encodeURIComponent(branch)}?per_page=1`).catch(() => null);
+  const { data: last } = await sb.from("github_action_logs").select("actor_name, detail, created_at")
+    .eq("project_id", ctx.id).eq("repo", ctx.repo).eq("action", "change_prod").eq("result", "ok")
+    .order("created_at", { ascending: false }).order("id", { ascending: false }).limit(1);
+  const l = (last as any[] | null)?.[0];
+  return res.status(200).json({
+    current: prod.branch, live: prod.live, pending: prodPending(prod), projectName: link.projectName,
+    ahead: cmp ? Number(cmp.ahead_by ?? 0) : null, behind: cmp ? Number(cmp.behind_by ?? 0) : null,
+    last: l ? { by: l.actor_name ?? "", detail: l.detail ?? "", at: l.created_at } : null,
+  });
+}
+
+/**
+ * POST /api/github/flow-prod { projectId, repo?, branch, before }
+ *
+ * 本番のブランチを変える。Vercel の設定が変わるだけで、公開の内容は次に branch へ変更が入ったときに変わる。
+ * before（画面で見ていた値）と Vercel の今の設定が違えば、変えずに止める
+ */
+async function handleFlowProd(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const { body, ctx, link, branch } = await flowProdContext(sb, caller, req);
+  const before = String(body.before ?? "").trim();
+  if (!before) throw new HttpError(400, "今の本番のブランチ（before）を指定してください。");
+  try {
+    const prod = await changeProdBranch(sb, link, before, branch);
+    await writeLog(sb, ctx, caller, "change_prod", 0, "ok", `${before} → ${branch}`);
+    await touchFlow(sb, ctx.id, ctx.repo);
+    return res.status(200).json({ ok: true, branch, live: prod.live, pending: prodPending(prod) });
+  } catch (e) {
+    await writeLog(sb, ctx, caller, "change_prod", 0, "error", `${before} → ${branch} / ${(e as Error)?.message ?? ""}`);
+    throw vercelHttpError(e);
+  }
 }
 
 /** 環境の設定を変えられるのは、オーナー・管理者だけ（ENHA2-062） */
@@ -5642,7 +5714,7 @@ async function afterFlowMerges(
     const defaultBranch = await defaultBranchOf(token, repo, project.defaultBranch);
     const topo = await readTopo(sb, f, project.id, repo, defaultBranch);
     if (topo.parents.length === 1 && !opts.closeInSimple) return [];
-    const release = (await prodBranchFor(sb, f, project.id, repo, defaultBranch, { parents: topo.heads })).branch ?? defaultBranch;
+    const release = (await prodBranchFor(sb, f, project.id, repo, defaultBranch, { strict: true, parents: topo.heads })).branch ?? defaultBranch;
     const landed = prs.filter(p => !recs.get(Number(p.number))?.pull_down && reachesProd(topo, release, String(p.base?.ref ?? "")));
     if (!landed.length) return [];
 
@@ -5784,7 +5856,11 @@ async function unfinishedElsewhere(
     const rows = await loadFlowRows(sb, project.id, other);
     const { data: saved } = await sb.from("github_flow_repos").select("prod_branch")
       .eq("project_id", project.id).eq("repo", other).maybeSingle();
-    const release = String((saved as any)?.prod_branch || entry.defaultBranch || "main");
+    const link = await loadLink(sb, project.organizationId, other);
+    const set = link && await vercelProd(sb, link, { strict: true });
+    const release = String(set?.branch || (saved as any)?.prod_branch || entry.defaultBranch || "main");
+    // 変えたばかりでまだ公開されていないときは、今公開しているブランチにも入っているかを見る
+    const needs = prodPending(set) ? [release, set!.live!] : [release];
     const edges = edgesOf(rows, other);
     for (const id of ids) {
       const mine = rows.tickets.filter(t => t.ticket_id === id);
@@ -5793,7 +5869,7 @@ async function unfinishedElsewhere(
         if (!b || !t.implemented_at) return false;
         const walked = walkEntries(b.name, t.implemented_at, edges);
         const { head, merged } = commitsOf(rows, b, t.implemented_sha, walked);
-        return walked.has(release) || knownInside(b, [...(head ? [head] : []), ...merged], release);
+        return needs.every(p => walked.has(p) || knownInside(b, [...(head ? [head] : []), ...merged], p));
       });
       if (mine.length && !done) busy.add(id);
     }

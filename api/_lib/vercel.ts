@@ -15,15 +15,17 @@ import { decryptSecret } from "./secretBox.js";
  * 失敗の種類。
  *   format … キーの形が違う（貼り間違い）   token … 間違い・期限切れ・消されたキー（Vercel の応答では区別できない）
  *   scope  … 権限か範囲が足りない           missing … プロジェクト・ブランチなどが無い
+ *   changed … 画面で見ていた値と、Vercel の今の値が違う
  *   input  … 送った内容が断られた           down … Vercel につながらない・混み合っている
  */
-export type VercelFailure = "format" | "token" | "scope" | "missing" | "input" | "down";
+export type VercelFailure = "format" | "token" | "scope" | "missing" | "changed" | "input" | "down";
 
 const MESSAGES: Record<VercelFailure, string> = {
   format: "キーの形が違います。コピーし残しや、余分な文字が無いかを確かめて、貼り直してください。",
   token: "このキーは Vercel で使えません。もう一度コピーして、貼り直してください。同じ結果になるときは、期限が切れているか、消されたキーです。Vercel で新しいキーを作ってください。",
   scope: "このキーでは、権限か範囲が足りません。キーの範囲（Scope）に、対象のチームを選んで作り直してください。作る人にも、そのチームのプロジェクトを変えられる権限が要ります。",
   missing: "Vercel に見つかりませんでした。プロジェクトが消されたか、キーの範囲に入っていません。",
+  changed: "Vercel の設定が先に変わっていました。画面を読み直してください。",
   input: "Vercel に断られました。",
   down: "Vercel につながりませんでした。時間をおいて、もう一度お試しください。",
 };
@@ -34,7 +36,7 @@ export class VercelError extends Error {
   }
   /** 画面に返す HTTP の番号。401 はログイン切れと紛らわしいので使わない */
   get status(): number {
-    return { format: 400, token: 409, scope: 409, missing: 404, input: 400, down: 502 }[this.kind];
+    return { format: 400, token: 409, scope: 409, missing: 404, changed: 409, input: 400, down: 502 }[this.kind];
   }
 }
 
@@ -181,6 +183,7 @@ export async function loadLink(sb: SupabaseClient, organizationId: string | null
 
 /** 控えを使い続ける時間 */
 const INFO_TTL_MS = 10 * 60_000;
+const STRICT_TTL_MS = 30_000;
 /** Vercel が遅いときに画面を待たせる上限（1回の呼び出し） */
 const READ_TIMEOUT_MS = 4_000;
 /** 読めなかったあと、次に試すまで空ける時間。この間は控えだけで表示する */
@@ -220,14 +223,70 @@ export const toProd = (project: any): VercelProd => ({
   live: project?.targets?.production?.meta?.githubCommitRef || null,
 });
 
-/** Vercel に設定してある本番のブランチと、今公開しているブランチ */
-export async function vercelProd(sb: SupabaseClient, link: VercelLink, opts?: { fresh?: boolean }): Promise<VercelProd | null> {
-  return readInfo(link, "prod", link.prodInfo, !opts?.fresh && fresherThan(link.prodInfo?.at, INFO_TTL_MS), async () => {
+/** 設定したブランチの内容が、まだ公開されていないか（変えたあと、そのブランチに次の変更が入るまで） */
+export const prodPending = (p: VercelProd | null | undefined) => !!p?.branch && !!p.live && p.live !== p.branch;
+
+/**
+ * Vercel に設定してある本番のブランチと、今公開しているブランチ。
+ * strict … チケットを進める判定のとき。Vercel の画面で設定が変わっていても取り違えないよう、控えを短い時間しか使わない
+ */
+export async function vercelProd(sb: SupabaseClient, link: VercelLink, opts?: { fresh?: boolean; strict?: boolean }): Promise<VercelProd | null> {
+  const ttl = opts?.strict || prodPending(link.prodInfo) ? STRICT_TTL_MS : INFO_TTL_MS;
+  return readInfo(link, "prod", link.prodInfo, !opts?.fresh && fresherThan(link.prodInfo?.at, ttl), async () => {
     const prod = toProd(await callSaved(sb, link.conn, projectPath(link), { timeoutMs: READ_TIMEOUT_MS }));
     link.prodInfo = prod;
     await saveInfo(sb, link, { prod_info: prod });
     return prod;
   });
+}
+
+/**
+ * 本番のブランチを変える（ENHA2-063-4）。before は画面で見ていた値で、今の設定と違えば変えずに止める。
+ *
+ * ⚠️ Vercel の公式の説明に無い呼び出し方（PATCH /v9/projects/:id/branch）を使う。
+ *    予告なく使えなくなるおそれがあるので、変わったことを必ず読み直して確かめ、だめなときは Vercel の画面での変え方を案内する。
+ */
+export async function changeProdBranch(sb: SupabaseClient, link: VercelLink, before: string, branch: string): Promise<VercelProd> {
+  const read = async () => {
+    const p = await callSaved(sb, link.conn, projectPath(link));
+    const prod = toProd(p);
+    link.prodInfo = prod;
+    await saveInfo(sb, link, { prod_info: prod });
+    return { prod, repo: p?.link?.type === "github" ? `${p.link.org}/${p.link.repo}` : "" };
+  };
+  const now = await read();
+  if (now.repo.toLowerCase() !== link.repo.toLowerCase()) {
+    throw new VercelError("input", `Vercel の「${link.projectName}」は、リポジトリ「${link.repo}」につながっていません。外部連携の「Vercel連携」で、結びつけを確かめてください。`);
+  }
+  if (now.prod.branch !== before) {
+    throw new VercelError("changed", `Vercel の設定が、先に「${now.prod.branch ?? "未設定"}」に変わっていました。上書きせずに止めました。画面を読み直してから、もう一度お試しください。`);
+  }
+  if (branch === before) throw new VercelError("input", `本番のブランチは、もう「${branch}」です。`);
+
+  const byHand = `Vercel の画面（プロジェクト「${link.projectName}」の Settings ＞ Environments ＞ Production ＞ Branch Tracking）で変えられます。`;
+  let failure: unknown = null;
+  try {
+    await callSaved(sb, link.conn, `${projectPath(link)}/branch`, { method: "PATCH", body: { branch } });
+  } catch (e) {
+    failure = e;
+  }
+  // 応答が途中で切れても、変わっていることがある。結果は必ず読み直して決める
+  let after: VercelProd;
+  try {
+    after = (await read()).prod;
+  } catch (e) {
+    throw new VercelError("down", `変わったかどうかを確かめられませんでした。「読み直す」を押して、本番のブランチを確かめてください。（${(e as Error).message}）`);
+  }
+  if (after.branch === branch) {
+    // 本番のドメインが付くブランチが変わったので、URL は読み直す
+    link.urlInfo = null;
+    await saveInfo(sb, link, { url_info: null });
+    return after;
+  }
+  const v = failure instanceof VercelError ? failure : null;
+  if (v?.code === "git_branch_not_found") throw new VercelError("input", `Vercel から、ブランチ「${branch}」が見つかりませんでした。本番のブランチは変わっていません。`);
+  if (v && (v.kind === "scope" || v.kind === "token" || v.kind === "down")) throw new VercelError(v.kind, `${v.message}本番のブランチは変わっていません。`);
+  throw new VercelError("input", `Dev Ticket から変える方法が、Vercel で使えなくなっているおそれがあります。本番のブランチは変わっていません。${byHand}`);
 }
 
 /** ふだん使うドメインを1つ選ぶ。独自のドメインを .vercel.app より優先し、短いもの（サブドメインの少ないもの）を先にする */
