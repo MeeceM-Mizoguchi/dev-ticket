@@ -39,6 +39,8 @@ import { googleExportPlan, textFromGoogleExport, saveFileText } from "../_lib/fi
 //   POST /api/google/import-files     { projectId, fileIds, parentId? }   → { imported, failed, shareFailed }
 //   POST /api/google/convert-existing { fileId }                          → { file, url, fileName }
 //   POST /api/google/export-office    { fileId }                          → { file, fileName }
+//   POST /api/google/download-temp    { fileId }                          → { url, path }（ENHA2-058 フォルダごとダウンロード）
+//   POST /api/google/download-temp-done { path }                          → { ok }
 //   POST /api/google/rename           { fileId, newName }                 → { ok }
 //   POST /api/google/rename-project-folder { projectId, oldName }         → { renamed, skipped, reason }
 //   POST /api/google/trash            { fileId } / { folderId }           → { trashed, failed }
@@ -121,6 +123,14 @@ function withDrawioExt(name: string): string {
 //   サーバー間の通信なので CORS は関係なく、受け取る body も小さいまま済む。
 const RESUMABLE_URL = "https://www.googleapis.com/upload/drive/v3/files";
 const STAGING_BUCKET = "project-files";
+
+// フォルダごとダウンロード（ENHA2-058）で、Googleのファイルの中身を一時的に置く場所。
+// 関数の応答には大きさの上限（4.5MB）があるので、ここに置いて短命の署名付きURLを渡す。
+// 受け取ったら download-temp-done で消す。画面が途中で閉じられて残ったものは、次の download-temp が片付ける。
+// 残るものではなく project_files にも行を作らないので、容量（fileQuotaBlocker）は見ない。
+const DOWNLOAD_TEMP_DIR = "_download-temp";
+const DOWNLOAD_TEMP_URL_SEC = 120;
+const DOWNLOAD_TEMP_KEEP_MS = 15 * 60 * 1000;
 
 // ── state の署名 ────────────────────────────────────────────
 // oauth-start は「ログイン中のユーザーからのPOST」で受け、認可URLをJSONで返す。
@@ -986,6 +996,30 @@ async function grantEmailOnFile(
   return { ok: false, reason };
 }
 
+/**
+ * ファイルボックスのGoogleファイルの中身を読み出す（export-office / download-temp 共通）。
+ * 404 はそのトークンから見えないだけなので、次の候補（candidatesFor の順）で試す。
+ */
+async function readDriveFile(
+  ctx: GrantContext, uploadedBy: string, path: string, doing: string,
+): Promise<Buffer<ArrayBuffer>> {
+  let lastError: unknown = null;
+  for (const userId of ctx.candidatesFor(uploadedBy)) {
+    const accessToken = await ctx.tokenOf(userId);
+    if (!accessToken) continue;
+    try {
+      return await downloadDrive(accessToken, path, doing);
+    } catch (e) {
+      lastError = e;
+      if (e instanceof HttpError && e.status === 404) continue;
+      throw e;
+    }
+  }
+  if (lastError instanceof HttpError) throw lastError;
+  throw new HttpError(400,
+    "このファイルを読み出せるGoogleアカウントが見つかりません（作成者のGoogle連携が切れている可能性があります）");
+}
+
 // ── 権限付与の記録（ensure-access の省略用） ────────────────
 // 開くたびに Drive へ権限付与を頼むと毎回1秒ほど待たされるので、付けたことを記録して2回目以降は省く。
 // Google 側で手動で共有を外されても DevTicket は気づけないため、記録には期限を設けて定期的に付け直す。
@@ -1546,29 +1580,10 @@ export default async function handler(req: any, res: any) {
         return res.status(403).json({ error: "この組織ではGoogleドライブ連携が有効になっていません" });
       }
 
-      // 中身を読み出す。404 はそのトークンから見えないだけなので次の候補で試す
       const exportMime = GOOGLE_EXPORT[kind];
       const exportPath = `/files/${encodeURIComponent(String(src.external_id))}/export?mimeType=${encodeURIComponent(exportMime)}`;
       const ctx = await grantContext(sb, orgId, cfg, profile.id);
-      let bytes: Buffer<ArrayBuffer> | null = null;
-      let lastError: unknown = null;
-      for (const userId of ctx.candidatesFor(String(src.uploaded_by ?? ""))) {
-        const accessToken = await ctx.tokenOf(userId);
-        if (!accessToken) continue;
-        try {
-          bytes = await downloadDrive(accessToken, exportPath, "Office形式に変換");
-          break;
-        } catch (e) {
-          lastError = e;
-          if (e instanceof HttpError && e.status === 404) continue;
-          throw e;
-        }
-      }
-      if (!bytes) {
-        if (lastError instanceof HttpError) throw lastError;
-        throw new HttpError(400,
-          "このファイルを読み出せるGoogleアカウントが見つかりません（作成者のGoogle連携が切れている可能性があります）");
-      }
+      const bytes = await readDriveFile(ctx, String(src.uploaded_by ?? ""), exportPath, "Office形式に変換");
 
       // Office文書は storage に実体を持つので、容量の上限を見る（Googleファイルのままなら使わない）
       const quotaBlocker = await fileQuotaBlocker(sb, String(src.project_id), bytes.length);
@@ -1612,6 +1627,74 @@ export default async function handler(req: any, res: any) {
       }
 
       return res.json({ file: inserted, fileName });
+    }
+
+    // ── フォルダごとダウンロード用に、Googleのファイルの中身を渡す（ENHA2-058） ──
+    // 読み出せる範囲は export-office と同じ（ファイルボックスで見られる人なら、作成者などのトークンで読む）。
+    // 元ファイルのまま追加したもの（BRU20-002）は、見られる相手を Googleドライブ側で決めているので渡さない。
+    if (action === "download-temp") {
+      const fileId = String(body.fileId ?? "");
+      if (!fileId) return res.status(400).json({ error: "fileId が必要です" });
+
+      const { data: src } = await sb.from("project_files")
+        .select("project_id, file_name, file_type, is_folder, external_provider, external_id, external_linked, uploaded_by, owner_id, acl_id")
+        .eq("id", fileId).maybeSingle();
+      if (!src) return res.status(404).json({ error: "ファイルが見つかりません" });
+      if (!(await isMember(sb, String(src.project_id), profile))) return res.status(403).json({ error: "Forbidden" });
+      if (!(await canSeeFile(sb, profile, src))) return res.status(404).json({ error: "ファイルが見つかりません" });
+      if (src.is_folder || src.external_provider !== "google" || !src.external_id) {
+        return res.status(400).json({ error: "Googleドライブ上のファイルではありません" });
+      }
+      if (src.external_linked) {
+        return res.status(400).json({ error: "Googleドライブの元のファイルへのリンクのため、ダウンロードできません" });
+      }
+      const type = String(src.file_type ?? "");
+      const kind = Object.keys(MIME).find(k => MIME[k] === type) ?? null;
+      if (!kind && type.startsWith("application/vnd.google-apps.")) {
+        return res.status(400).json({ error: "この形式は書き出せません" });
+      }
+
+      const { data: project } = await sb.from("projects")
+        .select("organization_id").eq("id", String(src.project_id)).maybeSingle();
+      const orgId = project?.organization_id ? String(project.organization_id) : "";
+      const cfg = await orgConfig(sb, orgId || null);
+      if (!orgId || cfg.mode === "off") {
+        return res.status(403).json({ error: "この組織ではGoogleドライブ連携が有効になっていません" });
+      }
+
+      const gid = encodeURIComponent(String(src.external_id));
+      const ctx = await grantContext(sb, orgId, cfg, profile.id);
+      const bytes = await readDriveFile(ctx, String(src.uploaded_by ?? ""),
+        kind ? `/files/${gid}/export?mimeType=${encodeURIComponent(GOOGLE_EXPORT[kind])}` : `/files/${gid}?alt=media&supportsAllDrives=true`,
+        "ダウンロード");
+
+      const bucket = sb.storage.from(STAGING_BUCKET);
+      const dir = `${DOWNLOAD_TEMP_DIR}/${profile.id}`;
+      // 前に受け取られずに残ったものを片付ける。失敗しても、今回のダウンロードは止めない
+      const { data: left } = await bucket.list(dir, { limit: 100, sortBy: { column: "created_at", order: "asc" } });
+      const stale = (left ?? []).filter(o => o.created_at && Date.now() - new Date(o.created_at).getTime() > DOWNLOAD_TEMP_KEEP_MS);
+      if (stale.length > 0) await bucket.remove(stale.map(o => `${dir}/${o.name}`));
+
+      const path = `${dir}/${Date.now()}_${crypto.randomBytes(12).toString("hex")}`;
+      const { error: upErr } = await bucket.upload(path, bytes, { contentType: "application/octet-stream", upsert: false });
+      if (upErr) throw new HttpError(502, `ファイルを用意できませんでした（${upErr.message}）`);
+      const { data: signed, error: signErr } = await bucket.createSignedUrl(path, DOWNLOAD_TEMP_URL_SEC);
+      if (signErr || !signed?.signedUrl) {
+        await bucket.remove([path]);
+        throw new HttpError(502, "ファイルを用意できませんでした");
+      }
+      return res.json({ url: signed.signedUrl, path });
+    }
+
+    // 受け取り終わった一時ファイルを消す。消せるのは、自分のダウンロード用に置いたものだけ
+    if (action === "download-temp-done") {
+      const path = String(body.path ?? "");
+      const prefix = `${DOWNLOAD_TEMP_DIR}/${profile.id}/`;
+      if (!path.startsWith(prefix) || !/^\d+_[0-9a-f]+$/.test(path.slice(prefix.length))) {
+        return res.status(400).json({ error: "path が正しくありません" });
+      }
+      await sb.storage.from(STAGING_BUCKET).remove([path]);
+      return res.json({ ok: true });
     }
 
     // ── 既存の Driveファイルを取り込む ──────────────────
