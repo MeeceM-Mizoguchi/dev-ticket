@@ -93,7 +93,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   repo: string; repos: ProjectGithubRepo[]; onRepo: (repo: string) => void;
 }) {
   const { toast } = useToast();
-  const { flow, status, error, reloading, load, applyUrls, applyDb } = useFlowState(projectId, repo);
+  const { flow, status, error, reloading, load, applyUrls, applyDb } = useFlowState(projectId, repo, { auto: true });
   const perms = useGithubAccess(projectSlug).perms;
   const canMerge = perms?.merge === "write" && perms?.pull === "write";
   const canCreateBranch = perms?.branch === "write";
