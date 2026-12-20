@@ -6,14 +6,14 @@
 //   ・ScheduleChip    … 「予約中」「送信できませんでした」のラベル
 //
 // 時刻は日本時間。候補の一覧は、モーダルの中で開いても枠に切られないよう body の直下に出す（AnchoredMenu）。
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { ChevronDown, Clock, Loader2 } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { DatePicker } from "@/app/components/shared/DatePicker";
 import { labelCls } from "@/app/lib/helpers";
-import { submitOnEnter } from "@/app/lib/submitKey";
+import { isPlainEnter } from "@/app/lib/submitKey";
 import {
   SCHEDULE_STEP_MINUTES, TIME_OPTIONS, buildSchedule, formatTime, jstParts, jstToday, parseTimeInput, scheduleLabel,
 } from "@/app/lib/requests";
@@ -175,7 +175,10 @@ export function ScheduleDialog({ title, submitLabel, initial, dueDate, note, zIn
   );
 }
 
-/** 時刻の欄。5分刻みの候補から選ぶほか、手でも入れられる（例 9:05）。Enter は日本語入力の確定を拾わない */
+/**
+ * 時刻の欄。5分刻みの候補から選ぶほか、手でも入れられる（例 9:05）。Enter は日本語入力の確定を拾わない。
+ * KAIZEN202612-047 候補が開いているときの Enter は閉じるだけ。閉じた状態でもう1回押すと onEnter（送信）
+ */
 function TimeField({ value, onChange, onEnter }: { value: string; onChange: (v: string) => void; onEnter: () => void }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -199,12 +202,23 @@ function TimeField({ value, onChange, onEnter }: { value: string; onChange: (v: 
   // 欄を離れたら、読める形（9:05）にそろえる
   const normalize = () => { if (parsed) onChange(current); };
 
+  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (!isPlainEnter(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // 押しっぱなしで続けて入る Enter は、候補を閉じたあとの送信につながるので拾わない
+    if (e.repeat) return;
+    normalize();
+    if (open) { setOpen(false); return; }
+    onEnter();
+  };
+
   return (
     <div ref={wrapRef}>
       <div style={{ display: "flex", alignItems: "center", background: "#FFF", border: `1.5px solid ${open ? "#059669" : "rgba(5,150,105,0.35)"}`, borderRadius: 10, padding: "0 10px", boxShadow: open ? "0 0 0 3px rgba(5,150,105,0.12)" : "none" }}>
-        <input value={value} onChange={e => onChange(e.target.value)} onFocus={() => setOpen(true)} onClick={() => setOpen(true)}
+        <input value={value} onChange={e => { onChange(e.target.value); setOpen(true); }} onFocus={() => setOpen(true)} onClick={() => setOpen(true)}
           onBlur={normalize} placeholder="9:05" inputMode="numeric" aria-label="時刻" data-schedule-time=""
-          onKeyDown={submitOnEnter(() => { normalize(); setOpen(false); onEnter(); })}
+          onKeyDown={handleKeyDown}
           style={{ flex: 1, minWidth: 0, border: "none", outline: "none", background: "transparent", fontSize: 13, padding: "8.5px 0", fontFamily: "var(--font-mono)", color: "#1A1714" }} />
         <Clock style={{ width: 14, height: 14, color: "#059669", flexShrink: 0 }} />
       </div>
