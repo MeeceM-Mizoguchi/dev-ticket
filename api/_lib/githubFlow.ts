@@ -257,6 +257,68 @@ export async function saveEnvUrl(
   return { envUrls, recordUrls: (data as any)?.prod_help?.urls ?? {}, changedAt: (data as any)?.changed_at ?? null };
 }
 
+// ── 環境の設定（ENHA2-062）────────────────────────────────────
+
+/** 環境のブランチと、次に進む先（ほかの環境か main） */
+export interface FlowEnv { name: string; next: string }
+
+/** 固定で扱う親のブランチ。環境の設定では、追加・編集・削除しない */
+export const FIXED_PARENTS = ["main", "production"] as const;
+/** 設定が無いリポジトリで、GitHub にあれば環境として扱うブランチ（進む順） */
+const DEFAULT_ENVS = ["dev", "stg"];
+export const ENV_MAX = 20;
+
+const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+/**
+ * 保存してある環境の設定。list が null なら設定なし。
+ * ready が false … 列がまだ無い（add_github_flow_envs_ENHA2-062.sql の実行前）。
+ * 読めなかったときは投げる（設定なしと取り違えると、環境の流れが変わってしまう）
+ */
+export async function loadFlowEnvs(sb: SupabaseClient, projectId: string, repo: string): Promise<{ ready: boolean; list: FlowEnv[] | null }> {
+  const { data, error } = await sb.from("github_flow_repos").select("envs")
+    .eq("project_id", projectId).eq("repo", repo).maybeSingle();
+  if (error) {
+    if (["42703", "42P01", "PGRST205"].includes(String(error.code))) return { ready: false, list: null };
+    throw new Error(error.message);
+  }
+  const raw = (data as any)?.envs;
+  return { ready: true, list: Array.isArray(raw) ? raw.map((e: any) => ({ name: String(e?.name ?? ""), next: String(e?.next ?? "") })).filter(e => e.name) : null };
+}
+
+/** 環境の設定を書く。目印も進めて、開いている画面に読み直させる */
+export async function saveFlowEnvs(sb: SupabaseClient, projectId: string, repo: string, envs: FlowEnv[]) {
+  const { error } = await sb.from("github_flow_repos").upsert(
+    { project_id: projectId, repo, envs, changed_at: new Date().toISOString() }, { onConflict: "project_id,repo" });
+  if (error) throw new Error(error.message);
+}
+
+/** 環境の並びと「次に進む先」の誤り。無ければ null。base … 環境の先にある親（ふつうは main） */
+export function envListError(list: FlowEnv[], base: string): string | null {
+  if (list.length > ENV_MAX) return `環境は ${ENV_MAX} 個までです。`;
+  const next = new Map<string, string>();
+  for (const e of list) {
+    if ([...FIXED_PARENTS, base].some(p => p && sameName(p, e.name))) return `「${e.name}」は、もとからある親のブランチなので、環境として追加・編集できません。`;
+    if ([...next.keys()].some(n => sameName(n, e.name))) return `環境「${e.name}」は既にあります。別の名前にしてください。`;
+    next.set(e.name, e.next);
+  }
+  for (const e of list) {
+    if (e.next === e.name) return `「${e.name}」の次に進む先に、自分自身は選べません。`;
+    if (e.next !== base && !next.has(e.next)) {
+      return base ? `「${e.name}」の次に進む先は、ほかの環境か ${base} から選んでください。`
+        : "環境の先に進める main がリポジトリにありません。main を作ってから、もう一度お試しください。";
+    }
+  }
+  for (const e of list) {
+    const path = [e.name];
+    for (let to = e.next; next.has(to); to = next.get(to)!) {
+      if (path.includes(to)) return `次に進む先が輪になっています（${[...path.slice(path.indexOf(to)), to].join(" → ")}）。最後は ${base} に進むようにしてください。`;
+      path.push(to);
+    }
+  }
+  return null;
+}
+
 /** ブランチの中のチケット。まとめのブランチは、中の開発ブランチのチケット全部 */
 export function ticketIdsOf(rows: FlowRows, name: string): string[] {
   const b = rows.branches.find(x => x.name === name);
@@ -277,6 +339,77 @@ export async function readHead(gh: FlowGh, name: string): Promise<string> {
     if (statusOf(e) === 404) return "";
     throw e;
   }
+}
+
+/** 親のブランチの並びとつながり */
+export interface FlowTopo {
+  /** リポジトリにある親のブランチ → 先頭のコミット（進む順。環境 → main → production） */
+  heads: Map<string, string>;
+  /** heads のキー */
+  parents: string[];
+  /** 親のうちの環境（main・production・既定ブランチ以外） */
+  envs: string[];
+  /** 親 → 次に進む親。最後の親には無い */
+  next: Record<string, string>;
+  /** 環境の先にある親（main。無ければ production、それも無ければ既定ブランチ）。無ければ空 */
+  base: string;
+  /** 環境の設定。設定が無ければ、今の dev・stg を設定の形にしたもの */
+  settings: FlowEnv[];
+  /** 環境の設定を保存してあるか */
+  configured: boolean;
+  /** 設定を保存できるか（列があるか） */
+  ready: boolean;
+}
+
+/**
+ * 親のブランチの並びとつながりを読む。
+ *   設定なし … dev → stg → main → production のうち、GitHub にあるものを並べた一本道（今までと同じ）
+ *   設定あり … 保存した環境が、それぞれの「次に進む先」へ進む。GitHub に無い環境は飛ばして、その次へつなぐ
+ */
+export async function readTopo(sb: SupabaseClient, gh: FlowGh, projectId: string, repo: string, defaultBranch: string): Promise<FlowTopo> {
+  const { ready, list } = await loadFlowEnvs(sb, projectId, repo);
+  const wanted = list ? list.map(e => e.name) : DEFAULT_ENVS;
+  const all = [...wanted, ...FIXED_PARENTS];
+  const shas = new Map<string, string>();
+  (await Promise.all(all.map(n => readHead(gh, n)))).forEach((sha, i) => { if (sha) shas.set(all[i], sha); });
+  const live = wanted.filter(n => shas.has(n));
+  let trunk: string[] = FIXED_PARENTS.filter(n => shas.has(n));
+  // main も production も無いリポジトリ（master だけ など）は、既定ブランチを環境の先の親として扱う。
+  // 設定が無く dev・stg だけがあるときは、今までどおり足さない
+  if (!trunk.length && defaultBranch && !wanted.includes(defaultBranch) && (list || !live.length)) {
+    const sha = await readHead(gh, defaultBranch);
+    if (sha) { shas.set(defaultBranch, sha); trunk = [defaultBranch]; }
+  }
+  const base = trunk[0] ?? "";
+
+  const next: Record<string, string> = {};
+  const envs: string[] = [];
+  if (list) {
+    const to = new Map(list.map(e => [e.name, e.next]));
+    for (const n of live) {
+      const seen = new Set([n]);
+      let t = to.get(n)!;
+      while (to.has(t) && !shas.has(t) && !seen.has(t)) { seen.add(t); t = to.get(t)!; }
+      const target = live.includes(t) && !seen.has(t) ? t : base;
+      if (target) next[n] = target;
+    }
+    // 進む順に並べる（同じ段の中は、保存した順）
+    const rest = [...live];
+    while (rest.length) {
+      const i = rest.findIndex(n => !rest.some(x => x !== n && next[x] === n));
+      envs.push(...rest.splice(Math.max(i, 0), 1));
+    }
+  } else {
+    envs.push(...live);
+    live.forEach((n, i) => { const t = live[i + 1] ?? base; if (t) next[n] = t; });
+  }
+  if (trunk.length > 1) next[trunk[0]] = trunk[1];
+
+  const parents = [...envs, ...trunk];
+  return {
+    heads: new Map(parents.map(n => [n, shas.get(n)!])), parents, envs, next, base,
+    settings: list ?? live.map(n => ({ name: n, next: next[n] ?? base })), configured: !!list, ready,
+  };
 }
 
 /** リポジトリにある親のブランチと、その先頭のコミット（進む順） */

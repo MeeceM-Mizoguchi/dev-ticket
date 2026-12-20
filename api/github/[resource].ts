@@ -47,9 +47,9 @@ import crypto from "crypto";
 import dns from "dns";
 import { authenticateApiKey, SCOPE_LABEL, type ApiKeyRow } from "../_lib/apiKeyAuth.js";
 import {
-  addFlowTickets, commitsOf, edgesOf, FIX_BRANCH_RE, FLOW_PARENTS, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, knownInside, loadEnvUrls, loadFlowRows, lowerParents,
-  markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readParents, releaseFlowTickets, saveEnvUrl, saveFlowBranch,
-  saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, walkEntries, type FlowBranchRow, type FlowGh, type FlowMergeRow,
+  addFlowTickets, commitsOf, edgesOf, envListError, FIX_BRANCH_RE, FLOW_PARENTS, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, knownInside, loadEnvUrls, loadFlowRows, lowerParents,
+  markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readParents, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
+  saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
 } from "../_lib/githubFlow.js";
 
 const GITHUB_API = "https://api.github.com";
@@ -2198,6 +2198,7 @@ export default async function handler(req: any, res: any) {
       case "branches": return await handleBranches(sb, caller, req, res);
       case "flow-state": return await handleFlowState(sb, caller, req, res);
       case "flow-url":   return await handleFlowUrl(sb, caller, req, res);
+      case "flow-envs":  return await handleFlowEnvs(sb, caller, req, res);
       case "flow-reserve": return await handleFlowReserve(sb, caller, req, res);
       case "flow-bundle": return await handleFlowBundle(sb, caller, req, res);
       case "flow-pull":  return await handleFlowPull(sb, caller, req, res);
@@ -5290,6 +5291,7 @@ async function prodBranchOf(
  * reload … 本番のブランチも決め直す（画面の「読み直す」）
  * urls    … 環境の URL。登録したもの（envUrls）を優先し、無ければデプロイの記録の URL
  * envUrls … 登録した URL だけ。null なら DB の準備がまだなので、画面は登録の入口を出さない
+ * envSettings … 環境の設定（ENHA2-062）。null なら DB の準備がまだなので、画面は環境を追加・編集する入口を出さない
  * prod.branch が null … デプロイの記録からは分からない。判定には既定ブランチを使い（releaseBranch）、
  *                       画面は prod.help から直し方か理由を出す
  */
@@ -5308,11 +5310,13 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
   const flow = await readFlow(sb, f, ctx.id, ctx.repo, defaultBranch, { light: req.query?.light === "1" });
   const parents = Array.from(flow.parents.keys());
   const prod = await prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { fresh: req.query?.reload === "1", parents: flow.parents });
+  const topo = await readTopo(sb, f, ctx.id, ctx.repo, defaultBranch);
   return res.status(200).json({
     ready: true, repo: ctx.repo, parents, defaultBranch,
     simple: parents.length === 1,
     prod: { branch: prod.branch, help: prod.help }, releaseBranch: prod.branch ?? defaultBranch,
     urls: { ...prod.urls, ...envUrls }, envUrls,
+    envSettings: topo.ready ? topo.settings : null,
     // 本番のブランチに入ったあと、反映を確かめてからクローズにするか（層B）
     layerB: ctx.deployCheckMode === "gate",
     ...flow.view, stopped: flow.stopped, partial: flow.partial,
@@ -5345,6 +5349,62 @@ async function handleFlowUrl(sb: SupabaseClient, caller: Caller, req: any, res: 
   return res.status(200).json({
     ok: true, envUrls: saved.envUrls, urls: { ...saved.recordUrls, ...saved.envUrls }, changedAt: saved.changedAt,
   });
+}
+
+/** 環境の設定を変えられるのは、オーナー・管理者だけ（ENHA2-062） */
+function assertFlowAdmin(caller: Caller) {
+  if (caller.role !== "owner" && caller.role !== "admin") {
+    throw new HttpError(403, "環境を追加・編集できるのは、オーナーと管理者だけです。");
+  }
+}
+
+const sameEnvs = (a: FlowEnv[], b: FlowEnv[]) => JSON.stringify(a.map(e => [e.name, e.next])) === JSON.stringify(b.map(e => [e.name, e.next]));
+
+/** 環境の設定を変える操作で共通の準備。SQL を当てる前は理由を付けて止める */
+async function flowEnvContext(sb: SupabaseClient, caller: Caller, req: any) {
+  assertFlowAdmin(caller);
+  const c = await flowContext(sb, caller, req, "view");
+  const topo = await readTopo(sb, c.f, c.ctx.id, c.ctx.repo, c.defaultBranch);
+  if (!topo.ready) throw new HttpError(409, "環境を追加・編集する準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。");
+  return { ...c, topo };
+}
+
+/** 新しく環境にするブランチの名前の誤り。無ければ null */
+async function envNameError(sb: SupabaseClient, ctx: ProjectCtx, name: string): Promise<string | null> {
+  const bad = branchNameError(name);
+  if (bad) return bad;
+  if (FIX_BRANCH_RE.test(name)) return `「${name}」は、コンフリクトを直すための一時的なブランチの名前なので、環境には使えません。`;
+  const rec = await findFlowBranch(sb, ctx.id, ctx.repo, name);
+  return rec ? `「${name}」は、${rec.kind === "bundle" ? "まとめのブランチ" : "開発ブランチ"}として使われています（前に使った名前も使えません）。別の名前にしてください。` : null;
+}
+
+/**
+ * POST /api/github/flow-envs { projectId, repo?, envs: [{ name, next }], before: [{ name, next }] }
+ *
+ * 環境の設定（名前・並び順・次に進む先）をまとめて書き換える（ENHA2-062-1）。オーナー・管理者だけ。
+ * before … 画面で見ていた設定。今の設定と違えば、ほかの人の変更を消さないように止める。
+ * 一覧から外しても、GitHub のブランチは消さない。新しく足せるのは、GitHub に既にあるブランチだけ
+ */
+async function handleFlowEnvs(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const { body, ctx, f, topo } = await flowEnvContext(sb, caller, req);
+  const parse = (raw: unknown): FlowEnv[] => (Array.isArray(raw) ? raw : []).map(e => ({
+    name: String((e as any)?.name ?? "").trim(), next: String((e as any)?.next ?? "").trim(),
+  }));
+  if (!Array.isArray(body.envs)) throw new HttpError(400, "環境の設定が不正です。");
+  const envs = parse(body.envs);
+  if (!Array.isArray(body.before) || !sameEnvs(parse(body.before), topo.settings)) {
+    throw new HttpError(409, "ほかの人が環境の設定を変えました。画面を読み直してから、もう一度お試しください。");
+  }
+  const bad = envListError(envs, topo.base);
+  if (bad) throw new HttpError(400, bad);
+  for (const { name } of envs.filter(e => !topo.settings.some(x => x.name === e.name))) {
+    const err = await envNameError(sb, ctx, name);
+    if (err) throw new HttpError(400, err);
+    if (!await readHead(f, name)) throw new HttpError(409, `ブランチ「${name}」が GitHub にありません。`);
+  }
+  await saveFlowEnvs(sb, ctx.id, ctx.repo, envs);
+  await writeLog(sb, ctx, caller, "update_envs", 0, "ok", envs.map(e => `${e.name} → ${e.next}`).join(" / ") || "環境なし");
+  return res.status(200).json({ ok: true, envs });
 }
 
 /**
