@@ -34,6 +34,8 @@ export interface FlowMergeRequest {
   unfinished?: string[];
   /** 全部のチケットに PR が無い（マージすると、実装し終えたものとして進む） */
   allUnfinished?: boolean;
+  /** 直接入れた直しを取り込むとき。環境ごとの、まだ入っていない直し。この中から、取り込む環境を選ぶ（ENHA2-062-4） */
+  envs?: { name: string; wbs: string[] }[];
   /** 前にコンフリクトで止まったもの。止まった状態から開く（「AI で直す」を押せる） */
   stopped?: { url: string; message: string | null };
 }
@@ -55,9 +57,14 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
   onChanged: () => void;
 }) {
   const bundles = flow.bundles;
-  const first = request.links[0];
-  const finalInto = request.links[request.links.length - 1].into;
-  const pullDown = !!first.pullDown;
+  const pullDown = !!request.links[0].pullDown;
+  // 取り込む環境。はじめはどれも選ばない（自動では取り込まない）。main へ戻す分は選ばせず、いつも先に行う
+  const envs = request.envs ?? [];
+  const [picked, setPicked] = useState<string[]>([]);
+  const baseLink = envs.length ? request.links.find(l => !envs.some(e => e.name === l.into)) : undefined;
+  const links = envs.length ? request.links.filter(l => l === baseLink || picked.includes(l.into)) : request.links;
+  const first = links[0] ?? request.links[0];
+  const finalInto = (links[links.length - 1] ?? first).into;
 
   const [mode, setMode] = useState<Mode>(!request.choose ? "direct" : bundles.length ? "bundle" : canCreateBranch ? "newBundle" : "direct");
   const [bundleSel, setBundleSel] = useState(bundles[0]?.name ?? "");
@@ -90,11 +97,13 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
         : nameTaken ? "この名前のブランチは既にあります。別の名前にするか、「既にあるまとめのブランチに入れる」を選んでください。"
           : branchNameError(newName)
       : mode === "bundle" && !bundles.some(b => b.name === bundleSel) ? "まとめのブランチを選んでください。" : null;
+  const noEnv = envs.length > 0 && !picked.length;
   const via = !request.choose || mode === "direct" ? "" : mode === "newBundle" ? newName : bundleSel;
   const toProd = reachesProd(flow, finalInto) && !pullDown;
 
   // まだ PR の無いチケットは、一緒に進めると選んだときだけ数える
-  const wbs = request.allUnfinished || finish ? request.wbs : request.wbs.filter(w => !request.unfinished?.includes(w));
+  const wbs = envs.length ? request.wbs.filter(w => baseLink || envs.some(e => picked.includes(e.name) && e.wbs.includes(w)))
+    : request.allUnfinished || finish ? request.wbs : request.wbs.filter(w => !request.unfinished?.includes(w));
 
   const draw = () => {
     const r = run.current;
@@ -181,11 +190,11 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
   };
 
   const start = () => {
-    if (busyRef.current || chooseError) return;
-    const links = via ? [{ from: first.from, into: via }, { from: via, into: finalInto }] : request.links;
+    if (busyRef.current || chooseError || noEnv) return;
+    const todo: FlowLink[] = via ? [{ from: first.from, into: via }, { from: via, into: finalInto }] : links;
     run.current = {
-      links, create: request.choose && mode === "newBundle" ? newName : null, created: false,
-      states: links.map(l => ({ pr: "pending", merge: "pending", number: l.number })),
+      links: todo, create: request.choose && mode === "newBundle" ? newName : null, created: false,
+      states: todo.map(l => ({ pr: "pending", merge: "pending", number: l.number })),
     };
     void proceed();
   };
@@ -234,7 +243,8 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
     : phase === "conflict" ? "コンフリクトで、マージが止まりました。"
       : phase === "reason" ? "失敗しているチェックがあるため、マージを止めました。"
         : phase === "error" ? "マージが途中で止まりました。"
-          : pullDown ? "直接入れた直しを、下の親のブランチへ順にマージします。" : "以下のブランチをマージします。";
+          : envs.length ? "直接入れた直しを、選んだ環境に取り込みます。"
+            : pullDown ? "直接入れた直しを、下の親のブランチへマージします。" : "以下のブランチをマージします。";
 
   return createPortal(
     <DialogShell title={title} onClose={onClose} busy={running || fixing} confirmClose={phase !== "done"} minHeight={0}
@@ -251,7 +261,7 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
           <PrimaryBtn onClick={() => void proceed()}>もう一度試す</PrimaryBtn>
         </> : <>
           <BtnSecondary onClick={onClose} disabled={running}>キャンセル</BtnSecondary>
-          <PrimaryBtn onClick={start} disabled={!!chooseError} loading={running}>マージする</PrimaryBtn>
+          <PrimaryBtn onClick={start} disabled={!!chooseError || noEnv} loading={running}>マージする</PrimaryBtn>
         </>}>
       <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
         <p style={{ fontSize: 13, color: C.text }}>{lead}</p>
@@ -259,14 +269,31 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
         {phase !== "done" && (
           <div style={{ background: "#F9FAFB", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10, padding: "12px 14px", display: "flex", flexDirection: "column", gap: 7 }}>
             {row("リポジトリ", repo)}
-            {pullDown && request.links.length > 1
-              ? row("マージの順番", request.links.map((l, i) => <div key={i}>{i + 1}. {code(l.from)} → {code(l.into)}</div>))
+            {noEnv ? null : pullDown && links.length > 1
+              ? row("マージの順番", links.map((l, i) => <div key={i}>{i + 1}. {code(l.from)} → {code(l.into)}</div>))
               : <>
                 {row("マージ元", <>{code(first.from)}{flow.parents.includes(first.from) ? "（丸ごと）" : ""}</>)}
                 {via && row("経由", <>{code(via)}（まとめのブランチ）</>)}
                 {row("マージ先", <>{code(finalInto)}{finalInto === flow.prod.branch ? "（本番）" : ""}</>)}
               </>}
-            {row(pullDown ? "チケット" : "入るチケット", wbs.join("・") || "—")}
+            {!noEnv && row(pullDown ? "チケット" : "入るチケット", wbs.join("・") || "—")}
+          </div>
+        )}
+
+        {phase === "confirm" && envs.length > 0 && (
+          <div role="group" aria-label="取り込む環境" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <p style={{ fontSize: 12.5, fontWeight: 700, color: C.text }}>取り込む環境（複数選べます）</p>
+            {envs.map(e => (
+              <label key={e.name} style={{ ...radioLabel, display: "flex", width: "fit-content", alignItems: "flex-start", fontSize: 12.5 }}>
+                <input type="checkbox" checked={picked.includes(e.name)} style={{ marginTop: 3, accentColor: C.green }}
+                  onChange={ev => { const on = ev.target.checked; setPicked(v => (on ? [...v, e.name] : v.filter(x => x !== e.name))); }} />
+                <span style={{ wordBreak: "break-word" }}>{code(e.name)}<span style={{ color: C.sub }}>（まだ入っていない直し：{e.wbs.join("・") || "—"}）</span></span>
+              </label>
+            ))}
+            {baseLink && <Notice tone="amber">{baseLink.from} に直接入れた直しが {baseLink.into} に入っていないので、先に {baseLink.into} に取り込みます。</Notice>}
+            <p style={{ fontSize: 11.5, color: C.sub, lineHeight: 1.7 }}>
+              {noEnv ? "取り込む環境を1つ以上選んでください。" : "選ばなかった環境には取り込みません。「入っていません」の表示が残り、あとから取り込めます。"}
+            </p>
           </div>
         )}
 

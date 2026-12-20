@@ -237,7 +237,12 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   // 上から順に入れる（production → main、main → stg、main → dev）。もう入っている親は飛ばす
   const downLinks = [...parents].reverse().filter(p => flow.pullDown.some(x => x.missing.includes(p)))
     .map(p => ({ from: p === flow.base ? next[p] : flow.base, into: p, pullDown: true }));
-  const pullDownAll = () => setRequest({ links: downLinks, wbs: wbsOf(flow.pullDown.flatMap(x => x.ticketIds)) });
+  // 環境は、どれに取り込むかをダイアログで選ぶ。main に戻す分だけのときは、選ぶものが無い（ENHA2-062-4）
+  const openPullDown = () => setRequest({
+    links: downLinks, wbs: wbsOf(flow.pullDown.flatMap(x => x.ticketIds)),
+    envs: downLinks.filter(l => flow.envs.includes(l.into)).reverse()
+      .map(l => ({ name: l.into, wbs: wbsOf(flow.pullDown.filter(x => x.missing.includes(l.into)).flatMap(x => x.ticketIds)) })),
+  });
 
   // ── ドラッグ＆ドロップ ────────────────────────────────────────
   const startDrag = (e: RDragEvent, data: DragData) => {
@@ -466,7 +471,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
             ))}
             <p style={{ color: C.sub }}>このままだと、次に下から上げたときに、直しが消えたりコンフリクトしたりします。</p>
           </div>
-          <SmallBtn onClick={pullDownAll} disabled={!canMerge}>下の親に取り込む</SmallBtn>
+          <SmallBtn onClick={openPullDown} disabled={!canMerge}>下の親に取り込む</SmallBtn>
         </div>,
       )}
 
