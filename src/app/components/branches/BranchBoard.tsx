@@ -8,6 +8,7 @@ import { Loader2, RefreshCw } from "lucide-react";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { DialogShell } from "@/app/components/shared/DialogShell";
+import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
 import { useGithubAccess } from "@/app/hooks/useGithubAccess";
 import { fetchProjectRepos, mainRepoOf, repoLabel } from "@/app/lib/githubRepos";
@@ -17,6 +18,7 @@ import type { ProjectGithubRepo, SprintTicket } from "@/app/types";
 import { FlowMergeDialog, type FlowMergeRequest } from "./FlowMergeDialog";
 import { C, Chip, LinkBtn, MONO, Notice, PrimaryBtn, SmallBtn, radioLabel } from "./parts";
 import { ProdUnknownDialog, prodHelpLabel } from "./ProdUnknownDialog";
+import { EnvAddDialog, EnvEditDialog } from "./EnvDialogs";
 import { EnvUrlDialog } from "./EnvUrlDialog";
 import { useFlowState } from "./useFlowState";
 
@@ -88,6 +90,9 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const perms = useGithubAccess(projectSlug).perms;
   const canMerge = perms?.merge === "write" && perms?.pull === "write";
   const canCreateBranch = perms?.branch === "write";
+  // 環境を追加・編集できるのは、オーナー・管理者だけ（サーバーでも確かめる）。DB の準備がまだなら入口を出さない
+  const { userRole } = useAuth();
+  const canEditEnvs = (userRole === "owner" || userRole === "admin") && !!flow?.envSettings;
 
   const [left, setLeft] = useState("");
   const [right, setRight] = useState("");
@@ -102,6 +107,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const [peek, setPeek] = useState(false);
   /** 環境の URL を登録・編集しているブランチ */
   const [urlOf, setUrlOf] = useState<string | null>(null);
+  const [envDialog, setEnvDialog] = useState<"add" | "edit" | null>(null);
   const boardRef = useRef<HTMLDivElement>(null);
 
   // 左右の同じブランチの行を曲線でつなぐ（スクロール・大きさの変更で引き直す）
@@ -144,6 +150,8 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
       <SmallBtn onClick={() => void load({ fresh: true })} disabled={reloading} title="GitHub の今の状態を読み直します">
         <RefreshCw className={reloading ? "animate-spin" : undefined} style={{ width: 11, height: 11 }} />{reloading ? "読み直しています" : "読み直す"}
       </SmallBtn>
+      {canEditEnvs && <SmallBtn onClick={() => setEnvDialog("add")} title="dev2・qa などの環境を追加します">＋ 環境を追加</SmallBtn>}
+      {canEditEnvs && flow.envSettings!.length > 0 && <SmallBtn onClick={() => setEnvDialog("edit")} title="環境の「次に進む先」を変えます・一覧から外します">環境を編集</SmallBtn>}
       <span style={{ flex: 1 }} />
       {flow && (
         <span style={{ fontSize: 12, color: C.text }}>
@@ -534,6 +542,10 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
         <EnvUrlDialog projectId={projectId} repo={repo} branch={urlOf} saved={flow.envUrls[urlOf] ?? ""} shown={flow.urls[urlOf] ?? ""}
           onClose={() => setUrlOf(null)} onSaved={applyUrls} />
       )}
+      {envDialog && canEditEnvs && (() => {
+        const Dialog = envDialog === "add" ? EnvAddDialog : EnvEditDialog;
+        return <Dialog projectId={projectId} repo={repo} flow={flow} onClose={() => setEnvDialog(null)} onSaved={m => { toast(m); void load({ fresh: true }); }} />;
+      })()}
       {prodHelp && flow.prod.help && (
         <ProdUnknownDialog repo={repo} help={flow.prod.help} releaseBranch={flow.releaseBranch} reloading={reloading}
           onReload={() => void load({ fresh: true })} onClose={() => setProdHelp(false)} />

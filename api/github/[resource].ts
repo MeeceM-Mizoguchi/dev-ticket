@@ -47,7 +47,7 @@ import crypto from "crypto";
 import dns from "dns";
 import { authenticateApiKey, SCOPE_LABEL, type ApiKeyRow } from "../_lib/apiKeyAuth.js";
 import {
-  addFlowTickets, commitsOf, edgesOf, enterError, envListError, FIX_BRANCH_RE, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, isParentName, knownInside, loadEnvUrls, loadFlowRows, lowerParents,
+  addFlowTickets, commitsOf, edgesOf, enterError, envListError, loadFlowEnvs, FIX_BRANCH_RE, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, isParentName, knownInside, loadEnvUrls, loadFlowRows, lowerParents,
   markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
   saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
 } from "../_lib/githubFlow.js";
@@ -2199,6 +2199,7 @@ export default async function handler(req: any, res: any) {
       case "flow-state": return await handleFlowState(sb, caller, req, res);
       case "flow-url":   return await handleFlowUrl(sb, caller, req, res);
       case "flow-envs":  return await handleFlowEnvs(sb, caller, req, res);
+      case "flow-env-add": return await handleFlowEnvAdd(sb, caller, req, res);
       case "flow-reserve": return await handleFlowReserve(sb, caller, req, res);
       case "flow-bundle": return await handleFlowBundle(sb, caller, req, res);
       case "flow-pull":  return await handleFlowPull(sb, caller, req, res);
@@ -5406,6 +5407,60 @@ async function handleFlowEnvs(sb: SupabaseClient, caller: Caller, req: any, res:
   await saveFlowEnvs(sb, ctx.id, ctx.repo, envs);
   await writeLog(sb, ctx, caller, "update_envs", 0, "ok", envs.map(e => `${e.name} → ${e.next}`).join(" / ") || "環境なし");
   return res.status(200).json({ ok: true, envs });
+}
+
+/**
+ * POST /api/github/flow-env-add { projectId, repo?, name, from, next, adopt? }
+ *
+ * 環境を1つ追加する（ENHA2-062-3）。from の先頭から GitHub にブランチを作り、環境として登録する。オーナー・管理者だけ。
+ * 同じ名前のブランチが既にあれば、何もせずに { exists: true } を返す。adopt を付けると、作らずにそのブランチを登録する。
+ * 作れなかったときは登録しない
+ */
+async function handleFlowEnvAdd(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const { body, ctx, token, f, topo } = await flowEnvContext(sb, caller, req);
+  const name = String(body.name ?? "").trim().replace(/^refs\/heads\//, "");
+  const from = String(body.from ?? "").trim();
+  const next = String(body.next ?? "").trim();
+  const adopt = body.adopt === true;
+  // 次に進む先の手前に並べる。main に進むものは最後
+  const withNew = (list: FlowEnv[]) => {
+    const at = list.findIndex(e => e.name === next);
+    return [...list.slice(0, at < 0 ? list.length : at), { name, next }, ...(at < 0 ? [] : list.slice(at))];
+  };
+  const bad = await envNameError(sb, ctx, name) ?? envListError(withNew(topo.settings), topo.base);
+  if (bad) throw new HttpError(400, bad);
+
+  const exists = !!await readHead(f, name);
+  if (exists && !adopt) return res.status(200).json({ ok: true, exists: true });
+  if (!exists) {
+    if (adopt) throw new HttpError(409, `ブランチ「${name}」が GitHub にありません。もう一度お試しください。`);
+    if (from !== topo.base && !topo.envs.includes(from)) throw new HttpError(400, `どこから作るかは、${[topo.base, ...topo.envs].join("・")} から選んでください。`);
+    if (ctx.perms.branch !== "write") throw new HttpError(403, NEED_MESSAGE.branch);
+    await assertPermitted(ctx.installationId, "create-branch");
+    try {
+      await gh(token, `/repos/${ctx.repo}/git/refs`, { method: "POST", body: { ref: `refs/heads/${name}`, sha: topo.heads.get(from) } });
+    } catch (e) {
+      await writeLog(sb, ctx, caller, "create_branch", 0, "error", `${name} / ${(e as Error)?.message ?? ""}`);
+      // 確かめたあとに、ほかの人が同じ名前で作った
+      if (e instanceof GithubError && e.status === 422 && /already exists/i.test(e.message)) return res.status(200).json({ ok: true, exists: true });
+      const block = await explainForbidden(ctx.installationId, "create-branch", e);
+      if (block) throw new HttpError(403, block.message, { permission: block });
+      if (e instanceof GithubError && e.status === 422) {
+        throw new HttpError(409, `ブランチ「${name}」を GitHub に作れませんでした。名前が使えないか、リポジトリのルールで止められています。環境は登録していません。`);
+      }
+      throw e;
+    }
+    await writeLog(sb, ctx, caller, "create_branch", 0, "ok", `${from} → ${name}（環境）`);
+  }
+
+  // 作っているあいだに、ほかの人が設定を変えていることがある。今の設定に足す
+  const latest = (await loadFlowEnvs(sb, ctx.id, ctx.repo)).list ?? topo.settings;
+  const envs = withNew(latest);
+  const conflict = envListError(envs, topo.base);
+  if (conflict) throw new HttpError(409, `${conflict}${exists ? "" : `（ブランチ「${name}」は GitHub に作りました。環境としては登録していません）`}`);
+  await saveFlowEnvs(sb, ctx.id, ctx.repo, envs);
+  await writeLog(sb, ctx, caller, "update_envs", 0, "ok", `${name} → ${next}（追加）`);
+  return res.status(200).json({ ok: true, name, created: !exists, envs });
 }
 
 /**

@@ -131,6 +131,19 @@ export function saveFlowUrl(p: { projectId: string; repo: string; branch: string
 }
 export type FlowUrls = { urls: Record<string, string>; envUrls: Record<string, string>; changedAt: string | null };
 
+/**
+ * 環境を1つ追加する（オーナー・管理者だけ）。GitHub にブランチを作って、環境として登録する。
+ * 同じ名前のブランチが既にあれば exists が返る（何も変えない）。adopt を付けると、作らずにそのブランチを登録する
+ */
+export function addFlowEnv(p: FlowAt & { name: string; from: string; next: string; adopt?: boolean }) {
+  return callGithub<{ ok: true; exists?: boolean; name?: string; created?: boolean }>("flow-env-add", { body: p });
+}
+
+/** 環境の設定をまとめて書き換える（オーナー・管理者だけ）。before … 画面で見ていた設定（ほかの人の変更を消さないため） */
+export function saveFlowEnvs(p: FlowAt & { envs: FlowEnv[]; before: FlowEnv[] }) {
+  return callGithub<{ ok: true; envs: FlowEnv[] }>("flow-envs", { body: p });
+}
+
 /** AIで実装で選んだブランチと、そこで実装するチケットを記録する（GitHub には何も作らない） */
 export function reserveFlowBranch(p: {
   projectId: string; repo: string; target: string; mode: "new" | "existing" | "hotfix"; name?: string; wbs: string[];
