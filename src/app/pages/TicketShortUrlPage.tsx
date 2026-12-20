@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useParams, useNavigate } from "react-router";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
+import { findProjectBySlug } from "@/app/lib/projectResolve";
 
 export function TicketShortUrlPage() {
   const { projectSlug, ticketWbs } = useParams<{ projectSlug: string; ticketWbs: string }>();
@@ -12,14 +13,12 @@ export function TicketShortUrlPage() {
     if (!isSupabaseEnabled) { navigate("/dashboard", { replace: true }); return; }
 
     (async () => {
-      // 1. プロジェクトをslugで検索
-      const { data: project, error: pErr } = await supabase!
-        .from("projects")
-        .select("id, name, slug")
-        .eq("slug", projectSlug.toUpperCase())
-        .single();
+      // 1. プロジェクトをslugで検索（旧識別子でも引き当てる）
+      const project = (await findProjectBySlug<{ id: string; name: string; slug: string }>(
+        projectSlug.toUpperCase(), "id, name, slug",
+      ))?.row;
 
-      if (pErr || !project) {
+      if (!project) {
         setError(`プロジェクト「${projectSlug}」が見つかりません。`);
         return;
       }
@@ -51,7 +50,7 @@ export function TicketShortUrlPage() {
       }
 
       // 4. スプリント詳細ページへリダイレクト
-      navigate(`/projects/${project.id}/sprints/${ticket.sprint_id}/${ticket.wbs}`, { replace: true });
+      navigate(`/${project.slug}/${ticket.wbs}`, { replace: true });
     })();
   }, [projectSlug, ticketWbs, navigate]);
 
@@ -75,7 +74,7 @@ export function TicketShortUrlPage() {
     <div style={{ display: "flex", alignItems: "center", justifyContent: "center", minHeight: "70vh", padding: 24 }}>
       <div style={{ textAlign: "center", color: "#A09790", fontSize: 13 }}>
         <div style={{ width: 32, height: 32, border: "3px solid #059669", borderTopColor: "transparent", borderRadius: "50%", margin: "0 auto 16px", animation: "spin 0.8s linear infinite" }} />
-        チケットを読み込み中...
+        チケットを読み込み中
         <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
       </div>
     </div>

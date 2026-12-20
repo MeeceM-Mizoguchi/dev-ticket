@@ -1,27 +1,123 @@
-import { useEffect, useMemo, useState, type DragEvent } from "react";
-import { Plus, X, Check, Users, GripVertical, Settings, AlertTriangle, CalendarRange, FolderKanban, ChevronDown, ChevronUp } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
+import { Plus, X, Check, Users, GripVertical, Settings, AlertTriangle, CalendarRange, FolderKanban, ChevronDown, ChevronUp, Search } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { mapMember, mapProject } from "@/app/lib/mappers";
 import { getRoleMeta } from "@/app/lib/helpers";
-import type { Member, PermissionGroup, UserPermissions, Project } from "@/app/types";
+import { escStack } from "@/app/lib/escStack";
+import type {
+  Member, PermissionGroup, UserPermissions, Project,
+  GithubActionKey, GithubActionLevel, GithubPerms,
+} from "@/app/types";
+import { NO_GITHUB_PERMS, canViewGithub, githubPermsFrom, githubPermsToJson } from "@/app/lib/githubPerms";
+import { invalidateGithubAccessCache } from "@/app/hooks/useGithubAccess";
+import { invalidateWbsAccessCache } from "@/app/hooks/useWbsAccess";
 import { Avatar } from "@/app/components/shared/Avatar";
 import { useToast } from "@/app/contexts/ToastContext";
 import { useAuth } from "@/app/contexts/AuthContext";
-import { Navigate } from "react-router";
+import { useOrg } from "@/app/contexts/OrgContext";
+import { OrgSelector } from "@/app/components/shared/OrgSelector";
+import { NotFoundView } from "@/app/components/shared/NotFoundView";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 // Project-level permission flags only (admin-level flags are in ロール設定)
 const PROJECT_PERM_FLAGS: { key: keyof UserPermissions; label: string; desc: string; color: string }[] = [
-  { key: "canCreateTicket",   label: "チケット作成",   desc: "チケットの新規作成が可能",             color: "#059669" },
-  { key: "canCreateSprint",   label: "スプリント作成", desc: "スプリントの新規作成が可能",           color: "#0284C7" },
-  { key: "canEditDelete",     label: "編集・削除",     desc: "チケット・スプリントの編集・削除が可能", color: "#D97706" },
-  { key: "canReview",         label: "レビュー権限",   desc: "レビュアーとして承認・差し戻しが可能",  color: "#7C3AED" },
+  { key: "canCreateTicket", label: "チケット作成", desc: "チケットの新規作成が可能", color: "#059669" },
+  { key: "canCreateSprint", label: "スプリント作成", desc: "スプリントの新規作成が可能", color: "#0284C7" },
+  { key: "canEditDelete", label: "編集・削除", desc: "チケット・スプリントの編集・削除が可能", color: "#D97706" },
+  { key: "canReview", label: "レビュー権限", desc: "レビュアーとして承認・差し戻しが可能", color: "#7C3AED" },
+  // ファイルボックスの削除は、追加した本人とオーナー以外はこの権限が要る（admin でも自動では付かない）。
+  // 判定はサーバー側（api/_lib/fileAccess.ts）が project_member_permissions のこのキーを見て行う。
+  { key: "canDeleteFiles", label: "ファイルの削除", desc: "ファイルボックスで、他の人が追加したファイル・フォルダも削除できる", color: "#DC2626" },
 ];
 
 const DEFAULT_GROUP_PERMS: UserPermissions = {
   canCreateTicket: false, canCreateSprint: false,
   canEditDelete: false, canReview: false, canSkipReview: false,
   canAccessMembers: false, canAccessRoles: false, canAccessGroups: false,
+  canAccessAdminSettings: false, canAccessWiki: false, canAccessBacklog: false,
+  canAccessMinutes: false, canAccessOrganization: false,
+  wikiPermission: "none", backlogPermission: "none", minutesPermission: "none",
+  whiteboardPermission: "none", wbsPermission: "none",
+  // GitHubは旧キーだけを既定に置く。
+  // githubBranchPermission などの新キーをここに足してはいけない（BRU13-054）。
+  // 既定値は保存済みの権限に先立って spread されるため、新キーを足すと
+  // 「旧キーしか持っていない行」に none の新キーが被さり、
+  // 付与済みの権限が画面上「権限なし」に見え、そのまま保存すると消える。
+  githubPermission: "none",
 };
+
+type AccessLevel = "none" | "view" | "edit";
+
+const ACCESS_LEVEL_OPTIONS: { value: AccessLevel; label: string }[] = [
+  { value: "none", label: "権限なし" },
+  { value: "view", label: "閲覧のみ" },
+  { value: "edit", label: "編集（追加・編集・削除）" },
+];
+
+// GitHub連携（docs/github-integration-design.md 8-2）。
+// ページアクセス権限とは選択肢の意味が違う（閲覧/編集ではなく閲覧/作成）ため、
+// ACCESS_LEVEL_OPTIONS には混ぜず独立したブロックにしている。
+const GITHUB_COLOR = "#1F2328";
+
+/**
+ * 操作ごとの権限（BRU13-054）。
+ * 1本の段階で持っていた頃は「ブランチを切らせたいがマージはさせたくない」が表現できず、
+ * 結局マージ可を配るしかなかった。取り返しのつきやすさが違うので操作ごとに分ける。
+ *
+ * 並びは取り返しのつく順（ブランチ → PR → マージ）。
+ */
+const GITHUB_ACTION_BLOCKS: { key: GithubActionKey; label: string; writeLabel: string; descs: Record<GithubActionLevel, string> }[] = [
+  {
+    key: "branch", label: "ブランチ作成", writeLabel: "作成可",
+    descs: {
+      none: "ブランチの一覧は見られますが、Dev Ticketからブランチを作成できません。",
+      view: "ブランチの一覧を閲覧できます。作成はできません。",
+      write: "チケットやGitHub画面からブランチを作成できます。作成したブランチは、名前に関係なくチケットへ紐付きます。",
+    },
+  },
+  {
+    key: "pull", label: "プルリクエスト作成", writeLabel: "作成可",
+    descs: {
+      none: "プルリクエストの一覧は見られますが、作成はできません。",
+      view: "プルリクエストを閲覧できます。作成はできません。",
+      write: "Dev Ticketからプルリクエストを作成できます。マージはできません。",
+    },
+  },
+  {
+    key: "merge", label: "マージ", writeLabel: "マージ可",
+    descs: {
+      none: "マージの状況は見られますが、マージ・レビュー承認はできません。",
+      view: "マージ可否やCIの状況を閲覧できます。マージはできません。",
+      write: "PRのマージ・レビュー承認・コメント投稿ができます。",
+    },
+  },
+];
+
+const GITHUB_LEVEL_LABELS: Record<GithubActionLevel, string> = {
+  none: "権限なし",
+  view: "閲覧のみ",
+  write: "作成可",
+};
+
+/**
+ * グループカードのバッジ。書き込みできる操作を並べ、1つも無ければ「閲覧のみ」。
+ * GitHubがそもそも見えないなら null（バッジ自体を出さない）。
+ */
+function githubBadgeLabel(p: GithubPerms): string | null {
+  if (!canViewGithub(p)) return null;
+  const writes = GITHUB_ACTION_BLOCKS.filter(b => p[b.key] === "write").map(b => b.label);
+  return writes.length ? writes.join("・") : "閲覧のみ";
+}
+
+const PAGE_ACCESS_FLAGS: { key: "wikiPermission" | "backlogPermission" | "minutesPermission" | "whiteboardPermission" | "wbsPermission"; label: string; color: string }[] = [
+  { key: "backlogPermission", label: "バックログ", color: "#6D28D9" },
+  { key: "wikiPermission", label: "Wiki", color: "#0284C7" },
+  { key: "minutesPermission", label: "議事録", color: "#059669" },
+  { key: "whiteboardPermission", label: "ホワイトボード", color: "#F59E0B" },
+  // ENHA2-053 WBS（作業分解表）。チケット番号の「WBS」とは別物
+  { key: "wbsPermission", label: "WBS", color: "#1E3989" },
+];
 
 // Drag payload type identifier
 type DragType = "member" | "group";
@@ -37,30 +133,32 @@ interface ConflictInfo {
 }
 
 export function PermissionsPage() {
-  const { userPermissions, userName, userRole } = useAuth();
+  const { userPermissions, userName, userRole, userOrgId, userId } = useAuth();
   const { toast } = useToast();
+  const { selectedOrgId } = useOrg();
 
-  if (!userPermissions.canAccessGroups) return <Navigate to="/dashboard" replace />;
+  // 黙ってダッシュボードへ飛ばさず、理由を出す（docs/not-found-page-design.md）。
+  if (!userPermissions.canAccessGroups) return <NotFoundView kind="no-permission" label="アサイン計画" />;
 
-  const [groups, setGroups]             = useState<PermissionGroup[]>([]);
-  const [members, setMembers]           = useState<Member[]>([]);
-  const [projects, setProjects]         = useState<Project[]>([]);
+  const [groups, setGroups] = useState<PermissionGroup[]>([]);
+  const [members, setMembers] = useState<Member[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
   const [groupMemberships, setGroupMemberships] = useState<GroupMembership[]>([]);
-  const [dragOver, setDragOver]         = useState<{ type: "group" | "project"; id: number | string } | null>(null);
+  const [dragOver, setDragOver] = useState<{ type: "group" | "project"; id: number | string } | null>(null);
   const [showNewGroupModal, setShowNewGroupModal] = useState(false);
-  const [settingsGroupId, setSettingsGroupId]     = useState<number | null>(null);
-  const [conflict, setConflict]         = useState<ConflictInfo | null>(null);
-  const [permTarget, setPermTarget]     = useState<{ member: Member; projectId: string } | null>(null);
-  const [loading, setLoading]           = useState(isSupabaseEnabled);
+  const [settingsGroupId, setSettingsGroupId] = useState<number | null>(null);
+  const [conflict, setConflict] = useState<ConflictInfo | null>(null);
+  const [permTarget, setPermTarget] = useState<{ member: Member; projectId: string } | null>(null);
+  const [loading, setLoading] = useState(isSupabaseEnabled);
   const [needsMigration, setNeedsMigration] = useState(false);
 
   useEffect(() => {
     if (!isSupabaseEnabled) { setLoading(false); return; }
     // Load base tables first, then group_members separately with fallback
     Promise.all([
-      supabase!.from("permission_groups").select("*").order("id"),
-      supabase!.from("profiles").select("*").order("name"),
-      supabase!.from("projects").select("*").order("id"),
+      (() => { const isOwner = userRole === "owner"; let q = supabase!.from("permission_groups").select("*").order("id"); if (isOwner) { if (selectedOrgId) q = q.eq("organization_id", selectedOrgId); } else if (userOrgId) { q = (q as any).or(`organization_id.eq.${userOrgId},organization_id.is.null`); } return q; })(),
+      (() => { const isOwner = userRole === "owner"; let q = supabase!.from("profiles").select("*").order("name"); if (isOwner) { if (selectedOrgId) q = (q as any).or(`organization_id.eq.${selectedOrgId},id.eq.${userId}`); } else if (userOrgId) { q = q.eq("organization_id", userOrgId); } return q; })(),
+      (() => { const isOwner = userRole === "owner"; let q = supabase!.from("projects").select("*").order("id"); if (isOwner) { if (selectedOrgId) q = q.eq("organization_id", selectedOrgId); } else if (userOrgId) { q = q.or(`organization_id.eq.${userOrgId},organization_id.is.null`); } return q; })(),
     ]).then(([{ data: gData }, { data: mData }, { data: pData }]) => {
       if (gData) setGroups(gData as PermissionGroup[]);
       if (mData) setMembers(mData.map(mapMember));
@@ -79,7 +177,7 @@ export function PermissionsPage() {
       setNeedsMigration(true);
       setLoading(false);
     });
-  }, []);
+  }, [selectedOrgId, userOrgId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -115,6 +213,55 @@ export function PermissionsPage() {
     return [...all];
   };
 
+  // グループのメンバー構成が変わったとき、そのグループがアサイン済みの全プロジェクトの
+  // materialized な members 配列を再計算して反映する。
+  // projects.members はグループアサイン時点のメンバー名スナップショットなので、
+  // group_members だけを更新しても既存プロジェクトへ反映されない（← 本バグの原因）。
+  // prevMemberships: 変更前の所属。どの名前がグループ由来で覆われていたかの判定に使う
+  //   （残存したグループ専用の名前を個別アサインと誤認しないため。removeGroupFromProject と同じ考え方）。
+  // nextMemberships: 変更後の所属。members 配列の再構築はこちらを真として行う。
+  // 戻り値: 実際に更新されたプロジェクト（members 反映済み）。
+  const recomputeProjectsForGroup = async (
+    groupId: number,
+    prevMemberships: GroupMembership[],
+    nextMemberships: GroupMembership[],
+  ): Promise<Project[]> => {
+    const affected = projects.filter(p => (p.groupIds ?? []).includes(groupId));
+    if (affected.length === 0) return [];
+
+    const namesInGroups = (gids: number[], ms: GroupMembership[]) => {
+      const s = new Set<string>();
+      for (const gid of gids) {
+        ms.filter(gm => gm.group_id === gid).forEach(gm => {
+          const m = members.find(mm => mm.id === gm.member_id);
+          if (m) s.add(m.name);
+        });
+      }
+      return s;
+    };
+
+    const updated: Project[] = [];
+    for (const project of affected) {
+      const gids = project.groupIds ?? [];
+      // 変更前の所属でグループ由来の名前を割り出し、それを除いたものを個別アサインとみなす
+      const prevCovered = namesInGroups(gids, prevMemberships);
+      const individual = (project.members ?? []).filter(n => !prevCovered.has(n));
+      // 変更後の所属で全メンバー名を再構築
+      const nextCovered = namesInGroups(gids, nextMemberships);
+      const newMembers = [...new Set([...individual, ...nextCovered])];
+      if (isSupabaseEnabled) {
+        const { error } = await supabase!.from("projects")
+          .update({ members: newMembers }).eq("id", project.id);
+        if (error) { toast("グループ変更のプロジェクト反映に失敗しました", "error"); continue; }
+      }
+      updated.push({ ...project, members: newMembers });
+    }
+    if (updated.length) {
+      setProjects(prev => prev.map(p => updated.find(u => u.id === p.id) ?? p));
+    }
+    return updated;
+  };
+
   // ── Drag & Drop ──────────────────────────────────────────────────────────────
 
   const startDrag = (e: DragEvent, payload: DragPayload) => {
@@ -144,7 +291,40 @@ export function PermissionsPage() {
         .insert({ group_id: groupId, member_id: memberId });
       if (error) { toast("グループへの追加に失敗しました", "error"); return; }
     }
-    setGroupMemberships(prev => [...prev, { group_id: groupId, member_id: memberId }]);
+    const nextMemberships = [...groupMemberships, { group_id: groupId, member_id: memberId }];
+    setGroupMemberships(nextMemberships);
+
+    // このグループが既にアサインされているプロジェクトへ、新メンバーのアクセスを反映する
+    const updated = await recomputeProjectsForGroup(groupId, groupMemberships, nextMemberships);
+    if (isSupabaseEnabled && updated.length > 0) {
+      const group = groups.find(g => g.id === groupId);
+      const member = members.find(m => m.id === memberId);
+      for (const project of updated) {
+        // グループの権限を新メンバーの project_member_permissions に適用（commitGroupToProject と同じ）
+        if (group?.permissions) {
+          await supabase!.from("project_member_permissions")
+            .delete().eq("project_id", project.id).eq("member_id", memberId);
+          await supabase!.from("project_member_permissions")
+            .insert({ project_id: project.id, member_id: memberId, permissions: group.permissions });
+        }
+        // アサイン通知（本人が操作した場合は除く）
+        if (member && member.name !== userName) {
+          supabase!.from("notifications").insert({
+            user_name: member.name,
+            type: "assign",
+            title: `「${project.name}」にアサインされました`,
+            body: `${userName}さんがグループ経由でアサインしました`,
+            ticket_id: null,
+            ticket_wbs: "",
+            ticket_title: "",
+            project_slug: project.slug ?? "",
+            is_read: false,
+          }).then(({ error }) => {
+            if (error) console.error("[notifications] group member add failed:", error.message);
+          });
+        }
+      }
+    }
     toast("グループにメンバーを追加しました");
   };
 
@@ -153,7 +333,23 @@ export function PermissionsPage() {
       await supabase!.from("group_members")
         .delete().eq("group_id", groupId).eq("member_id", memberId);
     }
-    setGroupMemberships(prev => prev.filter(gm => !(gm.group_id === groupId && gm.member_id === memberId)));
+    const nextMemberships = groupMemberships.filter(gm => !(gm.group_id === groupId && gm.member_id === memberId));
+    setGroupMemberships(nextMemberships);
+
+    // グループから外れたメンバーを、そのグループがアサイン済みのプロジェクトからも外す
+    const updated = await recomputeProjectsForGroup(groupId, groupMemberships, nextMemberships);
+    if (isSupabaseEnabled && updated.length > 0) {
+      const member = members.find(m => m.id === memberId);
+      if (member) {
+        for (const project of updated) {
+          // 他グループ／個別アサインで残っていない場合のみ権限レコードを削除
+          if (!project.members.includes(member.name)) {
+            await supabase!.from("project_member_permissions")
+              .delete().eq("project_id", project.id).eq("member_id", memberId);
+          }
+        }
+      }
+    }
   };
 
   // Drop on project
@@ -198,10 +394,14 @@ export function PermissionsPage() {
         .update({ members: newMembers }).eq("id", project.id);
       if (error) { toast("アサインの保存に失敗しました", "error"); return; }
       // Create an explicit all-false permissions record so role defaults don't leak through
-      // (admin/PM keep role fallback — they always have full access)
-      if (member.role !== "admin" && member.role !== "project-manager") {
+      // (admin/PM/owner keep role fallback — they always have full access)
+      if (member.role !== "admin" && member.role !== "project-manager" && member.role !== "owner") {
+        // 既存行を一旦削除してから挿入（upsertの競合キー依存を避けるため）
         await supabase!.from("project_member_permissions")
-          .upsert({ project_id: project.id, member_id: member.id, permissions: { ...DEFAULT_GROUP_PERMS } });
+          .delete().eq("project_id", project.id).eq("member_id", member.id);
+        const { error: permErr } = await supabase!.from("project_member_permissions")
+          .insert({ project_id: project.id, member_id: member.id, permissions: { ...DEFAULT_GROUP_PERMS } });
+        if (permErr) toast("権限レコードの作成に失敗しました（アクセスが制限されない場合があります）", "error");
       }
     }
     setProjects(prev => prev.map(p => p.id === project.id ? { ...p, members: newMembers } : p));
@@ -258,7 +458,9 @@ export function PermissionsPage() {
         const memberIds = getGroupMemberIds(groupId);
         for (const mid of memberIds) {
           await supabase!.from("project_member_permissions")
-            .upsert({ project_id: project.id, member_id: mid, permissions: group.permissions });
+            .delete().eq("project_id", project.id).eq("member_id", mid);
+          await supabase!.from("project_member_permissions")
+            .insert({ project_id: project.id, member_id: mid, permissions: group.permissions });
         }
       }
     }
@@ -319,7 +521,18 @@ export function PermissionsPage() {
     const newGroupIds = (project.groupIds ?? []).filter(id => id !== groupId);
     const newMembers = getAllProjectMemberNames(project, newGroupIds, getIndividualMemberNames(project));
     if (isSupabaseEnabled) {
-      await supabase!.from("projects").update({ group_ids: newGroupIds, members: newMembers }).eq("id", project.id);
+      const { error } = await supabase!.from("projects").update({ group_ids: newGroupIds, members: newMembers }).eq("id", project.id);
+      if (error) { toast("グループ削除の保存に失敗しました", "error"); return; }
+      // グループ経由でのみアサインされていたメンバーの権限レコードを削除
+      const indivNames = getIndividualMemberNames(project);
+      const groupMemberIds = getGroupMemberIds(groupId).filter(mid => {
+        const m = members.find(mm => mm.id === mid);
+        return m && !indivNames.includes(m.name);
+      });
+      for (const mid of groupMemberIds) {
+        await supabase!.from("project_member_permissions")
+          .delete().eq("project_id", project.id).eq("member_id", mid);
+      }
     }
     setProjects(prev => prev.map(p =>
       p.id === project.id ? { ...p, groupIds: newGroupIds, members: newMembers } : p
@@ -330,7 +543,14 @@ export function PermissionsPage() {
     const newIndiv = getIndividualMemberNames(project).filter(n => n !== memberName);
     const newMembers = getAllProjectMemberNames(project, undefined, newIndiv);
     if (isSupabaseEnabled) {
-      await supabase!.from("projects").update({ members: newMembers }).eq("id", project.id);
+      const { error } = await supabase!.from("projects").update({ members: newMembers }).eq("id", project.id);
+      if (error) { toast("メンバー削除の保存に失敗しました", "error"); return; }
+      // 権限レコードも削除してアクセスを完全に停止
+      const member = members.find(m => m.name === memberName);
+      if (member) {
+        await supabase!.from("project_member_permissions")
+          .delete().eq("project_id", project.id).eq("member_id", member.id);
+      }
     }
     setProjects(prev => prev.map(p =>
       p.id === project.id ? { ...p, members: newMembers } : p
@@ -341,8 +561,11 @@ export function PermissionsPage() {
 
   const handleCreateGroup = async (name: string, perms: UserPermissions) => {
     if (isSupabaseEnabled) {
+      // 所属組織を必ず付与する。RLS(tenant_insert_permission_groups) は非 owner に対し
+      // organization_id = get_my_org_id() を要求するため、未設定だと 403 で挿入が拒否される。
+      const orgId = (userRole === "owner" ? selectedOrgId : userOrgId) || null;
       const { data, error } = await supabase!.from("permission_groups")
-        .insert({ name, description: "", permissions: perms }).select().single();
+        .insert({ name, description: "", permissions: perms, organization_id: orgId }).select().single();
       if (error) { toast("グループの作成に失敗しました", "error"); return; }
       if (data) setGroups(prev => [...prev, data as PermissionGroup]);
     } else {
@@ -354,8 +577,21 @@ export function PermissionsPage() {
 
   const handleDeleteGroup = async (groupId: number) => {
     if (isSupabaseEnabled) {
-      await supabase!.from("group_members").delete().eq("group_id", groupId);
-      await supabase!.from("permission_groups").delete().eq("id", groupId);
+      const { error: gmErr } = await supabase!.from("group_members").delete().eq("group_id", groupId);
+      if (gmErr) console.error("[group_members] delete error:", gmErr.message);
+
+      // .select() を追加して実際に削除された行数を検証する
+      const { data: deletedRows, error: gErr } = await supabase!
+        .from("permission_groups")
+        .delete()
+        .eq("id", groupId)
+        .select();
+
+      if (gErr || !deletedRows || deletedRows.length === 0) {
+        console.error("[permission_groups] delete error or 0 rows deleted:", gErr?.message);
+        toast("グループの削除に失敗しました（削除権限がないか、データが存在しません）", "error");
+        return;
+      }
     }
     // Remove group from all projects
     const affectedProjects = projects.filter(p => (p.groupIds ?? []).includes(groupId));
@@ -379,25 +615,47 @@ export function PermissionsPage() {
       const { error } = await supabase!.from("permission_groups")
         .update({ name, permissions: perms }).eq("id", groupId);
       if (error) { toast("グループ設定の保存に失敗しました", "error"); return; }
+
+      // このグループがアサインされているすべてのプロジェクトとメンバー権限を一括同期
+      const affectedProjects = projects.filter(p => (p.groupIds ?? []).includes(groupId));
+      const memberIds = getGroupMemberIds(groupId);
+
+      for (const project of affectedProjects) {
+        for (const mid of memberIds) {
+          await supabase!.from("project_member_permissions")
+            .delete().eq("project_id", project.id).eq("member_id", mid);
+          await supabase!.from("project_member_permissions")
+            .insert({ project_id: project.id, member_id: mid, permissions: perms });
+        }
+      }
     }
     setGroups(prev => prev.map(g => g.id === groupId ? { ...g, name, permissions: perms } : g));
     setSettingsGroupId(null);
+    // 上でメンバーの個別権限まで書き換えているので、GitHubタブの判定キャッシュも捨てる
+    invalidateGithubAccessCache();
+    invalidateWbsAccessCache();
     toast("グループ設定を保存しました");
   };
 
   // ── Computed ──────────────────────────────────────────────────────────────────
 
-  const nonAdminMembers = useMemo(() => members.filter(m => m.role !== "admin"), [members]);
+  const isCurrentUserOwner = userRole === "owner";
+  // owner以外のユーザーにはownerロールのメンバーを非表示（ownerは自分でアサイン計画から自己追加できる）
+  const visibleMembers = useMemo(
+    () => isCurrentUserOwner ? members : members.filter(m => m.role !== "owner"),
+    [members, isCurrentUserOwner]
+  );
+  const nonAdminMembers = useMemo(() => visibleMembers.filter(m => m.role !== "admin"), [visibleMembers]);
   const allMembersForList = useMemo(
-    () => userRole === "admin" ? members : nonAdminMembers,
-    [members, nonAdminMembers, userRole]
+    () => (userRole === "admin" || userRole === "owner") ? visibleMembers : nonAdminMembers,
+    [visibleMembers, nonAdminMembers, userRole]
   );
   const settingsGroup = groups.find(g => g.id === settingsGroupId);
 
   if (loading) {
     return (
       <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "60vh", color: "#A09790", fontSize: 13 }}>
-        読み込み中...
+        <InlineLoading />
       </div>
     );
   }
@@ -416,12 +674,9 @@ export function PermissionsPage() {
           </div>
           <p style={{ fontSize: 12, color: "#A09790", marginLeft: 40 }}>グループを作成してメンバーを追加し、プロジェクトにアサインできます</p>
         </div>
-        <button onClick={() => setShowNewGroupModal(true)}
-          style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", background: "#059669", color: "#FFF", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: "pointer", boxShadow: "0 2px 8px rgba(5,150,105,0.25)", transition: "background 0.15s", whiteSpace: "nowrap" as const }}
-          onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#047857"; }}
-          onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "#059669"; }}>
-          <Plus style={{ width: 15, height: 15 }} />新規グループ作成
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <OrgSelector />
+        </div>
       </div>
 
       {/* Migration notice — shown when group_members table doesn't exist yet */}
@@ -480,6 +735,7 @@ export function PermissionsPage() {
           onRemoveMember={removeMemberFromGroup}
           onSettings={(id) => setSettingsGroupId(id)}
           onDelete={handleDeleteGroup}
+          onCreate={() => setShowNewGroupModal(true)}
         />
 
         {/* ── Column 3: Projects ── */}
@@ -526,8 +782,6 @@ export function PermissionsPage() {
 }
 
 // ── Members Column ────────────────────────────────────────────────────────────
-const MEMBERS_INITIAL_COUNT = 8;
-
 function MembersColumn({ members, groups, groupMemberships, onDragStart, currentUserRole }: {
   members: Member[];
   groups: PermissionGroup[];
@@ -535,32 +789,44 @@ function MembersColumn({ members, groups, groupMemberships, onDragStart, current
   onDragStart: (e: DragEvent, payload: DragPayload) => void;
   currentUserRole: string;
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const hasMore = members.length > MEMBERS_INITIAL_COUNT;
-  const displayMembers = expanded ? members : members.slice(0, MEMBERS_INITIAL_COUNT);
+  const [searchQuery, setSearchQuery] = useState("");
+  const filteredMembers = members.filter(m => m.name.toLowerCase().includes(searchQuery.toLowerCase()));
   const isCurrentUserAdmin = currentUserRole === "admin";
+  const isCurrentUserOwner = currentUserRole === "owner";
 
   return (
     <div style={{ display: "flex", flexDirection: "column" as const, minHeight: 0 }}>
       <div style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 14, overflow: "hidden", boxShadow: "0 1px 4px rgba(0,0,0,0.04)", display: "flex", flexDirection: "column" as const, height: "100%" }}>
         <div style={{ padding: "12px 14px", borderBottom: "1px solid rgba(26,23,20,0.06)", background: "#FAFAF9", flexShrink: 0 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
             <p style={{ fontSize: 12, fontWeight: 700, color: "#1A1714" }}>メンバー一覧</p>
-            <span style={{ fontSize: 11, color: "#A09790", background: "#F4F5F6", padding: "2px 8px", borderRadius: 20, fontWeight: 600 }}>{members.length}名</span>
+            <span style={{ fontSize: 11, color: "#A09790", background: "#F4F5F6", padding: "2px 8px", borderRadius: 20, fontWeight: 600 }}>{filteredMembers.length}名</span>
           </div>
-          <p style={{ fontSize: 10, color: "#B0A9A4", marginTop: 3, display: "flex", alignItems: "center", gap: 3 }}>
+          <div style={{ position: "relative", marginBottom: 6 }}>
+            <Search style={{ width: 12, height: 12, color: "#A09790", position: "absolute", left: 8, top: "50%", transform: "translateY(-50%)" }} />
+            <input
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              placeholder="メンバーを検索"
+              style={{ width: "100%", padding: "6px 8px 6px 26px", fontSize: 11, background: "#FFF", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 6, outline: "none", color: "#1A1714", boxSizing: "border-box" }}
+              onFocus={e => e.currentTarget.style.borderColor = "rgba(5,150,105,0.40)"}
+              onBlur={e => e.currentTarget.style.borderColor = "rgba(26,23,20,0.12)"}
+            />
+          </div>
+          <p style={{ fontSize: 10, color: "#B0A9A4", display: "flex", alignItems: "center", gap: 3 }}>
             <GripVertical style={{ width: 10, height: 10 }} />グループかプロジェクトにドラッグ
           </p>
         </div>
         <div style={{ flex: 1, overflowY: "auto" as const, padding: "8px" }}>
-          {members.length === 0 && (
+          {filteredMembers.length === 0 && (
             <p style={{ textAlign: "center" as const, fontSize: 12, color: "#C9C4BB", padding: "24px 0" }}>メンバーなし</p>
           )}
-          {displayMembers.map(m => {
+          {filteredMembers.map(m => {
             const memberGroupIds = groupMemberships.filter(gm => gm.member_id === m.id).map(gm => gm.group_id);
             const memberGroupNames = memberGroupIds.map(gid => groups.find(g => g.id === gid)?.name).filter(Boolean);
             const isAdmin = m.role === "admin";
-            const canDrag = isCurrentUserAdmin || !isAdmin;
+            // ownerユーザーは自分自身を含む全メンバーをドラッグ可能
+            const canDrag = isCurrentUserOwner ? true : (isCurrentUserAdmin || !isAdmin);
             return (
               <div key={m.id}
                 draggable={canDrag}
@@ -586,20 +852,6 @@ function MembersColumn({ members, groups, groupMemberships, onDragStart, current
               </div>
             );
           })}
-
-          {/* アコーディオン展開ボタン */}
-          {hasMore && (
-            <button
-              onClick={() => setExpanded(v => !v)}
-              style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 5, padding: "7px 8px", marginTop: 2, borderRadius: 8, border: "1.5px dashed rgba(26,23,20,0.12)", background: "transparent", cursor: "pointer", fontSize: 11, fontWeight: 600, color: "#6B6458", transition: "all 0.15s" }}
-              onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#F4F5F6"; (e.currentTarget as HTMLElement).style.borderColor = "rgba(5,150,105,0.30)"; (e.currentTarget as HTMLElement).style.color = "#059669"; }}
-              onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; (e.currentTarget as HTMLElement).style.borderColor = "rgba(26,23,20,0.12)"; (e.currentTarget as HTMLElement).style.color = "#6B6458"; }}>
-              {expanded
-                ? <><ChevronUp style={{ width: 12, height: 12 }} />折りたたむ</>
-                : <><ChevronDown style={{ width: 12, height: 12 }} />全メンバーを見る（残り{members.length - MEMBERS_INITIAL_COUNT}名）</>
-              }
-            </button>
-          )}
         </div>
       </div>
     </div>
@@ -607,7 +859,7 @@ function MembersColumn({ members, groups, groupMemberships, onDragStart, current
 }
 
 // ── Groups Column ─────────────────────────────────────────────────────────────
-function GroupsColumn({ groups, members, groupMemberships, dragOver, onDragStart, onDragOver, onDragLeave, onDrop, onRemoveMember, onSettings, onDelete }: {
+function GroupsColumn({ groups, members, groupMemberships, dragOver, onDragStart, onDragOver, onDragLeave, onDrop, onRemoveMember, onSettings, onDelete, onCreate }: {
   groups: PermissionGroup[];
   members: Member[];
   groupMemberships: GroupMembership[];
@@ -619,28 +871,54 @@ function GroupsColumn({ groups, members, groupMemberships, dragOver, onDragStart
   onRemoveMember: (groupId: number, memberId: string) => void;
   onSettings: (groupId: number) => void;
   onDelete: (groupId: number) => void;
+  onCreate: () => void;
 }) {
+  const [searchQuery, setSearchQuery] = useState("");
+  const filteredGroups = groups.filter(g => g.name.toLowerCase().includes(searchQuery.toLowerCase()));
+
   return (
     <div style={{ display: "flex", flexDirection: "column" as const, minHeight: 0 }}>
       <div style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 14, overflow: "hidden", boxShadow: "0 1px 4px rgba(0,0,0,0.04)", display: "flex", flexDirection: "column" as const, height: "100%" }}>
         <div style={{ padding: "12px 14px", borderBottom: "1px solid rgba(26,23,20,0.06)", background: "#FAFAF9", flexShrink: 0 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
             <p style={{ fontSize: 12, fontWeight: 700, color: "#1A1714" }}>グループ一覧</p>
-            <span style={{ fontSize: 11, color: "#A09790", background: "#F4F5F6", padding: "2px 8px", borderRadius: 20, fontWeight: 600 }}>{groups.length}件</span>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <span style={{ fontSize: 11, color: "#A09790", background: "#F4F5F6", padding: "2px 8px", borderRadius: 20, fontWeight: 600 }}>{filteredGroups.length}件</span>
+              <button onClick={onCreate} title="新規グループ作成"
+                style={{ display: "flex", alignItems: "center", gap: 3, padding: "4px 9px", background: "#059669", color: "#FFF", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", cursor: "pointer", transition: "background 0.15s", whiteSpace: "nowrap" as const }}
+                onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#047857"; }}
+                onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "#059669"; }}>
+                <Plus style={{ width: 12, height: 12 }} />作成
+              </button>
+            </div>
           </div>
-          <p style={{ fontSize: 10, color: "#B0A9A4", marginTop: 3, display: "flex", alignItems: "center", gap: 3 }}>
+          <div style={{ position: "relative", marginBottom: 6 }}>
+            <Search style={{ width: 12, height: 12, color: "#A09790", position: "absolute", left: 8, top: "50%", transform: "translateY(-50%)" }} />
+            <input
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              placeholder="グループを検索"
+              style={{ width: "100%", padding: "6px 8px 6px 26px", fontSize: 11, background: "#FFF", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 6, outline: "none", color: "#1A1714", boxSizing: "border-box" }}
+              onFocus={e => e.currentTarget.style.borderColor = "rgba(5,150,105,0.40)"}
+              onBlur={e => e.currentTarget.style.borderColor = "rgba(26,23,20,0.12)"}
+            />
+          </div>
+          <p style={{ fontSize: 10, color: "#B0A9A4", display: "flex", alignItems: "center", gap: 3 }}>
             <GripVertical style={{ width: 10, height: 10 }} />プロジェクトにドラッグしてアサイン
           </p>
         </div>
         <div style={{ flex: 1, overflowY: "auto" as const, padding: "8px" }}>
-          {groups.length === 0 && (
+          {filteredGroups.length === 0 && (
             <p style={{ textAlign: "center" as const, fontSize: 12, color: "#C9C4BB", padding: "24px 0" }}>グループなし</p>
           )}
-          {groups.map(group => {
+          {filteredGroups.map(group => {
             const isOver = dragOver?.type === "group" && dragOver.id === group.id;
             const gmIds = groupMemberships.filter(gm => gm.group_id === group.id).map(gm => gm.member_id);
             const groupMemberList = members.filter(m => gmIds.includes(m.id));
             const activePerms = PROJECT_PERM_FLAGS.filter(f => group.permissions?.[f.key]);
+            // カードのバッジは一覧の中の1行なので、操作ごとには出さず「何ができるか」を一言で出す
+            const githubPerms = githubPermsFrom(group.permissions) ?? NO_GITHUB_PERMS;
+            const githubBadge = githubBadgeLabel(githubPerms);
 
             return (
               <div key={group.id} draggable
@@ -677,11 +955,16 @@ function GroupsColumn({ groups, members, groupMemberships, dragOver, onDragStart
                 </div>
 
                 {/* Permissions */}
-                {activePerms.length > 0 && (
+                {(activePerms.length > 0 || githubBadge) && (
                   <div style={{ padding: "0 10px 6px 10px", display: "flex", flexWrap: "wrap" as const, gap: 3 }}>
                     {activePerms.map(f => (
                       <span key={f.key} style={{ fontSize: 9, fontWeight: 700, padding: "2px 6px", borderRadius: 10, background: f.color + "15", color: f.color }}>{f.label}</span>
                     ))}
+                    {githubBadge && (
+                      <span style={{ fontSize: 9, fontWeight: 700, padding: "2px 6px", borderRadius: 10, background: GITHUB_COLOR + "15", color: GITHUB_COLOR }}>
+                        GitHub: {githubBadge}
+                      </span>
+                    )}
                   </div>
                 )}
 
@@ -742,7 +1025,15 @@ function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver,
   currentUserRole: string;
 }) {
   const isCurrentUserAdmin = currentUserRole === "admin";
+  const isCurrentUserOwner = currentUserRole === "owner";
   const [expandedProjects, setExpandedProjects] = useState<Set<string>>(new Set());
+  const [searchQuery, setSearchQuery] = useState("");
+
+  const filteredProjects = projects.filter(p =>
+    p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+    (p.client && p.client.toLowerCase().includes(searchQuery.toLowerCase()))
+  );
+
   const toggleExpand = (projectId: string) => {
     setExpandedProjects(prev => {
       const next = new Set(prev);
@@ -757,9 +1048,22 @@ function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver,
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <FolderKanban style={{ width: 14, height: 14, color: "#6B6458" }} />
           <p style={{ fontSize: 12, fontWeight: 700, color: "#1A1714" }}>プロジェクト</p>
-          <span style={{ fontSize: 11, color: "#A09790", background: "#F4F5F6", padding: "2px 8px", borderRadius: 20, fontWeight: 600 }}>{projects.length}件</span>
+          <span style={{ fontSize: 11, color: "#A09790", background: "#F4F5F6", padding: "2px 8px", borderRadius: 20, fontWeight: 600 }}>{filteredProjects.length}件</span>
         </div>
-        <p style={{ fontSize: 10, color: "#B0A9A4" }}>グループまたはメンバーをドロップしてアサイン</p>
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ position: "relative", width: 220 }}>
+            <Search style={{ width: 13, height: 13, color: "#A09790", position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)" }} />
+            <input
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              placeholder="プロジェクト名やクライアント名で検索"
+              style={{ width: "100%", padding: "7px 10px 7px 30px", fontSize: 12, background: "#FFF", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 8, outline: "none", color: "#1A1714", boxSizing: "border-box" }}
+              onFocus={e => e.currentTarget.style.borderColor = "rgba(5,150,105,0.40)"}
+              onBlur={e => e.currentTarget.style.borderColor = "rgba(26,23,20,0.12)"}
+            />
+          </div>
+          <p style={{ fontSize: 10, color: "#B0A9A4" }}>グループまたはメンバーをドロップしてアサイン</p>
+        </div>
       </div>
 
       {/* Conflict banner */}
@@ -793,31 +1097,31 @@ function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver,
 
       {/* List layout — full width, each project is one row */}
       <div style={{ flex: 1, overflowY: "auto" as const, display: "flex", flexDirection: "column" as const, gap: 8 }}>
-        {projects.length === 0 && (
+        {filteredProjects.length === 0 && (
           <div style={{ textAlign: "center" as const, padding: "56px 0", color: "#B0A9A4", fontSize: 12 }}>
             プロジェクトが登録されていません
           </div>
         )}
-        {projects.map(project => {
+        {filteredProjects.map(project => {
           const isOver = dragOver?.type === "project" && dragOver.id === project.id;
           const isExpanded = expandedProjects.has(project.id);
           const assignedGroupIds = project.groupIds ?? [];
           const assignedGroups = groups.filter(g => assignedGroupIds.includes(g.id));
           const individualNames = getIndividualMemberNames(project);
-          const individualMembers = members.filter(m => individualNames.includes(m.name) && (isCurrentUserAdmin || m.role !== "admin"));
+          const individualMembers = members.filter(m => individualNames.includes(m.name) && (isCurrentUserAdmin || isCurrentUserOwner || m.role !== "admin") && (isCurrentUserOwner || m.role !== "owner"));
           const isEmpty = assignedGroups.length === 0 && individualMembers.length === 0;
 
           // Truncation limits (collapsed only)
           const MAX_G = 3;
           // グループがある場合はメンバーを少なく抑えて +N バッジが確実に表示されるようにする
           const MAX_M = assignedGroups.length > 0 ? 2 : 4;
-          const visibleGroups  = assignedGroups.slice(0, MAX_G);
-          const hiddenGroups   = Math.max(0, assignedGroups.length - MAX_G);
+          const visibleGroups = assignedGroups.slice(0, MAX_G);
+          const hiddenGroups = Math.max(0, assignedGroups.length - MAX_G);
           const visibleMembers = individualMembers.slice(0, MAX_M);
-          const hiddenMembers  = Math.max(0, individualMembers.length - MAX_M);
+          const hiddenMembers = Math.max(0, individualMembers.length - MAX_M);
           const hasHidden = (hiddenGroups > 0 || hiddenMembers > 0) && !isEmpty;
 
-          const displayGroups  = isExpanded ? assignedGroups  : visibleGroups;
+          const displayGroups = isExpanded ? assignedGroups : visibleGroups;
           const displayMembers = isExpanded ? individualMembers : visibleMembers;
 
           return (
@@ -885,24 +1189,36 @@ function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver,
                         )}
 
                         {/* Individual members */}
-                        {displayMembers.map(m => (
-                          <div key={m.id} style={{ display: "flex", alignItems: "center", gap: 0, background: "#F4F5F6", borderRadius: 20, border: "1px solid transparent", overflow: "hidden", transition: "all 0.12s", flexShrink: 0 }}
-                            onMouseEnter={e => { (e.currentTarget as HTMLElement).style.borderColor = "rgba(124,58,237,0.30)"; (e.currentTarget as HTMLElement).style.background = "#FAF5FF"; }}
-                            onMouseLeave={e => { (e.currentTarget as HTMLElement).style.borderColor = "transparent"; (e.currentTarget as HTMLElement).style.background = "#F4F5F6"; }}>
-                            <button title="クリックで権限設定"
-                              onClick={e => { e.stopPropagation(); onPermClick(m, project.id); }}
-                              style={{ display: "flex", alignItems: "center", gap: 4, padding: "3px 5px 3px 4px", border: "none", background: "transparent", cursor: "pointer" }}>
-                              <Avatar name={m.name} size="xs" />
-                              <span style={{ fontSize: 10, fontWeight: 600, color: "#3D3732", whiteSpace: "nowrap" as const, maxWidth: 80, overflow: "hidden", textOverflow: "ellipsis" }}>{m.name}</span>
-                            </button>
-                            <button onClick={e => { e.stopPropagation(); onRemoveMember(m.name, project); }}
-                              style={{ padding: "3px 6px 3px 2px", border: "none", background: "transparent", cursor: "pointer", color: "#C9C4BB", display: "flex", alignItems: "center", transition: "color 0.1s", flexShrink: 0 }}
-                              onMouseEnter={e => { (e.currentTarget as HTMLElement).style.color = "#DC2626"; }}
-                              onMouseLeave={e => { (e.currentTarget as HTMLElement).style.color = "#C9C4BB"; }}>
-                              <X style={{ width: 11, height: 11 }} />
-                            </button>
-                          </div>
-                        ))}
+                        {displayMembers.map(m => {
+                          const isOwnerMember = m.role === "owner";
+                          return (
+                            <div key={m.id} style={{ display: "flex", alignItems: "center", gap: 0, background: isOwnerMember ? "#F5F3FF" : "#F4F5F6", borderRadius: 20, border: isOwnerMember ? "1px solid rgba(124,58,237,0.25)" : "1px solid transparent", overflow: "hidden", transition: "all 0.12s", flexShrink: 0 }}
+                              onMouseEnter={!isOwnerMember ? e => { (e.currentTarget as HTMLElement).style.borderColor = "rgba(124,58,237,0.30)"; (e.currentTarget as HTMLElement).style.background = "#FAF5FF"; } : undefined}
+                              onMouseLeave={!isOwnerMember ? e => { (e.currentTarget as HTMLElement).style.borderColor = "transparent"; (e.currentTarget as HTMLElement).style.background = "#F4F5F6"; } : undefined}>
+                              {isOwnerMember ? (
+                                <div title="オーナー（全権限）"
+                                  style={{ display: "flex", alignItems: "center", gap: 4, padding: "3px 5px 3px 4px", cursor: "default" }}>
+                                  <Avatar name={m.name} size="xs" />
+                                  <span style={{ fontSize: 10, fontWeight: 600, color: "#7C3AED", whiteSpace: "nowrap" as const, maxWidth: 80, overflow: "hidden", textOverflow: "ellipsis" }}>{m.name}</span>
+                                  <span style={{ fontSize: 9, fontWeight: 700, color: "#7C3AED", background: "rgba(124,58,237,0.12)", padding: "1px 5px", borderRadius: 8, flexShrink: 0 }}>オーナー</span>
+                                </div>
+                              ) : (
+                                <button title="クリックで権限設定"
+                                  onClick={e => { e.stopPropagation(); onPermClick(m, project.id); }}
+                                  style={{ display: "flex", alignItems: "center", gap: 4, padding: "3px 5px 3px 4px", border: "none", background: "transparent", cursor: "pointer" }}>
+                                  <Avatar name={m.name} size="xs" />
+                                  <span style={{ fontSize: 10, fontWeight: 600, color: "#3D3732", whiteSpace: "nowrap" as const, maxWidth: 80, overflow: "hidden", textOverflow: "ellipsis" }}>{m.name}</span>
+                                </button>
+                              )}
+                              <button onClick={e => { e.stopPropagation(); onRemoveMember(m.name, project); }}
+                                style={{ padding: "3px 6px 3px 2px", border: "none", background: "transparent", cursor: "pointer", color: "#C9C4BB", display: "flex", alignItems: "center", transition: "color 0.1s", flexShrink: 0 }}
+                                onMouseEnter={e => { (e.currentTarget as HTMLElement).style.color = "#DC2626"; }}
+                                onMouseLeave={e => { (e.currentTarget as HTMLElement).style.color = "#C9C4BB"; }}>
+                                <X style={{ width: 11, height: 11 }} />
+                              </button>
+                            </div>
+                          );
+                        })}
                       </div>
 
                       {/* メンバー +N バッジ — 常に右端に表示（絶対配置） */}
@@ -941,12 +1257,332 @@ function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver,
   );
 }
 
+// ── プルダウンの選択肢パネル ─────────────────────────────────────────────────────
+// モーダル本体は overflow でスクロールするため、absolute で出すと下端で切れて選べなくなる。
+// body 直下へポータルし、ボタン位置に fixed で置く（下が足りなければ上に開く）。
+const FLOATING_MENU_GAP = 4;
+
+function FloatingMenu({ anchorRef, onClose, children }: {
+  anchorRef: RefObject<HTMLElement | null>;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ top: number; right: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const anchor = anchorRef.current;
+    const menu = menuRef.current;
+    if (!anchor || !menu) return;
+    const r = anchor.getBoundingClientRect();
+    const h = menu.offsetHeight;
+    const below = r.bottom + FLOATING_MENU_GAP;
+    const top = below + h > window.innerHeight && r.top - FLOATING_MENU_GAP - h >= 0
+      ? r.top - FLOATING_MENU_GAP - h
+      : below;
+    setPos({ top, right: window.innerWidth - r.right });
+  }, [anchorRef]);
+
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (menuRef.current?.contains(t) || anchorRef.current?.contains(t)) return;
+      onClose();
+    };
+    // 位置を固定しているので、背後がスクロールしたら置き去りにせず閉じる
+    const onScroll = (e: Event) => {
+      if (menuRef.current?.contains(e.target as Node)) return;
+      onClose();
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onClose);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onClose);
+    };
+  }, [anchorRef, onClose]);
+
+  return createPortal(
+    <div ref={menuRef} style={{
+      position: "fixed", top: pos?.top ?? 0, right: pos?.right ?? 0, zIndex: 600,
+      visibility: pos ? "visible" : "hidden",
+      background: "#FFF", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 10,
+      boxShadow: "0 8px 24px rgba(0,0,0,0.12)", minWidth: 200, overflow: "hidden",
+    }}>
+      {children}
+    </div>,
+    document.body,
+  );
+}
+
+// ── AccessLevel カスタムドロップダウン ──────────────────────────────────────────
+function AccessLevelSelect({ value, onChange, color }: { value: AccessLevel; onChange: (v: AccessLevel) => void; color?: string }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+
+  const current = ACCESS_LEVEL_OPTIONS.find(o => o.value === value) ?? ACCESS_LEVEL_OPTIONS[0];
+  const isActive = value !== "none";
+
+  return (
+    <div ref={ref} style={{ position: "relative" }}>
+      <button
+        type="button"
+        onClick={() => setOpen(v => !v)}
+        style={{
+          display: "flex", alignItems: "center", gap: 6, padding: "6px 10px", minWidth: 160,
+          background: isActive && color ? color + "12" : "#F4F5F6",
+          border: `1.5px solid ${isActive && color ? color + "50" : "rgba(26,23,20,0.12)"}`,
+          borderRadius: 8, fontSize: 12, fontWeight: 600,
+          color: isActive && color ? color : "#4B4540", cursor: "pointer",
+          whiteSpace: "nowrap" as const,
+        }}>
+        <span style={{ flex: 1, textAlign: "left" as const }}>{current.label}</span>
+        <ChevronDown style={{ width: 11, height: 11, opacity: 0.5, flexShrink: 0 }} />
+      </button>
+      {open && (
+        <FloatingMenu anchorRef={ref} onClose={close}>
+          {ACCESS_LEVEL_OPTIONS.map(o => (
+            <button key={o.value} type="button"
+              onClick={() => { onChange(o.value as AccessLevel); setOpen(false); }}
+              style={{
+                display: "flex", alignItems: "center", gap: 8, width: "100%",
+                padding: "9px 14px", border: "none", cursor: "pointer",
+                background: value === o.value ? "rgba(5,150,105,0.06)" : "transparent",
+                fontSize: 12, fontWeight: value === o.value ? 700 : 400,
+                color: value === o.value ? "#059669" : "#1A1714", textAlign: "left" as const,
+              }}>
+              <span style={{ width: 14, flexShrink: 0, color: "#059669" }}>{value === o.value ? "✓" : ""}</span>
+              {o.label}
+            </button>
+          ))}
+        </FloatingMenu>
+      )}
+    </div>
+  );
+}
+
+// ── GitHub連携の権限（docs/github-integration-design.md 8-2） ──────────────────
+// 選択中の値の説明を直下に1行だけ出す。3行常時出すと他の権限ブロックより騒がしくなるため。
+function GithubActionRow({ block, value, onChange }: {
+  block: typeof GITHUB_ACTION_BLOCKS[number];
+  value: GithubActionLevel;
+  onChange: (v: GithubActionLevel) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+
+  const options: GithubActionLevel[] = ["none", "view", "write"];
+  const labelOf = (v: GithubActionLevel) => (v === "write" ? block.writeLabel : GITHUB_LEVEL_LABELS[v]);
+  const isActive = value !== "none";
+
+  // 選択中の色は行の背景にも乗せる（ページアクセス権限と同じ見え方）
+  const rowStyle = {
+    display: "flex", alignItems: "center", gap: 10, padding: "9px 12px", borderRadius: 10,
+    background: isActive ? GITHUB_COLOR + "0D" : "#F9F8F6",
+    border: `1.5px solid ${isActive ? GITHUB_COLOR + "30" : "transparent"}`,
+  };
+
+  return (
+    <div style={{ marginBottom: 8 }}>
+      <div style={rowStyle}>
+        <span style={{ fontSize: 13, fontWeight: 700, color: isActive ? GITHUB_COLOR : "#1A1714", flex: 1, minWidth: 0 }}>{block.label}</span>
+        <div ref={ref} style={{ position: "relative" }}>
+          <button type="button" onClick={() => setOpen(v => !v)}
+            style={{
+              display: "flex", alignItems: "center", gap: 6, padding: "6px 10px", minWidth: 160,
+              background: isActive ? GITHUB_COLOR + "12" : "#F4F5F6",
+              border: `1.5px solid ${isActive ? GITHUB_COLOR + "50" : "rgba(26,23,20,0.12)"}`,
+              borderRadius: 8, fontSize: 12, fontWeight: 600,
+              color: isActive ? GITHUB_COLOR : "#4B4540", cursor: "pointer", whiteSpace: "nowrap" as const,
+            }}>
+            <span style={{ flex: 1, textAlign: "left" as const }}>{labelOf(value)}</span>
+            <ChevronDown style={{ width: 11, height: 11, opacity: 0.5, flexShrink: 0 }} />
+          </button>
+          {open && (
+            <FloatingMenu anchorRef={ref} onClose={close}>
+              {options.map(o => (
+                <button key={o} type="button"
+                  onClick={() => { onChange(o); setOpen(false); }}
+                  style={{
+                    display: "flex", alignItems: "center", gap: 8, width: "100%",
+                    padding: "9px 14px", border: "none", cursor: "pointer",
+                    background: value === o ? "rgba(31,35,40,0.06)" : "transparent",
+                    fontSize: 12, fontWeight: value === o ? 700 : 400,
+                    color: value === o ? GITHUB_COLOR : "#1A1714", textAlign: "left" as const,
+                  }}>
+                  <span style={{ width: 14, flexShrink: 0, color: GITHUB_COLOR }}>{value === o ? "✓" : ""}</span>
+                  {labelOf(o)}
+                </button>
+              ))}
+            </FloatingMenu>
+          )}
+        </div>
+      </div>
+      {/* 説明は行の内側の余白に合わせて字下げする */}
+      <p style={{ fontSize: 11, color: "#A09790", marginTop: 4, lineHeight: 1.6, paddingLeft: 12 }}>
+        {block.descs[value]}
+      </p>
+    </div>
+  );
+}
+
+/**
+ * GitHub連携の権限ブロック。操作ごとに1行（BRU13-054）。
+ *
+ * 「閲覧」は操作ごとに分けない。軸ごとの閲覧ゲートを作ると
+ * 「PRは見えるがマージ状況は見えない」といった破綻した組み合わせが設定できてしまうため、
+ * GitHubタブが出るかどうかは3つの論理和で決まる。それを下の注記で明示している。
+ */
+function GithubPermissionBlock({ value, onChange, divider = true }: {
+  value: GithubPerms; onChange: (v: GithubPerms) => void;
+  /** 縦積みのときは上に区切り線を引く。3列レイアウトでは列の先頭なので不要 */
+  divider?: boolean;
+}) {
+  const visible = canViewGithub(value);
+
+  return (
+    <div style={divider ? { borderTop: "1px solid rgba(26,23,20,0.07)", marginTop: 14, paddingTop: 14 } : undefined}>
+      <label style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", display: "block", marginBottom: 8, letterSpacing: "0.04em" }}>GitHub連携</label>
+
+      {GITHUB_ACTION_BLOCKS.map(b => (
+        <GithubActionRow key={b.key} block={b} value={value[b.key]}
+          onChange={v => onChange({ ...value, [b.key]: v })} />
+      ))}
+
+      <p style={{ fontSize: 11, fontWeight: 600, color: visible ? "#059669" : "#A09790", marginTop: 8, lineHeight: 1.6 }}>
+        {visible
+          ? "GitHubタブが表示されます（3つのうち1つでも「権限なし」以外なら表示）。"
+          : "3つとも「権限なし」のため、このメンバーにはGitHubタブが表示されません。"}
+      </p>
+
+      {value.merge === "write" && (
+        <div style={{ display: "flex", gap: 8, marginTop: 8, padding: "9px 12px", background: "#FEF2F2", border: "1px solid rgba(220,38,38,0.18)", borderRadius: 8 }}>
+          <AlertTriangle style={{ width: 13, height: 13, color: "#DC2626", flexShrink: 0, marginTop: 1 }} />
+          <p style={{ fontSize: 11, color: "#B91C1C", lineHeight: 1.6 }}>
+            「マージ可」は main ブランチへの反映を実行できる権限です。
+            GitHub側のブランチ保護（必須レビュー・必須CI）は引き続き有効ですが、
+            Dev Ticket 上の操作で本番ブランチが更新されます。
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── 権限モーダル共通のレイアウト ──────────────────────────────────────────────
+/**
+ * 権限は「プロジェクト操作」「ページアクセス」「GitHub連携」の3系統ある。
+ * 幅440pxのモーダルに縦積みすると、PCの画面高さを超えて上下が切れ、
+ * 保存ボタンにも届かない状態だった。PC前提の画面なので横に3列並べて1画面に収める。
+ *
+ * 高さは念のため maxHeight + スクロールで受ける。列の中身が伸びても
+ * ボタンだけは常に見えるよう、ヘッダー／フッターは flex で固定する。
+ */
+const PERM_MODAL_SHELL = {
+  position: "fixed" as const, top: "50%", left: "50%", transform: "translate(-50%,-50%)",
+  zIndex: 401, background: "#FFF", borderRadius: 18, boxShadow: "0 24px 64px rgba(0,0,0,0.22)",
+  // ドロップダウン（最大幅200px前後）とラベルが1行に収まる列幅になるよう逆算した値
+  width: "min(1180px, calc(100vw - 48px))", maxHeight: "calc(100vh - 48px)",
+  display: "flex" as const, flexDirection: "column" as const,
+};
+
+const PERM_MODAL_BODY = {
+  flex: 1, minHeight: 0, overflowY: "auto" as const, padding: "18px 26px 20px",
+  // ドロップダウンを開くと一時的にスクロールが出る。桁を確保しておかないと
+  // スクロールバーの分だけ列幅が縮んで、選択のたびに中身が揺れる
+  scrollbarGutter: "stable" as const,
+};
+
+const PERM_MODAL_COLUMNS = {
+  display: "grid" as const, gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+  gap: 20, alignItems: "start" as const,
+};
+
+function PermSectionLabel({ children }: { children: ReactNode }) {
+  return (
+    <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 8, letterSpacing: "0.04em" }}>
+      {children}
+    </p>
+  );
+}
+
+function ProjectPermRow({ flag, active, onToggle }: {
+  flag: typeof PROJECT_PERM_FLAGS[number]; active: boolean; onToggle: () => void;
+}) {
+  return (
+    <label onClick={onToggle}
+      style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 12px", borderRadius: 10, cursor: "pointer", marginBottom: 6, background: active ? flag.color + "0D" : "#F9F8F6", border: `1.5px solid ${active ? flag.color + "30" : "transparent"}`, transition: "all 0.15s" }}>
+      <div style={{ width: 20, height: 20, borderRadius: 6, border: `2px solid ${active ? flag.color : "rgba(26,23,20,0.15)"}`, background: active ? flag.color : "transparent", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, transition: "all 0.15s" }}>
+        {active && <Check style={{ width: 11, height: 11, color: "#FFF" }} />}
+      </div>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <p style={{ fontSize: 13, fontWeight: 700, color: active ? flag.color : "#1A1714", marginBottom: 1 }}>{flag.label}</p>
+        <p style={{ fontSize: 11, color: "#A09790", lineHeight: 1.5 }}>{flag.desc}</p>
+      </div>
+      <div style={{ width: 32, height: 18, borderRadius: 9, background: active ? flag.color : "rgba(26,23,20,0.12)", position: "relative", transition: "background 0.2s", flexShrink: 0 }}>
+        <div style={{ position: "absolute", top: 2, left: active ? 16 : 2, width: 14, height: 14, borderRadius: "50%", background: "#FFF", transition: "left 0.2s", boxShadow: "0 1px 3px rgba(0,0,0,0.20)" }} />
+      </div>
+    </label>
+  );
+}
+
+function PageAccessRow({ flag, value, onChange }: {
+  flag: typeof PAGE_ACCESS_FLAGS[number]; value: AccessLevel; onChange: (v: AccessLevel) => void;
+}) {
+  const active = value !== "none";
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "9px 12px", borderRadius: 10, marginBottom: 6, background: active ? flag.color + "0D" : "#F9F8F6", border: `1.5px solid ${active ? flag.color + "30" : "transparent"}` }}>
+      <span style={{ fontSize: 13, fontWeight: 700, color: active ? flag.color : "#1A1714", flex: 1, minWidth: 0 }}>{flag.label}</span>
+      <AccessLevelSelect value={value} onChange={onChange} color={flag.color} />
+    </div>
+  );
+}
+
+/** 3列に並べた権限本体。新規グループ／グループ設定／個別メンバーで共通 */
+function PermissionColumns({ perms, setPerms }: {
+  perms: UserPermissions;
+  setPerms: (updater: (prev: UserPermissions) => UserPermissions) => void;
+}) {
+  return (
+    <div style={PERM_MODAL_COLUMNS}>
+      <div>
+        <PermSectionLabel>プロジェクト操作権限</PermSectionLabel>
+        {PROJECT_PERM_FLAGS.map(f => (
+          <ProjectPermRow key={f.key} flag={f} active={!!perms[f.key]}
+            onToggle={() => setPerms(prev => ({ ...prev, [f.key]: !prev[f.key] }))} />
+        ))}
+      </div>
+      <div>
+        <PermSectionLabel>ページアクセス権限</PermSectionLabel>
+        {PAGE_ACCESS_FLAGS.map(f => (
+          <PageAccessRow key={f.key} flag={f} value={(perms[f.key] as AccessLevel) ?? "none"}
+            onChange={v => setPerms(prev => ({ ...prev, [f.key]: v }))} />
+        ))}
+      </div>
+      <div>
+        <GithubPermissionBlock
+          divider={false}
+          value={githubPermsFrom(perms) ?? NO_GITHUB_PERMS}
+          onChange={v => setPerms(prev => ({ ...prev, ...githubPermsToJson(v) } as UserPermissions))}
+        />
+      </div>
+    </div>
+  );
+}
+
 // ── New group modal ────────────────────────────────────────────────────────────
 function NewGroupModal({ onClose, onCreate }: { onClose: () => void; onCreate: (name: string, perms: UserPermissions) => void }) {
   const [name, setName] = useState("");
   const [perms, setPerms] = useState<UserPermissions>({ ...DEFAULT_GROUP_PERMS });
 
-  const toggle = (key: keyof UserPermissions) => setPerms(prev => ({ ...prev, [key]: !prev[key] }));
+  useEffect(() => {
+    escStack.push(onClose);
+    return () => escStack.pop(onClose);
+  }, [onClose]);
 
   const handleCreate = () => {
     if (!name.trim()) return;
@@ -957,53 +1593,33 @@ function NewGroupModal({ onClose, onCreate }: { onClose: () => void; onCreate: (
   return (
     <>
       <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 400, background: "rgba(10,14,12,0.45)", backdropFilter: "blur(4px)" }} />
-      <div style={{ position: "fixed", top: "50%", left: "50%", transform: "translate(-50%,-50%)", zIndex: 401, background: "#FFF", borderRadius: 18, boxShadow: "0 24px 64px rgba(0,0,0,0.22)", width: 440 }}>
-        <div style={{ padding: "22px 24px 16px", borderBottom: "1px solid rgba(26,23,20,0.07)", display: "flex", alignItems: "center", gap: 10 }}>
-          <div style={{ width: 30, height: 30, borderRadius: 9, background: "rgba(5,150,105,0.10)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+      <div style={PERM_MODAL_SHELL}>
+        <div style={{ padding: "20px 26px 14px", borderBottom: "1px solid rgba(26,23,20,0.07)", display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+          <div style={{ width: 30, height: 30, borderRadius: 9, background: "rgba(5,150,105,0.10)", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
             <Users style={{ width: 15, height: 15, color: "#059669" }} />
           </div>
-          <h3 style={{ fontSize: 15, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", flex: 1 }}>新規グループ作成</h3>
-          <button onClick={onClose} style={{ padding: 6, borderRadius: 8, border: "none", background: "transparent", cursor: "pointer", color: "#B0A9A4" }}>
+          <h3 style={{ fontSize: 15, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", flexShrink: 0 }}>新規グループ作成</h3>
+          {/* 名前は1行なので、権限3列の上を占めないようヘッダーに入れる */}
+          <input autoFocus value={name} onChange={e => setName(e.target.value)}
+            onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) handleCreate(); if (e.key === "Escape") onClose(); }}
+            placeholder="グループ名（例: フロントエンドチーム）"
+            style={{ flex: 1, maxWidth: 360, marginLeft: 8, background: "#F9F8F6", border: "1px solid rgba(26,23,20,0.10)", borderRadius: 9, padding: "8px 12px", fontSize: 13, color: "#1A1714", outline: "none", boxSizing: "border-box" as const, transition: "border 0.15s" }}
+            onFocus={e => { e.currentTarget.style.borderColor = "rgba(5,150,105,0.40)"; e.currentTarget.style.background = "#FFF"; }}
+            onBlur={e => { e.currentTarget.style.borderColor = "rgba(26,23,20,0.10)"; e.currentTarget.style.background = "#F9F8F6"; }} />
+          <button onClick={onClose} style={{ padding: 6, borderRadius: 8, border: "none", background: "transparent", cursor: "pointer", color: "#B0A9A4", marginLeft: "auto" }}>
             <X style={{ width: 15, height: 15 }} />
           </button>
         </div>
-        <div style={{ padding: "18px 24px", display: "flex", flexDirection: "column" as const, gap: 14 }}>
-          <div>
-            <label style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", display: "block", marginBottom: 6, letterSpacing: "0.04em" }}>グループ名 <span style={{ color: "#DC2626" }}>*</span></label>
-            <input autoFocus value={name} onChange={e => setName(e.target.value)}
-              onKeyDown={e => { if (e.key === "Enter") handleCreate(); if (e.key === "Escape") onClose(); }}
-              placeholder="例: フロントエンドチーム"
-              style={{ width: "100%", background: "#F9F8F6", border: "1px solid rgba(26,23,20,0.10)", borderRadius: 9, padding: "10px 12px", fontSize: 13, color: "#1A1714", outline: "none", boxSizing: "border-box" as const, transition: "border 0.15s" }}
-              onFocus={e => { e.currentTarget.style.borderColor = "rgba(5,150,105,0.40)"; e.currentTarget.style.background = "#FFF"; }}
-              onBlur={e => { e.currentTarget.style.borderColor = "rgba(26,23,20,0.10)"; e.currentTarget.style.background = "#F9F8F6"; }} />
-          </div>
-          <div>
-            <label style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", display: "block", marginBottom: 8, letterSpacing: "0.04em" }}>プロジェクト操作権限</label>
-            {PROJECT_PERM_FLAGS.map(f => {
-              const active = perms[f.key];
-              return (
-                <label key={f.key}
-                  onClick={() => toggle(f.key)}
-                  style={{ display: "flex", alignItems: "center", gap: 10, padding: "9px 12px", borderRadius: 9, cursor: "pointer", marginBottom: 5, background: active ? f.color + "0D" : "#F9F8F6", border: `1.5px solid ${active ? f.color + "30" : "transparent"}`, transition: "all 0.15s" }}>
-                  <div style={{ width: 18, height: 18, borderRadius: 5, border: `2px solid ${active ? f.color : "rgba(26,23,20,0.15)"}`, background: active ? f.color : "transparent", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, transition: "all 0.15s" }}>
-                    {active && <Check style={{ width: 10, height: 10, color: "#FFF" }} />}
-                  </div>
-                  <div style={{ flex: 1 }}>
-                    <p style={{ fontSize: 12, fontWeight: 700, color: active ? f.color : "#1A1714", marginBottom: 1 }}>{f.label}</p>
-                    <p style={{ fontSize: 10, color: "#A09790" }}>{f.desc}</p>
-                  </div>
-                </label>
-              );
-            })}
-          </div>
+        <div style={PERM_MODAL_BODY}>
+          <PermissionColumns perms={perms} setPerms={setPerms} />
         </div>
-        <div style={{ padding: "0 24px 22px", display: "flex", gap: 8 }}>
-          <button onClick={handleCreate} disabled={!name.trim()}
-            style={{ flex: 1, padding: "10px 0", background: !name.trim() ? "#F4F5F6" : "#059669", color: !name.trim() ? "#B0A9A4" : "#FFF", fontSize: 13, fontWeight: 700, borderRadius: 9, border: "none", cursor: !name.trim() ? "not-allowed" : "pointer" }}>
-            作成する
-          </button>
-          <button onClick={onClose} style={{ padding: "10px 18px", background: "#F4F5F6", color: "#6B6458", fontSize: 13, fontWeight: 600, borderRadius: 9, border: "none", cursor: "pointer" }}>
+        <div style={{ padding: "12px 26px 18px", borderTop: "1px solid rgba(26,23,20,0.07)", display: "flex", justifyContent: "flex-end", gap: 8, flexShrink: 0 }}>
+          <button onClick={onClose} style={{ padding: "10px 20px", background: "#F4F5F6", color: "#6B6458", fontSize: 13, fontWeight: 600, borderRadius: 9, border: "none", cursor: "pointer" }}>
             キャンセル
+          </button>
+          <button onClick={handleCreate} disabled={!name.trim()}
+            style={{ padding: "10px 40px", background: !name.trim() ? "#F4F5F6" : "#059669", color: !name.trim() ? "#B0A9A4" : "#FFF", fontSize: 13, fontWeight: 700, borderRadius: 9, border: "none", cursor: !name.trim() ? "not-allowed" : "pointer" }}>
+            作成する
           </button>
         </div>
       </div>
@@ -1018,61 +1634,45 @@ function GroupSettingsModal({ group, onClose, onSave }: {
   const [groupName, setGroupName] = useState(group.name);
   const [local, setLocal] = useState<UserPermissions>({ ...DEFAULT_GROUP_PERMS, ...(group.permissions ?? {}) });
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    escStack.push(onClose);
+    return () => escStack.pop(onClose);
+  }, [onClose]);
+
   const handleSave = async () => { setSaving(true); await onSave(groupName.trim() || group.name, local); setSaving(false); };
   return (
     <>
       <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 400, background: "rgba(10,14,12,0.45)", backdropFilter: "blur(4px)" }} />
-      <div style={{ position: "fixed", top: "50%", left: "50%", transform: "translate(-50%,-50%)", zIndex: 401, background: "#FFF", borderRadius: 18, boxShadow: "0 24px 64px rgba(0,0,0,0.22)", width: 440 }}>
-        <div style={{ padding: "22px 24px 16px", borderBottom: "1px solid rgba(26,23,20,0.07)", display: "flex", alignItems: "center", gap: 10 }}>
-          <div style={{ width: 30, height: 30, borderRadius: 9, background: "rgba(5,150,105,0.10)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+      <div style={PERM_MODAL_SHELL}>
+        <div style={{ padding: "20px 26px 14px", borderBottom: "1px solid rgba(26,23,20,0.07)", display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+          <div style={{ width: 30, height: 30, borderRadius: 9, background: "rgba(5,150,105,0.10)", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
             <Users style={{ width: 15, height: 15, color: "#059669" }} />
           </div>
-          <div style={{ flex: 1 }}>
-            <h3 style={{ fontSize: 15, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)" }}>グループ設定</h3>
-            <p style={{ fontSize: 11, color: "#A09790", marginTop: 1 }}>{group.name}</p>
-          </div>
-          <button onClick={onClose} style={{ padding: 6, borderRadius: 8, border: "none", background: "transparent", cursor: "pointer", color: "#B0A9A4" }}>
+          <h3 style={{ fontSize: 15, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", flexShrink: 0 }}>グループ設定</h3>
+          {/* 名前は1行なので、権限3列の上を占めないようヘッダーに入れる */}
+          <input value={groupName} onChange={e => setGroupName(e.target.value)}
+            onKeyDown={e => { if (e.key === "Escape") onClose(); }}
+            style={{ flex: 1, maxWidth: 360, marginLeft: 8, background: "#F9F8F6", border: "1px solid rgba(26,23,20,0.10)", borderRadius: 9, padding: "8px 12px", fontSize: 13, color: "#1A1714", outline: "none", boxSizing: "border-box" as const, transition: "border 0.15s" }}
+            onFocus={e => { e.currentTarget.style.borderColor = "rgba(5,150,105,0.40)"; e.currentTarget.style.background = "#FFF"; }}
+            onBlur={e => { e.currentTarget.style.borderColor = "rgba(26,23,20,0.10)"; e.currentTarget.style.background = "#F9F8F6"; }} />
+          <button onClick={onClose} style={{ padding: 6, borderRadius: 8, border: "none", background: "transparent", cursor: "pointer", color: "#B0A9A4", marginLeft: "auto" }}>
             <X style={{ width: 15, height: 15 }} />
           </button>
         </div>
-        <div style={{ padding: "16px 24px" }}>
-          <div style={{ marginBottom: 16 }}>
-            <label style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", display: "block", marginBottom: 6, letterSpacing: "0.04em" }}>グループ名</label>
-            <input value={groupName} onChange={e => setGroupName(e.target.value)}
-              style={{ width: "100%", background: "#F9F8F6", border: "1px solid rgba(26,23,20,0.10)", borderRadius: 9, padding: "10px 12px", fontSize: 13, color: "#1A1714", outline: "none", boxSizing: "border-box" as const, transition: "border 0.15s" }}
-              onFocus={e => { e.currentTarget.style.borderColor = "rgba(5,150,105,0.40)"; e.currentTarget.style.background = "#FFF"; }}
-              onBlur={e => { e.currentTarget.style.borderColor = "rgba(26,23,20,0.10)"; e.currentTarget.style.background = "#F9F8F6"; }} />
-          </div>
+        <div style={PERM_MODAL_BODY}>
           <p style={{ fontSize: 11, color: "#A09790", marginBottom: 14, background: "rgba(5,150,105,0.05)", padding: "8px 12px", borderRadius: 8, border: "1px solid rgba(5,150,105,0.12)" }}>
             このグループのメンバーがプロジェクトで持つ操作権限を設定します。
           </p>
-          {PROJECT_PERM_FLAGS.map(f => {
-            const active = local[f.key];
-            return (
-              <label key={f.key}
-                onClick={() => setLocal(prev => ({ ...prev, [f.key]: !prev[f.key] }))}
-                style={{ display: "flex", alignItems: "center", gap: 12, padding: "11px 14px", borderRadius: 10, cursor: "pointer", marginBottom: 6, background: active ? f.color + "0D" : "#F9F8F6", border: `1.5px solid ${active ? f.color + "30" : "transparent"}`, transition: "all 0.15s" }}>
-                <div style={{ width: 22, height: 22, borderRadius: 7, border: `2px solid ${active ? f.color : "rgba(26,23,20,0.15)"}`, background: active ? f.color : "transparent", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, transition: "all 0.15s" }}>
-                  {active && <Check style={{ width: 12, height: 12, color: "#FFF" }} />}
-                </div>
-                <div style={{ flex: 1 }}>
-                  <p style={{ fontSize: 13, fontWeight: 700, color: active ? f.color : "#1A1714", marginBottom: 1 }}>{f.label}</p>
-                  <p style={{ fontSize: 11, color: "#A09790" }}>{f.desc}</p>
-                </div>
-                <div style={{ width: 32, height: 18, borderRadius: 9, background: active ? f.color : "rgba(26,23,20,0.12)", position: "relative", transition: "background 0.2s", flexShrink: 0 }}>
-                  <div style={{ position: "absolute", top: 2, left: active ? 14 : 2, width: 14, height: 14, borderRadius: "50%", background: "#FFF", transition: "left 0.2s", boxShadow: "0 1px 3px rgba(0,0,0,0.20)" }} />
-                </div>
-              </label>
-            );
-          })}
+          <PermissionColumns perms={local} setPerms={setLocal} />
         </div>
-        <div style={{ padding: "14px 24px 22px", display: "flex", gap: 8 }}>
-          <button onClick={handleSave} disabled={saving}
-            style={{ flex: 1, padding: "10px 0", background: saving ? "#F4F5F6" : "#059669", color: saving ? "#B0A9A4" : "#FFF", fontSize: 13, fontWeight: 700, borderRadius: 9, border: "none", cursor: saving ? "not-allowed" : "pointer" }}>
-            {saving ? "保存中..." : "保存する"}
-          </button>
-          <button onClick={onClose} style={{ padding: "10px 18px", background: "#F4F5F6", color: "#6B6458", fontSize: 13, fontWeight: 600, borderRadius: 9, border: "none", cursor: "pointer" }}>
+        <div style={{ padding: "12px 26px 18px", borderTop: "1px solid rgba(26,23,20,0.07)", display: "flex", justifyContent: "flex-end", gap: 8, flexShrink: 0 }}>
+          <button onClick={onClose} style={{ padding: "10px 20px", background: "#F4F5F6", color: "#6B6458", fontSize: 13, fontWeight: 600, borderRadius: 9, border: "none", cursor: "pointer" }}>
             キャンセル
+          </button>
+          <button onClick={handleSave} disabled={saving}
+            style={{ padding: "10px 40px", background: saving ? "#F4F5F6" : "#059669", color: saving ? "#B0A9A4" : "#FFF", fontSize: 13, fontWeight: 700, borderRadius: 9, border: "none", cursor: saving ? "not-allowed" : "pointer" }}>
+            保存する{saving && <BtnSpinner />}
           </button>
         </div>
       </div>
@@ -1088,6 +1688,11 @@ function IndividualMemberPermModal({ member, projectId, onClose }: {
   const [local, setLocal] = useState<UserPermissions>({ ...DEFAULT_GROUP_PERMS });
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    escStack.push(onClose);
+    return () => escStack.pop(onClose);
+  }, [onClose]);
 
   const isAdminOrPM = member.role === "admin" || member.role === "project-manager";
 
@@ -1117,31 +1722,36 @@ function IndividualMemberPermModal({ member, projectId, onClose }: {
       });
   }, [member.id, projectId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const toggle = (key: keyof UserPermissions) =>
-    setLocal(prev => ({ ...prev, [key]: !prev[key] }));
-
   const handleSave = async () => {
     setSaving(true);
     if (isSupabaseEnabled) {
+      await supabase!.from("project_member_permissions")
+        .delete().eq("project_id", projectId).eq("member_id", member.id);
       const { error } = await supabase!.from("project_member_permissions")
-        .upsert({ project_id: projectId, member_id: member.id, permissions: local },
-                 { onConflict: "project_id,member_id" });
+        .insert({ project_id: projectId, member_id: member.id, permissions: local });
       if (error) { toast("権限の保存に失敗しました", "error"); setSaving(false); return; }
     }
+    // GitHubタブの表示可否はスラッグ単位で60秒キャッシュしている。
+    // 捨てないと、権限を変えた直後に反映されず「保存したのに変わらない」に見える
+    invalidateGithubAccessCache();
+    invalidateWbsAccessCache();
     toast(`「${member.name}」のプロジェクト権限を保存しました`);
     setSaving(false);
     onClose();
   };
 
-  const activeCount = PROJECT_PERM_FLAGS.filter(f => local[f.key]).length;
+  // GitHubは操作ごとに3つあるが、「GitHubが有効か」の1件として数える（BRU13-054）
+  const activeCount = PROJECT_PERM_FLAGS.filter(f => local[f.key]).length
+    + PAGE_ACCESS_FLAGS.filter(f => (local[f.key] as string) !== "none").length
+    + (canViewGithub(githubPermsFrom(local) ?? NO_GITHUB_PERMS) ? 1 : 0);
 
   return (
     <>
       <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 400, background: "rgba(10,14,12,0.45)", backdropFilter: "blur(4px)" }} />
-      <div style={{ position: "fixed", top: "50%", left: "50%", transform: "translate(-50%,-50%)", zIndex: 401, background: "#FFF", borderRadius: 18, boxShadow: "0 24px 64px rgba(0,0,0,0.22)", width: 440 }}>
+      <div style={PERM_MODAL_SHELL}>
 
         {/* Header */}
-        <div style={{ padding: "20px 24px 14px", borderBottom: "1px solid rgba(26,23,20,0.07)", display: "flex", alignItems: "center", gap: 10 }}>
+        <div style={{ padding: "20px 26px 14px", borderBottom: "1px solid rgba(26,23,20,0.07)", display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
           <Avatar name={member.name} size="sm" />
           <div style={{ flex: 1 }}>
             <h3 style={{ fontSize: 15, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)" }}>{member.name}</h3>
@@ -1159,41 +1769,25 @@ function IndividualMemberPermModal({ member, projectId, onClose }: {
         </div>
 
         {/* Body */}
-        <div style={{ padding: "14px 24px" }}>
+        <div style={PERM_MODAL_BODY}>
           <p style={{ fontSize: 11, color: "#A09790", marginBottom: 14, background: "rgba(124,58,237,0.05)", padding: "8px 12px", borderRadius: 8, border: "1px solid rgba(124,58,237,0.12)" }}>
             このメンバーがこのプロジェクト内で持つ操作権限を設定します。チケット閲覧・コメントは常に可能です。
           </p>
           {!loaded ? (
-            <p style={{ textAlign: "center" as const, color: "#B0A9A4", fontSize: 13, padding: "24px 0" }}>読み込み中...</p>
-          ) : PROJECT_PERM_FLAGS.map(f => {
-            const active = local[f.key];
-            return (
-              <label key={f.key}
-                onClick={() => toggle(f.key)}
-                style={{ display: "flex", alignItems: "center", gap: 12, padding: "11px 14px", borderRadius: 10, cursor: "pointer", marginBottom: 6, background: active ? f.color + "0D" : "#F9F8F6", border: `1.5px solid ${active ? f.color + "30" : "transparent"}`, transition: "all 0.15s" }}>
-                <div style={{ width: 22, height: 22, borderRadius: 7, border: `2px solid ${active ? f.color : "rgba(26,23,20,0.15)"}`, background: active ? f.color : "transparent", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, transition: "all 0.15s" }}>
-                  {active && <Check style={{ width: 12, height: 12, color: "#FFF" }} />}
-                </div>
-                <div style={{ flex: 1 }}>
-                  <p style={{ fontSize: 13, fontWeight: 700, color: active ? f.color : "#1A1714", marginBottom: 1 }}>{f.label}</p>
-                  <p style={{ fontSize: 11, color: "#A09790" }}>{f.desc}</p>
-                </div>
-                <div style={{ width: 32, height: 18, borderRadius: 9, background: active ? f.color : "rgba(26,23,20,0.12)", position: "relative", transition: "background 0.2s", flexShrink: 0 }}>
-                  <div style={{ position: "absolute", top: 2, left: active ? 14 : 2, width: 14, height: 14, borderRadius: "50%", background: "#FFF", transition: "left 0.2s", boxShadow: "0 1px 3px rgba(0,0,0,0.20)" }} />
-                </div>
-              </label>
-            );
-          })}
+            <p style={{ textAlign: "center" as const, color: "#B0A9A4", fontSize: 13, padding: "48px 0" }}><InlineLoading /></p>
+          ) : (
+            <PermissionColumns perms={local} setPerms={setLocal} />
+          )}
         </div>
 
         {/* Footer */}
-        <div style={{ padding: "12px 24px 20px", display: "flex", gap: 8 }}>
-          <button onClick={handleSave} disabled={saving || !loaded}
-            style={{ flex: 1, padding: "10px 0", background: (saving || !loaded) ? "#F4F5F6" : "#7C3AED", color: (saving || !loaded) ? "#B0A9A4" : "#FFF", fontSize: 13, fontWeight: 700, borderRadius: 9, border: "none", cursor: (saving || !loaded) ? "not-allowed" : "pointer", transition: "background 0.15s" }}>
-            {saving ? "保存中..." : "保存する"}
-          </button>
-          <button onClick={onClose} style={{ padding: "10px 18px", background: "#F4F5F6", color: "#6B6458", fontSize: 13, fontWeight: 600, borderRadius: 9, border: "none", cursor: "pointer" }}>
+        <div style={{ padding: "12px 26px 18px", borderTop: "1px solid rgba(26,23,20,0.07)", display: "flex", justifyContent: "flex-end", gap: 8, flexShrink: 0 }}>
+          <button onClick={onClose} style={{ padding: "10px 20px", background: "#F4F5F6", color: "#6B6458", fontSize: 13, fontWeight: 600, borderRadius: 9, border: "none", cursor: "pointer" }}>
             キャンセル
+          </button>
+          <button onClick={handleSave} disabled={saving || !loaded}
+            style={{ padding: "10px 40px", background: (saving || !loaded) ? "#F4F5F6" : "#7C3AED", color: (saving || !loaded) ? "#B0A9A4" : "#FFF", fontSize: 13, fontWeight: 700, borderRadius: 9, border: "none", cursor: (saving || !loaded) ? "not-allowed" : "pointer", transition: "background 0.15s" }}>
+            保存する{saving && <BtnSpinner />}
           </button>
         </div>
       </div>

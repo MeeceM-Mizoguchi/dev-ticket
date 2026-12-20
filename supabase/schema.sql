@@ -65,6 +65,7 @@ create table if not exists projects (
   start_date  date,
   end_date    date,
   members     text[] not null default '{}',
+  tags        text[] not null default '{}',
   done        int   not null default 0,
   in_progress int   not null default 0,
   todo        int   not null default 0,
@@ -155,7 +156,41 @@ create policy "auth_insert_notifications" on notifications for insert with check
 create policy "auth_update_notifications" on notifications for update using (auth.role()='authenticated');
 create policy "auth_delete_notifications" on notifications for delete using (auth.role()='authenticated');
 
+-- ── Plans ────────────────────────────────────────────────────
+create table if not exists plans (
+  id                      text primary key,
+  name                    text not null,
+  is_system               boolean not null default false,
+  account_expires_at      timestamptz,
+  max_members             int,
+  max_projects            int,
+  max_sprints_per_project int,
+  max_tickets_per_sprint  int,
+  max_images_per_item     int,
+  max_comments_per_ticket int,
+  max_filters_per_sprint  int,
+  feature_notifications   boolean not null default true,
+  feature_csv_export      boolean not null default true,
+  feature_actual_monitor  boolean not null default true,
+  feature_child_tickets   boolean not null default true,
+  created_at              timestamptz not null default now()
+);
+
+alter table plans enable row level security;
+create policy "auth_select_plans" on plans for select using (auth.role()='authenticated');
+create policy "auth_insert_plans" on plans for insert with check (auth.role()='authenticated');
+create policy "auth_update_plans" on plans for update using (auth.role()='authenticated');
+create policy "auth_delete_plans" on plans for delete using (auth.role()='authenticated');
+
+-- system "無制限" plan (always exists, cannot be deleted)
+insert into plans (id, name, is_system) values ('system-unlimited', '無制限', true)
+on conflict (id) do nothing;
+
 -- ── Migrations (run manually in Supabase SQL Editor) ─────────
+-- ENHA-034: plansテーブルと organizations.plan_id 追加（初回のみ実行）
+-- 上記 plans テーブルの create table 文をそのまま実行する
+-- alter table organizations add column if not exists plan_id text references plans(id) on delete set null;
+
 -- generated_prompt カラム追加（初回のみ実行）
 -- alter table sprint_tickets add column if not exists generated_prompt text;
 -- notifications テーブル追加（初回のみ実行）
@@ -168,3 +203,19 @@ create policy "auth_delete_notifications" on notifications for delete using (aut
 -- alter table sprint_tickets add column if not exists stg_completed_at timestamptz;
 -- alter table sprint_tickets add column if not exists uat_completed_at timestamptz;
 -- alter table sprint_tickets add column if not exists released_at timestamptz;
+
+-- リリースノート機能追加（初回のみ実行）
+-- ステータス CHECK 制約を新ステータスに対応させる
+-- alter table sprint_tickets drop constraint if exists sprint_tickets_status_check;
+-- alter table sprint_tickets add constraint sprint_tickets_status_check
+--   check (status in ('todo','in-progress','in-review','review-done','stg-test','uat','done','closed','waiting-release','released'));
+-- リリース日カラム追加
+-- alter table sprint_tickets add column if not exists release_date date;
+-- alter table sprint_tickets add column if not exists is_release_date_undecided boolean not null default false;
+
+-- PR未紐付けアラートの抑止（add_pr_link_waived.sql）
+-- alter table sprint_tickets add column if not exists pr_link_waived boolean not null default false;
+
+-- プロジェクト識別子(slug)の旧値エイリアス（add_project_slug_aliases.sql を別途実行）
+-- 識別子を変えても、配布済みの旧URL（/旧SLUG/…）が現行プロジェクトへ橋渡しされる。
+-- テーブル本体・RLS・記録トリガーはすべて上記ファイルにまとまっている。

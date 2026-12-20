@@ -1,0 +1,146 @@
+import { useEffect, useRef, useState } from "react";
+import { useLocation, useNavigate, useNavigationType } from "react-router";
+import { Sidebar } from "./Sidebar";
+import { TabBar } from "./TabBar";
+import { TabPane } from "./TabPane";
+import { Topbar } from "./Topbar";
+import { usePushNotifications } from "@/app/hooks/usePushNotifications";
+import { TabProvider, useTabs } from "@/app/contexts/TabContext";
+import { useAuth } from "@/app/contexts/AuthContext";
+import { PageLoader } from "@/app/components/shared/PageLoader";
+import { isNativeTabletApp } from "@/app/lib/platform";
+
+/**
+ * KAIZEN202612-009 ログインし直した直後に、ログインした人が分からないまま待てる長さ。
+ * プロフィールの取得が失敗し続けたときに、画面が出ないままにならないための保険。
+ */
+const USER_WAIT_TIMEOUT_MS = 15000;
+
+export function TabbedShell() {
+  // KAIZEN202612-009 開いていたタブは、保存したときの人（userId）と同じ人のときだけ戻す。
+  // ログインし直した直後（Mac／iPad アプリ・起動の待ちが打ち切られたブラウザ）は、
+  // userId がまだ sessionStorage に入っておらず、組み立てると保存したタブが捨てられる。
+  // そのため userId が分かるまでタブの部分を組み立てずに待つ（一度組み立てたら待ちに戻さない）
+  const { userId } = useAuth();
+  const knowsUser = !!(userId || sessionStorage.getItem("userId"));
+  const [ready, setReady] = useState(knowsUser);
+  useEffect(() => {
+    if (ready) return;
+    if (knowsUser) { setReady(true); return; }
+    const t = setTimeout(() => setReady(true), USER_WAIT_TIMEOUT_MS);
+    return () => clearTimeout(t);
+  }, [ready, knowsUser]);
+
+  if (!ready && !knowsUser) {
+    return (
+      <div style={{ height: "100vh", width: "100vw", background: "#F5F6F8", paddingTop: "var(--app-safe-top, env(safe-area-inset-top))" }}>
+        <PageLoader />
+      </div>
+    );
+  }
+  return (
+    <TabProvider>
+      <TabbedShellInner />
+    </TabProvider>
+  );
+}
+
+function TabbedShellInner() {
+  // バージョン監視(useVersionCheck)は App.tsx 直下で常時稼働（BRU11-045）。
+  usePushNotifications();
+  const tabs = useTabs()!;
+  const navigate = useNavigate();
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const tabbedOuterRef = useRef<HTMLDivElement>(null);
+
+  // 🌟 鉄壁の画面ブレ防止（TabbedShell版）:
+  // タブシェル環境下においても、裏で発生するあらゆる不意の突き上げスクロールを
+  // 完全に検知・遮断し、画面の最上部位置をミリ単位で死守します。
+  useEffect(() => {
+    const el = tabbedOuterRef.current;
+    if (!el) return;
+
+    const resetTabbedScroll = () => {
+      if (el.scrollTop !== 0) el.scrollTop = 0;
+      if (el.scrollLeft !== 0) el.scrollLeft = 0;
+    };
+
+    el.addEventListener("scroll", resetTabbedScroll, { passive: true });
+    document.addEventListener("focusin", resetTabbedScroll, { passive: true });
+
+    return () => {
+      el.removeEventListener("scroll", resetTabbedScroll);
+      document.removeEventListener("focusin", resetTabbedScroll);
+    };
+  }, []);
+
+  useEffect(() => {
+    tabs.setNavigate((path, opts) => navigate(path, opts));
+  }, [navigate, tabs]);
+
+  // ENHA2-059 実ルーターの今の場所を、どのタブが描くか。別の画面へ移る移動なら
+  // どのタブも描かず（元のタブは元の URL のまま）、effect で新しいタブを開く
+  const liveTabId = tabs.resolveLocation(location, navigationType);
+  useEffect(() => {
+    tabs.commitLocation(location);
+    // 1つの移動につき1回（location.key で見分ける）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.key, tabs.commitLocation]);
+
+  useEffect(() => {
+    // Web ではブラウザが先に受け取るので、Ctrl+T・Ctrl+W・Ctrl+数字 はアプリのタブに使わない
+    if (!isNativeTabletApp()) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      if (e.key === "t" || e.key === "T") {
+        e.preventDefault();
+        tabs.openTab("/dashboard");
+        return;
+      }
+      if (e.key === "w" || e.key === "W") {
+        e.preventDefault();
+        tabs.closeTab(tabs.activeId);
+        return;
+      }
+      if (e.key >= "1" && e.key <= "9") {
+        const idx = Number(e.key) - 1;
+        const target = tabs.tabs[idx];
+        if (target) {
+          e.preventDefault();
+          tabs.activateTab(target.id);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [tabs]);
+
+  return (
+    <div
+      ref={tabbedOuterRef}
+      style={{
+        display: "flex",
+        height: "100vh",
+        width: "100vw",
+        overflow: "hidden",
+        background: "#F5F6F8",
+        paddingTop: "var(--app-safe-top, env(safe-area-inset-top))",
+        position: "relative"
+      }}
+    >
+      <Sidebar />
+      <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden", position: "relative" }}>
+        <TabBar />
+        {/* ENHA2-059-2 上の帯（検索・通知）はタブの外に1つだけ置く。タブを開くたびに作り直すと
+            通知・お知らせを読み込み直し、30秒ごとの通知の読み込みもタブの枚数分走るため */}
+        <Topbar />
+        <div style={{ flex: 1, position: "relative", overflow: "hidden" }}>
+          {tabs.tabs.map((t) => (
+            <TabPane key={t.id} tab={t} active={t.id === tabs.activeId} live={t.id === liveTabId} />
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,307 @@
+// dev・stg・main・production のブランチの流れ（ENHA2-061）のフロント側クライアント。
+// 計算はすべてサーバー（api/_lib/githubFlow.ts）で行い、ここは型と呼び出しだけを持つ。
+import { callGithub } from "@/app/lib/github";
+import type { VercelState } from "@/app/lib/vercel";
+
+export type FlowKind = "dev" | "bundle" | "hotfix";
+
+/** 本番のブランチが、GitHub のデプロイの記録から分からない理由 */
+export type FlowProdHelp =
+  | { kind: "workflow"; path: string; job: string; runsOn: string }
+  | { kind: "not-deployed"; path: string; job: string }
+  | { kind: "no-job"; paths: string[] }
+  | { kind: "no-workflow" }
+  | { kind: "other-branch"; refs: string[] }
+  | { kind: "permission" };
+
+/** 木の中の枝 */
+export interface FlowBranchNode {
+  type: "branch"; name: string; kind: FlowKind; at: string | null; pr: number | null; url: string | null;
+  ticketIds: string[]; children: FlowBranchNode[];
+}
+export type FlowNode =
+  | FlowBranchNode
+  /** 親を丸ごと入れたもの（main → production など） */
+  | { type: "whole"; name: string; at: string; pr: number; url: string; ticketIds: string[] }
+  /** main・production に直接入れたもの */
+  | { type: "direct"; name: string; at: string | null; pr: number | null; url: string | null; ticketIds: string[] };
+
+export interface FlowTicketState {
+  branch: string; kind: FlowKind; bundles: string[];
+  /** 入っている親のブランチ（進む順） */
+  in: string[];
+  implemented: boolean;
+  direct: { into: string; number: number; url: string; branch: string; deleted: boolean } | null;
+}
+
+/** 開いたまま・コンフリクトで止まっているPR */
+export interface FlowStopped {
+  number: number; url: string; source: string; target: string; head: string;
+  state: "open" | "conflict"; pullDown: boolean; ticketIds: string[]; message: string | null;
+}
+
+/** 環境のブランチと、次に進む先（ほかの環境か main） */
+export interface FlowEnv { name: string; next: string }
+
+export interface FlowState {
+  ready: true;
+  repo: string;
+  /** リポジトリにある親のブランチ（進む順。環境 → main → production） */
+  parents: string[];
+  /** 親のうちの環境（dev・stg や、追加したもの）。ここに無い親には、一時的なブランチで直接入れる */
+  envs: string[];
+  /** 親 → 次に進む親。マージできる組み合わせはこれで決まる */
+  next: Record<string, string>;
+  /** まだどこにも入っていない開発ブランチを、最初に入れられる親 */
+  entry: string[];
+  /** 環境の先にある親（ふつうは main） */
+  base: string;
+  /** 環境の設定を保存してあるか。false なら、GitHub にある dev・stg を環境として扱っている */
+  configured: boolean;
+  /** 環境の設定。null なら DB の準備がまだなので、環境を追加・編集する入口を出さない */
+  envSettings: FlowEnv[] | null;
+  defaultBranch: string;
+  /** 親が1本だけ（main だけ など）。今までと同じ流れで扱う */
+  simple: boolean;
+  /** live … 今公開しているブランチ（Vercel 連携のときだけ）。pending … branch に変えたあと、まだ公開されていない */
+  prod: { branch: string | null; help: FlowProdHelp | null; live?: string | null; pending?: boolean };
+  /** リリースの判定に使うブランチ（本番のブランチ。分からなければ既定ブランチ） */
+  releaseBranch: string;
+  /** 親のブランチ → 環境のURL。登録したもの・Vercel から読み取ったもの・GitHub のデプロイの記録のもの、の順に優先する */
+  urls: Record<string, string>;
+  /** 登録したURLだけ。無ければ（null）DB の準備がまだなので、登録の入口を出さない */
+  envUrls?: Record<string, string> | null;
+  /** Vercel 連携（ENHA2-063）。このリポジトリを Vercel のプロジェクトに結びつけていなければ null */
+  vercel?: {
+    state: VercelState;
+    /** Vercel から読み取った URL（親のブランチ → URL） */
+    urls: Record<string, string>;
+    /** Vercel の設定を読めていて、本番のブランチを変えられる */
+    canChangeProd: boolean;
+    /** 環境（親のブランチ）ごとに選んだ DB の接続先。無ければ（null）DB の準備がまだなので、入口を出さない */
+    dbs?: Record<string, FlowEnvDb> | null;
+  } | null;
+  layerB: boolean;
+  /** キーはチケットの id */
+  tickets: Record<string, FlowTicketState>;
+  trees: Record<string, FlowNode[]>;
+  pending: { name: string; ticketIds: string[] }[];
+  bundles: { name: string; ticketIds: string[] }[];
+  /** GitHub に今ある開発ブランチ */
+  live: { name: string; ticketIds: string[] }[];
+  pullDown: { name: string; into: string; number: number; url: string; ticketIds: string[]; missing: string[] }[];
+  stopped: FlowStopped[];
+  /** 件数が多く、まだ読み切れていない（続けて読むと残りが埋まる） */
+  partial: boolean;
+  changedAt: string | null;
+}
+
+/** その親のブランチに入ったら本番に入ったことになるか。本番が分からないときは既定ブランチを本番として扱う */
+export function reachesProd(flow: Pick<FlowState, "next" | "releaseBranch">, branch: string): boolean {
+  const seen = new Set<string>();
+  for (let p: string | undefined = flow.releaseBranch; p && !seen.has(p); p = flow.next[p]) {
+    if (p === branch) return true;
+    seen.add(p);
+  }
+  return false;
+}
+
+/** 次に進む先が branch の親 */
+export const prevParents = (flow: Pick<FlowState, "parents" | "next">, branch: string) => flow.parents.filter(p => flow.next[p] === branch);
+
+/**
+ * 親のブランチの流れを、1行ずつの文字にする。並んだ環境は「・」でつなぐ。
+ * 例：dev・dev2 → stg → main → production ／ 合流する所が違うものは「qa → main」のように分ける
+ */
+export function flowLines(flow: Pick<FlowState, "parents" | "next">): string[] {
+  const groups = new Map<string, string[]>();
+  for (const p of flow.parents.filter(x => !prevParents(flow, x).length)) groups.set(flow.next[p] ?? "", [...(groups.get(flow.next[p] ?? "") ?? []), p]);
+  const shown = new Set<string>();
+  // 長いものを先に出し、あとの行は、もう出した所に合流したら止める
+  const path = (from: string) => { const out: string[] = []; for (let p = from; p && !out.includes(p); p = flow.next[p]) out.push(p); return out; };
+  return [...groups].map(([to, names]) => ({ names, rest: path(to) })).sort((a, b) => b.rest.length - a.rest.length).map(({ names, rest }) => {
+    const stop = rest.findIndex(p => shown.has(p));
+    const tail = stop < 0 ? rest : rest.slice(0, stop + 1);
+    tail.forEach(p => shown.add(p));
+    return [names.join("・"), ...tail].join(" → ");
+  });
+}
+
+/** 登録できない URL なら、その理由。空は「登録を消す」なので通す（サーバーの parseEnvUrl と同じ判定） */
+export function envUrlError(raw: string): string | null {
+  const url = raw.trim();
+  if (!url) return null;
+  const bad = "URL は http:// か https:// で始まる形で入力してください。";
+  if (!/^https?:\/\//i.test(url) || /\s/.test(url)) return bad;
+  if (url.length > 2000) return "URL は 2000 文字までです。";
+  try { return new URL(url).hostname ? null : bad; } catch { return bad; }
+}
+
+/** 親のブランチの環境の URL を登録する。url が空なら登録を消す */
+export function saveFlowUrl(p: { projectId: string; repo: string; branch: string; url: string }) {
+  return callGithub<{ ok: true } & FlowUrls>("flow-url", { body: p });
+}
+export type FlowUrls = { urls: Record<string, string>; envUrls: Record<string, string>; changedAt: string | null };
+
+/**
+ * 環境を1つ追加する（オーナー・管理者だけ）。GitHub にブランチを作って、環境として登録する。
+ * 同じ名前のブランチが既にあれば exists が返る（何も変えない）。adopt を付けると、作らずにそのブランチを登録する
+ */
+export function addFlowEnv(p: FlowAt & { name: string; from: string; next: string; adopt?: boolean }) {
+  return callGithub<{ ok: true; exists?: boolean; name?: string; created?: boolean }>("flow-env-add", { body: p });
+}
+
+/** 本番のブランチを変える前に出す、今の設定と中身の差。ahead … 新しく入るコミット／behind … 無くなるコミット */
+export interface FlowProdPreview {
+  current: string; live: string | null; pending: boolean; projectName: string;
+  ahead: number | null; behind: number | null;
+  last: { by: string; detail: string; at: string } | null;
+}
+export function previewFlowProd(p: FlowAt & { branch: string }) {
+  return callGithub<FlowProdPreview>("flow-prod-preview", { body: p });
+}
+/** 本番のブランチを変える（オーナー・管理者だけ）。before … 画面で見ていた値。Vercel の今の設定と違えば止まる */
+export function changeFlowProd(p: FlowAt & { branch: string; before: string }) {
+  return callGithub<{ ok: true; branch: string; live: string | null; pending: boolean }>("flow-prod", { body: p });
+}
+
+/** 環境ごとに選んだ DB の接続先（ENHA2-063-5）。値は画面に返らない */
+export interface FlowEnvDb {
+  /** null は Vercel の設定のまま */
+  targetId: string | null; name: string | null; isProduction: boolean;
+  /** applying … 環境変数を設定している／deploying … デプロイし直している */
+  state: "applying" | "deploying" | "ready" | "failed";
+  message: string | null;
+  /** 切り替えたあとに、登録した値が変わった（切り替え直すまで反映されない） */
+  stale: boolean;
+  by: string | null; at: string;
+}
+export interface FlowDbTarget {
+  id: string; name: string; isProduction: boolean; varNames: string[]; updatedBy: string | null; updatedAt: string; usedBy: string[];
+}
+/** 登録した接続先の一覧・登録と編集・削除（オーナー・管理者だけ）。編集で value が空の変数は、登録してある値のまま */
+export function fetchDbTargets(p: FlowAt) {
+  return callGithub<{ targets: FlowDbTarget[] }>("flow-dbs", { body: p });
+}
+export function saveDbTarget(p: FlowAt & { id?: string; name: string; isProduction: boolean; vars: { name: string; value: string }[] }) {
+  return callGithub<{ id: string; targets: FlowDbTarget[] }>("flow-db-save", { body: p });
+}
+export function deleteDbTarget(p: FlowAt & { id: string }) {
+  return callGithub<{ targets: FlowDbTarget[] }>("flow-db-delete", { body: p });
+}
+/**
+ * 環境のつなぎ先を変える（オーナー・管理者だけ）。targetId が空なら Vercel の設定のままに戻す。デプロイの終わりは待たない。
+ * overwrite が返ったら、まだ何も変わっていない（Vercel の画面で設定した変数がある。上書きしてよければ overwrite: true で送り直す）。
+ * release … 一覧から外した環境・本番になったブランチに残っている設定を外す
+ */
+export function changeFlowEnvDb(p: FlowAt & { branch: string; targetId?: string; confirmProduction?: boolean; overwrite?: boolean; release?: boolean }) {
+  return callGithub<{ db: FlowEnvDb | null; overwrite?: string[] }>("flow-env-db", { body: p });
+}
+export function fetchFlowEnvDb(p: FlowAt & { branch: string }) {
+  return callGithub<{ db: FlowEnvDb | null }>("flow-env-db-status", { body: p });
+}
+
+/** 環境の設定をまとめて書き換える（オーナー・管理者だけ）。before … 画面で見ていた設定（ほかの人の変更を消さないため） */
+export function saveFlowEnvs(p: FlowAt & { envs: FlowEnv[]; before: FlowEnv[] }) {
+  return callGithub<{ ok: true; envs: FlowEnv[] }>("flow-envs", { body: p });
+}
+
+/** AIで実装で選んだブランチと、そこで実装するチケットを記録する（GitHub には何も作らない） */
+export function reserveFlowBranch(p: {
+  projectId: string; repo: string; target: string; mode: "new" | "existing" | "hotfix"; name?: string; wbs: string[];
+}) {
+  return callGithub<{ ready: boolean }>("flow-reserve", { body: p });
+}
+
+/** 本番に入って進んだチケット */
+export interface FlowAdvanced { id: string; wbs: string; title: string; status: "released" | "waiting-release" | "closed" }
+/** コンフリクトを直すPR。head を直して push すると、同じ番号をもう一度マージできる */
+export interface FlowConflict { number: number; url: string; head: string; source: string; target: string; message: string }
+
+type FlowAt = { projectId: string; repo: string };
+
+/** まとめのブランチを作る（既定ブランチから） */
+export function createFlowBundle(p: FlowAt & { name: string; target: string }) {
+  return callGithub<{ ok: true; name: string }>("flow-bundle", { body: p });
+}
+
+/** source を target へ入れるPRを用意する。none … 入れるものが無い／conflict … 直している途中のPRがまたコンフリクトした */
+export function prepareFlowPull(p: FlowAt & { source: string; target: string; pullDown?: boolean; finish?: boolean }) {
+  return callGithub<{ ok: true; none?: boolean; number?: number; url?: string; conflict?: boolean; message?: string }>("flow-pull", { body: p });
+}
+
+/** 用意したPR・止まっていたPRをマージする。コンフリクトなら ok: false で、直すPRが返る */
+export function mergeFlowPull(p: FlowAt & { number: number; reason?: string }) {
+  return callGithub<{ ok: true; number: number; tickets?: FlowAdvanced[] } | ({ ok: false; conflict: true } & FlowConflict)>("flow-merge", { body: p });
+}
+
+/** 止まっているPRを AI で直すための準備をする。もう直っていれば conflict: false */
+export function prepareFlowFix(p: FlowAt & { number: number }) {
+  return callGithub<{ ok: true; conflict: false; number: number } | ({ ok: true; conflict: true } & FlowConflict)>("flow-fix", { body: p });
+}
+
+/**
+ * 「AI で直す」で渡す手順書（AIで実装と同じく、コピーして AI に貼る）。
+ * マージは画面の［もう一度マージ］で人が行うので、APIキーは要らない。
+ */
+export function buildConflictPrompt(repo: string, c: FlowConflict): string {
+  const own = c.head === c.source;
+  return `# コンフリクトを直す手順書
+
+ブランチ \`${c.source}\` を \`${c.target}\` に入れるプルリクエストが、コンフリクトで止まっています。
+コンフリクトを直して push してください。**マージは Dev Ticket の画面で人が行うので、あなたはマージしません。**
+
+- リポジトリ: ${repo}
+- プルリクエスト: ${c.url}（#${c.number}）
+- 直すブランチ: \`${c.head}\`${own ? "" : `（このプルリクエストのための一時的なブランチ。\`${c.source}\` には \`${c.target}\` を混ぜません）`}
+- 取り込むブランチ: \`${c.target}\`
+
+## 進め方
+
+1. \`git remote get-url origin\` が ${repo} を指していることと、\`git status --porcelain\` が空であることを確かめる。違うときは、何も変えずに利用者に伝えて止まる。
+2. 直すブランチを最新にする。
+   \`\`\`
+   git fetch origin
+   git switch ${c.head}
+   git pull --ff-only
+   \`\`\`
+3. 取り込む。${own ? "" : `先に \`${c.source}\` の新しい変更を入れ、そのあと \`${c.target}\` を入れる（「Already up to date.」ならそのまま次へ進む）。`}
+   \`\`\`
+${own ? "" : `   git merge origin/${c.source}\n`}   git merge origin/${c.target}
+   \`\`\`
+4. コンフリクトしたファイルを1つずつ直す。
+   - 両方の変更の目的を、\`git log\` と変更の前後のコードで確かめてから直す。**片方の変更を消さない。**
+   - どちらを残すべきか、コードから決められないときは、推測で進めず利用者に聞く。
+   - コンフリクトと関係の無い修正は混ぜない。
+5. 印（\`<<<<<<<\`・\`=======\`・\`>>>>>>>\`）が残っていないことを確かめ、リポジトリの検証（ビルド・テスト・型チェック。README や package.json にあるもの）を通す。
+6. コミットして push する。
+   \`\`\`
+   git add <直したファイル>
+   git commit --no-edit
+   git push origin ${c.head}
+   \`\`\`
+
+## やらないこと
+
+- プルリクエストのマージ・クローズ・作り直し
+- 強制 push（\`--force\`）・rebase・ほかのブランチへの push
+- ${own ? `\`${c.target}\` への push` : `\`${c.source}\`・\`${c.target}\` への push`}
+
+## 終わったら
+
+利用者に、直したファイルと直し方、検証の結果を伝える。最後に「Dev Ticket の『ブランチ管理』で［もう一度マージ］を押してください」と書く。
+`;
+}
+
+/**
+ * ブランチの流れの今の状態を、GitHub から読む。DB の準備（add_github_branch_flow.sql）がまだなら null。
+ * light … コミットの比較をしない速い読み方／reload … 本番のブランチも決め直す
+ */
+export async function fetchFlowState(
+  projectId: string, repo?: string | null, opts?: { light?: boolean; reload?: boolean },
+): Promise<FlowState | null> {
+  const r = await callGithub<FlowState | { ready: false }>("flow-state", {
+    query: { projectId, repo: repo ?? undefined, light: opts?.light ? "1" : undefined, reload: opts?.reload ? "1" : undefined },
+  });
+  return r.ready ? r : null;
+}

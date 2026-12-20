@@ -1,6 +1,42 @@
 {
   "outputDirectory": "dist",
-  "rewrites": [{ "source": "/((?!api/).*)", "destination": "/index.html" }],
+  "ignoreCommand": "node scripts/skip-superseded-build.mjs",
+  "crons": [
+    { "path": "/api/github/sync-released", "schedule": "*/15 * * * *" },
+    { "path": "/api/wbs/cron-backup", "schedule": "0 18 * * *" },
+    { "path": "/api/requests/cron-send", "schedule": "*/5 * * * *" }
+  ],
+  "functions": {
+    "api/github/[resource].ts": {
+      "maxDuration": 60
+    },
+    "api/vercel/[action].ts": {
+      "maxDuration": 60
+    },
+    "api/google/[action].ts": {
+      "maxDuration": 300
+    },
+    "api/project-files/[action].ts": {
+      "maxDuration": 60
+    },
+    "api/dav-open.ts": {
+      "maxDuration": 60
+    },
+    "api/research/[action].ts": {
+      "maxDuration": 60
+    },
+    "api/wbs/[action].ts": {
+      "maxDuration": 60
+    },
+    "api/requests/[resource].ts": {
+      "maxDuration": 60
+    }
+  },
+  "rewrites": [
+    { "source": "/api/dav/:token/", "destination": "/api/dav-open?path=:token" },
+    { "source": "/api/dav/:path*", "destination": "/api/dav-open?path=:path*" },
+    { "source": "/((?!api/|assets/).*)", "destination": "/index.html" }
+  ],
   "headers": [
     {
       "source": "/build-info.json",

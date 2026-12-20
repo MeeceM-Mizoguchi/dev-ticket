@@ -1,7 +1,12 @@
 import { useEffect, useState } from "react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
+import { copyText } from "@/lib/clipboard";
 import { Toggle } from "@/app/components/shared/Toggle";
+import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { labelCls, inputCls } from "@/app/lib/helpers";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
+
+const LS_KEY = "slack_notification_selected_project";
 
 const SLACK_ICON = (
   <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
@@ -28,9 +33,10 @@ interface ProjectSlackConfig {
 interface Props {
   isAdminOrPM: boolean;
   connectedProjectId?: string | null;
+  orgId?: string | null;
 }
 
-export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId }: Props) {
+export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId, orgId }: Props) {
   const [projects, setProjects] = useState<ProjectSlackConfig[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [channel, setChannel] = useState("");
@@ -46,11 +52,12 @@ export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId }: Pr
 
   useEffect(() => {
     if (!isSupabaseEnabled) return;
-    supabase!
+    let q = supabase!
       .from("projects")
       .select("id, name, slug, slack_team_name, slack_channel, slack_notifications_enabled")
-      .order("name")
-      .then(({ data }) => {
+      .order("name");
+    if (orgId) q = q.eq("organization_id", orgId);
+    q.then(({ data }) => {
         if (!data) return;
         const mapped: ProjectSlackConfig[] = (data as any[]).map(p => ({
           id: p.id, name: p.name, slug: p.slug,
@@ -59,16 +66,22 @@ export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId }: Pr
           slackEnabled: p.slack_notifications_enabled ?? false,
         }));
         setProjects(mapped);
-        const initialId = connectedProjectId && mapped.find(p => p.id === connectedProjectId)
-          ? connectedProjectId : mapped[0]?.id ?? "";
+        const saved = localStorage.getItem(LS_KEY);
+        const initialId =
+          (connectedProjectId && mapped.find(p => p.id === connectedProjectId))
+            ? connectedProjectId
+            : (saved && mapped.find(p => p.id === saved))
+              ? saved
+              : mapped[0]?.id ?? "";
         setSelectedId(initialId);
         const initial = mapped.find(p => p.id === initialId);
         if (initial) { setChannel(initial.slackChannel); setEnabled(initial.slackEnabled); }
       });
-  }, [connectedProjectId]);
+  }, [connectedProjectId, orgId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleProjectChange = (id: string) => {
     setSelectedId(id);
+    localStorage.setItem(LS_KEY, id);
     const p = projects.find(pr => pr.id === id);
     if (p) { setChannel(p.slackChannel); setEnabled(p.slackEnabled); }
   };
@@ -92,11 +105,11 @@ export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId }: Pr
     setDisconnecting(false);
   };
 
-  const handleCopyInvite = () => {
-    navigator.clipboard.writeText(inviteCommand).then(() => {
+  const handleCopyInvite = async () => {
+    if (await copyText(inviteCommand)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    });
+    }
   };
 
   const handleSave = async () => {
@@ -122,9 +135,11 @@ export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId }: Pr
       {/* プロジェクト選択 */}
       <div>
         <label className={labelCls}>対象プロジェクト</label>
-        <select className={inputCls} value={selectedId} onChange={e => handleProjectChange(e.target.value)}>
-          {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-        </select>
+        <CustomSelect
+          value={selectedId}
+          options={projects.map(p => ({ value: p.id, label: p.name }))}
+          onChange={handleProjectChange}
+        />
       </div>
 
       {selected && (isConnected ? (
@@ -147,7 +162,7 @@ export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId }: Pr
               disabled={disconnecting}
               style={{ padding: "5px 12px", fontSize: 12, fontWeight: 500, borderRadius: 7, border: "1px solid rgba(220,38,38,0.25)", background: "#FEF2F2", color: "#DC2626", cursor: disconnecting ? "default" : "pointer", opacity: disconnecting ? 0.6 : 1, transition: "all 0.15s" }}
             >
-              {disconnecting ? "切断中..." : "切断する"}
+              切断する{disconnecting && <BtnSpinner />}
             </button>
           </div>
 
@@ -223,7 +238,7 @@ export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId }: Pr
                 transition: "all 0.15s",
               }}
             >
-              {saved ? "✓ 保存しました" : saving ? "保存中..." : "設定を保存"}
+              {saved ? "✓ 保存しました" : "設定を保存"}{saving && <BtnSpinner />}
             </button>
           </div>
         </div>

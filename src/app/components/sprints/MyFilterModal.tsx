@@ -72,12 +72,12 @@ export async function addMyFilter(
   filters: Record<string, string[]>,
   sortCol: string,
   sortDir: "asc" | "desc"
-): Promise<void> {
-  if (!isSupabaseEnabled || !supabase) return;
+): Promise<{ success: boolean; error?: string }> {
+  if (!isSupabaseEnabled || !supabase) return { success: false, error: "DB未接続" };
   const cleanFilters: Record<string, string[]> = {};
   Object.entries(filters).forEach(([col, vals]) => { if (vals.length > 0) cleanFilters[col] = vals; });
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-  await supabase.from("my_filters").insert({
+  const { error } = await supabase.from("my_filters").insert({
     id,
     sprint_id: sprintId,
     member_id: userId,
@@ -86,6 +86,11 @@ export async function addMyFilter(
     sort_col: sortCol,
     sort_dir: sortDir,
   });
+  if (error) {
+    console.error("[addMyFilter] DB Error:", error);
+    return { success: false, error: error.message };
+  }
+  return { success: true };
 }
 
 interface MyFilterModalProps {
@@ -396,6 +401,85 @@ export function MyFilterModal({ onClose, sprintId, userId, cols, getColOptions, 
           <p style={{ fontSize: 11, color: "#D97706" }}>選択中のフィルタに存在しない項目が含まれているため、反映できません</p>
         </div>
       )}
+    </DialogShell>
+  );
+}
+// 🌟 修正: 重複チェック処理を実行するためにPropsの型定義を拡張
+interface SaveFilterDialogProps {
+  onClose: () => void;
+  onSave: (title: string) => void;
+  sprintId: string;
+  userId: string;
+  filters: Record<string, string[]>;
+}
+
+export function SaveFilterDialog({ onClose, onSave, sprintId, userId, filters }: SaveFilterDialogProps) {
+  const [title, setTitle] = useState("");
+  const [touched, setTouched] = useState(false);
+  // 🌟 追加: 同一条件の重複フィルター名を保持するステート
+  const [duplicateTitle, setDuplicateTitle] = useState<string | null>(null);
+  const isEmpty = title.trim() === "";
+
+  // 🌟 追加: ダイアログが開いた瞬間に既存の同一条件フィルターが存在するか非同期で検証する
+  useEffect(() => {
+    checkDuplicateFilter(sprintId, userId, filters).then(dupTitle => {
+      if (dupTitle) setDuplicateTitle(dupTitle);
+    });
+  }, [sprintId, userId, filters]);
+
+  const handleSave = () => {
+    if (isEmpty) {
+      setTouched(true);
+      return;
+    }
+    onSave(title.trim());
+  };
+
+  return (
+    <DialogShell
+      title="フィルタを保存"
+      onClose={onClose}
+      size="sm"
+      footer={
+        <>
+          <BtnSecondary onClick={onClose}>キャンセル</BtnSecondary>
+          <BtnPrimary onClick={handleSave} disabled={isEmpty}>保存</BtnPrimary>
+        </>
+      }
+    >
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        {/* 🌟 追加: 重複が検知された場合、ご指定の「茶色のUI（警告バナー）」を表示する */}
+        {duplicateTitle && (
+          <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "8px 12px", borderRadius: 8, background: "#FEF3C7", border: "1px solid rgba(146,64,14,0.40)", marginBottom: 6 }}>
+            <AlertTriangle style={{ width: 14, height: 14, color: "#92400E", flexShrink: 0 }} />
+            <p style={{ fontSize: 11, color: "#78350F", fontWeight: 600, margin: 0, lineHeight: 1.4 }}>
+              同じ条件のフィルタ「{duplicateTitle}」がすでに保存されています。
+            </p>
+          </div>
+        )}
+
+        <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#6B6458" }}>
+          保存するフィルタの名前を入力してください <span style={{ color: "#DC2626" }}>*</span>
+        </label>
+        <input
+          autoFocus
+          type="text"
+          placeholder="例: 未着手、自分担当など"
+          value={title}
+          onChange={e => setTitle(e.target.value)}
+          onBlur={() => setTouched(true)}
+          onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) handleSave(); }}
+          style={{
+            width: "100%", padding: "9px 12px", fontSize: 13,
+            border: `1.5px solid ${touched && isEmpty ? "#DC2626" : "rgba(26,23,20,0.15)"}`,
+            borderRadius: 8, outline: "none", boxSizing: "border-box" as const,
+            background: "#FAFAF9", color: "#1A1714",
+          }}
+        />
+        {touched && isEmpty && (
+          <p style={{ fontSize: 11, color: "#DC2626", marginTop: 2 }}>名前を入力してください</p>
+        )}
+      </div>
     </DialogShell>
   );
 }

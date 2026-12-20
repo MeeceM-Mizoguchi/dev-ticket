@@ -1,5 +1,11 @@
 node_modules/
 dist/
+
+# Package manager: このプロジェクトは pnpm を使用（pnpm-lock.yaml が正）。
+# npm/yarn の lock は混入させない（CIの frozen-lockfile を壊すため）。
+package-lock.json
+yarn.lock
+
 .env
 .env.local
 *.local
@@ -9,4 +15,23 @@ Thumbs.db
 仕様書.txt
 env
 .gitignore
-env.example
+
+
+# Capacitor / iOS
+ios/App/App/public/
+ios/App/build/
+ios/DerivedData/
+ios/App/.build/
+*.xcuserstate
+xcuserdata/
+.build/
+guidelines/whiteboard-design.md
+docs/ENHA2-030-screen-share-design.md
+docs/BRU7-035-turn-setup.md
+docs/sales-app-screens.md
+docs/営業アプリ設計書_v1.0.docx
+dev-ticket.2026-08-22.private-key.pem
+# 秘密鍵は名前を問わず追跡しない（GitHub App の鍵を再発行したときの取りこぼし防止）
+*.pem
+*.key
+*private-key*

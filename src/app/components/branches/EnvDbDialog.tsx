@@ -1,0 +1,282 @@
+// 環境がつなぐ DB を、登録した接続先から選ぶモーダル（ENHA2-063-5）。オーナー・管理者だけが開ける。
+// 接続先の登録・編集も同じモーダルの中で行う。登録した値は、画面に二度と出さない（サーバーが返さない）。
+import { useEffect, useRef, useState } from "react";
+import { Plus, X } from "lucide-react";
+import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
+import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
+import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
+import { CustomSelect } from "@/app/components/shared/CustomSelect";
+import { DialogShell } from "@/app/components/shared/DialogShell";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
+import { StepProgressPanel, type StepState } from "@/app/components/shared/StepProgress";
+import {
+  changeFlowEnvDb, deleteDbTarget, fetchDbTargets, saveDbTarget, type FlowDbTarget, type FlowEnvDb, type FlowState,
+} from "@/app/lib/githubFlow";
+import { inputCls } from "@/app/lib/helpers";
+import { C, Chip, Code, MONO, Notice, PrimaryBtn, SmallBtn } from "./parts";
+
+/** プルダウンの「Vercel の設定のまま」 */
+const KEEP = "keep";
+const messageOf = (e: unknown) => (e as Error)?.message || "処理に失敗しました。時間をおいて、もう一度お試しください。";
+
+/** 名前だけでは本番の DB と分からないものに、印を付ける */
+export const needsProdMark = (t: { name: string | null; isProduction: boolean }) => t.isProduction && !t.name?.includes("本番");
+
+interface VarRow { key: number; name: string; value: string; saved: boolean }
+
+export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged, onTargetsChanged }: {
+  projectId: string; repo: string; flow: FlowState; branch: string;
+  onClose: () => void;
+  onChanged: (branch: string, db: FlowEnvDb | null) => void;
+  /** 接続先の名前・値が変わった（ほかの環境の表示も読み直す） */
+  onTargetsChanged: () => void;
+}) {
+  const db = flow.vercel?.dbs?.[branch];
+  const [targets, setTargets] = useState<FlowDbTarget[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [choice, setChoice] = useState(db?.targetId ?? KEEP);
+  const [confirmed, setConfirmed] = useState(false);
+  /** 上書きになる、Vercel の画面で設定した変数 */
+  const [overwrite, setOverwrite] = useState<string[] | null>(null);
+  const [overwriteOk, setOverwriteOk] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false); // BUG-05
+  /** このモーダルで切り替えを実行した（進み具合を出す） */
+  const [started, setStarted] = useState(false);
+  const [form, setForm] = useState<"new" | FlowDbTarget | null>(null);
+  const [deleting, setDeleting] = useState<FlowDbTarget | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    fetchDbTargets({ projectId, repo })
+      .then(r => { if (alive) setTargets(r.targets); })
+      .catch(e => { if (alive) setLoadError(messageOf(e)); });
+    return () => { alive = false; };
+  }, [projectId, repo]);
+
+  const select = (v: string) => { setChoice(v); setConfirmed(false); setOverwrite(null); setOverwriteOk(false); setError(null); };
+  const run = async (fn: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError(null);
+    try { await fn(); } catch (e) { setError(messageOf(e)); } finally { busyRef.current = false; setBusy(false); }
+  };
+
+  const target = targets?.find(t => t.id === choice) ?? null;
+  const deploying = db?.state === "applying" || db?.state === "deploying";
+  const same = choice === (db?.targetId ?? KEEP) && !(db && (db.state === "failed" || db.stale));
+  const canRun = !!targets && !same && !deploying && (!target?.isProduction || confirmed) && (!overwrite || overwriteOk);
+
+  const apply = () => run(async () => {
+    setStarted(true);
+    try {
+      const r = await changeFlowEnvDb({ projectId, repo, branch, targetId: target?.id ?? "", confirmProduction: confirmed, overwrite: overwriteOk });
+      if (r.overwrite) { setOverwrite(r.overwrite); setStarted(false); return; }
+      onChanged(branch, r.db);
+    } catch (e) {
+      setStarted(false);
+      throw e;
+    }
+  });
+  const remove = (t: FlowDbTarget) => run(async () => {
+    setTargets((await deleteDbTarget({ projectId, repo, id: t.id })).targets);
+    if (choice === t.id) select(KEEP);
+  });
+  /** 一覧から外した環境・本番になったブランチに残っている設定を外す */
+  const release = (b: string) => run(async () => {
+    await changeFlowEnvDb({ projectId, repo, branch: b, release: true });
+    onChanged(b, null);
+    setTargets((await fetchDbTargets({ projectId, repo })).targets);
+  });
+  const isLeft = (b: string) => !flow.parents.includes(b) || b === flow.prod.branch || b === flow.prod.live;
+
+  if (form) {
+    return (
+      <TargetForm projectId={projectId} repo={repo} target={form === "new" ? null : form} onBack={() => setForm(null)}
+        onSaved={(list, id) => { setTargets(list); if (form === "new") select(id); setForm(null); onTargetsChanged(); }} />
+    );
+  }
+
+  if (started && (busy || db)) {
+    const s = db?.state;
+    // 失敗の文が「デプロイ」まで進んだものかは、環境変数を設定し終えたかで分かる
+    const atDeploy = s === "failed" && !!db?.message?.startsWith("環境変数は設定できましたが");
+    const one: StepState = busy ? "running" : s === "failed" && !atDeploy ? "failed" : "done";
+    const two: StepState = busy ? "pending" : s === "deploying" ? "running" : s === "ready" ? "done" : atDeploy ? "failed" : "pending";
+    return (
+      <DialogShell title={`${branch} がつなぐ DB を切り替える`} onClose={onClose} minHeight={0} zIndex={320} busy={busy}
+        footer={s === "failed" && !busy
+          ? <><BtnSecondary onClick={onClose}>閉じる</BtnSecondary><PrimaryBtn onClick={() => setStarted(false)}>選び直す</PrimaryBtn></>
+          : <BtnSecondary onClick={onClose} disabled={busy}>閉じる</BtnSecondary>}>
+        <StepProgressPanel
+          steps={[
+            { key: "env", text: `${branch} だけの環境変数を Vercel に設定`, state: one },
+            { key: "deploy", text: `${branch} をデプロイし直す`, state: two },
+          ]}
+          note={busy ? "終わるまでこの画面は閉じないでください。" : s === "deploying" ? "デプロイには数分かかることがあります。この画面は閉じても続きます（ブランチ管理に進み具合が出ます）。" : undefined} />
+        {!busy && s === "ready" && <p role="status" style={{ fontSize: 12.5, color: C.green, background: C.greenBg, borderRadius: 8, padding: "8px 10px", lineHeight: 1.7 }}>
+          切り替わりました。{branch} の画面は、{db?.name ? <>「{db.name}」につながります。</> : "Vercel の設定のとおりの DB につながります。"}
+        </p>}
+        {!busy && s === "failed" && <div role="alert"><Notice tone="red">{db?.message}</Notice></div>}
+      </DialogShell>
+    );
+  }
+
+  return (
+    <>
+      <DialogShell title={`${branch} がつなぐ DB を選ぶ`} onClose={onClose} minHeight={0} zIndex={320} busy={busy}
+        footer={<>
+          <BtnSecondary onClick={onClose} disabled={busy}>キャンセル</BtnSecondary>
+          <PrimaryBtn onClick={() => void apply()} disabled={!canRun} loading={busy}>切り替えてデプロイし直す</PrimaryBtn>
+        </>}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 14, fontSize: 12.5, color: C.text, lineHeight: 1.8 }}>
+          {db?.state === "failed" && db.message && <Notice tone="amber">前回の切り替えは失敗しました。{db.message}</Notice>}
+          {db?.stale && db.state === "ready" && <Notice tone="amber">「{db.name}」の登録した値が、切り替えたあとに変わりました。もう一度切り替えると、新しい値になります。</Notice>}
+          {deploying && <Notice tone="amber">今、{branch} をデプロイし直しています。終わってから、もう一度お試しください。</Notice>}
+          {loadError ? <Notice tone="red">{loadError}</Notice> : !targets ? <InlineLoading label="登録した接続先を読み込んでいます" /> : <>
+            <div>
+              <p style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}><Code>{branch}</Code> がつなぐ DB</p>
+              <CustomSelect value={choice} onChange={select}
+                options={[{ value: KEEP, label: "Vercel の設定のまま" }, ...targets.map(t => ({ value: t.id, label: `${t.name}${needsProdMark(t) ? "（本番の DB）" : ""}` }))]} />
+            </div>
+            {target?.isProduction && (
+              <div data-prod-warning=""><Notice tone="red">
+                <b>本番の DB です。この環境での操作で、本番のデータが変わります。</b>
+                <CheckRow checked={confirmed} onChange={setConfirmed} disabled={busy}>本番のデータが変わることを確かめました</CheckRow>
+              </Notice></div>
+            )}
+            {overwrite && (
+              <div data-overwrite=""><Notice tone="amber">
+                <b>{branch} には、Vercel の画面で設定した {overwrite.join("・")} があります。</b>切り替えると上書きされ、元の値には戻せません（まだ何も変えていません）。
+                <CheckRow checked={overwriteOk} onChange={setOverwriteOk} disabled={busy}>上書きしてよいことを確かめました</CheckRow>
+              </Notice></div>
+            )}
+            <p style={{ fontSize: 11.5, color: C.sub }}>
+              Vercel に、{branch} だけの環境変数を設定して、{branch} をデプロイし直します。本番と、ほかの環境のつなぎ先は変わりません。
+            </p>
+
+            <div style={{ borderTop: `1px solid ${C.line}`, paddingTop: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
+                <p style={{ fontSize: 12, fontWeight: 600 }}>登録した接続先</p>
+                <SmallBtn onClick={() => setForm("new")} disabled={busy}><Plus style={{ width: 11, height: 11 }} />接続先を登録</SmallBtn>
+              </div>
+              {!targets.length && <p style={{ fontSize: 12, color: C.sub }}>まだありません。「接続先を登録」から、検証用の DB などを登録してください。</p>}
+              {targets.map(t => (
+                <div key={t.id} data-db-target={t.name} style={{ borderTop: `1px solid ${C.line}`, padding: "8px 0", display: "flex", gap: 10, alignItems: "flex-start" }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <p style={{ fontWeight: 600, wordBreak: "break-word" }}>{t.name}{needsProdMark(t) && <span style={{ marginLeft: 6 }}><Chip tone="amber">本番の DB</Chip></span>}</p>
+                    <p style={{ fontSize: 11, color: C.sub, fontFamily: MONO, wordBreak: "break-all" }}>{t.varNames.join("、")}</p>
+                    {t.usedBy.length > 0 && (
+                      <div style={{ fontSize: 11, color: C.sub, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                        <span>使っている環境：{t.usedBy.join("・")}</span>
+                        {t.usedBy.filter(isLeft).map(b => (
+                          <SmallBtn key={b} onClick={() => void release(b)} disabled={busy} title={`${b} は、環境の一覧に無いか、今は本番です。Vercel に残っている設定を消します（デプロイはしません）`}>{b} に残っている設定を外す</SmallBtn>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <SmallBtn onClick={() => setForm(t)} disabled={busy}>編集</SmallBtn>
+                  <SmallBtn onClick={() => setDeleting(t)} disabled={busy || t.usedBy.length > 0} title={t.usedBy.length ? "使っている環境があるので、削除できません" : undefined}>削除</SmallBtn>
+                </div>
+              ))}
+            </div>
+          </>}
+          {error && <div role="alert"><Notice tone="red">{error}</Notice></div>}
+        </div>
+      </DialogShell>
+      {deleting && (
+        <ConfirmDialog title="接続先を削除" zIndex={330} message={`「${deleting.name}」の登録を消します。DB そのものは変わりません。`}
+          onConfirm={() => remove(deleting)} onClose={() => setDeleting(null)} />
+      )}
+    </>
+  );
+}
+
+function CheckRow({ checked, onChange, disabled, children }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; children: string }) {
+  return (
+    <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6, fontWeight: 600, cursor: "pointer" }}>
+      <input type="checkbox" checked={checked} disabled={disabled} onChange={e => onChange(e.target.checked)} />{children}
+    </label>
+  );
+}
+
+/** 接続先の登録・編集。編集では、値を空にしておくと登録してある値のまま */
+function TargetForm({ projectId, repo, target, onBack, onSaved }: {
+  projectId: string; repo: string; target: FlowDbTarget | null;
+  onBack: () => void; onSaved: (targets: FlowDbTarget[], id: string) => void;
+}) {
+  const nextKey = useRef(0);
+  const row = (name = "", saved = false): VarRow => ({ key: nextKey.current++, name, value: "", saved });
+  const [name, setName] = useState(target?.name ?? "");
+  const [isProduction, setIsProduction] = useState(target?.isProduction ?? false);
+  const [vars, setVars] = useState<VarRow[]>(() => (target ? target.varNames.map(n => row(n, true)) : [row()]));
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false); // BUG-05
+  const edit = (key: number, patch: Partial<VarRow>) => { setError(null); setVars(list => list.map(v => (v.key === key ? { ...v, ...patch } : v))); };
+  // 登録してある変数の名前を変えたら、値も入れ直してもらう
+  const keeps = (v: VarRow) => v.saved && !!target?.varNames.includes(v.name.trim());
+  const filled = vars.filter(v => v.name.trim() || v.value.trim());
+  const ready = !!name.trim() && filled.length > 0 && filled.every(v => v.name.trim() && (v.value.trim() || keeps(v)));
+
+  const save = async () => {
+    if (savingRef.current || !ready) return;
+    savingRef.current = true;
+    setSaving(true);
+    setError(null);
+    try {
+      const r = await saveDbTarget({ projectId, repo, id: target?.id, name: name.trim(), isProduction, vars: filled.map(v => ({ name: v.name.trim(), value: v.value })) });
+      onSaved(r.targets, r.id);
+    } catch (e) {
+      setError(messageOf(e));
+      setSaving(false);
+    } finally {
+      savingRef.current = false;
+    }
+  };
+
+  return (
+    <DialogShell title={target ? "接続先を編集" : "接続先を登録"} onClose={onBack} minHeight={0} zIndex={320} busy={saving} confirmClose
+      footer={<>
+        <BtnSecondary onClick={onBack} disabled={saving}>戻る</BtnSecondary>
+        <BtnPrimary onClick={() => void save()} disabled={!ready} loading={saving}>{target ? "保存する" : "登録する"}</BtnPrimary>
+      </>}>
+      <div>
+        <label htmlFor="db-name" style={{ display: "block", fontSize: 12, fontWeight: 600, color: C.text, marginBottom: 6 }}>名前</label>
+        <input id="db-name" className={inputCls} value={name} maxLength={50} placeholder="例：検証用の DB" autoFocus autoComplete="off" disabled={saving} onChange={e => { setName(e.target.value); setError(null); }} />
+        <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 10, fontSize: 12.5, color: C.text, cursor: "pointer" }}>
+          <input type="checkbox" checked={isProduction} disabled={saving} onChange={e => setIsProduction(e.target.checked)} />本番の DB（環境に選ぶときに、警告を出します）
+        </label>
+      </div>
+      <div>
+        <p style={{ fontSize: 12, fontWeight: 600, color: C.text, marginBottom: 4 }}>環境変数</p>
+        <p style={{ fontSize: 11.5, color: C.sub, lineHeight: 1.7, marginBottom: 8 }}>
+          このプロジェクトが DB につなぐときに使う環境変数の名前（例：<Code>VITE_SUPABASE_URL</Code>）と値です。値は暗号化して保存し、画面には二度と出しません。
+          {target && "値を空にしておくと、登録してある値のままです。"}
+        </p>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {vars.map((v, i) => (
+            <div key={v.key} data-var-row="" style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              {/* 幅が狭いときは、名前と値を縦に並べる */}
+              <div style={{ flex: 1, minWidth: 0, display: "flex", flexWrap: "wrap", gap: 6 }}>
+                <input className={inputCls} value={v.name} placeholder="名前" aria-label={`環境変数${i + 1}の名前`} autoComplete="off" spellCheck={false} disabled={saving}
+                  style={{ fontFamily: MONO, flex: "1 1 220px", width: "auto", minWidth: 0 }} onChange={e => edit(v.key, { name: e.target.value })} />
+                <input type="password" className={inputCls} value={v.value} placeholder={keeps(v) ? "登録済み（変えるときだけ入力）" : "値"} aria-label={`環境変数${i + 1}の値`}
+                  autoComplete="new-password" spellCheck={false} disabled={saving} style={{ flex: "1 1 220px", width: "auto", minWidth: 0 }} onChange={e => edit(v.key, { value: e.target.value })} />
+              </div>
+              <button type="button" onClick={() => setVars(list => list.filter(x => x.key !== v.key))} disabled={saving || vars.length === 1} aria-label={`環境変数${i + 1}を消す`}
+                style={{ border: "none", background: "none", padding: 4, color: C.sub, cursor: vars.length === 1 ? "default" : "pointer", opacity: vars.length === 1 ? 0.35 : 1, flexShrink: 0 }}>
+                <X style={{ width: 15, height: 15 }} />
+              </button>
+            </div>
+          ))}
+        </div>
+        <div style={{ marginTop: 8 }}><SmallBtn onClick={() => setVars(list => [...list, row()])} disabled={saving}><Plus style={{ width: 11, height: 11 }} />環境変数を足す</SmallBtn></div>
+      </div>
+      {target && target.usedBy.length > 0 && <Notice tone="amber">{target.usedBy.join("・")} で使っています。値を変えても、環境で切り替え直すまで反映されません。</Notice>}
+      {error && <div role="alert"><Notice tone="red">{error}</Notice></div>}
+    </DialogShell>
+  );
+}

@@ -1,12 +1,21 @@
-import { useState, useEffect, useCallback, useRef, useLayoutEffect } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef, useLayoutEffect } from "react";
 import { createPortal } from "react-dom";
 import { ClipboardList, RefreshCw, ChevronDown, Plus, X, Hash, Maximize2, Minimize2, ExternalLink, Pencil, Check } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
+import { escStack } from "@/app/lib/escStack";
 import { mapSprintTicket, mapActionMemo } from "@/app/lib/mappers";
+import { isArchivedRow } from "@/app/lib/projectArchive";
 import { useAuth } from "@/app/contexts/AuthContext";
+import { useOrg } from "@/app/contexts/OrgContext";
 import { TicketDetailPanel } from "@/app/components/tickets/TicketDetailPanel";
+import { RichEditor } from "@/app/components/shared/RichEditor";
+import { TruncatedText } from "@/app/components/shared/TruncatedText";
+import { useLinkSuggestions } from "@/app/hooks/useLinkSuggestions";
+import { usePreviewPanel } from "@/app/contexts/PreviewPanelContext";
 import { TICKET_STATUSES } from "@/app/lib/helpers";
 import type { SprintTicket, ActionMemo, ActionMemoCategory, TicketStatus } from "@/app/types";
+import { isImeComposing } from "@/app/lib/submitKey";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 interface ActionTicket extends SprintTicket {
   projectSlug: string;
@@ -66,6 +75,12 @@ function StatusBadge({ status }: { status: string }) {
   );
 }
 
+function contentToPlainText(content: string): string {
+  if (!content.startsWith("<")) return content;
+  const doc = new DOMParser().parseFromString(content, "text/html");
+  return doc.body.textContent ?? "";
+}
+
 // ─── #チケットNo テキスト レンダラー ─────────────────────────
 function MemoContent({ content, onNavigate }: { content: string; onNavigate: (wbs: string) => void }) {
   const parts = content.split(/(#[A-Za-z0-9_]+-\d+)/g);
@@ -99,12 +114,35 @@ function MemoContent({ content, onNavigate }: { content: string; onNavigate: (wb
 }
 
 // ─── チケットチップ ───────────────────────────────────────────
+const CHIP_TOOLTIP_WIDTH = 260;
+
 function TicketChip({ ticket, onClick }: { ticket: ActionTicket; onClick: () => void }) {
   const c = STATUS_COLOR[ticket.status] ?? { bg: "#F4F5F6", text: "#9E9690", border: "#E0DDD9" };
+  // スクロール領域内にあるためポータルで body に描画する（親の overflow で切れないように）
+  const [tip, setTip] = useState<{ left: number; top: number; below: boolean } | null>(null);
+
+  const openTip = (el: HTMLElement) => {
+    const r = el.getBoundingClientRect();
+    const below = r.top < 96; // 上に出すスペースが無ければ下に出す
+    setTip({
+      left: Math.max(8, Math.min(r.left, window.innerWidth - CHIP_TOOLTIP_WIDTH - 8)),
+      top: below ? r.bottom + 8 : r.top - 8,
+      below,
+    });
+  };
+
+  // 表示中にスクロールされたら位置がずれるので閉じる
+  useEffect(() => {
+    if (!tip) return;
+    const close = () => setTip(null);
+    window.addEventListener("scroll", close, true);
+    return () => window.removeEventListener("scroll", close, true);
+  }, [tip]);
+
   return (
+    <>
     <button
       onClick={onClick}
-      title={`${ticket.wbs}: ${ticket.title}\n${ticket.projectName}`}
       style={{
         display: "inline-flex", alignItems: "center",
         padding: "5px 18px 5px 10px",
@@ -120,15 +158,49 @@ function TicketChip({ ticket, onClick }: { ticket: ActionTicket; onClick: () => 
         const el = e.currentTarget as HTMLElement;
         el.style.transform = "translateY(-1px)";
         el.style.boxShadow = `0 4px 10px ${c.text}33`;
+        openTip(el);
       }}
       onMouseLeave={e => {
         const el = e.currentTarget as HTMLElement;
         el.style.transform = "translateY(0)";
         el.style.boxShadow = "none";
+        setTip(null);
       }}
     >
       {ticket.wbs}
     </button>
+    {tip && createPortal(
+      <div style={{
+        position: "fixed",
+        left: tip.left,
+        top: tip.top,
+        transform: tip.below ? "none" : "translateY(-100%)",
+        width: CHIP_TOOLTIP_WIDTH,
+        background: "#1A1714",
+        color: "#FFFFFF",
+        borderRadius: 8,
+        padding: "8px 10px",
+        boxShadow: "0 6px 20px rgba(0,0,0,0.25)",
+        pointerEvents: "none",
+        zIndex: 9999,
+      }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
+          <span style={{
+            fontSize: 9, fontWeight: 700, fontFamily: "var(--font-mono)", letterSpacing: "0.02em",
+            padding: "1px 5px", borderRadius: 3,
+            background: "rgba(255,255,255,0.12)", color: "#FFFFFF",
+          }}>{ticket.wbs}</span>
+          <span style={{ fontSize: 9, color: "rgba(255,255,255,0.55)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>
+            {ticket.projectName}
+          </span>
+        </div>
+        <div style={{ fontSize: 11, fontWeight: 600, lineHeight: 1.45, wordBreak: "break-word" as const }}>
+          {ticket.title}
+        </div>
+      </div>,
+      document.body
+    )}
+    </>
   );
 }
 
@@ -199,7 +271,7 @@ function ClosedPanel({ tickets, onSelect }: { tickets: ActionTicket[]; onSelect:
             onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}
           >
             <span style={{ fontSize: 9, fontWeight: 700, fontFamily: "var(--font-mono)", background: "#F3F4F6", color: "#6B7280", padding: "1px 5px", borderRadius: 3, letterSpacing: "0.02em", display: "inline-block", marginBottom: 3 }}>{t.wbs}</span>
-            <p style={{ fontSize: 11, color: "#6B6458", margin: 0, lineHeight: 1.3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{t.title}</p>
+            <TruncatedText as="p" text={t.title} style={{ fontSize: 11, color: "#6B6458", margin: 0, lineHeight: 1.3 }} />
           </button>
         ))}
       </div>
@@ -333,12 +405,11 @@ function ActionMemoRow({
             </span>
           )}
           {ticketStatus && <StatusBadge status={ticketStatus} />}
-          <span style={{
+          <TruncatedText text={memo.title} style={{
             fontSize: 12, fontWeight: 600, color: memo.isDone ? "#B0A9A4" : "#1A1714",
-            overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const,
             textDecoration: memo.isDone ? "line-through" : "none",
             flex: 1, minWidth: 0,
-          }}>{memo.title}</span>
+          }} />
         </div>
         {memo.content && (
           <p style={{
@@ -346,7 +417,7 @@ function ActionMemoRow({
             overflow: "hidden", textOverflow: "ellipsis",
             display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" as const,
           }}>
-            {memo.content}
+            {contentToPlainText(memo.content)}
           </p>
         )}
       </div>
@@ -393,6 +464,7 @@ function FromNotificationTab({
     <div style={{ flex: 1, display: "flex", gap: 12, overflow: "hidden", minHeight: 0 }}>
       {categories.map(cat => {
         const catMemos = memos.filter(m => m.category === cat);
+        const activeCount = catMemos.filter(m => !m.isDone).length;
         const meta = CATEGORY_META[cat];
         return (
           <div key={cat} style={{
@@ -406,9 +478,9 @@ function FromNotificationTab({
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <div style={{ width: 8, height: 8, borderRadius: "50%", background: meta.dotColor, flexShrink: 0 }} />
                 <span style={{ fontSize: 12, fontWeight: 700, color: "#4A4540" }}>{meta.label}</span>
-                {catMemos.length > 0 && (
+                {activeCount > 0 && (
                   <span style={{ fontSize: 10, fontWeight: 700, padding: "1px 6px", borderRadius: 20, background: meta.bg, color: meta.color }}>
-                    {catMemos.length}
+                    {activeCount}
                   </span>
                 )}
               </div>
@@ -443,12 +515,17 @@ function MemoDetailModal({
   onOpenTicket,
   onToggleDone,
   onSave,
+  onNavigateTicket,
+  projectIds,
 }: {
   memo: ActionMemo;
+  /** 候補取得の対象。マイアクションは横断画面なのでアクセス可能なPJを全て渡す */
+  projectIds: string[];
   ticketStatus: string | null;
   anchorPos?: { left: number; top: number };
   onClose: () => void;
   onOpenTicket?: () => void;
+  onNavigateTicket?: (wbs: string) => void;
   onToggleDone: (memo: ActionMemo) => void;
   onSave: (id: string, title: string, content: string) => Promise<void>;
 }) {
@@ -457,7 +534,14 @@ function MemoDetailModal({
   const [editTitle, setEditTitle] = useState(memo.title);
   const [editContent, setEditContent] = useState(memo.content);
   const [saving, setSaving] = useState(false);
+  const suggest = useLinkSuggestions(projectIds);
+  const { open: openPreview } = usePreviewPanel();
   const meta = CATEGORY_META[memo.category];
+
+  useEffect(() => {
+    escStack.push(onClose);
+    return () => escStack.pop(onClose);
+  }, [onClose]);
 
   const handleSaveEdit = async () => {
     if (!editTitle.trim()) return;
@@ -518,9 +602,8 @@ function MemoDetailModal({
             {meta.label}
           </span>
           {ticketStatus && <StatusBadge status={ticketStatus} />}
-          <span style={{ flex: 1, fontSize: 12, fontWeight: 700, color: "#1A1714", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>
-            {memo.ticketWbs ? `[${memo.ticketWbs}] ` : ""}{memo.title}
-          </span>
+          <TruncatedText text={`${memo.ticketWbs ? `[${memo.ticketWbs}] ` : ""}${memo.title}`}
+            style={{ flex: 1, fontSize: 12, fontWeight: 700, color: "#1A1714" }} />
           {/* 完了チェック */}
           <button
             onClick={() => onToggleDone(memo)}
@@ -591,18 +674,7 @@ function MemoDetailModal({
                     # でチケットサジェスト
                   </span>
                 </div>
-                <MentionTextarea
-                  value={editContent}
-                  onChange={setEditContent}
-                  rows={expanded ? 8 : 4}
-                  textareaStyle={{
-                    width: "100%", boxSizing: "border-box" as const,
-                    padding: "7px 10px", fontSize: 12, color: "#1A1714",
-                    border: "1.5px solid #059669", borderRadius: 8,
-                    outline: "none", fontFamily: "inherit", resize: "vertical",
-                    background: "#FAFAF9", lineHeight: 1.5,
-                  }}
-                />
+                <RichEditor value={editContent} onChange={setEditContent} onSubmit={() => { if (!saving && editTitle.trim()) void handleSaveEdit(); }} placeholder="内容を入力(# でチケットリンク)" minHeight={expanded ? 160 : 80} maxHeight={expanded ? 280 : 120} tickets={suggest.tickets} backlogItems={suggest.backlogItems} wikiItems={suggest.wikiItems} minuteItems={suggest.minuteItems} fileItems={suggest.fileItems} onBacklogClick={id => openPreview("backlog", id)} onWikiClick={id => openPreview("wiki", id)} onMinuteClick={id => openPreview("minute", id)} onFileClick={id => openPreview("file", id)} toolbar={false} />
               </div>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button
@@ -613,15 +685,21 @@ function MemoDetailModal({
                   onClick={handleSaveEdit}
                   disabled={saving || !editTitle.trim()}
                   style={{ padding: "6px 14px", fontSize: 12, fontWeight: 600, color: "#fff", background: editTitle.trim() ? "#059669" : "#D4CEC8", border: "none", borderRadius: 8, cursor: editTitle.trim() ? "pointer" : "default" }}
-                >{saving ? "保存中..." : "保存"}</button>
+                >保存{saving && <BtnSpinner />}</button>
               </div>
             </div>
           ) : (
             <>
               {memo.content ? (
-                <p style={{ fontSize: 12, color: "#4A4540", lineHeight: 1.7, margin: "0 0 12px", whiteSpace: "pre-wrap" as const, wordBreak: "break-word" as const }}>
-                  <MemoContent content={memo.content} onNavigate={() => { }} />
-                </p>
+                memo.content.startsWith("<") ? (
+                  <div style={{ marginBottom: 12 }}>
+                    <RichEditor value={memo.content} readOnly minHeight={20} onTicketClick={onNavigateTicket} onBacklogClick={id => openPreview("backlog", id)} onWikiClick={id => openPreview("wiki", id)} onMinuteClick={id => openPreview("minute", id)} onFileClick={id => openPreview("file", id)} />
+                  </div>
+                ) : (
+                  <p style={{ fontSize: 12, color: "#4A4540", lineHeight: 1.7, margin: "0 0 12px", whiteSpace: "pre-wrap" as const, wordBreak: "break-word" as const }}>
+                    <MemoContent content={memo.content} onNavigate={onNavigateTicket ?? (() => { })} />
+                  </p>
+                )
               ) : (
                 <p style={{ fontSize: 12, color: "#D4CEC8", margin: "0 0 12px", fontStyle: "italic" }}>内容なし</p>
               )}
@@ -673,8 +751,11 @@ function MentionTextarea({
 
   useEffect(() => {
     if (!isSupabaseEnabled) return;
-    supabase!.from("projects").select("id, name").order("name")
-      .then(({ data }) => { if (data) setAllProjects(data as { id: string; name: string }[]); });
+    // BRU25-012 アーカイブしたプロジェクト（とそのチケット）は候補に出さない。列が無い環境でも動くよう * で読む
+    supabase!.from("projects").select("*").order("name")
+      .then(({ data }) => {
+        if (data) setAllProjects((data as any[]).filter(p => !isArchivedRow(p)).map(p => ({ id: p.id, name: p.name })));
+      });
   }, []);
 
   type MentionState = {
@@ -763,13 +844,15 @@ function MentionTextarea({
     : [];
   const filteredTickets = ms?.tickets
     ? (ms.query ? ms.tickets.filter(t =>
-        t.wbs.toLowerCase().includes(ms.query.toLowerCase()) ||
-        t.title.toLowerCase().includes(ms.query.toLowerCase())
-      ) : ms.tickets)
+      t.wbs.toLowerCase().includes(ms.query.toLowerCase()) ||
+      t.title.toLowerCase().includes(ms.query.toLowerCase())
+    ) : ms.tickets)
     : [];
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (!ms) return;
+    // 変換中の ↑↓ は候補選択、Enter は変換確定。ここで拾うとポップアップが誤作動する
+    if (isImeComposing(e)) return;
     const items = ms.stage === "project" ? filteredProjects : filteredTickets;
     if (e.key === "ArrowDown") {
       e.preventDefault();
@@ -854,7 +937,7 @@ function MentionTextarea({
                 >{p.name}</button>
               ))
           ) : ms.loading ? (
-            <div style={{ padding: "10px 12px", fontSize: 11, color: "#B0A9A4" }}>読み込み中...</div>
+            <div style={{ padding: "10px 12px", fontSize: 11, color: "#B0A9A4" }}><InlineLoading /></div>
           ) : filteredTickets.length === 0 ? (
             <div style={{ padding: "10px 12px", fontSize: 11, color: "#B0A9A4" }}>チケットなし</div>
           ) : (
@@ -876,10 +959,7 @@ function MentionTextarea({
                   background: "#DBEAFE", fontSize: 10, fontWeight: 700,
                   color: "#2563EB", flexShrink: 0, whiteSpace: "nowrap",
                 }}>#{t.wbs}</span>
-                <span style={{
-                  overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
-                  flex: 1, color: "#6B6458", fontSize: 11,
-                }}>{t.title}</span>
+                <TruncatedText text={t.title} style={{ flex: 1, color: "#6B6458", fontSize: 11 }} />
               </button>
             ))
           )}
@@ -892,16 +972,20 @@ function MentionTextarea({
 
 // ─── アクションメモ追加モーダル ───────────────────────────────
 function AddMemoModal({
-  onSave, onCancel,
+  onSave, onCancel, projectIds,
 }: {
   onSave: (title: string, content: string, category: ActionMemoCategory) => Promise<boolean>;
   onCancel: () => void;
+  /** 候補取得の対象。マイアクションは横断画面なのでアクセス可能なPJを全て渡す */
+  projectIds: string[];
 }) {
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
   const [category, setCategory] = useState<ActionMemoCategory>("memo");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const suggest = useLinkSuggestions(projectIds);
+  const { open: openPreview } = usePreviewPanel();
   const titleRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => { titleRef.current?.focus(); }, []);
@@ -979,8 +1063,8 @@ function AddMemoModal({
           ref={titleRef}
           value={title}
           onChange={e => setTitle(e.target.value)}
-          onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); handleSave(); } }}
-          placeholder="タイトルを入力..."
+          onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); handleSave(); } }}
+          placeholder="タイトルを入力"
           style={{
             width: "100%", boxSizing: "border-box" as const,
             padding: "8px 10px", fontSize: 12, color: "#1A1714",
@@ -1002,19 +1086,7 @@ function AddMemoModal({
             # でチケットサジェスト
           </span>
         </div>
-        <MentionTextarea
-          value={content}
-          onChange={setContent}
-          placeholder="内容を入力... (# でチケットリンク)"
-          rows={4}
-          textareaStyle={{
-            width: "100%", boxSizing: "border-box" as const,
-            padding: "8px 10px", fontSize: 12, color: "#1A1714",
-            border: "1.5px solid rgba(26,23,20,0.12)", borderRadius: 8,
-            outline: "none", fontFamily: "inherit", resize: "vertical",
-            background: "#FAFAF9", lineHeight: 1.5, transition: "border-color 0.15s",
-          }}
-        />
+        <RichEditor value={content} onChange={setContent} onSubmit={() => { if (!saving && title.trim()) void handleSave(); }} placeholder="内容を入力(# でチケットリンク)" minHeight={100} maxHeight={200} tickets={suggest.tickets} backlogItems={suggest.backlogItems} wikiItems={suggest.wikiItems} minuteItems={suggest.minuteItems} fileItems={suggest.fileItems} onBacklogClick={id => openPreview("backlog", id)} onWikiClick={id => openPreview("wiki", id)} onMinuteClick={id => openPreview("minute", id)} onFileClick={id => openPreview("file", id)} toolbar={false} />
       </div>
 
       {/* エラー表示 */}
@@ -1040,7 +1112,7 @@ function AddMemoModal({
             border: "none", borderRadius: 8, cursor: title.trim() ? "pointer" : "default",
             transition: "background 0.15s",
           }}
-        >{saving ? "保存中..." : "保存"}</button>
+        >保存{saving && <BtnSpinner />}</button>
       </div>
     </div>
   );
@@ -1048,14 +1120,18 @@ function AddMemoModal({
 
 // ─── メインページ ─────────────────────────────────────────────
 export function MyActionsPage() {
-  const { userName, userRole } = useAuth();
-  const isAdmin = userRole === "admin";
+  const { userName, userRole, userOrgId } = useAuth();
+  const { selectedOrgId } = useOrg();
+  const isOwner = userRole === "owner";
+  const isAdmin = userRole === "admin" || isOwner;
   const [tab, setTab] = useState<Tab>("assigned");
   const [allAssigned, setAllAssigned] = useState<ActionTicket[]>([]);
   const [allReview, setAllReview] = useState<ActionTicket[]>([]);
   const [closedAssigned, setClosedAssigned] = useState<ActionTicket[]>([]);
   const [closedReview, setClosedReview] = useState<ActionTicket[]>([]);
   const [projects, setProjects] = useState<ProjectOption[]>([]);
+  // マイアクションはPJ横断の画面なので、候補は参加している全PJから集める
+  const accessibleProjectIds = useMemo(() => projects.map(p => p.id), [projects]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [selectedTicket, setSelectedTicket] = useState<ActionTicket | null>(null);
   const [loading, setLoading] = useState(true);
@@ -1085,8 +1161,17 @@ export function MyActionsPage() {
     }
     if (showSpinner) setLoading(true);
     try {
+      // archived_at（BRU25-012）は後から足した列なので名指しせず * で読む（列が無い環境でも動くように）
+      let projectsQuery = supabase!.from("projects").select("*");
+      if (isOwner && selectedOrgId) {
+        // オーナーはOrgSelectorの選択で絞り込む
+        projectsQuery = projectsQuery.eq("organization_id", selectedOrgId);
+      } else if (!isOwner && userOrgId) {
+        // オーナー以外は自分の組織のプロジェクトのみ（未設定も含む）
+        projectsQuery = projectsQuery.or(`organization_id.eq.${userOrgId},organization_id.is.null`);
+      }
       const [projectsRes, sprintsRes] = await Promise.all([
-        supabase!.from("projects").select("id, slug, name, members"),
+        projectsQuery,
         supabase!.from("sprints").select("id, project_id"),
       ]);
 
@@ -1096,12 +1181,22 @@ export function MyActionsPage() {
       );
 
       const accessibleProjects = (projectsRes.data ?? []).filter((p: any) => {
+        // BRU25-012 アーカイブしたプロジェクトのチケットは出さない（filterByOrg でチケットからも外れる）
+        if (isArchivedRow(p)) return false;
         if (isAdmin) return true;
         return Array.isArray(p.members) && p.members.includes(userName);
       });
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       setProjects(accessibleProjects.map((p: any) => ({ id: p.id, slug: p.slug, name: p.name })));
+
+      // アクセス可能なスプリントIDセット（組織フィルタ済みプロジェクトに属するものだけ）
+      const accessibleProjectIds = new Set(accessibleProjects.map((p: any) => p.id));
+      const accessibleSprintIds = new Set(
+        (sprintsRes.data ?? [])
+          .filter((s: any) => accessibleProjectIds.has(s.project_id))
+          .map((s: any) => s.id)
+      );
 
       const sprintMap: Record<string, string> = Object.fromEntries(
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1116,9 +1211,35 @@ export function MyActionsPage() {
         return { ...ticket, projectSlug: proj.slug, projectName: proj.name, projectId, sprintId: r.sprint_id ?? "" };
       };
 
-      const [aRes, rRes, acRes, rcRes] = await Promise.all([
+      // 組織フィルタ: アクセス可能なスプリントに属するチケットのみ
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const filterByOrg = (tickets: any[]) =>
+        tickets.filter((t: any) => accessibleSprintIds.has(t.sprint_id));
+
+      // assignee(単数)とassignees(配列)を別クエリに分けてマージ
+      // .or()内のcs.{}フィルターがPostgRESTで正しく動作しないケースを回避
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const mergeById = (a: any[], b: any[]): any[] => {
+        const seen = new Set<string>();
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const result: any[] = [];
+        for (const t of [...a, ...b]) {
+          if (!seen.has(t.id)) { seen.add(t.id); result.push(t); }
+        }
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        return result.sort((x: any, y: any) => {
+          const d = (x.created_at || "").localeCompare(y.created_at || "");
+          return d !== 0 ? d : x.id.localeCompare(y.id);
+        });
+      };
+
+      const [a1Res, a2Res, rRes, ac1Res, ac2Res, rcRes] = await Promise.all([
         supabase!.from("sprint_tickets").select("*")
-          .or(`assignee.eq.${userName},assignees.cs.{${userName}}`)
+          .eq("assignee", userName)
+          .not("status", "in", '("done","closed")')
+          .order("created_at", { ascending: true }).order("id", { ascending: true }),
+        supabase!.from("sprint_tickets").select("*")
+          .contains("assignees", [userName])
           .not("status", "in", '("done","closed")')
           .order("created_at", { ascending: true }).order("id", { ascending: true }),
         supabase!.from("sprint_tickets").select("*")
@@ -1126,7 +1247,11 @@ export function MyActionsPage() {
           .not("status", "in", '("done","closed")')
           .order("created_at", { ascending: true }).order("id", { ascending: true }),
         supabase!.from("sprint_tickets").select("*")
-          .or(`assignee.eq.${userName},assignees.cs.{${userName}}`)
+          .eq("assignee", userName)
+          .eq("status", "closed")
+          .order("created_at", { ascending: true }).order("id", { ascending: true }),
+        supabase!.from("sprint_tickets").select("*")
+          .contains("assignees", [userName])
           .eq("status", "closed")
           .order("created_at", { ascending: true }).order("id", { ascending: true }),
         supabase!.from("sprint_tickets").select("*")
@@ -1135,17 +1260,17 @@ export function MyActionsPage() {
           .order("created_at", { ascending: true }).order("id", { ascending: true }),
       ]);
 
-      setAllAssigned((aRes.data ?? []).map(toAction));
-      setAllReview((rRes.data ?? []).map(toAction));
-      setClosedAssigned((acRes.data ?? []).map(toAction));
-      setClosedReview((rcRes.data ?? []).map(toAction));
+      setAllAssigned(filterByOrg(mergeById(a1Res.data ?? [], a2Res.data ?? [])).map(toAction));
+      setAllReview(filterByOrg(rRes.data ?? []).map(toAction));
+      setClosedAssigned(filterByOrg(mergeById(ac1Res.data ?? [], ac2Res.data ?? [])).map(toAction));
+      setClosedReview(filterByOrg(rcRes.data ?? []).map(toAction));
     } catch (err) {
       console.error("[MyActionsPage] load failed:", err);
     } finally {
       ticketsInitializedRef.current = true;
       if (showSpinner) setLoading(false);
     }
-  }, [userName, isAdmin]);
+  }, [userName, isAdmin, isOwner, selectedOrgId, userOrgId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ─── アクションメモロード（ステータス取得＋自動削除） ────
   const loadMemos = useCallback(async (showSpinner = true) => {
@@ -1224,19 +1349,22 @@ export function MyActionsPage() {
   const closedA = filter(closedAssigned);
   const closedR = filter(closedReview);
 
-  const todo = assignedTickets.filter(t => t.status === "todo");
-  const inProgress = assignedTickets.filter(t => t.status === "in-progress");
-  const inReview = assignedTickets.filter(t => t.status === "in-review");
-  const testing = assignedTickets.filter(t => ["review-done", "stg-test", "uat"].includes(t.status));
+  // 🌟 修正: progress が -1(保留) または -2(取下) のチケットはアクションリストに表示しないように除外
+  const todo = assignedTickets.filter(t => t.status === "todo" && t.progress >= 0);
+  const inProgress = assignedTickets.filter(t => t.status === "in-progress" && t.progress >= 0);
+  const inReview = assignedTickets.filter(t => t.status === "in-review" && t.progress >= 0);
+  const testing = assignedTickets.filter(t => ["review-done", "stg-test", "uat"].includes(t.status) && t.progress >= 0);
 
-  const pendingReview = reviewTickets.filter(t => t.status === "in-review");
-  const revisionRequested = reviewTickets.filter(t => t.status === "in-progress" && (t.reviewRound ?? 0) > 0);
-  const approved = reviewTickets.filter(t => ["review-done", "stg-test", "uat"].includes(t.status));
+  const pendingReview = reviewTickets.filter(t => t.status === "in-review" && t.progress >= 0);
+  const revisionRequested = reviewTickets.filter(t => t.status === "in-progress" && (t.reviewRound ?? 0) > 0 && t.progress >= 0);
+  const approved = reviewTickets.filter(t => ["review-done", "stg-test", "uat"].includes(t.status) && t.progress >= 0);
 
+  const assignedActiveCount = todo.length + inProgress.length + inReview.length + testing.length;
+  const reviewActiveCount = pendingReview.length + revisionRequested.length + approved.length;
   const notifTabCount = actionMemos.filter(m => !m.isDone).length;
   const tabDefs: { id: Tab; label: string; count: number }[] = [
-    { id: "assigned", label: "担当チケット", count: assignedTickets.length },
-    { id: "review", label: "レビュー管理", count: reviewTickets.length },
+    { id: "assigned", label: "担当チケット", count: assignedActiveCount },
+    { id: "review", label: "レビュー管理", count: reviewActiveCount },
     { id: "from_notification", label: "通知から追加", count: notifTabCount },
   ];
 
@@ -1374,23 +1502,25 @@ export function MyActionsPage() {
 
           {/* Controls */}
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            {/* アクションメモ追加ボタン */}
-            <button
-              onClick={() => setShowAddMemo(v => !v)}
-              style={{
-                display: "flex", alignItems: "center", gap: 5,
-                padding: "6px 14px", fontSize: 12, fontWeight: 600,
-                color: showAddMemo ? "#fff" : "#059669",
-                background: showAddMemo ? "#059669" : "#ECFDF5",
-                border: `1.5px solid ${showAddMemo ? "#059669" : "#A7F3D0"}`,
-                borderRadius: 8, cursor: "pointer", transition: "all 0.15s",
-              }}
-              onMouseEnter={e => { if (!showAddMemo) (e.currentTarget as HTMLElement).style.background = "#D1FAE5"; }}
-              onMouseLeave={e => { if (!showAddMemo) (e.currentTarget as HTMLElement).style.background = "#ECFDF5"; }}
-            >
-              <Plus style={{ width: 13, height: 13 }} />
-              アクションメモ追加
-            </button>
+            {/* アクションメモ追加ボタン: 通知から追加タブでのみ表示 */}
+            {tab === "from_notification" && (
+              <button
+                onClick={() => setShowAddMemo(v => !v)}
+                style={{
+                  display: "flex", alignItems: "center", gap: 5,
+                  padding: "6px 14px", fontSize: 12, fontWeight: 600,
+                  color: showAddMemo ? "#fff" : "#059669",
+                  background: showAddMemo ? "#059669" : "#ECFDF5",
+                  border: `1.5px solid ${showAddMemo ? "#059669" : "#A7F3D0"}`,
+                  borderRadius: 8, cursor: "pointer", transition: "all 0.15s",
+                }}
+                onMouseEnter={e => { if (!showAddMemo) (e.currentTarget as HTMLElement).style.background = "#D1FAE5"; }}
+                onMouseLeave={e => { if (!showAddMemo) (e.currentTarget as HTMLElement).style.background = "#ECFDF5"; }}
+              >
+                <Plus style={{ width: 13, height: 13 }} />
+                アクションメモ追加
+              </button>
+            )}
 
             {/* Project filter: 通知から追加タブでは非表示 */}
             {tab !== "from_notification" && <div style={{ position: "relative" }}>
@@ -1483,7 +1613,7 @@ export function MyActionsPage() {
         {(loading && !ticketsInitializedRef.current) && tab !== "from_notification" ? (
           <div style={{ flex: 1, display: "flex", flexDirection: "column" as const, alignItems: "center", justifyContent: "center", gap: 12 }}>
             <div style={{ width: 32, height: 32, borderRadius: "50%", border: "3px solid #E5E3E0", borderTopColor: "#059669", animation: "spin-ma 0.8s linear infinite" }} />
-            <p style={{ fontSize: 12, color: "#B0A9A4", margin: 0 }}>読み込み中...</p>
+            <p style={{ fontSize: 12, color: "#B0A9A4", margin: 0 }}>読み込み中</p>
           </div>
         ) : tab === "assigned" ? (
           <AssignedTab todo={todo} inProgress={inProgress} inReview={inReview} testing={testing} closed={closedA} onSelect={t => setSelectedTicket(t)} />
@@ -1493,7 +1623,7 @@ export function MyActionsPage() {
           (memosLoading && !memosInitializedRef.current) ? (
             <div style={{ flex: 1, display: "flex", flexDirection: "column" as const, alignItems: "center", justifyContent: "center", gap: 12 }}>
               <div style={{ width: 32, height: 32, borderRadius: "50%", border: "3px solid #E5E3E0", borderTopColor: "#059669", animation: "spin-ma 0.8s linear infinite" }} />
-              <p style={{ fontSize: 12, color: "#B0A9A4", margin: 0 }}>読み込み中...</p>
+              <p style={{ fontSize: 12, color: "#B0A9A4", margin: 0 }}>読み込み中</p>
             </div>
           ) : (
             <FromNotificationTab
@@ -1512,6 +1642,7 @@ export function MyActionsPage() {
         <AddMemoModal
           onSave={handleSaveMemo}
           onCancel={() => setShowAddMemo(false)}
+          projectIds={accessibleProjectIds}
         />
       )}
 
@@ -1545,6 +1676,7 @@ export function MyActionsPage() {
           onClose={() => setMemoPanel(null)}
           onUpdated={() => loadMemos()}
           onDeleted={() => { setMemoPanel(null); loadMemos(); }}
+          onSelectTicket={child => setMemoPanel(prev => prev ? { ...prev, ticket: child } : prev)}
         />
       )}
 
@@ -1556,8 +1688,10 @@ export function MyActionsPage() {
           anchorPos={memoAnchorPos}
           onClose={() => { setSelectedMemo(null); setMemoAnchorPos(undefined); }}
           onOpenTicket={selectedMemo.ticketId ? () => { handleMemoOpen(selectedMemo); setSelectedMemo(null); setMemoAnchorPos(undefined); } : undefined}
+          onNavigateTicket={(wbs) => { handleNavigateWbs(wbs, selectedMemo!); setSelectedMemo(null); setMemoAnchorPos(undefined); }}
           onToggleDone={handleToggleDone}
           onSave={handleMemoEdit}
+          projectIds={accessibleProjectIds}
         />
       )}
     </div>

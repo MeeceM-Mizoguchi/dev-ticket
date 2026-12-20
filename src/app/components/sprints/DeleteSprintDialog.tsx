@@ -180,8 +180,7 @@ export function DeleteSprintDialog({ sprint, otherSprints, projectId, onClose, o
           <button type="button" onClick={() => selectedSprintId && moveTicketsAndDelete(selectedSprintId)}
             disabled={saving || !selectedSprintId}
             style={{ padding: "9px 20px", background: saving || !selectedSprintId ? "#9CA3AF" : "#059669", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: saving || !selectedSprintId ? "not-allowed" : "pointer", display: "flex", alignItems: "center", boxShadow: saving || !selectedSprintId ? "none" : "0 2px 8px rgba(5,150,105,0.25)" }}>
-            {saving && <BtnSpinner />}
-            {saving ? "処理中..." : "保存して削除"}
+            保存して削除{saving && <BtnSpinner />}
           </button>
         </>}>
         <p style={{ fontSize: 13, color: "#6B6458" }}>「{sprint.name}」のチケットを移動するスプリントを選択してください。</p>
@@ -227,13 +226,12 @@ export function DeleteSprintDialog({ sprint, otherSprints, projectId, onClose, o
         <BtnSecondary onClick={() => setStep("select")} disabled={saving}>戻る</BtnSecondary>
         <button type="button" onClick={createSprintAndMove} disabled={saving || !newName.trim()}
           style={{ padding: "9px 20px", background: saving || !newName.trim() ? "#9CA3AF" : "#059669", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: saving || !newName.trim() ? "not-allowed" : "pointer", display: "flex", alignItems: "center", boxShadow: saving || !newName.trim() ? "none" : "0 2px 8px rgba(5,150,105,0.25)" }}>
-          {saving && <BtnSpinner />}
-          {saving ? "作成中..." : "作成する"}
+          作成する{saving && <BtnSpinner />}
         </button>
       </>}>
       <p style={{ fontSize: 13, color: "#6B6458" }}>新しいスプリントを作成し、「{sprint.name}」のチケットを移動します。</p>
       <FieldInput label="スプリント名" placeholder="例: Sprint 6: 次のスプリント" required value={newName} onChange={setNewName} />
-      <FieldTextarea label="ゴール" placeholder="このスプリントで達成するゴールを入力..." value={newGoal} onChange={setNewGoal} />
+      <FieldTextarea label="ゴール" placeholder="このスプリントで達成するゴールを入力" value={newGoal} onChange={setNewGoal} onSubmit={() => { if (!saving && newName.trim()) void createSprintAndMove(); }} />
       <div className="grid grid-cols-2 gap-3">
         <DatePicker label="開始日" value={newStartDate} onChange={setNewStartDate} placeholder="年/月/日" />
         <DatePicker label="終了日" value={newEndDate} onChange={setNewEndDate} placeholder="年/月/日" min={newStartDate || undefined} />
@@ -255,8 +253,7 @@ function DeleteBtn({ onClick, saving }: { onClick: () => void; saving: boolean }
   return (
     <button type="button" onClick={onClick} disabled={saving}
       style={{ padding: "9px 20px", background: saving ? "#9CA3AF" : "#DC2626", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: saving ? "not-allowed" : "pointer", display: "flex", alignItems: "center", boxShadow: saving ? "none" : "0 2px 8px rgba(220,38,38,0.30)" }}>
-      {saving && <BtnSpinner />}
-      {saving ? "削除中..." : "削除する"}
+      削除する{saving && <BtnSpinner />}
     </button>
   );
 }

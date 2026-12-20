@@ -1,5 +1,6 @@
 import { createClient } from "@supabase/supabase-js";
 import { Resend } from "resend";
+import { requireMemberManager } from "./_lib/memberAuth.js";
 
 const ROLE_JA: Record<string, string> = {
   admin: "管理者", "project-manager": "プロジェクトマネージャー",
@@ -118,7 +119,7 @@ function inviteHtml(name: string, role: string, inviteUrl: string) {
 export default async function handler(req: any, res: any) {
   if (req.method !== "POST") return res.status(405).json({ error: "Method Not Allowed" });
 
-  const { email, name, role, group } = req.body ?? {};
+  const { email, name, role, group, organizationId } = req.body ?? {};
   if (!email) return res.status(400).json({ error: "email is required" });
 
   const supabaseUrl = process.env.VITE_SUPABASE_URL;
@@ -132,19 +133,66 @@ export default async function handler(req: any, res: any) {
 
   const sb = createClient(supabaseUrl, serviceKey, { auth: { autoRefreshToken: false, persistSession: false } });
 
+  // メンバー管理はオーナーと管理者だけ（api/_lib/memberAuth.ts）
+  const auth = await requireMemberManager(sb, req);
+  if (!auth.ok) return res.status(auth.status).json({ error: auth.error });
+  const manager = auth.manager;
+
+  // オーナーは画面からもAPIからも作らない（MemberEditDialog / InviteDialog も選択肢から外している）
+  if (role === "owner") return res.status(400).json({ error: "オーナーとして招待することはできません" });
+
+  // 管理者は自分の組織にしか招待できない。組織の指定は無視して自分の組織に固定する
+  const targetOrgId: string | null = manager.role === "owner" ? (organizationId || null) : manager.organizationId;
+  if (manager.role !== "owner" && !targetOrgId) {
+    return res.status(403).json({ error: "所属組織が設定されていないため招待できません" });
+  }
+
+  // @vercel/node + pnpm では auth.admin の継承型が解決されないため型のみ緩める（実行時は有効）
+  const authAdmin = (sb.auth as any).admin;
+
   // Generate invite link (does NOT send Supabase's default email)
-  const { data, error } = await sb.auth.admin.generateLink({
+  let verifyType: "invite" | "magiclink" = "invite";
+  let { data, error } = await authAdmin.generateLink({
     type: "invite",
     email,
     options: {
-      data: { name: name || "", role: role || "developer", group_name: group || "" },
+      data: { name: name || "", role: role || "developer", group_name: group || "", organization_id: targetOrgId },
       redirectTo: `${publicUrl}/accept-invite`,
     },
   });
 
-  if (error || !data?.properties?.action_link) {
+  // Fall back to magic link if user is already registered in Supabase Auth
+  if (error?.message?.toLowerCase().includes("already been registered") || error?.message?.toLowerCase().includes("already registered")) {
+    const mlResult = await authAdmin.generateLink({
+      type: "magiclink",
+      email,
+      options: { redirectTo: `${publicUrl}/accept-invite` },
+    });
+    data = mlResult.data;
+    error = mlResult.error;
+    verifyType = "magiclink";
+  }
+
+  // 既に登録済みのユーザーを招待し直すと、下の upsert でロールと組織が上書きされる。
+  // 管理者が他組織の人・オーナーを自分の組織へ引き抜けないよう、既存の所属を確かめる。
+  if (verifyType === "magiclink" && data?.user?.id && manager.role !== "owner") {
+    const { data: existing } = await sb.from("profiles")
+      .select("role, organization_id").eq("id", data.user.id).maybeSingle();
+    if (existing && (existing.role === "owner" || String(existing.organization_id ?? "") !== targetOrgId)) {
+      return res.status(403).json({ error: "このメールアドレスは別の組織で登録済みのため招待できません" });
+    }
+  }
+
+  if (error || !data?.properties?.hashed_token) {
     return res.status(400).json({ error: error?.message || "招待リンクの生成に失敗しました" });
   }
+
+  // NOTE: Supabase の action_link はワンタイムトークンの直リンクで、法人メールの
+  // リンクスキャナ（Safe Links 等）が受信直後に自動アクセスするとトークンが
+  // 消費され、担当者がクリックする頃には otp_expired になる。これを避けるため、
+  // トークンは直リンクせず自前ページの query に渡し、accept-invite 側でユーザーの
+  // ボタン操作をトリガーに verifyOtp で消費する。
+  const inviteUrl = `${publicUrl}/accept-invite?token_hash=${encodeURIComponent(data.properties.hashed_token)}&type=${verifyType}`;
 
   // Pre-create profile with status='invited' so member appears immediately in the list
   if (data.user?.id) {
@@ -155,6 +203,7 @@ export default async function handler(req: any, res: any) {
       role: role || "developer",
       group_name: group || "",
       status: "invited",
+      organization_id: targetOrgId,
     }, { onConflict: "id" });
   }
 
@@ -164,7 +213,7 @@ export default async function handler(req: any, res: any) {
     from: fromEmail,
     to: email,
     subject: "【Dev Ticket】チームへの招待",
-    html: inviteHtml(name || "", role || "developer", data.properties.action_link),
+    html: inviteHtml(name || "", role || "developer", inviteUrl),
   });
 
   if (mailError) return res.status(500).json({ error: "メールの送信に失敗しました: " + mailError.message });

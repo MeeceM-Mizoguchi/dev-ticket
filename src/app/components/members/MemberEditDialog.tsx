@@ -104,6 +104,16 @@ export function MemberEditDialog({ member, onClose, onSaved }: { member: Member;
           .from("ticket_comments")
           .update({ user_name: name })
           .eq("user_name", member.name);
+
+        // ticket_assignments.assignee（担当の引継ぎ区間）を更新。
+        // ★ sprint_tickets の更新より後に流すこと ★
+        //   assignee が変わると DB トリガが「担当交代」とみなして区間を締め、新しい名前で
+        //   区間を開き直す。改名で区間が2本に割れるが、集計は名前で合算するので
+        //   ここで旧名の行も新名に寄せれば実績の合計は変わらない。
+        await supabase!
+          .from("ticket_assignments")
+          .update({ assignee: name })
+          .eq("assignee", member.name);
       }
 
       toast(`「${name}」を更新しました`);
@@ -114,8 +124,9 @@ export function MemberEditDialog({ member, onClose, onSaved }: { member: Member;
   };
 
   const isEditingAdmin = member.role === "admin";
-  const canChangeRole = userRole === "admin";
-  const visibleRoles = roles.filter(r => canChangeRole || r.name !== "admin");
+  const canChangeRole = userRole === "admin" || userRole === "owner";
+  // ownerロールは常に選択肢から除外（UIからはownerに昇格・降格しない）
+  const visibleRoles = roles.filter(r => r.name !== "owner" && (canChangeRole || r.name !== "admin"));
   const roleDisabled = !rolesLoaded || (!canChangeRole && isEditingAdmin);
 
   const canSave = rolesLoaded && !saving;
@@ -124,8 +135,8 @@ export function MemberEditDialog({ member, onClose, onSaved }: { member: Member;
     <DialogShell title="メンバー編集" onClose={onClose}
       footer={<>
         <BtnSecondary onClick={onClose}>キャンセル</BtnSecondary>
-        <BtnPrimary onClick={handleSave} disabled={!canSave}>
-          {saving ? "保存中..." : rolesLoaded ? "保存する" : "読み込み中..."}
+        <BtnPrimary onClick={handleSave} loading={!canSave}>
+          保存する
         </BtnPrimary>
       </>}>
       <FieldInput label="名前" value={name} onChange={setName} required style={{ marginBottom: 16 }} />
@@ -139,7 +150,7 @@ export function MemberEditDialog({ member, onClose, onSaved }: { member: Member;
           value={role}
           options={
             !rolesLoaded
-              ? [{ value: member.role, label: "読み込み中..." }]
+              ? [{ value: member.role, label: "読み込み中" }]
               : visibleRoles.map(r => ({ value: r.name, label: r.label }))
           }
           onChange={v => setRole(v)}

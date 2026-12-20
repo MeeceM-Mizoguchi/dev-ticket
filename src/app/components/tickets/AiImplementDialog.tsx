@@ -1,0 +1,724 @@
+// 「AIで実装」の本体。チケット詳細の「API連携」（ApiIntegrationDialog）の1つのタブとして出す。
+// モーダル枠（AiImplementDialog）は、本体を単独で開くときのためのもの。
+// 一覧の一括操作のバーからは、選んだ複数のチケット（tickets）を渡して枠ごと開く。
+//
+// ApiIntegrationDialog（AI にチケットを登録させる）の逆向きで、
+// AI にチケットを読み取らせて実装させるための手順書をコピーする。
+// 利用者がやるのは「どこまでやるかを選ぶ → コピー → AI に貼る」だけ。
+// 本文・画像・コメント・子チケットは、AI が API（GET /api/v1/ticket）で自分で取りに行く。
+//
+// どこまでやるかは6つのチェックボックスで選ぶ。
+//   ・初期値はすべて OFF。「実装」を選ぶまでコピーできない（うっかり全部やらせない）
+//   ・前提が揃っていない項目は選べない（「PR作成」だけ ON、のような矛盾を作らせない）
+//   ・「マージ」は取り消せないので、ON にするときに確認を1回挟む
+//   ・「チケットのステータスの更新」の下で、最後に進めるステータスを選ぶ（BRU21-004）。
+//     作業のチェックを切り替えるたびに、範囲に合わせた値（マージ → クローズ／PR作成 → レビュー中）へ切り替わる
+// 「クローズ後に動作確認する」のチェック（KAIZEN202612-017）は、手順をコピーしたときに選んだ親チケットへ保存する。
+//   付けたら、クローズ後に「動作確認」を押すまで「動作確認待ち」を出す。付けなければ、クローズしても出さない
+//   （人が手で進めたチケットは、クローズしたときに DB のトリガーが一律で付ける。値が入っていればトリガーは変えない）
+// 親のブランチ（dev・stg・main・production）が2本以上あるリポジトリでは、「ブランチ作成」の下で
+//   入れ先と開発ブランチを選ぶ（ENHA2-061-3。欄と読み込みは components/branches/useFlowTarget.tsx）
+// 依存関係と手順書の中身は src/app/lib/apiImplementPrompt.ts が持つ。
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Sparkles, Copy, AlertTriangle, Loader2, ChevronRight, ChevronDown, Terminal, KeyRound, Lock } from "lucide-react";
+import { isSupabaseEnabled, supabase } from "@/lib/supabase";
+import { copyText as copyToClipboard } from "@/lib/clipboard";
+import { escStack } from "@/app/lib/escStack";
+import { fetchProjectRepos, mainRepoOf } from "@/app/lib/githubRepos";
+import { RepoSelect } from "@/app/components/github/RepoSelect";
+import { CustomSelect } from "@/app/components/shared/CustomSelect";
+import type { ProjectGithubRepo } from "@/app/types";
+import { useAuth } from "@/app/contexts/AuthContext";
+import { useToast } from "@/app/contexts/ToastContext";
+import {
+  listApiKeys, createApiKey, revealApiKey,
+  isActiveKey, maskedKey, scopeLabel, canReadTickets, canUpdateStatus,
+  type ApiKeyRow,
+} from "@/app/lib/apiKeys";
+import {
+  IMPLEMENT_STEPS, EMPTY_SELECTION, toggleStep, lockedReason, statusPlan, buildImplementPrompt,
+  bulkStatusPlan, buildBulkImplementPrompt, FINAL_STATUSES, finalStatusLockedReason, setFinalStatus, setNotProd,
+  type ImplementSelection, type ImplementStep, type BulkImplementTicket, type FinalStatus,
+} from "@/app/lib/apiImplementPrompt";
+import { FlowFinalNote, FlowMergeNote, FlowTargetField, useFlowTarget } from "@/app/components/branches/useFlowTarget";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
+
+const GREEN = "#059669";
+const PURPLE = "#7C3AED";
+
+/** この画面から発行するキーの名前と期限。権限は「すべて」固定（読み取り・ステータス更新・PRの紐づけに要る） */
+const QUICK_KEY_NAME = "AIで実装用";
+const QUICK_KEY_DAYS = 90;
+
+/**
+ * 手順をコピーしたチケット（親だけ）に、クローズ後に動作確認するかを保存する（KAIZEN202612-017）。
+ * 列が無い DB（SQL を当てる前）では何もしない。保存できなかったときはエラーの文を返す
+ */
+async function saveOperationCheck(projectId: string, wbsList: string[], required: boolean): Promise<string | null> {
+  if (!isSupabaseEnabled || !projectId || wbsList.length === 0) return null;
+  const missingColumn = (e: { code?: string; message?: string }) =>
+    e.code === "42703" || e.code === "PGRST204" || /operation_check_required/.test(e.message ?? "");
+  const { data, error } = await supabase!.from("sprint_tickets").select("id, sprints!inner(project_id)")
+    .in("wbs", wbsList).eq("sprints.project_id", projectId).is("parent_id", null);
+  if (error) return error.message;
+  const ids = (data ?? []).map((r: { id: string }) => r.id);
+  if (ids.length === 0) return null;
+  const { error: updateError } = await supabase!.from("sprint_tickets").update({ operation_check_required: required }).in("id", ids);
+  if (updateError && !missingColumn(updateError)) return updateError.message;
+  return null;
+}
+
+export interface AiImplementPanelProps {
+  /** 1件のチケットを実装させるとき（チケット詳細から開いたとき） */
+  ticket?: { wbs: string; title: string; parentId?: string | null };
+  /** 開いているチケットの子の数（子チケットなら 0） */
+  childCount?: number;
+  /** 複数のチケットを実装させるとき（一覧で選んだとき）。渡すと複数件用の手順書になる */
+  tickets?: BulkImplementTicket[];
+  projectId: string;
+  projectName: string;
+  /** マージの確認を重ねる高さの基準（モーダル枠と同じ値を渡す） */
+  zIndexBase?: number;
+  /** 変わったらキーの一覧を読み直す（同じ画面の「APIキー」タブで発行・失効したとき） */
+  keysRevision?: number;
+  /** この画面からキーを発行したとき。同じ画面の「APIキー」タブの一覧へ足すために使う */
+  onKeyIssued?: (row: ApiKeyRow) => void;
+  /** 最初に選んでおくリポジトリと入れ先（ブランチ管理からドラッグして開いたとき）。渡すと「ブランチ作成」まで選んだ状態で開く */
+  initialTarget?: { repo: string; target: string };
+}
+
+/**
+ * 「AIで実装」の本体（どこまでやるか・キー・コピー）。ESC で閉じる処理はモーダル枠の側が持つ。
+ * マージの確認だけは body 直下へ出す。枠が transform を持つため、中に fixed で置くと枠に引きずられる。
+ */
+export function AiImplementPanel({
+  ticket, childCount = 0, tickets, projectId, projectName, zIndexBase = 310, keysRevision = 0, onKeyIssued, initialTarget,
+}: AiImplementPanelProps) {
+  const bulk = tickets && tickets.length > 0 ? tickets : null;
+  const { userRole } = useAuth();
+  const { toast } = useToast();
+  const canManage = userRole === "admin" || userRole === "owner";
+
+  const [selection, setSelection] = useState<ImplementSelection>(() =>
+    initialTarget ? toggleStep(toggleStep(EMPTY_SELECTION, "implement", true), "branch", true) : EMPTY_SELECTION);
+  // クローズ後に動作確認する（KAIZEN202612-017）。初期値は OFF
+  const [operationCheck, setOperationCheck] = useState(false);
+  // 「マージ」を ON にする前の確認
+  const [mergeConfirm, setMergeConfirm] = useState(false);
+
+  const [loading, setLoading] = useState(true);
+  const [keys, setKeys] = useState<ApiKeyRow[]>([]);
+  const [selectedKeyId, setSelectedKeyId] = useState("");
+  const [revealedKey, setRevealedKey] = useState<string | null>(null);
+  const [revealing, setRevealing] = useState(false);
+  const [revealError, setRevealError] = useState<string | null>(null);
+  // どのキーの復号を済ませた（または実行中）か。発行直後のキーは平文が手元にあるので復号を省く
+  const revealedForRef = useRef("");
+
+  /**
+   * プロジェクトに登録したリポジトリと、反映するリポジトリ（KAIZEN202612-013）。
+   * 最初はメイン。手順書のリポジトリ・既定ブランチ・API の repo は、選んだリポジトリのものになる
+   */
+  const [projectRepos, setProjectRepos] = useState<ProjectGithubRepo[]>([]);
+  const [repoSel, setRepoSel] = useState(initialTarget?.repo ?? "");
+  const selectedRepo = projectRepos.find(r => r.repoFullName === repoSel) ?? mainRepoOf(projectRepos);
+  const repo = selectedRepo?.repoFullName ?? null;
+
+  // 入れ先と開発ブランチ（ENHA2-061-3）
+  const wbsList = useMemo(() => (bulk ? bulk.map(t => t.wbs) : ticket ? [ticket.wbs] : []), [bulk, ticket?.wbs]);
+  const branchTarget = useFlowTarget({ projectId, repo, wbsList, initialTarget: repo === initialTarget?.repo ? initialTarget?.target : undefined });
+  // 既定ブランチは GitHub の今の値を優先する。読めないときは控えの値
+  const defaultBranch = branchTarget.flow?.defaultBranch ?? selectedRepo?.defaultBranch ?? null;
+  // ブランチを作らないときは、いまのブランチのまま進めるので入れ先は関係しない
+  const flow = selection.branch ? branchTarget.promptFlow : null;
+  const notProd = flow && !flow.isProd ? flow.target : null;
+  useEffect(() => { setSelection(prev => setNotProd(prev, notProd)); }, [notProd]);
+
+  const [issuing, setIssuing] = useState(false);
+  const issuingRef = useRef(false);
+  const [issueError, setIssueError] = useState<string | null>(null);
+
+  const [promptOpen, setPromptOpen] = useState(false);
+  const [manualCopyText, setManualCopyText] = useState<string | null>(null);
+
+  // 確認ダイアログが開いている間の ESC は、確認だけを閉じる（枠の ESC より後に積まれるので先に効く）
+  useEffect(() => {
+    if (!mergeConfirm) return;
+    const close = () => setMergeConfirm(false);
+    escStack.push(close);
+    return () => escStack.pop(close);
+  }, [mergeConfirm]);
+
+  const baseUrl = typeof window !== "undefined" ? window.location.origin : "";
+  const target = useMemo(
+    () => ({ isChild: !!ticket?.parentId, childCount: ticket?.parentId ? 0 : childCount }),
+    [ticket?.parentId, childCount],
+  );
+  // 子チケットは「対応完了」までなので、最後に進めるステータスは選ばせない
+  const canChooseFinal = bulk ? bulk.some(t => !t.isChild) : !target.isChild;
+
+  // ── 読み込み ──────────────────────────────────────────────────
+  useEffect(() => {
+    if (!isSupabaseEnabled || !projectId) { setLoading(false); return; }
+    let cancelled = false;
+    void (async () => {
+      const [rows, repoList] = await Promise.all([
+        listApiKeys(projectId),
+        // リポジトリの表（add_project_github_repos.sql）が無い環境では projects の列からメインの1本を作る。
+        // GitHub連携の列も無い環境ではエラーになるが、その場合はリポジトリ未登録として手順書を作るだけなので握りつぶしてよい
+        fetchProjectRepos(projectId).catch(() => [] as ProjectGithubRepo[]),
+      ]);
+      if (cancelled) return;
+      const active = rows.filter(isActiveKey);
+      setKeys(active);
+      // 既定は「すべて」のキー。無ければ読み取れるキー（一覧は作成日の降順）。
+      // 読み直したときは、選んでいたキーがまだ使えるならそのままにする
+      const first = active.find(canUpdateStatus) ?? active.find(canReadTickets);
+      setSelectedKeyId(prev => (prev && active.some(k => k.id === prev && canReadTickets(k)) ? prev : (first?.id ?? "")));
+      setProjectRepos(repoList);
+      // 読み直したときは、選んでいたリポジトリがまだ登録されていればそのままにする（無ければメインに戻す）
+      setRepoSel(prev => (prev && repoList.some(r => r.repoFullName === prev) ? prev : (mainRepoOf(repoList)?.repoFullName ?? "")));
+      setLoading(false);
+    })();
+    return () => { cancelled = true; };
+  }, [projectId, keysRevision]);
+
+  // 選ばれたキーの平文をサーバーで復号して取り出す（ApiIntegrationDialog と同じ仕組み）
+  useEffect(() => {
+    if (!selectedKeyId) { revealedForRef.current = ""; setRevealedKey(null); setRevealError(null); return; }
+    if (revealedForRef.current === selectedKeyId) return;
+    revealedForRef.current = selectedKeyId;
+    let cancelled = false;
+    let done = false;
+    setRevealing(true);
+    // 前のキーの平文を残したままにすると、復号中に押されたとき別のキー入りでコピーされる
+    setRevealedKey(null);
+    setRevealError(null);
+    void revealApiKey(selectedKeyId).then(result => {
+      done = true;
+      if (cancelled) return;
+      setRevealing(false);
+      if (result.ok) { setRevealedKey(result.plainKey); return; }
+      setRevealError(result.needsReissue
+        ? "このキーは以前の方式で発行されているため、手順書へ埋め込めません。新しく発行し直してください。"
+        : result.error);
+    });
+    return () => {
+      cancelled = true;
+      if (!done && revealedForRef.current === selectedKeyId) revealedForRef.current = "";
+    };
+  }, [selectedKeyId]);
+
+  // ── チェックボックス ──────────────────────────────────────────
+  const handleToggle = (step: ImplementStep, on: boolean) => {
+    if (on && lockedReason(step, selection)) return;
+    // マージは取り消せないので、ON にするときだけ確認を挟む
+    if (step === "merge" && on) { setMergeConfirm(true); return; }
+    setSelection(prev => toggleStep(prev, step, on));
+  };
+
+  // ── キー ──────────────────────────────────────────────────────
+  const selectedKey = keys.find(k => k.id === selectedKeyId) ?? null;
+  const readableKeys = keys.filter(canReadTickets);
+
+  /** 選んだ範囲に対して、いまのキーで足りないこと。足りていれば null */
+  const keyProblem: string | null = (() => {
+    if (!selectedKey) return null;
+    if (!canReadTickets(selectedKey)) return "このキーは「登録のみ」のため、チケットを読み取れません。";
+    if (selection.status && !canUpdateStatus(selectedKey)) {
+      return "このキーは「読み取りのみ」のため、ステータスを更新できません。権限が「すべて」のキーを選ぶか、「チケットのステータスの更新」を外してください。";
+    }
+    // PRの作成・マージは AI が POST /api/github/ticket-pull-create・ticket-merge で行う（BRU21-001）。
+    // これも「すべて」のキーだけに許している
+    if (selection.pr && !canUpdateStatus(selectedKey)) {
+      return "このキーは「読み取りのみ」のため、PRを作成できません。権限が「すべて」のキーを選ぶか、「PR作成」を外してください。";
+    }
+    return null;
+  })();
+
+  const handleQuickIssue = async () => {
+    // BUG-05: state だけだと同じレンダーのハンドラが2回走ったとき両方すり抜け、キーが2本発行される
+    if (issuingRef.current) return;
+    issuingRef.current = true;
+    setIssuing(true);
+    setIssueError(null);
+    try {
+      const result = await createApiKey({
+        name: QUICK_KEY_NAME, projectId, expiresInDays: QUICK_KEY_DAYS, scope: "full",
+      });
+      if (!result.ok) { setIssueError(result.error); return; }
+      // 発行直後は平文が手元にあるので、復号の往復を省いてそのまま使う
+      revealedForRef.current = result.result.row.id;
+      setRevealedKey(result.result.plainKey);
+      setRevealing(false);
+      setRevealError(null);
+      setKeys(prev => [result.result.row, ...prev]);
+      setSelectedKeyId(result.result.row.id);
+      onKeyIssued?.(result.result.row);
+      toast(`APIキー「${QUICK_KEY_NAME}」を発行しました`);
+    } finally {
+      issuingRef.current = false;
+      setIssuing(false);
+    }
+  };
+
+  // ── 手順書 ────────────────────────────────────────────────────
+  const prompt = useMemo(() => bulk
+    ? buildBulkImplementPrompt({
+      baseUrl, projectName, tickets: bulk, selection, repo, defaultBranch, flow,
+      plainKey: revealedKey ?? undefined,
+    })
+    : buildImplementPrompt({
+      baseUrl, projectName, wbs: ticket?.wbs ?? "", title: ticket?.title ?? "",
+      target, selection, repo, defaultBranch, flow,
+      plainKey: revealedKey ?? undefined,
+      // flow は描画のたびに作り直されるので、中身で比べる
+    }), [bulk, baseUrl, projectName, ticket?.wbs, ticket?.title, target, selection, repo, defaultBranch, JSON.stringify(flow), revealedKey]);
+
+  const keyEmbedded = !!revealedKey && !keyProblem;
+  /**
+   * コピーできない理由。null ならコピーできる。
+   * キーを1本も見られない人（管理者以外。RLS で一覧が空になる）は、キー欄を空にした手順書をコピーできる。
+   */
+  const blockedReason: string | null =
+    !selection.implement ? "「実装」にチェックを入れると、コピーできるようになります"
+      : loading || revealing ? "キーを読み込んでいます"
+        : selection.branch && branchTarget.problem ? branchTarget.problem
+        : keyProblem ? keyProblem
+          : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
+            : null;
+
+  /** 動作確認の印を保存する親チケット。子チケットはクローズにならないので外す */
+  const parentWbsList = useMemo(
+    () => (bulk ? bulk.filter(t => !t.isChild).map(t => t.wbs) : (ticket && !target.isChild ? [ticket.wbs] : [])),
+    [bulk, ticket, target.isChild],
+  );
+
+  const [reserving, setReserving] = useState(false);
+  const reservingRef = useRef(false);
+  const [reserveError, setReserveError] = useState<string | null>(null);
+
+  const handleCopy = async () => {
+    if (reservingRef.current) return;
+    setReserveError(null);
+    if (flow) {
+      // 選んだブランチとチケットを先に記録する。記録できないまま渡すと、番号の無いブランチ名では PR を作れない
+      reservingRef.current = true;
+      setReserving(true);
+      try {
+        await branchTarget.reserve();
+      } catch (e) {
+        setReserveError((e as Error)?.message ?? "ブランチを記録できませんでした。");
+        return;
+      } finally {
+        reservingRef.current = false;
+        setReserving(false);
+      }
+    }
+    const ok = await copyToClipboard(prompt);
+    // コピーしたら、そのときのチェックの値をチケットへ保存する（コピーし直したら、最後のコピーの値になる）
+    void saveOperationCheck(projectId, parentWbsList, operationCheck).then(err => {
+      if (err) toast(`「クローズ後に動作確認する」を保存できませんでした（${err}）`, "error");
+    });
+    if (ok) {
+      toast(keyEmbedded ? "手順をコピーしました（APIキー入り）。AIに貼り付けてください" : "手順をコピーしました。AIに貼り付けてください");
+      setManualCopyText(null);
+    } else {
+      setManualCopyText(prompt);
+      toast("自動コピーできませんでした。下のテキストを手動でコピーしてください", "error");
+    }
+  };
+
+  // ── 描画 ──────────────────────────────────────────────────────
+  const renderKeySection = () => {
+    if (loading) {
+      return (
+        <p style={{ fontSize: 11.5, color: "#9E9690", display: "flex", alignItems: "center", gap: 6 }}>
+          <Loader2 className="animate-spin" style={{ width: 13, height: 13, color: GREEN }} />APIキーを読み込んでいます
+        </p>
+      );
+    }
+
+    const issueButton = canManage && (
+      <button type="button" onClick={() => void handleQuickIssue()} disabled={issuing}
+        style={{
+          display: "inline-flex", alignItems: "center", gap: 6, padding: "8px 14px", fontSize: 12, fontWeight: 700,
+          color: GREEN, background: "#FFFFFF", border: `1px solid ${GREEN}55`, borderRadius: 9,
+          cursor: issuing ? "not-allowed" : "pointer", opacity: issuing ? 0.6 : 1,
+        }}>
+        <KeyRound style={{ width: 13, height: 13 }} />
+        {`権限「すべて」のキーを発行する（${QUICK_KEY_DAYS}日間有効）`}{issuing && <BtnSpinner inFlex />}
+      </button>
+    );
+
+    if (readableKeys.length === 0) {
+      return (
+        <div style={{ padding: "12px 14px", background: "#FFFBEB", border: "1px solid rgba(217,119,6,0.22)", borderRadius: 10 }}>
+          <p style={{ fontSize: 12, fontWeight: 700, color: "#92400E" }}>
+            {canManage ? "チケットを読み取れるAPIキーがまだありません" : "APIキーは管理者だけが参照できます"}
+          </p>
+          <p style={{ fontSize: 11.5, color: "#6B6458", marginTop: 5, lineHeight: 1.8 }}>
+            {canManage
+              ? "これまでのキーは「登録のみ」です。AIがチケットを読み取るには、権限が「読み取りのみ」または「すべて」のキーが必要です。"
+              : selection.pr
+                ? "キーの欄を空にした手順がコピーされます。AIに貼り付けたあと、管理者から受け取った権限が「すべて」のキーに置き換えてください（PRをチケットに紐づけるのに必要です）。"
+                : "キーの欄を空にした手順がコピーされます。AIに貼り付けたあと、管理者から受け取ったキー（権限が「すべて」または「読み取りのみ」のもの）に置き換えてください。"}
+          </p>
+          {canManage && <div style={{ marginTop: 10 }}>{issueButton}</div>}
+          {issueError && <p style={{ fontSize: 11.5, color: "#DC2626", marginTop: 8, lineHeight: 1.7 }}>{issueError}</p>}
+        </div>
+      );
+    }
+
+    return (
+      <div>
+        <CustomSelect
+          value={selectedKeyId}
+          onChange={setSelectedKeyId}
+          options={readableKeys.map(k => ({ value: k.id, label: `${maskedKey(k.keyPrefix)}（${k.name}） ／ 権限: ${scopeLabel(k.scope)}` }))}
+        />
+        <p style={{ fontSize: 10.5, marginTop: 6, lineHeight: 1.7, color: keyProblem || revealError ? "#DC2626" : keyEmbedded ? GREEN : "#B0A9A4", display: "flex", alignItems: "flex-start", gap: 5 }}>
+          {revealing
+            ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます</>
+            : keyProblem ? `⚠ ${keyProblem}`
+              : revealError ? `⚠ ${revealError}`
+                : keyEmbedded ? "✅ 選択中のキーを埋め込んだ状態でコピーされます。APIキーを別に貼る必要はありません。"
+                  : "キーを読み込めませんでした。"}
+        </p>
+        {/* ステータス更新・PR作成を選んだのに「すべて」のキーが無いときは、その場で発行できるようにする */}
+        {keyProblem && canManage && !keys.some(canUpdateStatus) && (
+          <div style={{ marginTop: 8 }}>
+            {issueButton}
+            {issueError && <p style={{ fontSize: 11.5, color: "#DC2626", marginTop: 8, lineHeight: 1.7 }}>{issueError}</p>}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const sectionTitle: React.CSSProperties = { fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 };
+
+  return (
+    <>
+      <div style={{ display: "flex", flexDirection: "column", gap: 17 }}>
+        <p style={{ fontSize: 12.5, color: "#4B4640", lineHeight: 1.8 }}>
+          どこまでやるかを選んで手順をコピーし、AIに貼り付けてください。
+          {bulk
+            ? <>選んだ <strong>{bulk.length} 件のチケット</strong>を、AIが上から1件ずつ読み取って実装します（{flow && !flow.hotfix ? "ブランチ・PRは、全部のチケットで1本です" : "ブランチ・PRを作るときは、チケットごとに分かれます"}）。本文・画像・コメント・子チケットは、AIが自分で読み取ります。</>
+            : <>チケットの本文・画像・コメント{target.childCount > 0 ? <>・<strong>子チケット {target.childCount} 件</strong></> : ""}は、AIが自分で読み取ります。</>}
+          <strong>コピーして貼り直す必要はありません。</strong>
+        </p>
+
+        {/* 実装するチケット（複数選んだときだけ）。この順に実装させる */}
+        {bulk && (
+          <div>
+            <p style={sectionTitle}>実装するチケット（上から順に）</p>
+            <div style={{ border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, background: "#FFFFFF", maxHeight: 180, overflowY: "auto" }}>
+              {bulk.map((t, i) => (
+                <div key={t.wbs} style={{ display: "flex", alignItems: "center", gap: 9, padding: "8px 14px", borderTop: i === 0 ? "none" : "1px solid rgba(26,23,20,0.06)", minWidth: 0 }}>
+                  <span style={{ fontSize: 10.5, color: "#B0A9A4", width: 16, flexShrink: 0, textAlign: "right" }}>{i + 1}</span>
+                  <span style={{ fontSize: 11.5, fontWeight: 800, color: PURPLE, fontFamily: "var(--font-mono)", flexShrink: 0 }}>{t.wbs}</span>
+                  <span title={t.title} style={{ fontSize: 12, color: "#1A1714", minWidth: 0, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t.title}</span>
+                  {t.childCount > 0 && (
+                    <span style={{ fontSize: 10, fontWeight: 700, color: "#6B6458", background: "#F3F4F6", padding: "1px 7px", borderRadius: 5, flexShrink: 0 }}>子 {t.childCount} 件を含む</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/*
+          反映するリポジトリ（KAIZEN202612-013）。最初はメイン。
+          登録が1本だけのときも欄は出し、その1本を選んだ状態で変えられない（RepoSelect が非活性にする）。
+          リポジトリが未登録のプロジェクトでは出さない（今までどおり、開いているリポジトリで進める手順書になる）
+        */}
+        {projectRepos.length > 0 && (
+          <div>
+            <p style={sectionTitle}>反映するリポジトリ{bulk ? "（選んだチケットは、すべてこのリポジトリに入れます）" : ""}</p>
+            <RepoSelect repos={projectRepos} value={repo ?? ""} onChange={setRepoSel}
+              style={{ width: "100%", maxWidth: 420, fontSize: 12 }} />
+            <p style={{ fontSize: 10.5, color: "#9E9690", marginTop: 4, lineHeight: 1.6 }}>
+              既定ブランチ：{defaultBranch
+                ? <code style={{ fontFamily: "var(--font-mono)" }}>{defaultBranch}</code>
+                : "未設定（GitHub のリポジトリの既定ブランチを使います）"}
+            </p>
+          </div>
+        )}
+
+        {/* どこまでやるか */}
+        <div>
+          <p style={sectionTitle}>どこまでやりますか（選んだものだけを実行します）</p>
+          <div style={{ border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, overflow: "hidden", background: "#FFFFFF" }}>
+            {IMPLEMENT_STEPS.map((s, i) => {
+              const checked = selection[s.id];
+              const locked = !checked ? lockedReason(s.id, selection) : null;
+              return (
+                <Fragment key={s.id}>
+                <label style={{
+                  display: "flex", alignItems: "flex-start", gap: 11, padding: "11px 14px",
+                  borderTop: i === 0 ? "none" : "1px solid rgba(26,23,20,0.06)",
+                  cursor: locked ? "not-allowed" : "pointer",
+                  background: checked ? "#F0FDF4" : "#FFFFFF",
+                  opacity: locked ? 0.55 : 1,
+                }}>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={!!locked}
+                    onChange={e => handleToggle(s.id, e.target.checked)}
+                    style={{ width: 16, height: 16, marginTop: 1, accentColor: GREEN, flexShrink: 0, cursor: locked ? "not-allowed" : "pointer" }}
+                  />
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <p style={{ fontSize: 12.5, fontWeight: 700, color: "#1A1714", display: "flex", alignItems: "center", gap: 6 }}>
+                      {s.label}
+                      {s.id === "merge" && (
+                        <span style={{ fontSize: 10, fontWeight: 700, color: "#B45309", background: "#FFFBEB", padding: "1px 7px", borderRadius: 5 }}>取り消せません</span>
+                      )}
+                    </p>
+                    <p style={{ fontSize: 11, color: "#9E9690", marginTop: 2, lineHeight: 1.65 }}>
+                      {s.id === "branch" && branchTarget.multi ? "入れ先を選び、そこへ入れるためのブランチを作る（既にある開発ブランチに入れることもできる）" : s.description}
+                    </p>
+                    {s.id === "merge" && checked && <FlowMergeNote s={branchTarget} />}
+                    {s.id === "pr" && (
+                      <p style={{ fontSize: 11, color: "#9E9690", lineHeight: 1.65 }}>他のPRと衝突するときは、PRの本文にそのことを書きます</p>
+                    )}
+                    {locked && (
+                      <p style={{ fontSize: 10.5, color: "#6B6458", marginTop: 3, display: "flex", alignItems: "center", gap: 4 }}>
+                        <Lock style={{ width: 10, height: 10, flexShrink: 0 }} />{locked}
+                      </p>
+                    )}
+                  </div>
+                </label>
+                {/* 入れ先と開発ブランチ（ENHA2-061-3）。リポジトリが未登録・SQL を当てる前は出さない */}
+                {s.id === "branch" && checked && (branchTarget.flow || branchTarget.loading || branchTarget.error) && (
+                  <div style={{ padding: "0 14px 12px 41px", background: "#F0FDF4" }}>
+                    <FlowTargetField s={branchTarget} />
+                  </div>
+                )}
+                {/* 最後に進めるステータス。label の中に置くと、選ぶたびにチェックが切り替わりうるので外に出す */}
+                {s.id === "status" && checked && canChooseFinal && (
+                  <div style={{ padding: "0 14px 12px 41px", background: "#F0FDF4" }}>
+                    <p style={{ fontSize: 11, fontWeight: 700, color: "#4B4640", marginBottom: 5 }}>最後に進めるステータス</p>
+                    <div style={{ maxWidth: 280 }}>
+                      <CustomSelect
+                        value={selection.finalStatus}
+                        onChange={v => setSelection(prev => setFinalStatus(prev, v as FinalStatus))}
+                        options={FINAL_STATUSES.map(st => {
+                          const why = finalStatusLockedReason(st, selection);
+                          return { value: st, label: why ? `${st}（${why}）` : st, disabled: !!why };
+                        })}
+                      />
+                    </div>
+                    <p style={{ fontSize: 10.5, color: "#9E9690", marginTop: 4, lineHeight: 1.6 }}>
+                      作業のチェックを付け外しすると、範囲に合わせて切り替わります（マージ → {notProd ? "進行中" : "クローズ"}／PR作成 → レビュー中）。
+                      {bulk && bulk.some(t => t.isChild) ? "子チケットは「対応完了」までです。" : ""}
+                    </p>
+                    <FlowFinalNote s={branchTarget} merge={selection.merge} />
+                  </div>
+                )}
+                </Fragment>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* クローズ後に動作確認する（KAIZEN202612-017）。子チケットだけのときは、クローズにならないので出さない */}
+        {parentWbsList.length > 0 && (
+          <label data-operation-check-option="" style={{
+            display: "flex", alignItems: "flex-start", gap: 11, padding: "11px 14px", cursor: "pointer",
+            border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, background: operationCheck ? "#FFFBEB" : "#FFFFFF",
+          }}>
+            <input type="checkbox" checked={operationCheck} onChange={e => setOperationCheck(e.target.checked)}
+              style={{ width: 16, height: 16, marginTop: 1, accentColor: "#D97706", flexShrink: 0, cursor: "pointer" }} />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <p style={{ fontSize: 12.5, fontWeight: 700, color: "#1A1714" }}>クローズ後に動作確認する</p>
+              <p style={{ fontSize: 11, color: "#9E9690", marginTop: 2, lineHeight: 1.65 }}>
+                付けると、クローズしたあと「動作確認」ボタンを押すまで、チケット詳細とスプリント一覧の行に「動作確認待ち」を出します。
+                付けなければ、クローズしても出しません。手順をコピーしたときに{bulk ? "選んだチケット" : "このチケット"}へ保存されます。
+              </p>
+            </div>
+          </label>
+        )}
+
+        {/* ステータスがどこまで進むか。選んだ範囲で変わるので、コピーの前に見せる */}
+        {selection.status && (
+          <div style={{ padding: "12px 14px", background: "#F5F3FF", border: `1px solid ${PURPLE}22`, borderRadius: 10 }}>
+            <p style={{ fontSize: 11.5, fontWeight: 800, color: "#1A1714", marginBottom: 5 }}>この範囲でのステータスの進み方</p>
+            <ul style={{ margin: 0, paddingLeft: 17, fontSize: 11.5, color: "#4B4640", lineHeight: 1.85 }}>
+              {(bulk ? bulkStatusPlan(selection, bulk) : statusPlan(selection, target)).map(line => <li key={line}>{line}</li>)}
+            </ul>
+            <p style={{ fontSize: 10.5, color: "#9E9690", marginTop: 6, lineHeight: 1.7 }}>
+              ステータスは前にしか進みません。「レビュー中」以降にしても、レビュアーの指定・レビュー依頼の通知は行いません。レビューは画面からレビュアーを指定して依頼してください。
+            </p>
+          </div>
+        )}
+
+        {/* 使用するキー */}
+        <div>
+          <p style={sectionTitle}>使用するAPIキー</p>
+          {renderKeySection()}
+        </div>
+
+        {/* コピー */}
+        <div>
+          <button type="button" onClick={() => void handleCopy()} disabled={!!blockedReason || reserving}
+            style={{
+              display: "inline-flex", alignItems: "center", gap: 6, padding: "10px 18px",
+              fontSize: 12.5, fontWeight: 700, color: "#FFFFFF", background: GREEN, border: "none", borderRadius: 9,
+              cursor: blockedReason ? "not-allowed" : "pointer", opacity: blockedReason ? 0.45 : 1, whiteSpace: "nowrap",
+            }}>
+            <Copy style={{ width: 13, height: 13 }} />
+            {keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"}{reserving && <BtnSpinner inFlex />}
+          </button>
+          {reserveError && <p style={{ fontSize: 11.5, color: "#DC2626", marginTop: 7, lineHeight: 1.7 }}>{reserveError}</p>}
+          {blockedReason && !keyProblem && (
+            <p style={{ fontSize: 11, color: "#9E9690", marginTop: 7, lineHeight: 1.7 }}>{blockedReason}</p>
+          )}
+        </div>
+
+        {/* 貼り付け先 */}
+        <div style={{ padding: "12px 14px", background: "#F0FDF4", border: `1px solid ${GREEN}22`, borderRadius: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
+            <Terminal style={{ width: 14, height: 14, color: GREEN, flexShrink: 0 }} />
+            <p style={{ fontSize: 12, fontWeight: 800, color: "#1A1714" }}>貼り付け先：対象のリポジトリを開いた、コマンドを実行できるAI</p>
+          </div>
+          <p style={{ fontSize: 11.5, color: "#4B4640", lineHeight: 1.85 }}>
+            <strong>Claude Code</strong>・<strong>Cursor</strong>・<strong>Gemini CLI</strong> などで、
+            {repo ? <>リポジトリ <code style={{ fontFamily: "var(--font-mono)", color: "#1A1714" }}>{repo}</code> </> : "実装するリポジトリ"}を開いた状態で貼り付けてください。
+            ブランチ・コミット・PR・マージは、AIが手元の <code style={{ fontFamily: "var(--font-mono)" }}>git</code> と <code style={{ fontFamily: "var(--font-mono)" }}>gh</code> で行います。
+            ブラウザ版のAI（Claude.ai・ChatGPT など）では動きません。
+          </p>
+        </div>
+
+        <div>
+          <button type="button" onClick={() => setPromptOpen(v => !v)}
+            style={{ display: "flex", alignItems: "center", gap: 5, background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, fontWeight: 600, color: GREEN }}>
+            {promptOpen ? <ChevronDown style={{ width: 13, height: 13 }} /> : <ChevronRight style={{ width: 13, height: 13 }} />}
+            手順の中身を表示
+          </button>
+          {promptOpen && (
+            <pre style={{
+              marginTop: 8, padding: "12px 14px", maxHeight: 280, overflow: "auto",
+              background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
+              fontSize: 10.5, lineHeight: 1.65, fontFamily: "var(--font-mono)",
+              color: "#4B4640", whiteSpace: "pre-wrap", wordBreak: "break-word",
+            }}>{revealedKey ? prompt.split(revealedKey).join(`${maskedKey(selectedKey?.keyPrefix ?? "")}（コピー時は実際のキーが入ります）`) : prompt}</pre>
+          )}
+        </div>
+
+        {manualCopyText && (
+          <div>
+            <p style={{ fontSize: 11, fontWeight: 700, color: "#D97706", marginBottom: 5 }}>
+              下のテキストを選択してコピーしてください
+            </p>
+            <textarea
+              readOnly
+              value={manualCopyText}
+              onFocus={e => e.currentTarget.select()}
+              autoFocus
+              style={{
+                width: "100%", height: 140, padding: "10px 12px", fontSize: 11,
+                fontFamily: "var(--font-mono)", border: "1px solid rgba(26,23,20,0.14)",
+                borderRadius: 9, color: "#4B4640", resize: "vertical",
+              }}
+            />
+          </div>
+        )}
+      </div>
+
+      {/* マージの確認 */}
+      {mergeConfirm && createPortal(
+        <>
+          <div onClick={() => setMergeConfirm(false)} style={{ position: "fixed", inset: 0, zIndex: zIndexBase + 10, background: "rgba(10,14,12,0.35)" }} />
+          <div style={{
+            position: "fixed", top: "50%", left: "50%", transform: "translate(-50%,-50%)",
+            width: "min(92vw, 440px)", background: "#FFFFFF", zIndex: zIndexBase + 11, borderRadius: 14,
+            boxShadow: "0 24px 80px rgba(0,0,0,0.24)", padding: "20px 22px",
+          }}>
+            <p style={{ fontSize: 13.5, fontWeight: 800, color: "#1A1714", display: "flex", alignItems: "center", gap: 7 }}>
+              <AlertTriangle style={{ width: 15, height: 15, color: "#D97706" }} />マージまでAIに任せますか
+            </p>
+            <p style={{ fontSize: 12, color: "#4B4640", marginTop: 10, lineHeight: 1.85 }}>
+              マージは取り消せません。AIは CI のチェックが通ったことを確かめてからマージしますが、
+              <strong>人のレビューを挟まずに {flow?.target ?? defaultBranch ?? "ベースブランチ"} へ入ります。</strong>
+            </p>
+            <p style={{ fontSize: 11.5, color: "#6B6458", marginTop: 8, lineHeight: 1.8 }}>
+              チェックの失敗・コンフリクト・レビュー必須の設定がある場合、AIはマージせずに止まります。
+            </p>
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 18 }}>
+              <button type="button" onClick={() => setMergeConfirm(false)}
+                style={{ padding: "9px 16px", fontSize: 12.5, fontWeight: 700, color: "#6B6458", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 9, cursor: "pointer" }}>
+                キャンセル
+              </button>
+              <button type="button"
+                onClick={() => { setSelection(prev => toggleStep(prev, "merge", true)); setMergeConfirm(false); }}
+                style={{ padding: "9px 16px", fontSize: 12.5, fontWeight: 700, color: "#DC2626", background: "#FEF2F2", border: "1px solid rgba(220,38,38,0.25)", borderRadius: 9, cursor: "pointer" }}>
+                マージまで任せる
+              </button>
+            </div>
+          </div>
+        </>,
+        document.body,
+      )}
+    </>
+  );
+}
+
+/**
+ * 「AIで実装」を単独のモーダルとして開くときの枠。一覧の一括操作のバーから開く。
+ * チケット詳細からは ApiIntegrationDialog のタブとして開く。
+ */
+export function AiImplementDialog({
+  onClose, ...panel
+}: AiImplementPanelProps & { onClose: () => void }) {
+  const zIndexBase = panel.zIndexBase ?? 310;
+  useEffect(() => { escStack.push(onClose); return () => escStack.pop(onClose); }, [onClose]);
+
+  return (
+    <>
+      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
+
+      <div style={{
+        position: "fixed", top: "5vh", left: "50%", transform: "translateX(-50%)",
+        width: "min(94vw, 620px)", maxHeight: "90vh",
+        background: "#FAFAF8", zIndex: zIndexBase + 1, borderRadius: 16,
+        boxShadow: "0 24px 80px rgba(0,0,0,0.22)",
+        display: "flex", flexDirection: "column", overflow: "hidden",
+      }}>
+        {/* ヘッダー */}
+        <div style={{ padding: "18px 24px 14px", borderBottom: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            <div style={{ width: 32, height: 32, borderRadius: 9, background: "#F5F3FF", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+              <Sparkles style={{ width: 16, height: 16, color: PURPLE }} />
+            </div>
+            <div style={{ minWidth: 0 }}>
+              <p style={{ fontSize: 14, fontWeight: 800, color: "#1A1714", letterSpacing: "-0.01em" }}>AIで実装</p>
+              <p style={{ fontSize: 11, color: "#9E9690", marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {panel.tickets && panel.tickets.length > 0
+                  ? `選択中のチケット ${panel.tickets.length} 件`
+                  : `${panel.ticket?.wbs ?? ""} ／ ${panel.ticket?.title ?? ""}`}
+              </p>
+            </div>
+          </div>
+          <button type="button" onClick={onClose}
+            style={{ width: 28, height: 28, borderRadius: 8, border: "1px solid rgba(26,23,20,0.10)", background: "#FFFFFF", cursor: "pointer", color: "#9E9690", flexShrink: 0, fontSize: 15, lineHeight: 1 }}>×</button>
+        </div>
+
+        {/* 本文 */}
+        <div style={{ padding: "18px 24px 20px", overflowY: "auto", flex: 1 }}>
+          <AiImplementPanel {...panel} zIndexBase={zIndexBase} />
+        </div>
+
+        {/* フッター */}
+        <div style={{ padding: "13px 24px", borderTop: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", display: "flex", justifyContent: "flex-end", flexShrink: 0 }}>
+          <button type="button" onClick={onClose}
+            style={{ padding: "9px 16px", fontSize: 12.5, fontWeight: 700, color: "#6B6458", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 9, cursor: "pointer" }}>
+            閉じる
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}
