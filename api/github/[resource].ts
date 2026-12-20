@@ -45,6 +45,10 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import crypto from "crypto";
 import dns from "dns";
 import { authenticateApiKey, SCOPE_LABEL, type ApiKeyRow } from "../_lib/apiKeyAuth.js";
+import {
+  addFlowTickets, findFlowBranch, flowReady, loadFlowRows, markImplemented, readFlow, saveFlowBranch, saveFlowMerge,
+  ticketIdsOf, touchFlow, type FlowBranchRow, type FlowGh,
+} from "../_lib/githubFlow.js";
 
 const GITHUB_API = "https://api.github.com";
 const UA = "dev-ticket";
@@ -1054,6 +1058,11 @@ async function getInstallationId(sb: SupabaseClient, orgId: string | null, repo?
   if (live.length === 1) return live[0].installation_id;
 
   throw new HttpError(409, `${repo} を扱えるGitHubアカウント（${owner}）が接続されていません。外部連携の設定から ${owner} を追加してください。`);
+}
+
+/** 1つのリポジトリに向けた GitHub の呼び出し（api/_lib/githubFlow.ts に渡す形） */
+function repoGh(token: string, repo: string): FlowGh {
+  return (path, init) => gh(token, `/repos/${repo}${path}`, init);
 }
 
 // ── 変換 ─────────────────────────────────────────────────────
@@ -2156,6 +2165,7 @@ export default async function handler(req: any, res: any) {
       case "issues":   return await handleIssues(sb, caller, req, res);
       case "commits":  return await handleCommits(sb, caller, req, res);
       case "branches": return await handleBranches(sb, caller, req, res);
+      case "flow-state": return await handleFlowState(sb, caller, req, res);
       case "pending-branches": return await handlePendingBranches(sb, caller, req, res);
       // ブランチ作成は数百ミリ秒で終わり、失敗しても作り直せる。
       // 「実行中」を残す3つ（create-pull / merge / merge-bulk）には入れない
@@ -3829,16 +3839,47 @@ async function branchTicketMap(
 async function linkByBranch(sb: SupabaseClient, projectId: string, repo: string, pulls: any[]) {
   const byBranch = await branchTicketMap(sb, projectId, repo, pulls.map(p => String(p.head ?? "")));
   if (!byBranch.size) return;
+  await linkPairs(sb, projectId, repo, pulls.flatMap(p => {
+    const ticketId = byBranch.get(String(p.head ?? ""));
+    return ticketId ? [{ pull: p, ticketId, reason: `ブランチ ${p.head}（Dev Ticketで作成）` }] : [];
+  }));
+}
 
+/**
+ * ブランチの流れの記録（supabase/add_github_branch_flow.sql）で、PRを中のチケット全部へ紐付ける（ENHA2-061-1）。
+ *
+ *   開発ブランチ・hotfix のPR … そのブランチに入っているチケット全部
+ *   まとめのブランチのPR     … 中の開発ブランチのチケット全部
+ *   親から親へのPR           … PRを作ったときに記録したチケット（main を丸ごと production に入れる など）
+ * 直接入れた直しを下の親へ取り込むPRは紐付けない。開いたまま残っていると、
+ * 「開いているPRがあるチケットはリリース済みにしない」の決まりで、クローズが止まってしまうため
+ */
+async function linkByFlow(sb: SupabaseClient, projectId: string, repo: string, pulls: any[]) {
+  if (!pulls.length || !await flowReady(sb)) return;
+  const rows = await loadFlowRows(sb, projectId, repo);
+  if (!rows.branches.length && !rows.merges.length) return;
+  const recs = new Map(rows.merges.map(m => [Number(m.pr_number), m]));
+  await linkPairs(sb, projectId, repo, pulls.flatMap(p => {
+    const rec = recs.get(Number(p.number));
+    if (rec?.pull_down) return [];
+    const source = rec?.source_branch ?? String(p.head ?? "");
+    const ids = Array.from(new Set([...(rec?.ticket_ids ?? []), ...ticketIdsOf(rows, source)]));
+    return ids.map(ticketId => ({ pull: p, ticketId, reason: `ブランチ ${source} に入っているチケット` }));
+  }));
+}
+
+/** PRとチケットの組を、自動の紐付けとして書く。人が手で付けた・外したもの（auto_linked=false）は変えない */
+async function linkPairs(
+  sb: SupabaseClient, projectId: string, repo: string, pairs: { pull: any; ticketId: string; reason: string }[],
+) {
+  if (!pairs.length) return;
   // 別のリポジトリの同じ番号のPRを区別する（KAIZEN202612-013）
   const hasRepo = await hasLinkRepoColumn(sb);
   const existing = await allPullLinks(sb, projectId, hasRepo);
   const before = new Map(existing.map(e => [linkKey(hasRepo, e.ticket_id, e.repo, e.number), e]));
 
   const toUpsert: Record<string, unknown>[] = [];
-  for (const p of pulls) {
-    const ticketId = byBranch.get(String(p.head ?? ""));
-    if (!ticketId) continue;
+  for (const { pull: p, ticketId, reason } of pairs) {
     const row = withLinkRepo(hasRepo, {
       project_id: projectId,
       ticket_id: ticketId,
@@ -3848,7 +3889,7 @@ async function linkByBranch(sb: SupabaseClient, projectId: string, repo: string,
       state: p.merged ? "merged" : p.state,
       url: p.url,
       auto_linked: true,
-      auto_reason: `ブランチ ${p.head}（Dev Ticketで作成）`,
+      auto_reason: reason,
     } as Record<string, unknown>, repo);
     const prev = before.get(linkKey(hasRepo, ticketId, repo, p.number));
     const next = prev?.auto_linked === false ? { ...row, auto_linked: false, auto_reason: null } : row;
@@ -3880,6 +3921,8 @@ async function autoLink(sb: SupabaseClient, projectId: string, repo: string, pul
   // ブランチ経由の紐付けを先に済ませる。WBS が1件も拾えないPR（＝命名を外したブランチ）でも
   // ここまでは必ず通す必要があるため、下の早期 return より前に置く
   await linkByBranch(sb, projectId, repo, pulls).catch(() => {});
+  // 1本のブランチに複数のチケットが入っているもの・まとめのブランチも、同じくここで済ませる（ENHA2-061-1）
+  await linkByFlow(sb, projectId, repo, pulls).catch(e => console.error("[github flow link]", (e as Error)?.message));
 
   const wbsList = Array.from(new Set(pulls.flatMap(p => p.detectedWbs as string[])));
   if (!wbsList.length) return;
@@ -5009,8 +5052,9 @@ async function handleApiKeyAction(sb: SupabaseClient, resource: string, req: any
  *
  * repo … PRを作るリポジトリ。省略したらメイン。登録していなければ 400（KAIZEN202612-013）。
  * bot 名義でPRを作り、そのままチケットへ紐づける。
- * ブランチ名にチケット番号が無いものは作らない。番号が無いと Webhook・リリース反映の
- * 自動紐づけから外れ、どのチケットのPRかを後から辿れなくなるため。
+ * 作るのは、ブランチの記録（ENHA2-061-1）にあるブランチか、名前にチケット番号が入ったブランチだけ。
+ * どちらでもないと、どのチケットのPRかを後から辿れなくなるため 400 にする。
+ * 記録にあるブランチは、base を省略したら記録の入れ先に向ける。
  */
 async function handleTicketPullCreate(
   sb: SupabaseClient, caller: Caller, key: ApiKeyRow, ticket: { id: string; wbs: string },
@@ -5018,15 +5062,27 @@ async function handleTicketPullCreate(
 ) {
   const head = String(body.head ?? "").trim();
   if (!head) throw new HttpError(400, "head（push したブランチ名）は必須です。");
-  if (!branchHasWbs(head, ticket.wbs)) {
+  const ctx = await projectContext(sb, caller, key.project_id, "create-pull", { repo: body.repo });
+  const ready = await flowReady(sb);
+  const rec = ready ? await findFlowBranch(sb, ctx.id, ctx.repo, head) : null;
+  if (!rec && !branchHasWbs(head, ticket.wbs)) {
     throw new HttpError(400, `ブランチ名「${head}」にチケット番号「${ticket.wbs}」が入っていないため、PRを作成しません。ブランチ名に ${ticket.wbs} を含めてください。`);
   }
+  const base = String(body.base ?? "").trim() || rec?.parent_branch || undefined;
+  // PRを作った時点の自動の紐付けに間に合うよう、先にブランチへ入れておく
+  if (rec) await addFlowTickets(sb, ctx.id, rec.id, [ticket.id]);
 
-  const ctx = await projectContext(sb, caller, key.project_id, "create-pull", { repo: body.repo });
-  const r = await createPull(sb, ctx, caller, {
-    head, title: body.title, body: body.body, base: body.base,
-  });
+  // 同じ開発ブランチに2件目を入れたときは、前のPRが開いたまま残っていることがある。GitHub は同じ組のPRを
+  // 2つ作れないので、そのPRを使う（push した変更はもう入っている）
+  const open = rec && base ? await openPullOf(ctx, head, base) : null;
+  const r = open
+    ? { status: 200, pr: open, body: { ok: true, number: open.number, url: open.html_url ?? null, title: open.title ?? "", reused: true } as Record<string, any> }
+    : await createPull(sb, ctx, caller, { head, title: body.title, body: body.body, base });
   if (r.status !== 200 || !r.pr?.number) return res.status(r.status).json(r.body);
+  if (ready) {
+    await recordTicketPull(sb, ctx, caller, rec, ticket.id, r.pr, !!open)
+      .catch(e => console.error("[github flow record]", (e as Error)?.message));
+  }
 
   // 指定されたチケットへ紐づける。createPull の autoLink はWBSの綴りが割れていると候補止まりになるため、
   // ここで確実に付ける。人が手で付けた紐づけ（auto_linked=false）は上書きしない
@@ -5066,6 +5122,77 @@ async function handleTicketPullCreate(
     wbs: ticket.wbs,
     linked,
     ...(linkError ? { linkError: `PRは作成しましたが、チケットへの紐づけに失敗しました: ${linkError}` } : {}),
+  });
+}
+
+/** そのブランチからマージ先へ向けて、もう開いているPR。無ければ null */
+async function openPullOf(ctx: ProjectCtx, head: string, base: string): Promise<any | null> {
+  const token = await installationToken(ctx.installationId);
+  const owner = ctx.repo.split("/")[0];
+  const list = await gh(token,
+    `/repos/${ctx.repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${head}`)}&base=${encodeURIComponent(base)}&per_page=10`);
+  return (Array.isArray(list) ? list : []).find(p => p?.head?.ref === head && p?.base?.ref === base) ?? null;
+}
+
+/**
+ * AI が作ったPRを、ブランチの流れの記録に残す（ENHA2-061-1）。
+ * 記録に無いブランチ（今までどおりの feature/〈番号〉）も、チケット1件が入った開発ブランチとして足す。
+ * チケットの「実装し終えた」時刻は GitHub の時計に合わせる（マージの時刻と前後を比べるため）
+ */
+async function recordTicketPull(
+  sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, rec: FlowBranchRow | null, ticketId: string, pr: any, reused: boolean,
+) {
+  const head = String(pr.head?.ref ?? "");
+  const base = String(pr.base?.ref ?? "");
+  const sha = pr.head?.sha ?? null;
+  const kind = rec?.kind ?? (head.startsWith("hotfix/") ? "hotfix" : "dev");
+  const id = await saveFlowBranch(sb, ctx.id, ctx.repo, {
+    name: head, kind, headSha: sha, ...(rec ? {} : { parent: base, by: { id: caller.id, name: caller.name } }),
+  });
+  await addFlowTickets(sb, ctx.id, id, [ticketId]);
+  await markImplemented(sb, id, [ticketId], String((reused ? pr.updated_at : pr.created_at) ?? new Date().toISOString()), sha);
+  const rows = await loadFlowRows(sb, ctx.id, ctx.repo);
+  await saveFlowMerge(sb, ctx.id, ctx.repo, Number(pr.number), {
+    source_branch: head, target_branch: base, head_branch: head, head_sha: sha, state: "open",
+    direct: kind === "hotfix", ticket_ids: ticketIdsOf(rows, head), message: null,
+    ...(pr.created_at ? { created_at: pr.created_at } : {}), actor_name: `${caller.name}${viaLabel(caller)}`,
+  });
+  await linkByFlow(sb, ctx.id, ctx.repo, [mapPull(pr)]);
+  await touchFlow(sb, ctx.id, ctx.repo);
+}
+
+// ── ブランチの流れ（ENHA2-061） ───────────────────────────────
+
+/** リポジトリの既定ブランチ。GitHub の今の値を優先し、読めなければ控えの値 */
+async function defaultBranchOf(token: string, repo: string, saved: string): Promise<string> {
+  const info = await gh(token, `/repos/${repo}`).catch(() => null);
+  return String(info?.default_branch || saved || "main");
+}
+
+/**
+ * GET /api/github/flow-state?projectId=&repo=&light=1
+ *
+ * どのチケットがどのブランチ・どの親まで入っているかを、GitHub の今の状態から読んで返す。
+ * 切り替える前からある feature/〈番号〉 のブランチと開いているPRも、ここで記録に取り込む。
+ * SQL（supabase/add_github_branch_flow.sql）を当てる前は { ready: false } だけを返す。
+ * light … PRの記録だけで求め、コミットの比較をしない（AIで実装のモーダル用）
+ */
+async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
+  if (!await flowReady(sb)) return res.status(200).json({ ready: false });
+  // 読んでいる間に知らせが来ても見落とさないよう、目印は GitHub を読む前の値を返す
+  const { data: mark } = await sb.from("github_flow_repos").select("changed_at")
+    .eq("project_id", ctx.id).eq("repo", ctx.repo).maybeSingle();
+
+  const token = await installationToken(ctx.installationId);
+  const defaultBranch = await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
+  const flow = await readFlow(sb, repoGh(token, ctx.repo), ctx.id, ctx.repo, defaultBranch, { light: req.query?.light === "1" });
+  const parents = Array.from(flow.parents.keys());
+  return res.status(200).json({
+    ready: true, repo: ctx.repo, parents, defaultBranch,
+    simple: parents.length === 1,
+    ...flow.view, stopped: flow.stopped, partial: flow.partial,
+    changedAt: (mark as any)?.changed_at ?? null,
   });
 }
 
