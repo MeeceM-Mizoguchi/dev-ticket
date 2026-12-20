@@ -145,7 +145,15 @@ export async function callSaved(
   }
 }
 
-export interface VercelLink { organizationId: string; repo: string; projectId: string; projectName: string; info: any; conn: VercelConnection }
+/** 本番のブランチの控え。branch … 設定してあるもの／live … 今公開しているもの（分からなければ null） */
+export interface VercelProd { at: string; branch: string | null; live: string | null }
+/** 環境の URL の控え。branches … 読み取ったときに調べたブランチ */
+interface UrlInfo { at: string; urls: Record<string, string>; branches: string[] }
+
+export interface VercelLink {
+  organizationId: string; repo: string; projectId: string; projectName: string; conn: VercelConnection;
+  prodInfo: VercelProd | null; urlInfo: UrlInfo | null;
+}
 
 /**
  * リポジトリに結びつけた Vercel のプロジェクトと、その接続。無ければ null。
@@ -155,15 +163,117 @@ export async function loadLink(sb: SupabaseClient, organizationId: string | null
   try {
     const conn = await loadConnection(sb, organizationId);
     if (!conn) return null;
-    const { data, error } = await sb.from("vercel_links").select("vercel_project_id, vercel_project_name, info")
+    const { data, error } = await sb.from("vercel_links").select("vercel_project_id, vercel_project_name, prod_info, url_info")
       .eq("organization_id", conn.organizationId).eq("repo", repo).maybeSingle();
     if (error) throw new Error(error.message);
     const d = data as any;
-    return d ? { organizationId: conn.organizationId, repo, projectId: d.vercel_project_id, projectName: d.vercel_project_name, info: d.info ?? {}, conn } : null;
+    return d ? {
+      organizationId: conn.organizationId, repo, projectId: d.vercel_project_id, projectName: d.vercel_project_name, conn,
+      prodInfo: d.prod_info ?? null, urlInfo: d.url_info ?? null,
+    } : null;
   } catch (e) {
     console.error("[vercel] link", (e as Error)?.message);
     return null;
   }
+}
+
+// ── 本番のブランチと環境の URL の読み取り ─────────────────────
+
+/** 控えを使い続ける時間 */
+const INFO_TTL_MS = 10 * 60_000;
+/** Vercel が遅いときに画面を待たせる上限（1回の呼び出し） */
+const READ_TIMEOUT_MS = 4_000;
+/** 読めなかったあと、次に試すまで空ける時間。この間は控えだけで表示する */
+const RETRY_MS = 60_000;
+const failedAt = new Map<string, number>();
+
+const fresherThan = (at: string | undefined, ttl: number) => !!at && Date.now() - new Date(at).getTime() < ttl;
+
+async function saveInfo(sb: SupabaseClient, link: VercelLink, patch: Record<string, unknown>) {
+  const { error } = await sb.from("vercel_links").update(patch)
+    .eq("organization_id", link.organizationId).eq("repo", link.repo).eq("vercel_project_id", link.projectId);
+  if (error) console.error("[vercel] save", error.message);
+}
+
+/** 控えを使ってよければ控え、古ければ Vercel から読み直す。読めないときは止めずに控え（無ければ null） */
+async function readInfo<T>(link: VercelLink, kind: string, saved: T | null, usable: boolean, read: () => Promise<T>): Promise<T | null> {
+  if (link.conn.state !== "ok") return null;
+  if (usable) return saved;
+  const key = `${link.projectId}#${kind}`;
+  if (Date.now() - (failedAt.get(key) ?? 0) < RETRY_MS) return saved;
+  try {
+    const v = await read();
+    failedAt.delete(key);
+    return v;
+  } catch (e) {
+    failedAt.set(key, Date.now());
+    console.error("[vercel] read", kind, e instanceof VercelError ? `${e.kind} ${e.code}` : (e as Error)?.message);
+    return saved;
+  }
+}
+
+const projectPath = (link: VercelLink) => `/v9/projects/${encodeURIComponent(link.projectId)}`;
+
+export const toProd = (project: any): VercelProd => ({
+  at: new Date().toISOString(),
+  branch: project?.link?.productionBranch || null,
+  live: project?.targets?.production?.meta?.githubCommitRef || null,
+});
+
+/** Vercel に設定してある本番のブランチと、今公開しているブランチ */
+export async function vercelProd(sb: SupabaseClient, link: VercelLink, opts?: { fresh?: boolean }): Promise<VercelProd | null> {
+  return readInfo(link, "prod", link.prodInfo, !opts?.fresh && fresherThan(link.prodInfo?.at, INFO_TTL_MS), async () => {
+    const prod = toProd(await callSaved(sb, link.conn, projectPath(link), { timeoutMs: READ_TIMEOUT_MS }));
+    link.prodInfo = prod;
+    await saveInfo(sb, link, { prod_info: prod });
+    return prod;
+  });
+}
+
+/** ふだん使うドメインを1つ選ぶ。独自のドメインを .vercel.app より優先し、短いもの（サブドメインの少ないもの）を先にする */
+export function pickDomain(domains: any[], branch: string | null): string | null {
+  const rank = (n: string) => (n.endsWith(".vercel.app") ? 100 : 0) + n.split(".").length;
+  const names = domains
+    .filter(d => d?.verified !== false && !d?.redirect && !d?.customEnvironmentId && (d?.gitBranch ?? null) === branch)
+    .map(d => String(d?.name ?? "")).filter(n => n && !n.includes("*"));
+  return names.sort((a, b) => rank(a) - rank(b) || a.length - b.length || a.localeCompare(b))[0] ?? null;
+}
+
+/**
+ * ブランチ名 → ふだん使う URL。
+ * 本番のブランチは本番のドメイン。ほかは、そのブランチに付けたドメインか、いつも新しい画面が開く「-git-」の URL。
+ * 読み取れなかったブランチは入らない（呼び出し側は、GitHub のデプロイの記録の URL を出す）
+ */
+export async function vercelUrls(sb: SupabaseClient, link: VercelLink, branches: string[], opts?: { fresh?: boolean }): Promise<Record<string, string>> {
+  const saved = link.urlInfo;
+  const usable = !opts?.fresh && fresherThan(saved?.at, INFO_TTL_MS) && branches.every(b => saved!.branches.includes(b));
+  const info = await readInfo(link, "urls", saved, usable, async (): Promise<UrlInfo> => {
+    const call = (path: string) => callSaved(sb, link.conn, path, { timeoutMs: READ_TIMEOUT_MS });
+    const [prod, list] = await Promise.all([vercelProd(sb, link, opts), call(`${projectPath(link)}/domains?limit=100`)]);
+    const domains = (list?.domains ?? []) as any[];
+    const urls: Record<string, string> = {};
+    // 同じリポジトリを別のプロジェクトでも使っていると、調べるブランチが違う。互いの控えを消し合わない
+    const names = Array.from(new Set([...branches, ...(saved?.branches ?? [])])).slice(0, 40);
+    await Promise.all(names.map(async b => {
+      let host = pickDomain(domains, b) ?? (b === prod?.branch ? pickDomain(domains, null) : null);
+      if (!host) {
+        try {
+          const d = (await call(`/v6/deployments?projectId=${encodeURIComponent(link.projectId)}&branch=${encodeURIComponent(b)}&state=READY&limit=1`))?.deployments?.[0];
+          const aliases = d?.uid ? ((await call(`/v2/deployments/${encodeURIComponent(String(d.uid))}/aliases`))?.aliases ?? []) as any[] : [];
+          host = aliases.map(a => String(a?.alias ?? "")).find(a => a.includes("-git-")) ?? null;
+        } catch {
+          // 1つ読めなくても、ほかの環境の URL は出す
+          if (saved?.urls[b]) urls[b] = saved.urls[b];
+        }
+      }
+      if (host) urls[b] = `https://${host}`;
+    }));
+    const next = { at: new Date().toISOString(), urls, branches: names };
+    link.urlInfo = next;
+    await saveInfo(sb, link, { url_info: next });
+    return next;
+  });
+  return Object.fromEntries(Object.entries(info?.urls ?? {}).filter(([b]) => branches.includes(b)));
 }
 
 // ── キーの確認とプロジェクトの一覧 ────────────────────────────

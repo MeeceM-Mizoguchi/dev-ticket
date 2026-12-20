@@ -51,7 +51,7 @@ import {
   markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
   saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
 } from "../_lib/githubFlow.js";
-import { loadLink } from "../_lib/vercel.js";
+import { loadLink, vercelUrls } from "../_lib/vercel.js";
 
 const GITHUB_API = "https://api.github.com";
 const UA = "dev-ticket";
@@ -5291,7 +5291,7 @@ async function prodBranchOf(
  * SQL（supabase/add_github_branch_flow.sql）を当てる前は { ready: false } だけを返す。
  * light  … PRの記録だけで求め、コミットの比較をしない（AIで実装のモーダル用）
  * reload … 本番のブランチも決め直す（画面の「読み直す」）
- * urls    … 環境の URL。登録したもの（envUrls）を優先し、無ければデプロイの記録の URL
+ * urls    … 環境の URL。①登録したもの（envUrls）②Vercel から読み取ったもの（vercel.urls）③デプロイの記録のもの、の順
  * envUrls … 登録した URL だけ。null なら DB の準備がまだなので、画面は登録の入口を出さない
  * envs・next・entry・base … 親のうちの環境・親ごとの「次に進む先」・最初に入れられる親・環境の先の親（main）。マージできる組み合わせは next で決まる
  * envSettings … 環境の設定（ENHA2-062）。null なら DB の準備がまだなので、画面は環境を追加・編集する入口を出さない
@@ -5315,14 +5315,15 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
   const flow = await readFlow(sb, f, ctx.id, ctx.repo, defaultBranch, { light: req.query?.light === "1" });
   const { topo } = flow;
   const prod = await prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { fresh: req.query?.reload === "1", parents: topo.heads });
+  const autoUrls = vercel ? await vercelUrls(sb, vercel, topo.parents, { fresh: req.query?.reload === "1" }) : {};
   return res.status(200).json({
     ready: true, repo: ctx.repo, parents: topo.parents, defaultBranch,
     envs: topo.envs, next: topo.next, entry: topo.entry, base: topo.base, configured: topo.configured,
     simple: topo.parents.length === 1,
     prod: { branch: prod.branch, help: prod.help }, releaseBranch: prod.branch ?? defaultBranch,
-    urls: { ...prod.urls, ...envUrls }, envUrls,
+    urls: { ...prod.urls, ...autoUrls, ...envUrls }, envUrls,
     envSettings: topo.ready ? topo.settings : null,
-    vercel: vercel && { state: vercel.conn.state },
+    vercel: vercel && { state: vercel.conn.state, urls: autoUrls },
     // 本番のブランチに入ったあと、反映を確かめてからクローズにするか（層B）
     layerB: ctx.deployCheckMode === "gate",
     ...flow.view, stopped: flow.stopped, partial: flow.partial,
@@ -5351,9 +5352,12 @@ async function handleFlowUrl(sb: SupabaseClient, caller: Caller, req: any, res: 
   const topo = await readTopo(sb, repoGh(token, ctx.repo), ctx.id, ctx.repo, await defaultBranchOf(token, ctx.repo, ctx.defaultBranch));
   if (!topo.parents.includes(branch)) throw new HttpError(400, `「${branch}」は、このリポジトリの親のブランチではありません。`);
 
-  const saved = await saveEnvUrl(sb, ctx.id, ctx.repo, current, branch, parsed.url);
+  const [saved, link] = await Promise.all([
+    saveEnvUrl(sb, ctx.id, ctx.repo, current, branch, parsed.url), loadLink(sb, ctx.organizationId, ctx.repo),
+  ]);
+  const autoUrls = link ? await vercelUrls(sb, link, topo.parents) : {};
   return res.status(200).json({
-    ok: true, envUrls: saved.envUrls, urls: { ...saved.recordUrls, ...saved.envUrls }, changedAt: saved.changedAt,
+    ok: true, envUrls: saved.envUrls, urls: { ...saved.recordUrls, ...autoUrls, ...saved.envUrls }, changedAt: saved.changedAt,
   });
 }
 

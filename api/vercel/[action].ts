@@ -141,7 +141,7 @@ async function handleLink(sb: SupabaseClient, caller: Caller, orgId: string, bod
   }
   const { error } = await sb.from("vercel_links").upsert({
     organization_id: orgId, repo, vercel_project_id: String(p.id), vercel_project_name: String(p.name),
-    info: {}, linked_by_name: caller.name, linked_at: new Date().toISOString(),
+    prod_info: null, url_info: null, linked_by_name: caller.name, linked_at: new Date().toISOString(),
   }, { onConflict: "organization_id,repo" });
   if (error) throw new Error(error.message);
   return res.status(200).json({ ok: true, vercelProjectId: String(p.id), vercelProjectName: String(p.name) });

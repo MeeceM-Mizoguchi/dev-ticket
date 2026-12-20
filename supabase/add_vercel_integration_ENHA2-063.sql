@@ -28,7 +28,8 @@ create table if not exists public.vercel_links (
   repo                text not null,            -- "owner/name"
   vercel_project_id   text not null,
   vercel_project_name text not null,
-  info                jsonb not null default '{}'::jsonb, -- 本番のブランチと環境の URL の控え
+  prod_info           jsonb,                    -- Vercel から読み取った本番のブランチの控え
+  url_info            jsonb,                    -- Vercel から読み取った環境の URL の控え
   linked_by_name      text,
   linked_at           timestamptz not null default now(),
   primary key (organization_id, repo)

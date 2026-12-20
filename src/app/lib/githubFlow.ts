@@ -66,12 +66,16 @@ export interface FlowState {
   prod: { branch: string | null; help: FlowProdHelp | null };
   /** リリースの判定に使うブランチ（本番のブランチ。分からなければ既定ブランチ） */
   releaseBranch: string;
-  /** 親のブランチ → 環境のURL。登録したものを優先し、無ければ GitHub のデプロイの記録のもの */
+  /** 親のブランチ → 環境のURL。登録したもの・Vercel から読み取ったもの・GitHub のデプロイの記録のもの、の順に優先する */
   urls: Record<string, string>;
   /** 登録したURLだけ。無ければ（null）DB の準備がまだなので、登録の入口を出さない */
   envUrls?: Record<string, string> | null;
   /** Vercel 連携（ENHA2-063）。このリポジトリを Vercel のプロジェクトに結びつけていなければ null */
-  vercel?: { state: VercelState } | null;
+  vercel?: {
+    state: VercelState;
+    /** Vercel から読み取った URL（親のブランチ → URL） */
+    urls: Record<string, string>;
+  } | null;
   layerB: boolean;
   /** キーはチケットの id */
   tickets: Record<string, FlowTicketState>;

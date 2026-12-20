@@ -554,7 +554,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
         </DialogShell>
       )}
       {urlOf && flow.envUrls && (
-        <EnvUrlDialog projectId={projectId} repo={repo} branch={urlOf} saved={flow.envUrls[urlOf] ?? ""} shown={flow.urls[urlOf] ?? ""}
+        <EnvUrlDialog projectId={projectId} repo={repo} branch={urlOf} saved={flow.envUrls[urlOf] ?? ""} shown={flow.urls[urlOf] ?? ""} auto={flow.vercel?.urls[urlOf] ?? ""}
           onClose={() => setUrlOf(null)} onSaved={applyUrls} />
       )}
       {envDialog && canEditEnvs && (() => {
