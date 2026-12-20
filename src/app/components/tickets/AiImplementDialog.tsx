@@ -83,6 +83,8 @@ export interface AiImplementPanelProps {
   keysRevision?: number;
   /** この画面からキーを発行したとき。同じ画面の「APIキー」タブの一覧へ足すために使う */
   onKeyIssued?: (row: ApiKeyRow) => void;
+  /** 最初に選んでおくリポジトリと入れ先（ブランチ管理からドラッグして開いたとき）。渡すと「ブランチ作成」まで選んだ状態で開く */
+  initialTarget?: { repo: string; target: string };
 }
 
 /**
@@ -90,14 +92,15 @@ export interface AiImplementPanelProps {
  * マージの確認だけは body 直下へ出す。枠が transform を持つため、中に fixed で置くと枠に引きずられる。
  */
 export function AiImplementPanel({
-  ticket, childCount = 0, tickets, projectId, projectName, zIndexBase = 310, keysRevision = 0, onKeyIssued,
+  ticket, childCount = 0, tickets, projectId, projectName, zIndexBase = 310, keysRevision = 0, onKeyIssued, initialTarget,
 }: AiImplementPanelProps) {
   const bulk = tickets && tickets.length > 0 ? tickets : null;
   const { userRole } = useAuth();
   const { toast } = useToast();
   const canManage = userRole === "admin" || userRole === "owner";
 
-  const [selection, setSelection] = useState<ImplementSelection>(EMPTY_SELECTION);
+  const [selection, setSelection] = useState<ImplementSelection>(() =>
+    initialTarget ? toggleStep(toggleStep(EMPTY_SELECTION, "implement", true), "branch", true) : EMPTY_SELECTION);
   // クローズ後に動作確認する（KAIZEN202612-017）。初期値は OFF
   const [operationCheck, setOperationCheck] = useState(false);
   // 「マージ」を ON にする前の確認
@@ -117,13 +120,13 @@ export function AiImplementPanel({
    * 最初はメイン。手順書のリポジトリ・既定ブランチ・API の repo は、選んだリポジトリのものになる
    */
   const [projectRepos, setProjectRepos] = useState<ProjectGithubRepo[]>([]);
-  const [repoSel, setRepoSel] = useState("");
+  const [repoSel, setRepoSel] = useState(initialTarget?.repo ?? "");
   const selectedRepo = projectRepos.find(r => r.repoFullName === repoSel) ?? mainRepoOf(projectRepos);
   const repo = selectedRepo?.repoFullName ?? null;
 
   // 入れ先と開発ブランチ（ENHA2-061-3）
   const wbsList = useMemo(() => (bulk ? bulk.map(t => t.wbs) : ticket ? [ticket.wbs] : []), [bulk, ticket?.wbs]);
-  const branchTarget = useFlowTarget({ projectId, repo, wbsList });
+  const branchTarget = useFlowTarget({ projectId, repo, wbsList, initialTarget: repo === initialTarget?.repo ? initialTarget?.target : undefined });
   // 既定ブランチは GitHub の今の値を優先する。読めないときは控えの値
   const defaultBranch = branchTarget.flow?.defaultBranch ?? selectedRepo?.defaultBranch ?? null;
   // ブランチを作らないときは、いまのブランチのまま進めるので入れ先は関係しない

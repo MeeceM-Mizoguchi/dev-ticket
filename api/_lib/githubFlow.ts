@@ -102,11 +102,20 @@ export async function loadFlowRows(sb: SupabaseClient, projectId: string, repo: 
       .order("pr_number", { ascending: true }).order("id", { ascending: true })),
   ]);
   const ids = new Set(branches.map(b => Number(b.id)));
+  const inBundle = members.filter(m => ids.has(Number(m.bundle_id)))
+    .map(m => ({ bundle_id: Number(m.bundle_id), branch_id: Number(m.branch_id) }));
+  // まとめのブランチの中身は、そこへマージした記録からも分かる
+  const byName = new Map(branches.map(b => [String(b.name), b]));
+  for (const m of merges as FlowMergeRow[]) {
+    const s = byName.get(m.source_branch), t = byName.get(m.target_branch);
+    if (m.state !== "merged" || !s || t?.kind !== "bundle") continue;
+    const pair = { bundle_id: Number(t.id), branch_id: Number(s.id) };
+    if (!inBundle.some(x => x.bundle_id === pair.bundle_id && x.branch_id === pair.branch_id)) inBundle.push(pair);
+  }
   return {
     branches: branches.map(b => ({ ...b, id: Number(b.id), contained: b.contained ?? {} })),
     tickets: tickets.filter(t => ids.has(Number(t.branch_id))).map(t => ({ ...t, branch_id: Number(t.branch_id) })),
-    members: members.filter(m => ids.has(Number(m.bundle_id)))
-      .map(m => ({ bundle_id: Number(m.bundle_id), branch_id: Number(m.branch_id) })),
+    members: inBundle,
     merges: merges as FlowMergeRow[],
   };
 }
@@ -332,7 +341,9 @@ export async function resolveProd(gh: FlowGh, parents: Map<string, string>): Pro
   // 親のブランチごとの確認先のURL（画面の見出しに出す）。取れなくても困らない
   const urls: Record<string, string> = {};
   await Promise.all(names.map(async p => {
-    const d = all.find(x => bare(x.ref) === p) ?? all.find(x => x.sha === parents.get(p))
+    // 先頭が同じコミットの別のブランチの記録（本番の URL など）を拾わない
+    const d = all.find(x => bare(x.ref) === p)
+      ?? all.find(x => x.sha === parents.get(p) && !names.includes(bare(x.ref)) && (p === branch || !isProdEnv(x.environment)))
       ?? (p === branch ? prods[0] : undefined);
     if (!d) return;
     const st = await gh(`/deployments/${d.id}/statuses?per_page=10`).catch(() => []);

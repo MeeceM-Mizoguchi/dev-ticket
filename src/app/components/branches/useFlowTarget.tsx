@@ -34,11 +34,15 @@ function existingChoices(flow: FlowState, parent: string): Choice[] {
 
 const isDirect = (parent: string) => parent !== "dev" && parent !== "stg";
 
-export function useFlowTarget({ projectId, repo, wbsList }: { projectId: string; repo: string | null; wbsList: string[] }) {
+export function useFlowTarget({ projectId, repo, wbsList, initialTarget = "" }: {
+  projectId: string; repo: string | null; wbsList: string[];
+  /** 最初に選んでおく入れ先（ブランチ管理からドラッグして開いたとき） */
+  initialTarget?: string;
+}) {
   const [flow, setFlow] = useState<FlowState | null>(null);
   const [loading, setLoading] = useState(!!repo);
   const [error, setError] = useState<string | null>(null);
-  const [parentSel, setParentSel] = useState("");
+  const [parentSel, setParentSel] = useState(initialTarget);
   const [mode, setMode] = useState<"new" | "existing">("new");
   const [name, setName] = useState("");
   const [existingSel, setExistingSel] = useState("");
@@ -60,7 +64,7 @@ export function useFlowTarget({ projectId, repo, wbsList }: { projectId: string;
   }, [projectId, repo]);
 
   // リポジトリを選び直したら、前のリポジトリの入れ先を残さない
-  useEffect(() => { setFlow(null); setParentSel(""); setExistingSel(""); void load(); return () => { turn.current++; }; }, [load]);
+  useEffect(() => { setFlow(null); setParentSel(initialTarget); setExistingSel(""); void load(); return () => { turn.current++; }; }, [load, initialTarget]);
 
   const parents = flow?.parents ?? [];
   const multi = !!flow && !flow.simple;

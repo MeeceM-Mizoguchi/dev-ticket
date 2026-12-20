@@ -77,7 +77,7 @@ export interface AppNotification {
   createdAt: string;
 }
 export type SprintStatus = "planning" | "active" | "completed" | "delayed";
-export type SprintView = "list" | "board" | "gantt";
+export type SprintView = "list" | "board" | "gantt" | "branches";
 export type SortCol = "wbs" | "title" | "description" | "status" | "priority" | "assignee" | "startDate" | "dueDate" | "estimatedHours" | "progress" | "category";
 
 export interface TicketCategory {
