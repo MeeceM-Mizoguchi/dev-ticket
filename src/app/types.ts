@@ -1,4 +1,4 @@
-export type Page = "login" | "dashboard" | "projects" | "clients" | "members" | "sprint" | "permissions" | "roles" | "admin-settings" | "my-actions" | "requests" | "release-notes" | "organization" | "announcement-settings" | "reports";
+export type Page = "login" | "dashboard" | "projects" | "clients" | "members" | "sprint" | "permissions" | "roles" | "my-actions" | "requests" | "release-notes" | "organization" | "announcement-settings" | "reports";
 
 export interface AnnouncementItem {
   imageUrl: string;
@@ -1117,6 +1117,8 @@ export interface GithubMergePrecheckResult {
    * 単独のチェックは全件通っていて、順番に積んだときだけ失敗した状態を指す。
    */
   trial?: boolean;
+  /** GitHub がまだマージ可否を計算している。少し待てば通るかもしれない（1件のマージのときだけ。KAIZEN202612-055） */
+  pending?: boolean;
   /** 選んだ方式にかかわらず、この方式で入れる（dev・stg のあるリポジトリのブランチどうし。ENHA2-061-5） */
   forcedMethod?: GithubMergeMethod;
   results: GithubMergePrecheckRow[];
@@ -1198,7 +1200,7 @@ export interface GithubDeployStatus {
   isMain?: boolean;
 }
 
-/** 外部連携画面の診断（組織のプロジェクトを横に並べる）。1行＝1リポジトリ（KAIZEN202612-013-4） */
+/** プロジェクトの設定の「GitHub」に出す診断。1行＝1リポジトリ（KAIZEN202612-013-4） */
 export interface GithubDeployOverviewRow {
   projectId: string;
   projectName: string;

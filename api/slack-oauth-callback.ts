@@ -1,22 +1,19 @@
 import { createClient } from "@supabase/supabase-js";
+import { PROJECTS_PATH, projectSettingsPath, withResult } from "./_lib/projectSettingsUrl.js";
 
 /**
  * GET /api/slack-oauth-callback?code=xxx&state=projectId
  *
  * Slack OAuth コールバック。
  * code をアクセストークンに交換し、projects テーブルに保存する。
- * 処理後は /settings?tab=integrations&slack=success or slack=error にリダイレクト。
+ * 処理後は、接続を始めたプロジェクトの設定の「通知」へ slack=success / slack=error を付けて戻す（KAIZEN202612-049）。
+ * state はプロジェクトのIDだけ。戻り先は DB の識別子から組み立てる（受け取った文字を行き先に使わない）。
  */
 export default async function handler(req: any, res: any) {
   const publicUrl = process.env.PUBLIC_URL || "http://localhost:5173";
-  const returnUrl = `${publicUrl}/admin-settings?tab=slack`;
 
-  const { code, state: projectId, error: oauthError } = req.query;
-
-  if (oauthError || !code) {
-    const msg = encodeURIComponent(oauthError || "認証がキャンセルされました");
-    return res.redirect(302, `${returnUrl}&slack=error&message=${msg}`);
-  }
+  const { code, error: oauthError } = req.query;
+  const projectId = String(req.query?.state ?? "");
 
   const clientId = process.env.SLACK_CLIENT_ID;
   const clientSecret = process.env.SLACK_CLIENT_SECRET;
@@ -24,10 +21,18 @@ export default async function handler(req: any, res: any) {
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const redirectUri = `${publicUrl}/api/slack-oauth-callback`;
 
-  if (!clientId || !clientSecret || !supabaseUrl || !serviceKey) {
-    const msg = encodeURIComponent("サーバー設定エラーが発生しました");
-    return res.redirect(302, `${returnUrl}&slack=error&message=${msg}`);
+  const sb = supabaseUrl && serviceKey
+    ? createClient(supabaseUrl, serviceKey, { auth: { autoRefreshToken: false, persistSession: false } })
+    : null;
+  let path = PROJECTS_PATH;
+  if (sb) {
+    try { path = await projectSettingsPath(sb, projectId, "notify"); } catch { /* 引けなければプロジェクト管理へ戻す */ }
   }
+  const fail = (message: string) =>
+    res.redirect(302, `${publicUrl}${withResult(path, { slack: "error", message })}`);
+
+  if (oauthError || !code) return fail(oauthError ? String(oauthError) : "認証がキャンセルされました");
+  if (!clientId || !clientSecret || !sb) return fail("サーバー設定エラーが発生しました");
 
   // Slack の OAuth トークンエンドポイントで code をアクセストークンに交換
   const tokenRes = await fetch("https://slack.com/api/oauth.v2.access", {
@@ -48,27 +53,19 @@ export default async function handler(req: any, res: any) {
     team?: { id: string; name: string };
   };
 
-  if (!tokenData.ok || !tokenData.access_token) {
-    const msg = encodeURIComponent(tokenData.error || "トークンの取得に失敗しました");
-    return res.redirect(302, `${returnUrl}&slack=error&message=${msg}`);
-  }
+  if (!tokenData.ok || !tokenData.access_token) return fail(tokenData.error || "トークンの取得に失敗しました");
 
   // プロジェクトにトークンとワークスペース名を保存
-  const sb = createClient(supabaseUrl, serviceKey, {
-    auth: { autoRefreshToken: false, persistSession: false },
-  });
-
   const { error: dbError } = await sb.from("projects").update({
     slack_access_token: tokenData.access_token,
     slack_team_name: tokenData.team?.name ?? "",
     slack_notifications_enabled: true,
-  }).eq("id", projectId as string);
+  }).eq("id", projectId);
 
   if (dbError) {
     console.error("[slack-oauth-callback] DB update failed:", dbError.message);
-    const msg = encodeURIComponent("データの保存に失敗しました");
-    return res.redirect(302, `${returnUrl}&slack=error&message=${msg}`);
+    return fail("データの保存に失敗しました");
   }
 
-  return res.redirect(302, `${returnUrl}&slack=success&projectId=${encodeURIComponent(projectId as string)}`);
+  return res.redirect(302, `${publicUrl}${withResult(path, { slack: "success" })}`);
 }

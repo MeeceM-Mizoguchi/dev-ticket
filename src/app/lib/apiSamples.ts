@@ -4,11 +4,12 @@
 // AI に渡す手順書（apiKeyPrompt.ts / apiImplementPrompt.ts）とは読者が違う。あちらは AI 向けの仕様書、
 // こちらは人間が自分のコードへ写すためのもの。
 //
-// サンプルは7種類（登録・読み取り・修正・ステータス更新・PR紐づけ・PR作成・マージ）。読み取り以降は、
+// サンプルは8種類（登録・読み取り・修正・ステータス更新・PR紐づけ・PR作成・マージ・SQLの実行）。読み取り以降は、
 // AI を通さずに外部のシステムからも同じ API を使えることを見せるためのもの。
 // PR作成・マージ（BRU21-001）は api/github/[resource].ts にあり、PRとマージコミットが Dev Ticket の bot 名義になる。
+// SQLの実行（KAIZEN202612-054）も同じファイルにあり、接続文字列を渡さずに、Dev Ticket に登録した DB へ流す。
 //
-// ⚠️ ここのサンプルは api/v1/[resource].ts・api/github/[resource].ts（ticket-pull-create / ticket-merge）の
+// ⚠️ ここのサンプルは api/v1/[resource].ts・api/github/[resource].ts（ticket-pull-create / ticket-merge / ticket-sql-run）の
 //    実装と一致していなければならない。
 //    エンドポイント・ヘッダー・上限値・受けるステータス・エラーの条件を変えたら、こちらも直すこと。
 
@@ -22,7 +23,7 @@ export const SAMPLE_LANGS: { id: SampleLang; label: string }[] = [
 ];
 
 /** サンプルの種類（どの API を叩くか） */
-export type SampleKind = "create" | "read" | "update" | "status" | "pull" | "pull-create" | "merge";
+export type SampleKind = "create" | "read" | "update" | "status" | "pull" | "pull-create" | "merge" | "sql-run";
 
 /**
  * 種類ごとの説明。画面ではサンプルの上に「必要な権限」と注意を出す。
@@ -92,6 +93,18 @@ export const SAMPLE_KINDS: { id: SampleKind; label: string; endpoint: string; pe
       "そのチケットに紐づいたPRだけを、bot 名義で Squash マージします（dev・stg などの環境のあるリポジトリではマージコミット）。紐づいていないPRの番号は 400 になります",
       "コンフリクト・CIの失敗・必須のチェックやレビュー承認の不足・理由の入力が必要なときは、マージせずに 409 で理由を返します",
       "キーを発行した人に GitHub のマージ権限が無いと 403 になります",
+    ],
+  },
+  {
+    id: "sql-run", label: "SQLの実行", endpoint: "POST /api/github/ticket-sql-run",
+    permission: "すべて",
+    notes: [
+      "PRのマージ先の環境が今見ている DB に、まだ流していない SQL を、追加された順に流します。接続先は、プロジェクトの「設定」の「インフラ」で登録したものです（応答に接続文字列は入りません）",
+      "本番の環境・本番の DB（productionDb: true）は、マージの前に呼び、全部成功してからマージします。それ以外（false）は、マージのあとに呼びます",
+      "productionDb が今の設定と違うときは、1本も流さずに 409 になります",
+      "本番の DB では、データや列を消す・書き換える SQL（drop・truncate・delete・update など）が1本でもあると、1本も流さずに 409 になります。画面で中身を見てからマージしてください",
+      "complete が false のときは続きがあります。true になるまで、同じ内容で呼びます。失敗したら 409 で、流したもの（ran）と残り（remaining）を返します",
+      "キーを発行した人に GitHub のマージ権限が無いと 403、チケットに紐づいていないPRの番号は 400 になります",
     ],
   },
 ];
@@ -982,6 +995,103 @@ def merge_pull_request(wbs, number):
 merge_pull_request("${wbs}", 123)`;
 }
 
+// ── SQLの実行（POST /api/github/ticket-sql-run。KAIZEN202612-054） ─────
+
+const SQL_RUN_RULES = [
+  "PRのマージ先の環境が今見ている DB に、まだ流していない SQL を、追加された順に流す",
+  "productionDb … 本番の環境・本番の DB なら true（マージの前に呼ぶ）。それ以外は false（マージのあとに呼ぶ）。今の設定と違えば 409",
+  "complete が false なら続きがある。true になるまで、同じ内容で呼ぶ",
+  "409: SQL の失敗・流す先が決まらない・本番の DB に流す SQL にデータを消す文がある・マージできない など（理由は error）",
+  "403: キーを発行した人に GitHub のマージ権限が無い",
+];
+
+function sqlRunCurlSample(c: SampleContext, key: string, wbs: string): string {
+  return `# 権限: すべて（「登録のみ」「読み取りのみ」のキーでは 403）
+#
+${commentLines("#", SQL_RUN_RULES)}
+curl -X POST ${c.baseUrl}/api/github/ticket-sql-run \\
+  -H "Authorization: Bearer ${key}" \\
+  -H "Content-Type: application/json" \\
+  -d '{ "wbs": "${wbs}", "number": 123, "productionDb": false }'
+
+# 応答の例
+# { "ok": true, "complete": true, "database": "検証用", "productionDb": false,
+#   "ran": [ { "file": "supabase/add_column.sql", "result": "success" } ], "remaining": [] }`;
+}
+
+function sqlRunJsSample(c: SampleContext, wbs: string): string {
+  return `// 権限: すべて（「登録のみ」「読み取りのみ」のキーでは 403）
+//
+${commentLines("//", SQL_RUN_RULES)}
+const API_KEY = process.env.DEV_TICKET_API_KEY;
+
+async function runSql(wbs, number, productionDb) {
+  const ran = [];
+  for (;;) {
+    const res = await fetch("${c.baseUrl}/api/github/ticket-sql-run", {
+      method: "POST",
+      headers: {
+        "Authorization": \`Bearer \${API_KEY}\`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ wbs, number, productionDb }),
+    });
+
+    const json = await res.json();
+    if (!res.ok) {
+      // 409:流さずに止めた・途中で失敗した。ran に流したもの、remaining に残りが入る（送り直さず、理由を見て直す）
+      throw new Error(\`\${res.status}: \${json.error}\`);
+    }
+    ran.push(...json.ran);
+    if (json.complete) return { database: json.database, ran };
+  }
+}
+
+// ── ここから下が「自分のシステム」で使う部分 ──
+// 例: 検証環境へマージしたあとに、検証用の DB へ SQL を流す
+const result = await runSql("${wbs}", 123, false);
+console.log(result.database, result.ran.map(x => x.file));`;
+}
+
+function sqlRunPythonSample(c: SampleContext, wbs: string): string {
+  return `# 権限: すべて（「登録のみ」「読み取りのみ」のキーでは 403）
+#
+${commentLines("#", SQL_RUN_RULES)}
+import os
+import requests
+
+API_KEY = os.environ["DEV_TICKET_API_KEY"]
+BASE_URL = "${c.baseUrl}"
+
+
+def run_sql(wbs, number, production_db):
+    ran = []
+    while True:
+        res = requests.post(
+            f"{BASE_URL}/api/github/ticket-sql-run",
+            headers={
+                "Authorization": f"Bearer {API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={"wbs": wbs, "number": number, "productionDb": production_db},
+            timeout=90,
+        )
+
+        body = res.json()
+        if not res.ok:
+            # 409:流さずに止めた・途中で失敗した。ran に流したもの、remaining に残りが入る（送り直さず、理由を見て直す）
+            raise RuntimeError(f"{res.status_code}: {body.get('error')}")
+        ran += body["ran"]
+        if body["complete"]:
+            return body["database"], ran
+
+
+# ── ここから下が「自分のシステム」で使う部分 ──
+# 例: 検証環境へマージしたあとに、検証用の DB へ SQL を流す
+database, ran = run_sql("${wbs}", 123, False)
+print(database, [x["file"] for x in ran])`;
+}
+
 export function buildApiSample(lang: SampleLang, ctx: SampleContext, kind: SampleKind = "create"): string {
   const key = ctx.plainKey ?? KEY_PLACEHOLDER;
   const wbs = ctx.wbs ?? "T-012";
@@ -999,6 +1109,9 @@ export function buildApiSample(lang: SampleLang, ctx: SampleContext, kind: Sampl
   }
   if (kind === "pull-create") {
     return lang === "js" ? pullCreateJsSample(ctx, wbs) : lang === "python" ? pullCreatePythonSample(ctx, wbs) : pullCreateCurlSample(ctx, key, wbs);
+  }
+  if (kind === "sql-run") {
+    return lang === "js" ? sqlRunJsSample(ctx, wbs) : lang === "python" ? sqlRunPythonSample(ctx, wbs) : sqlRunCurlSample(ctx, key, wbs);
   }
   if (kind === "merge") {
     return lang === "js" ? mergeJsSample(ctx, wbs) : lang === "python" ? mergePythonSample(ctx, wbs) : mergeCurlSample(ctx, key, wbs);

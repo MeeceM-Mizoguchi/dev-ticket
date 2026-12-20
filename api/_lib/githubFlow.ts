@@ -13,6 +13,7 @@
 // 呼び出し側は今までどおりの動き（番号での紐づけ・既定ブランチへの squash）に落とす。
 // ============================================================
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { isElsewhere, loadEnvPlaces } from "./envPlaces.js";
 import { loadLink, prodPending, vercelProd, vercelReady, type VercelProd } from "./vercel.js";
 
 /** 環境の設定が無いリポジトリの、親のブランチ（進む順）。開発ブランチ・まとめのブランチの名前には使わせない */
@@ -628,14 +629,19 @@ export async function prodBranchFor(
   return { branch: set.branch, help: null, urls: rec?.urls ?? {}, fromVercel: true, live: set.live, pending: prodPending(set) };
 }
 
-/** 結びつけた Vercel のプロジェクトの、本番のブランチ。結びつけていない・読めないときは null */
+/**
+ * 結びつけた Vercel のプロジェクトの、本番のブランチ。結びつけていない・読めないときは null。
+ * そのブランチが Vercel ではない場所（AWS など）で動いていると設定してあるときも null（Vercel は本番ではない。KAIZEN202612-050）
+ */
 export async function vercelProdOf(
   sb: SupabaseClient, projectId: string, repo: string, opts?: { fresh?: boolean; strict?: boolean },
 ): Promise<VercelProd | null> {
   if (!await vercelReady(sb)) return null;
   const { data } = await sb.from("projects").select("organization_id").eq("id", projectId).maybeSingle();
   const link = await loadLink(sb, (data as any)?.organization_id ? String((data as any).organization_id) : null, repo);
-  return link && vercelProd(sb, link, opts);
+  const prod = link && await vercelProd(sb, link, opts);
+  if (!prod?.branch) return prod;
+  return isElsewhere(await loadEnvPlaces(sb, projectId, repo), prod.branch) ? null : prod;
 }
 
 /** GitHub のデプロイの記録から決めた、本番のブランチ（控えがあればそれ） */

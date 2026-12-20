@@ -1,6 +1,6 @@
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import type { ProjectFile } from "@/app/types";
-import { stageProjectFile, registerStagedFile, type GoogleAppKind, type GoogleCreateKind, type SendOptions } from "@/app/lib/projectFiles";
+import { fetchFileWithRetry, stageProjectFile, registerStagedFile, type GoogleAppKind, type GoogleCreateKind, type SendOptions } from "@/app/lib/projectFiles";
 import { openPendingTab } from "@/app/lib/pendingTab";
 
 // Googleドライブ連携のクライアント側入口（設計: docs/google-drive-integration-design.md）
@@ -33,7 +33,8 @@ export interface GoogleDriveStatus {
 /**
  * ファイルボックスが「Googleアプリ」ボタンを出すために必要な最小限の設定。
  *
- * 画面側はこれを organizations の行から**直接**読む（/api/google/status を経由しない）。
+ * 画面側はこれを projects の行（プロジェクトだけの保存先）か、無ければ organizations の行から
+ * **直接**読む（/api/google/status を経由しない）。
  * サーバーを挟むと、プロジェクトの解決 → 一覧取得 → 連携状態の取得、と往復が数珠つなぎになり、
  * 一覧が描かれた後にボタンだけ遅れて生えてくる（BUG-04 と同じ見え方）。
  * 一覧と同じ Promise.all に並べることで、必ず同時に出る。
@@ -97,7 +98,7 @@ export const GOOGLE_MESSAGE_PARAM = "message";
 
 /**
  * 連携後に戻る先＝今の画面（BRU17-028）。
- * 以前は必ず管理者向けの外部連携画面へ戻っていたため、一般メンバーは行き止まりになっていた。
+ * 以前は必ず管理者向けの画面へ戻っていたため、一般メンバーは行き止まりになっていた。
  * 前回の連携結果のクエリが残っていたら落としておく（戻ったときに二重に付くため）。
  */
 function currentPathForReturn(): string {
@@ -185,6 +186,21 @@ export function convertExistingFile(fileId: string): Promise<CreateResult> {
  */
 export function exportGoogleToOffice(fileId: string): Promise<{ file: unknown; fileName: string }> {
   return postApi<{ file: unknown; fileName: string }>("export-office", { fileId });
+}
+
+/**
+ * Googleドライブ上のファイルの中身を受け取る（フォルダごとダウンロード用。ENHA2-058）。
+ * スプレッドシート・ドキュメント・スライドは Office 形式になる。
+ * 中身はサーバーが一時的に置いた場所から取り、受け取ったら消してもらう。
+ */
+export async function fetchGoogleFileBytes(fileId: string): Promise<Uint8Array> {
+  const { url, path } = await postApi<{ url: string; path: string }>("download-temp", { fileId });
+  try {
+    return new Uint8Array(await (await fetchFileWithRetry(url)).arrayBuffer());
+  } finally {
+    // 消せなくても、次にだれかがダウンロードしたときにサーバーが片付ける
+    void postApi("download-temp-done", { path }).catch(() => undefined);
+  }
 }
 
 export interface ImportResult {
@@ -319,9 +335,39 @@ export function resolveGoogleFolder(folderId: string): Promise<{ id: string; nam
   return postApi<{ id: string; name: string; driveId: string }>("resolve-folder", { folderId });
 }
 
-/** 選んだフォルダに実際に作成・共有できるか試す（設定の保存前の関門） */
-export function testGoogleConnection(folderId: string): Promise<{ ok: boolean; sharedTo: string | null }> {
-  return postApi<{ ok: boolean; sharedTo: string | null }>("test-connection", { folderId });
+
+/** ファイルの保存先（組織の設定・プロジェクトだけの設定で同じ形） */
+export interface DriveDestination {
+  mode: GoogleDriveMode;
+  sharedDriveId: string | null;
+  sharedFolderId: string | null;
+  sharedDriveName: string | null;
+}
+export interface DestinationState {
+  /** プロジェクトごとの保存先を使えるか（DB の準備ができているか） */
+  ready: boolean;
+  hasOrg: boolean;
+  org: DriveDestination;
+  /** このプロジェクトだけの保存先。null は「組織の設定を使う」 */
+  project: DriveDestination | null;
+  /** 組織の設定を引き継いでいるプロジェクトの数 */
+  inheriting: number;
+}
+export function fetchDestination(
+  projectId: string,
+): Promise<DestinationState & { connected: boolean; googleEmail: string | null; configured: boolean }> {
+  return postApi("destination", { projectId });
+}
+/** 保存先を変える。共有ドライブのときは、サーバーが「作る・配る」を実際に試してから保存する */
+export function saveDestination(projectId: string, req: {
+  scope: "org" | "project"; mode: GoogleDriveMode | "inherit"; folderId?: string | null;
+  /** 画面で見ていた保存先（ほかの人が先に変えていたら止めるため） */
+  before: DriveDestination | null;
+}): Promise<DestinationState> {
+  const { before, ...rest } = req;
+  return postApi("save-destination", {
+    projectId, ...rest, before: { mode: before?.mode ?? "inherit", folderId: before?.sharedFolderId ?? null },
+  });
 }
 
 /**

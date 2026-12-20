@@ -23,7 +23,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Sparkles, Copy, AlertTriangle, Loader2, ChevronRight, ChevronDown, Terminal, KeyRound, Lock } from "lucide-react";
 import { isSupabaseEnabled, supabase } from "@/lib/supabase";
-import { copyText as copyToClipboard } from "@/lib/clipboard";
+import { copyText as copyToClipboard, copyTextWhenReady } from "@/lib/clipboard";
 import { escStack } from "@/app/lib/escStack";
 import { fetchProjectRepos, mainRepoOf } from "@/app/lib/githubRepos";
 import { RepoSelect } from "@/app/components/github/RepoSelect";
@@ -41,6 +41,7 @@ import {
   bulkStatusPlan, buildBulkImplementPrompt, FINAL_STATUSES, finalStatusLockedReason, setFinalStatus, setNotProd,
   type ImplementSelection, type ImplementStep, type BulkImplementTicket, type FinalStatus,
 } from "@/app/lib/apiImplementPrompt";
+import { AiSqlOption, useAiSql } from "@/app/components/branches/AiSqlOption";
 import { FlowFinalNote, FlowMergeNote, FlowTargetField, useFlowTarget } from "@/app/components/branches/useFlowTarget";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
@@ -134,6 +135,11 @@ export function AiImplementPanel({
   const flow = selection.branch ? branchTarget.promptFlow : null;
   const notProd = flow && !flow.isProd ? flow.target : null;
   useEffect(() => { setSelection(prev => setNotProd(prev, notProd)); }, [notProd]);
+  // SQLも自動で実行する（KAIZEN202612-054-3）。入れ先が決まるまでは調べない
+  const aiSql = useAiSql({
+    projectId, repo, enabled: selection.merge && !branchTarget.loading,
+    base: flow?.target ?? defaultBranch,
+  });
 
   const [issuing, setIssuing] = useState(false);
   const issuingRef = useRef(false);
@@ -266,15 +272,15 @@ export function AiImplementPanel({
   // ── 手順書 ────────────────────────────────────────────────────
   const prompt = useMemo(() => bulk
     ? buildBulkImplementPrompt({
-      baseUrl, projectName, tickets: bulk, selection, repo, defaultBranch, flow,
+      baseUrl, projectName, tickets: bulk, selection, repo, defaultBranch, flow, sql: aiSql.sql,
       plainKey: revealedKey ?? undefined,
     })
     : buildImplementPrompt({
       baseUrl, projectName, wbs: ticket?.wbs ?? "", title: ticket?.title ?? "",
-      target, selection, repo, defaultBranch, flow,
+      target, selection, repo, defaultBranch, flow, sql: aiSql.sql,
       plainKey: revealedKey ?? undefined,
       // flow は描画のたびに作り直されるので、中身で比べる
-    }), [bulk, baseUrl, projectName, ticket?.wbs, ticket?.title, target, selection, repo, defaultBranch, JSON.stringify(flow), revealedKey]);
+    }), [bulk, baseUrl, projectName, ticket?.wbs, ticket?.title, target, selection, repo, defaultBranch, JSON.stringify(flow), JSON.stringify(aiSql.sql), revealedKey]);
 
   const keyEmbedded = !!revealedKey && !keyProblem;
   /**
@@ -285,6 +291,7 @@ export function AiImplementPanel({
     !selection.implement ? "「実装」にチェックを入れると、コピーできるようになります"
       : loading || revealing ? "キーを読み込んでいます"
         : selection.branch && branchTarget.problem ? branchTarget.problem
+        : aiSql.loading ? "SQL の実行先を調べています"
         : keyProblem ? keyProblem
           : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
             : null;
@@ -299,35 +306,54 @@ export function AiImplementPanel({
   const reservingRef = useRef(false);
   const [reserveError, setReserveError] = useState<string | null>(null);
 
+  /** 選んだブランチとチケットを記録してから、手順を返す。記録できなければ例外 */
+  const reserveThenPrompt = async () => {
+    reservingRef.current = true;
+    setReserving(true);
+    try {
+      await branchTarget.reserve();
+      return prompt;
+    } finally {
+      reservingRef.current = false;
+      setReserving(false);
+    }
+  };
+
+  const notifyCopied = () => {
+    toast(keyEmbedded ? "手順をコピーしました（APIキー入り）。AIに貼り付けてください" : "手順をコピーしました。AIに貼り付けてください");
+    setManualCopyText(null);
+  };
+
   const handleCopy = async () => {
     if (reservingRef.current) return;
     setReserveError(null);
-    if (flow) {
-      // 選んだブランチとチケットを先に記録する。記録できないまま渡すと、番号の無いブランチ名では PR を作れない
-      reservingRef.current = true;
-      setReserving(true);
-      try {
-        await branchTarget.reserve();
-      } catch (e) {
-        setReserveError((e as Error)?.message ?? "ブランチを記録できませんでした。");
-        return;
-      } finally {
-        reservingRef.current = false;
-        setReserving(false);
-      }
+    let ok: boolean;
+    try {
+      // 記録できないまま渡すと、番号の無いブランチ名では PR を作れないので、記録できたときだけ手順をコピーする。
+      // コピーは押した時点で始める。記録を待ってから始めると、ブラウザに断られることがある（KAIZEN202612-048）
+      ok = flow ? await copyTextWhenReady(reserveThenPrompt()) : await copyToClipboard(prompt);
+    } catch (e) {
+      // ここへ来るのは記録の失敗だけ（コピーの失敗は false で返る）
+      setReserveError((e as Error)?.message ?? "ブランチを記録できませんでした。");
+      return;
     }
-    const ok = await copyToClipboard(prompt);
     // コピーしたら、そのときのチェックの値をチケットへ保存する（コピーし直したら、最後のコピーの値になる）
     void saveOperationCheck(projectId, parentWbsList, operationCheck).then(err => {
       if (err) toast(`「クローズ後に動作確認する」を保存できませんでした（${err}）`, "error");
     });
     if (ok) {
-      toast(keyEmbedded ? "手順をコピーしました（APIキー入り）。AIに貼り付けてください" : "手順をコピーしました。AIに貼り付けてください");
-      setManualCopyText(null);
+      notifyCopied();
     } else {
       setManualCopyText(prompt);
       toast("自動コピーできませんでした。下のテキストを手動でコピーしてください", "error");
     }
+  };
+
+  /** 手動コピーの欄の「コピー」。記録は済んでいるので、何も待たずに欄の全文をコピーする */
+  const handleManualCopy = async () => {
+    if (!manualCopyText) return;
+    if (await copyToClipboard(manualCopyText)) notifyCopied();
+    else toast("コピーできませんでした。下のテキストを選択してコピーしてください", "error");
   };
 
   // ── 描画 ──────────────────────────────────────────────────────
@@ -497,6 +523,11 @@ export function AiImplementPanel({
                     <FlowTargetField s={branchTarget} />
                   </div>
                 )}
+                {s.id === "merge" && checked && (aiSql.loading || aiSql.error || aiSql.plan) && (
+                  <div style={{ padding: "0 14px 12px 41px", background: "#F0FDF4" }}>
+                    <AiSqlOption s={aiSql} />
+                  </div>
+                )}
                 {/* 最後に進めるステータス。label の中に置くと、選ぶたびにチェックが切り替わりうるので外に出す */}
                 {s.id === "status" && checked && canChooseFinal && (
                   <div style={{ padding: "0 14px 12px 41px", background: "#F0FDF4" }}>
@@ -610,9 +641,18 @@ export function AiImplementPanel({
 
         {manualCopyText && (
           <div>
-            <p style={{ fontSize: 11, fontWeight: 700, color: "#D97706", marginBottom: 5 }}>
-              下のテキストを選択してコピーしてください
-            </p>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 7 }}>
+              <p style={{ fontSize: 11, fontWeight: 700, color: "#D97706" }}>
+                下のテキストを選択してコピーしてください
+              </p>
+              <button type="button" data-manual-copy="" onClick={() => void handleManualCopy()}
+                style={{
+                  display: "inline-flex", alignItems: "center", gap: 6, padding: "8px 14px", fontSize: 12, fontWeight: 700, flexShrink: 0,
+                  color: GREEN, background: "#FFFFFF", border: `1px solid ${GREEN}55`, borderRadius: 9, cursor: "pointer",
+                }}>
+                <Copy style={{ width: 13, height: 13 }} />コピー
+              </button>
+            </div>
             <textarea
               readOnly
               value={manualCopyText}

@@ -44,6 +44,7 @@ import {
   type GoogleDriveProjectConfig, type GoogleDriveMode, type TrashResult,
 } from "@/app/lib/googleDrive";
 import { GoogleAppsButton } from "@/app/components/files/GoogleAppsButton";
+import { useFolderZip } from "@/app/components/files/useFolderZip";
 import { useGoogleLinkGate } from "@/app/hooks/useGoogleLinkGate";
 import { FileKindIcon } from "@/app/components/files/FileKindIcon";
 import { BlockingSpinner } from "@/app/components/shared/BlockingSpinner";
@@ -421,6 +422,9 @@ export function FileBoxPage() {
   const googleLinkGate = useGoogleLinkGate();
   const guardGoogleOpen = googleLinkGate.guard;
 
+  // ENHA2-058 フォルダの中のファイルを、1つの ZIP にまとめてダウンロードする
+  const folderZip = useFolderZip();
+
   // ── Drive 側の変更の取り込み ─────────────────────────────
   // Google の画面で名前を変えても DevTicket は気づけないので、こちらから取りに行く。
   // （設計書 9.1 のとおり、同期は DevTicket → Google の一方通行のままで、
@@ -472,7 +476,8 @@ export function FileBoxPage() {
       supabase!.from("project_files").select("*").eq("project_id", p.id).order("created_at", { ascending: false }),
       userRole === "owner" ? Promise.resolve({ data: null }) :
         supabase!.from("project_member_permissions").select("permissions").eq("project_id", p.id).eq("member_id", userId).maybeSingle(),
-      p.organization_id
+      // プロジェクトだけの保存先があるとき（KAIZEN202612-051）は、組織の設定は使わない
+      p.google_drive_mode ? Promise.resolve({ data: p }) : p.organization_id
         ? supabase!.from("organizations")
           .select("google_drive_mode, google_shared_drive_name").eq("id", p.organization_id).maybeSingle()
         : Promise.resolve({ data: null }),
@@ -1436,6 +1441,11 @@ export function FileBoxPage() {
                       style={{ background: "none", border: "none", cursor: "pointer", color: "#C9C4BB", padding: 5, display: "flex", alignItems: "center", flexShrink: 0 }}>
                       <Link2 style={{ width: 13, height: 13 }} />
                     </button>
+                    {/* 中のフォルダの形のまま、1つの ZIP にまとめる（ENHA2-058） */}
+                    <button onClick={e => { e.stopPropagation(); void folderZip.start(f); }} title="フォルダごとダウンロード（ZIP）" aria-label="フォルダごとダウンロード（ZIP）"
+                      style={{ background: "none", border: "none", cursor: "pointer", color: "#C9C4BB", padding: 5, display: "flex", alignItems: "center", flexShrink: 0 }}>
+                      <Download style={{ width: 13, height: 13 }} />
+                    </button>
                     {/* ドラッグせずに、移動先のフォルダを選んで移す（BRU22-001） */}
                     <button onClick={e => { e.stopPropagation(); setMoveTarget(f); }} title="移動" aria-label="移動"
                       style={{ background: "none", border: "none", cursor: "pointer", color: "#C9C4BB", padding: 5, display: "flex", alignItems: "center", flexShrink: 0 }}>
@@ -1617,6 +1627,7 @@ export function FileBoxPage() {
       {convertingOpen && <BlockingSpinner label="Google形式にコピーしています" />}
       {exportingOffice && <BlockingSpinner label={`${OFFICE_APP_LABEL[exportingOffice]}に変換しています`} />}
       {googleLinkGate.dialog}
+      {folderZip.dialog}
       {previewTarget && (
         <FileViewerModal file={previewTarget} onClose={closePreview}
           onDownload={handleDownload} onOpenInApp={handleOpenInApp}

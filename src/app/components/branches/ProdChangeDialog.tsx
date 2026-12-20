@@ -76,7 +76,10 @@ export function ProdChangeDialog({ projectId, repo, flow, wbsOf, onClose, onChan
         <div style={{ display: "grid", gridTemplateColumns: "auto minmax(0,1fr)", gap: "8px 16px", alignItems: "center" }}>
           <span style={{ fontWeight: 600 }}>今の本番のブランチ</span><span data-prod-now=""><Code>{now}</Code></span>
           <span style={{ fontWeight: 600 }}>変えたあと</span>
-          <CustomSelect value={branch} options={flow.parents.map(b => ({ value: b, label: b === now ? `${b}（今の本番）` : b, disabled: b === now }))} onChange={setBranch} placeholder="ブランチを選んでください" />
+          <CustomSelect value={branch} options={flow.parents.map(b => {
+            const elsewhere = !!flow.places?.[b] && flow.places[b] !== "vercel";
+            return { value: b, label: b === now ? `${b}（今の本番）` : elsewhere ? `${b}（Vercel ではない場所で動いています）` : b, disabled: b === now || elsewhere };
+          })} onChange={setBranch} placeholder="ブランチを選んでください" />
         </div>
 
         {branch && !preview && !loadError && <InlineLoading label="中身の差を確かめています" />}

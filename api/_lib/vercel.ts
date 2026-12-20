@@ -7,6 +7,8 @@
 //
 // 表は supabase/add_vercel_integration_ENHA2-063.sql。SQL を当てる前は vercelReady が false を返し、
 // 呼び出し側は「連携していない」として今までどおりに動く。
+// 接続は組織で複数持てる（add_infra_places_KAIZEN202612-050.sql）。当てる前は組織に1つだけで、id の列が無い。
+// どちらの形でも読めるように、列を名指しせずに読む。
 // ============================================================
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { decryptSecret } from "./secretBox.js";
@@ -94,6 +96,10 @@ export async function vercelReady(sb: SupabaseClient): Promise<boolean> {
 export type ConnectionState = "ok" | "expired" | "invalid";
 
 export interface VercelConnection {
+  /** 接続の ID。接続を複数持てるようにする SQL を当てる前は空 */
+  id: string;
+  /** 利用者が付けた名前。当てる前は null */
+  name: string | null;
   organizationId: string;
   teamId: string | null;
   teamName: string | null;
@@ -105,26 +111,52 @@ export interface VercelConnection {
   token: string | null;
 }
 
-export async function loadConnection(sb: SupabaseClient, organizationId: string | null): Promise<VercelConnection | null> {
-  if (!organizationId || !await vercelReady(sb)) return null;
-  const { data, error } = await sb.from("vercel_connections")
-    .select("organization_id, token_cipher, team_id, team_name, expires_at, invalid_at, connected_by_name, connected_at")
-    .eq("organization_id", organizationId).maybeSingle();
-  if (error) throw new Error(error.message);
-  const d = data as any;
-  if (!d) return null;
+function toConnection(d: any): VercelConnection {
   const token = decryptSecret(d.token_cipher, "vercel-token");
   const state: ConnectionState = d.expires_at && new Date(d.expires_at).getTime() <= Date.now() ? "expired"
     : d.invalid_at || !token ? "invalid" : "ok";
   return {
-    organizationId, teamId: d.team_id ?? null, teamName: d.team_name ?? null, expiresAt: d.expires_at ?? null,
+    id: d.id ? String(d.id) : "", name: d.name ?? null, organizationId: String(d.organization_id),
+    teamId: d.team_id ?? null, teamName: d.team_name ?? null, expiresAt: d.expires_at ?? null,
     connectedByName: d.connected_by_name ?? null, connectedAt: d.connected_at, state, token: state === "ok" ? token : null,
   };
 }
 
+/** 組織の接続をすべて（名前の順） */
+export async function loadConnections(sb: SupabaseClient, organizationId: string | null): Promise<VercelConnection[]> {
+  if (!organizationId || !await vercelReady(sb)) return [];
+  const { data, error } = await sb.from("vercel_connections").select("*").eq("organization_id", organizationId)
+    .order("connected_at", { ascending: true }).order("organization_id", { ascending: true });
+  if (error) throw new Error(error.message);
+  return ((data ?? []) as any[]).map(toConnection).sort((a, b) => (a.name ?? "").localeCompare(b.name ?? "", "ja") || a.id.localeCompare(b.id));
+}
+
+/**
+ * 結びつけに書いてある接続。接続の ID が無いもの（接続を複数持てるようにする前に結びつけたもの）は、組織に接続が1つだけならそれ。
+ * 2つ以上あって決められないときは null（別のお客様の接続を使わない）
+ */
+export function connectionFor(list: VercelConnection[], connectionId: string | null | undefined): VercelConnection | null {
+  if (connectionId) return list.find(c => c.id === connectionId) ?? null;
+  return list.length === 1 ? list[0] : null;
+}
+
+/** 接続を複数持てるか（id の列があるか） */
+let multiCache: { at: number; ok: boolean } | null = null;
+export async function multiReady(sb: SupabaseClient): Promise<boolean> {
+  if (multiCache && Date.now() - multiCache.at < READY_TTL_MS) return multiCache.ok;
+  const { error } = await sb.from("vercel_connections").select("id").limit(1);
+  if (error && error.code !== "42703") return multiCache?.ok ?? false;
+  multiCache = { at: Date.now(), ok: !error };
+  return !error;
+}
+
+/** 接続の1行に絞る */
+export const atConnection = (q: any, c: Pick<VercelConnection, "id" | "organizationId">) =>
+  (c.id ? q.eq("organization_id", c.organizationId).eq("id", c.id) : q.eq("organization_id", c.organizationId));
+
 /** つなぎ直してもらうときの文 */
 export function reconnectMessage(state: ConnectionState): string {
-  return `${state === "expired" ? "Vercel のキーの期限が切れています。" : "保存してある Vercel のキーが使えなくなっています。"}外部連携の「Vercel連携」で、つなぎ直してください。`;
+  return `${state === "expired" ? "Vercel のキーの期限が切れています。" : "保存してある Vercel のキーが使えなくなっています。"}プロジェクトの「設定」の「インフラ」で、つなぎ直してください。`;
 }
 
 /** 保存した接続で Vercel を呼ぶ。キーが使えなくなっていたら、そう記録して画面に「つなぎ直してください」を出す */
@@ -137,8 +169,8 @@ export async function callSaved(
   } catch (e) {
     if (e instanceof VercelError && e.kind === "token") {
       // つなぎ直した直後の接続に印を付けないよう、読んだときの接続だけを対象にする
-      await sb.from("vercel_connections").update({ invalid_at: new Date().toISOString() })
-        .eq("organization_id", conn.organizationId).eq("connected_at", conn.connectedAt);
+      await atConnection(sb.from("vercel_connections").update({ invalid_at: new Date().toISOString() }), conn)
+        .eq("connected_at", conn.connectedAt);
       conn.state = "invalid";
       conn.token = null;
       throw new VercelError("token", reconnectMessage("invalid"), e.code);
@@ -155,6 +187,11 @@ interface UrlInfo { at: string; urls: Record<string, string>; branches: string[]
 export interface VercelLink {
   organizationId: string; repo: string; projectId: string; projectName: string; conn: VercelConnection;
   prodInfo: VercelProd | null; urlInfo: UrlInfo | null;
+  /** 環境ごとの場所を選べるようになる前からある結びつけ（場所をまだ選んでいない環境を「Vercel」として扱う） */
+  beforePlaces: boolean;
+  /** SQL のファイルを置くフォルダと、本番の環境で SQL を流す接続先。列がまだ無ければ undefined（KAIZEN202612-054） */
+  sqlFolder?: string;
+  sqlProdTargetId?: string | null;
 }
 
 /**
@@ -163,15 +200,17 @@ export interface VercelLink {
  */
 export async function loadLink(sb: SupabaseClient, organizationId: string | null, repo: string): Promise<VercelLink | null> {
   try {
-    const conn = await loadConnection(sb, organizationId);
-    if (!conn) return null;
-    const { data, error } = await sb.from("vercel_links").select("vercel_project_id, vercel_project_name, prod_info, url_info")
-      .eq("organization_id", conn.organizationId).eq("repo", repo).maybeSingle();
+    const list = await loadConnections(sb, organizationId);
+    if (!list.length) return null;
+    const { data, error } = await sb.from("vercel_links").select("*")
+      .eq("organization_id", list[0].organizationId).eq("repo", repo).maybeSingle();
     if (error) throw new Error(error.message);
     const d = data as any;
-    return d ? {
+    const conn = d && connectionFor(list, d.connection_id);
+    return conn ? {
       organizationId: conn.organizationId, repo, projectId: d.vercel_project_id, projectName: d.vercel_project_name, conn,
-      prodInfo: d.prod_info ?? null, urlInfo: d.url_info ?? null,
+      prodInfo: d.prod_info ?? null, urlInfo: d.url_info ?? null, beforePlaces: d.before_places === true,
+      ...(d.sql_folder !== undefined ? { sqlFolder: String(d.sql_folder), sqlProdTargetId: d.sql_prod_target_id ?? null } : {}),
     } : null;
   } catch (e) {
     console.error("[vercel] link", (e as Error)?.message);
@@ -202,7 +241,7 @@ async function saveInfo(sb: SupabaseClient, link: VercelLink, patch: Record<stri
 async function readInfo<T>(link: VercelLink, kind: string, saved: T | null, usable: boolean, read: () => Promise<T>): Promise<T | null> {
   if (link.conn.state !== "ok") return null;
   if (usable) return saved;
-  const key = `${link.projectId}#${kind}`;
+  const key = `${link.conn.id}#${link.projectId}#${kind}`;
   if (Date.now() - (failedAt.get(key) ?? 0) < RETRY_MS) return saved;
   try {
     const v = await read();
@@ -248,7 +287,7 @@ export async function readProjectNow(sb: SupabaseClient, link: VercelLink): Prom
   const project = await callSaved(sb, link.conn, projectPath(link));
   const repo = project?.link?.type === "github" ? `${project.link.org}/${project.link.repo}` : "";
   if (repo.toLowerCase() !== link.repo.toLowerCase()) {
-    throw new VercelError("input", `Vercel の「${link.projectName}」は、リポジトリ「${link.repo}」につながっていません。外部連携の「Vercel連携」で、結びつけを確かめてください。`);
+    throw new VercelError("input", `Vercel の「${link.projectName}」は、リポジトリ「${link.repo}」につながっていません。プロジェクトの「設定」の「インフラ」で、結びつけを確かめてください。`);
   }
   const prod = toProd(project);
   link.prodInfo = prod;

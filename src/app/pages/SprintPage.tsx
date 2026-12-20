@@ -13,6 +13,7 @@ import { usePrLinkedTickets } from "@/app/lib/prLinkAlert";
 import SprintBoardView from "@/app/components/sprints/SprintBoardView";
 import { SprintGanttView } from "@/app/components/sprints/SprintGanttView";
 import { BranchBoard } from "@/app/components/branches/BranchBoard";
+import { readSettingsParams, withoutSettingsParams, type ProjectSettingsItem } from "@/app/lib/projectSettingsLink";
 import { AiImplementDialog } from "@/app/components/tickets/AiImplementDialog";
 import { NewSprintDialog } from "@/app/components/sprints/NewSprintDialog";
 import { SprintPlacementDialog } from "@/app/components/sprints/SprintPlacementDialog";
@@ -55,7 +56,7 @@ function parseSprintSegment(segment: string): { sprintIdentifier: string; ticket
 export function SprintPage() {
   const { projectSlug, segment = "" } = useParams<{ projectSlug: string; segment?: string }>();
   const { ticketWbs: segmentTicketWbs } = parseSprintSegment(segment);
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const anchor = searchParams.get("anchor") ?? undefined;
   const navigate = useNavigate();
   const [highlightWbs] = useState<string | undefined>(() => {
@@ -109,7 +110,16 @@ export function SprintPage() {
   const [apiIntegrationSprintId, setApiIntegrationSprintId] = useState<string | null>(null);
   // 🌟 BRU10-077: スプリント移動の直後に、移動先までスクロールして対象チケットを強調表示するためのWBS
   const [movedWbs, setMovedWbs] = useState<string[]>([]);
-  const [showEditIdentifiers, setShowEditIdentifiers] = useState(false);
+  // プロジェクトの設定。?settings=<項目> で開いたとき（接続から戻ったとき）は、その項目と結果を出す
+  const [settingsOpen, setSettingsOpen] = useState<ReturnType<typeof readSettingsParams>>(null);
+  const openSettings = (item: ProjectSettingsItem) => setSettingsOpen({ item, notice: null, githubConnected: false });
+  useEffect(() => {
+    if (!project) return;
+    const target = readSettingsParams(searchParams);
+    if (!target) return;
+    setSettingsOpen(target);
+    setSearchParams(withoutSettingsParams(searchParams), { replace: true });
+  }, [project, searchParams]); // eslint-disable-line react-hooks/exhaustive-deps
   // 🌟 BRU10-068: 設定アイコンのメニュー（プロジェクト設定 / スプリント並び替え）と並び替えモーダル
   const [settingsMenuRect, setSettingsMenuRect] = useState<DOMRect | null>(null);
   const [showSprintOrder, setShowSprintOrder] = useState(false);
@@ -477,7 +487,7 @@ export function SprintPage() {
         {viewMode === "gantt" && <SprintGanttView sprints={orderedSprints} onSelectTicket={handleSelectTicket} onCreateTicket={canCreateTicket ? setCreateForSprintId : undefined} onBulkCreate={canCreateTicket ? openBulkCreate : undefined} onApiIntegration={canCreateTicket ? setApiIntegrationSprintId : undefined} highlightWbsList={highlightWbsList} stickyTop={headerH} />}
 
         {viewMode === "branches" && projectId && (
-          <BranchBoard projectId={projectId} projectSlug={projectSlug ?? ""} tickets={allTickets} onOpenTicket={handleSelectTicket} onUpdated={refreshSprints}
+          <BranchBoard onOpenSettings={openSettings} projectId={projectId} projectSlug={projectSlug ?? ""} tickets={allTickets} onOpenTicket={handleSelectTicket} onUpdated={refreshSprints}
             onAiImplement={canAiImplement ? (ticket, at) => setAiTarget({ ticket, ...at }) : undefined} />
         )}
 
@@ -578,7 +588,7 @@ export function SprintPage() {
             anchorRect={settingsMenuRect}
             onClose={() => setSettingsMenuRect(null)}
             onSelect={action => {
-              if (action === "project") setShowEditIdentifiers(true);
+              if (action === "project") openSettings("basic");
               else setShowSprintOrder(true);
             }}
           />
@@ -592,12 +602,14 @@ export function SprintPage() {
           />
         )}
 
-        {showEditIdentifiers && project && (
+        {settingsOpen && project && (
           <ProjectSettingsDialog
             project={project}
-            onClose={() => setShowEditIdentifiers(false)}
+            initialItem={settingsOpen.item}
+            notice={settingsOpen.notice}
+            justConnectedGithub={settingsOpen.githubConnected}
+            onClose={() => setSettingsOpen(null)}
             onUpdated={(newSlug) => {
-              setShowEditIdentifiers(false);
               if (project && newSlug !== project.slug) {
                 navigate(`/${newSlug}`);
               } else {

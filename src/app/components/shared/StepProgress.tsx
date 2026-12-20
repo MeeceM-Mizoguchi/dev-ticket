@@ -48,6 +48,8 @@ export interface ProgressStep {
   state: StepState;
   /** 補足の1行（任意） */
   hint?: string;
+  /** 実行中の、実際の進み具合（0〜100）。件数などで分かるときだけ渡す。無ければ、経過時間から作った目安を出す */
+  percent?: number;
 }
 
 const KEYFRAMES = `
@@ -156,7 +158,7 @@ function StepRow({ step, first, last, prevState }: {
   const running = step.state === "running";
   const finished = isFinished(step.state);
   const creeping = useCreepingPercent(running);
-  const pct = finished ? 100 : running ? creeping : 0;
+  const pct = finished ? 100 : running ? step.percent ?? creeping : 0;
   const color = stateColor(step.state);
   const textColor = step.state === "running" ? "#1A1714"
     : step.state === "failed" ? AMBER

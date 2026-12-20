@@ -12,6 +12,7 @@ import { usePlan } from "@/app/contexts/PlanContext";
 import { useToast } from "@/app/contexts/ToastContext";
 import { mapProject } from "@/app/lib/mappers";
 import { ProjectSubNav } from "@/app/components/layout/ProjectSubNav";
+import { ProjectSettingsDialog } from "@/app/components/projects/ProjectSettingsDialog";
 import { NotFoundView, projectAccessView } from "@/app/components/shared/NotFoundView";
 import { BtnSpinner, PageLoader } from "@/app/components/shared/PageLoader";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
@@ -31,7 +32,7 @@ import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
 import {
   fetchPulls, fetchIssues, fetchCommits, fetchBranches, fetchPendingBranches, fetchTicketBranches,
-  mergePull, mergePullsBulk, precheckMerge, mergeBlockReason, relativeTime, fetchDeployStatus,
+  mergePull, mergePullsBulk, precheckMerge, type MergeSqlOpts, mergeBlockReason, relativeTime, fetchDeployStatus,
   runDeployCheck, GithubApiError,
 } from "@/app/lib/github";
 import { NO_GITHUB_PERMS } from "@/app/lib/githubPerms";
@@ -72,6 +73,13 @@ const reportStep = <T,>(onStep: ((key: RefreshStepKey) => void) | undefined, key
   (value: T) => { onStep?.(key); return value; };
 
 export function GithubPage() {
+  // プロジェクトの設定でリポジトリを変えたら、一覧・権限・選んでいるリポジトリをまとめて読み直す
+  const [version, setVersion] = useState(0);
+  return <GithubPageBody key={version} onReload={() => setVersion(v => v + 1)} />;
+}
+
+function GithubPageBody({ onReload }: { onReload: () => void }) {
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const { projectSlug } = useParams<{ projectSlug: string }>();
   const navigate = useNavigate();
   const { userRole, userName, userOrgId, userPermissions } = useAuth();
@@ -517,9 +525,10 @@ export function GithubPage() {
 
   // onMerged は「GitHub 側のマージが終わった」合図。ダイアログの進捗を次の段
   //（一覧の取り直し）へ進めるために呼ぶ
-  const handleMerge = async (method: GithubMergeMethod, onMerged: () => void, reason: string) => {
+  const handleMerge = async (method: GithubMergeMethod, onMerged: () => void, reason: string, sql?: MergeSqlOpts) => {
     if (!project?.id || !mergeTarget) return;
-    await mergePull(project.id, mergeTarget.number, method, reason, projectSlug ?? project.slug, mergeTarget.repo || repo || undefined);
+    await mergePull(project.id, mergeTarget.number, method, reason, projectSlug ?? project.slug, mergeTarget.repo || repo || undefined, sql);
+    if (sql?.checkOnly) return;
     onMerged();
     // 完了の知らせはダイアログが全画面で出す（MergeCelebration）。ここでトーストは重ねない
     // loadedTabs は落とさない。落とすと取り直しの間だけページ全体がローダーに変わり、
@@ -582,10 +591,15 @@ export function GithubPage() {
     <div style={{ padding: "24px 24px 40px", minWidth: 900 }}>
       {pageHead}
 
+      {settingsOpen && (
+        <ProjectSettingsDialog project={project} initialItem="github" onClose={() => setSettingsOpen(false)}
+          onUpdated={slug => { if (slug !== project.slug) navigate(`/${slug}/github`, { replace: true }); else onReload(); }} />
+      )}
+
       {access.loading ? (
         <PageLoader />
       ) : !access.linked ? (
-        isManager ? <UnlinkedAdmin onOpenSettings={() => navigate("/admin-settings?tab=github")} /> : <UnlinkedMember />
+        isManager ? <UnlinkedAdmin onOpenSettings={() => setSettingsOpen(true)} /> : <UnlinkedMember />
       ) : (
         <>
           {/* 本番反映の状態（層C）。
@@ -596,7 +610,7 @@ export function GithubPage() {
             onRecheck={handleDeployRecheck}
             checking={deployChecking}
             canManage={isManager}
-            onOpenSettings={() => navigate("/admin-settings?tab=github")}
+            onOpenSettings={() => setSettingsOpen(true)}
           />
 
           {/* リポジトリ帯 */}
@@ -774,6 +788,7 @@ export function GithubPage() {
 
       {mergeTarget && (
         <MergeConfirmDialog
+          projectId={project.id}
           pull={mergeTarget}
           repo={mergeTarget.repo || repo}
           actorName={userName}
@@ -800,13 +815,14 @@ export function GithubPage() {
 
       {bulkTargets && bulkTargets.length > 0 && (
         <BulkMergeDialog
+          projectId={project.id}
           pulls={bulkTargets}
           repo={repo}
           actorName={userName}
           onClose={() => setBulkTargets(null)}
           onPrecheck={numbers => precheckMerge(project.id, numbers, repo || undefined)}
-          onMerge={(numbers, method, reason, runId) =>
-            mergePullsBulk(project.id, numbers, method, reason, projectSlug ?? project.slug, runId, repo || undefined)}
+          onMerge={(numbers, method, reason, runId, sql) =>
+            mergePullsBulk(project.id, numbers, method, reason, projectSlug ?? project.slug, runId, repo || undefined, sql)}
           onDone={async () => {
             await loadTab("pulls", true);
             void loadDeploy();
@@ -845,11 +861,11 @@ function UnlinkedAdmin({ onOpenSettings }: { onOpenSettings: () => void }) {
         このプロジェクトにリポジトリが紐付いていません
       </p>
       <p style={{ fontSize: 12, color: "#6B6458", lineHeight: 1.8, marginBottom: 20 }}>
-        「外部連携」からリポジトリを選ぶと、PR・Issue・コミットがここに表示されます。
+        プロジェクトの「設定」の「GitHub」でリポジトリを選ぶと、PR・Issue・コミットがここに表示されます。
       </p>
       <button onClick={onOpenSettings}
         style={{ padding: "10px 22px", fontSize: 13, fontWeight: 600, borderRadius: 10, border: "none", background: BLACK, color: "#FFF", cursor: "pointer" }}>
-        外部連携をひらく →
+        設定をひらく →
       </button>
     </div>
   );

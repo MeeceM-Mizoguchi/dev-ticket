@@ -3,6 +3,7 @@
 // トークンはサーバーにしか無いので、GitHub API は必ず /api/github/* 経由で叩く。
 // 権限判定もサーバーでやり直されるため、ここでの level は表示の出し分け用でしかない。
 import { supabase } from "@/lib/supabase";
+import { rememberGithubReturn } from "@/app/lib/projectSettingsLink";
 import type {
   GithubStatus, GithubRepo, GithubPull, GithubIssue, GithubCommit, GithubBranch,
   TicketGithubLink, TicketGithubLinkCandidate, GithubMergeMethod, GithubAccessLevel,
@@ -66,8 +67,10 @@ export function fetchGithubStatus(orgId?: string | null) {
  * 誰が開いても 404 にならず、その人が管理できるアカウントだけを出してくれるため
  * （個別の /settings/installations/<id> は本人以外だと404になる。BRU14-014）。
  */
-export async function startGithubInstall(orgId?: string | null): Promise<void> {
-  const { url } = await call<{ url: string }>("install-start", { query: { orgId: orgId ?? undefined } });
+export async function startGithubInstall(orgId: string | null | undefined, from: { projectId: string; returnPath: string }): Promise<void> {
+  const { url } = await call<{ url: string }>("install-start", { query: { orgId: orgId ?? undefined, projectId: from.projectId } });
+  // 終わったら、始めたプロジェクトの設定へ戻る。目印が返ってこなかったときのために、行き先を控えておく
+  rememberGithubReturn(from.returnPath);
   window.location.href = url;
 }
 
@@ -287,12 +290,19 @@ export function precheckMerge(projectId: string, numbers: number[], repo?: strin
  * 書かれた理由は監査ログ（github_action_logs）に残る。
  */
 export function mergePull(
-  projectId: string, number: number, method: GithubMergeMethod, reason?: string, projectSlug?: string, repo?: string,
+  projectId: string, number: number, method: GithubMergeMethod, reason?: string, projectSlug?: string, repo?: string, sql?: MergeSqlOpts,
 ) {
   return call<{ ok: true; sha: string | null }>("merge", {
-    body: { projectId, number, method, reason, repo, ...runFields(`#${number} をマージ`, projectSlug) },
+    body: { projectId, number, method, reason, repo, ...sql, ...(sql?.checkOnly ? {} : runFields(`#${number} をマージ`, projectSlug)) },
   });
 }
+
+/**
+ * SQL も一緒に流すマージのときだけ渡す（KAIZEN202612-054）。
+ * heads … SQL の一覧を作ったときの、PR の先頭のコミット。変わっていたらマージしない
+ * checkOnly … マージできるかを確かめるだけで、マージしない（SQL を先に流すとき）
+ */
+export interface MergeSqlOpts { heads?: Record<string, string>; checkOnly?: boolean }
 
 /**
  * 選択した複数のPRを、確認してから1件ずつ順番にマージする。
@@ -303,12 +313,12 @@ export function mergePull(
  */
 export function mergePullsBulk(
   projectId: string, numbers: number[], method: GithubMergeMethod, reason?: string,
-  projectSlug?: string, runId?: string, repo?: string,
+  projectSlug?: string, runId?: string, repo?: string, sql?: MergeSqlOpts,
 ) {
   return call<GithubBulkMergeResult>("merge-bulk", {
     body: {
-      projectId, numbers, method, reason, repo,
-      ...runFields(`${numbers.length}件をまとめてマージ`, projectSlug, runId),
+      projectId, numbers, method, reason, repo, ...sql,
+      ...(sql?.checkOnly ? {} : runFields(`${numbers.length}件をまとめてマージ`, projectSlug, runId)),
     },
   });
 }
@@ -371,9 +381,9 @@ export function runDeployCheck(projectId: string, repo?: string) {
   );
 }
 
-/** 外部連携画面の診断（組織全体の未保護・未設定・遅延） */
-export function fetchDeployOverview(orgId?: string | null) {
-  return call<GithubDeployOverview>("deploy-overview", { query: { orgId: orgId ?? undefined } });
+/** プロジェクトの設定の「GitHub」に出す診断（未保護・未設定・遅延）。そのプロジェクトのリポジトリだけを見る */
+export function fetchDeployOverview(orgId: string | null | undefined, projectId: string) {
+  return call<GithubDeployOverview>("deploy-overview", { query: { orgId: orgId ?? undefined, projectId } });
 }
 
 /** 遅れ具合の見せ方。時間で色と言い方を変える */

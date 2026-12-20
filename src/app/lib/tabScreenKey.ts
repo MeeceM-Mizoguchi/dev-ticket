@@ -12,7 +12,7 @@
 
 /** 1つ目の区切りがそのまま画面になるもの（PROTECTED_ROUTES の固定の経路） */
 const GLOBAL_SCREENS = new Set([
-  "dashboard", "projects", "clients", "members", "permissions", "roles", "admin-settings",
+  "dashboard", "projects", "clients", "members", "permissions", "roles",
   "announcement-settings", "my-actions", "requests", "release-notes", "reports", "bug-reports", "organization",
 ]);
 
@@ -41,8 +41,8 @@ export function screenKeyForPath(path: string): string {
   const seg = segmentsOf(path);
   if (seg.length === 0) return "dashboard";
   const [first, second, third, fourth] = seg;
-  // /settings は /admin-settings へ置き換わる（REPLACE）が、念のため同じ種類にしておく
-  if (first === "settings") return "admin-settings";
+  // 「外部連携」の画面は無くし、プロジェクト管理へ移す（KAIZEN202612-049）。古いリンクを別の画面として扱わない
+  if (first === "settings" || first === "admin-settings") return "projects";
   if (first === "clients" && second && third === "notes") return `client-notes:${second}`;
   if (GLOBAL_SCREENS.has(first)) return first;
   // 削除したタスク（ENHA2-032）の旧 URL（/tasks・/:slug/tasks）は依頼リストへ移るので、依頼リストと同じ画面にする（ENHA2-060）

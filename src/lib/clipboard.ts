@@ -4,6 +4,12 @@
 import { Capacitor } from "@capacitor/core";
 import { Clipboard } from "@capacitor/clipboard";
 
+/** コピーできなかった理由をコンソールに残す。中身（APIキーを含むことがある）は出さない */
+function logCopyError(how: string, e: unknown) {
+  const { name, message } = (e ?? {}) as { name?: string; message?: string };
+  console.warn(`[clipboard] コピーできませんでした（${how}） ${name ?? "Error"}: ${message ?? ""}`);
+}
+
 // 画像(Blob)をクリップボードへコピー。成功なら true。
 // ネイティブは @capacitor/clipboard の image(base64 dataURL)、Web は ClipboardItem を使う。
 export async function copyImage(blob: Blob): Promise<boolean> {
@@ -70,7 +76,8 @@ export async function copyText(text: string): Promise<boolean> {
     try {
       await Clipboard.write({ string: text });
       return true;
-    } catch {
+    } catch (e) {
+      logCopyError("native", e);
       return false;
     }
   }
@@ -81,7 +88,8 @@ export async function copyText(text: string): Promise<boolean> {
       await navigator.clipboard.writeText(text);
       return true;
     }
-  } catch {
+  } catch (e) {
+    logCopyError("writeText", e);
     /* execCommand へフォールバック */
   }
 
@@ -97,8 +105,40 @@ export async function copyText(text: string): Promise<boolean> {
     ta.select();
     const ok = document.execCommand("copy");
     document.body.removeChild(ta);
+    if (!ok) logCopyError("execCommand", { message: "false が返りました" });
     return ok;
-  } catch {
+  } catch (e) {
+    logCopyError("execCommand", e);
     return false;
   }
+}
+
+/**
+ * あとから中身が決まるテキスト（通信のあとで渡す手順など）をコピーする。成功なら true（KAIZEN202612-048）。
+ *
+ * 通信を待ってからコピーを始めると、ボタンを押してから時間がたったとしてブラウザに断られることがある。
+ * そこで、コピーは呼ばれた時点で始め、中身は Promise のまま渡す。
+ * ★ボタンを押した処理の中で、await をはさまずに呼ぶこと。
+ * この渡し方が使えないブラウザとネイティブアプリでは、中身が決まってから copyText でコピーする。
+ * text が失敗したときはコピーせず、その例外をそのまま投げる（コピーの失敗は false）。
+ */
+export async function copyTextWhenReady(text: Promise<string>): Promise<boolean> {
+  let writing: Promise<{ error: unknown } | null> | null = null;
+  if (!Capacitor.isNativePlatform() && navigator.clipboard && "write" in navigator.clipboard && typeof ClipboardItem !== "undefined") {
+    try {
+      const blob = text.then(t => new Blob([t], { type: "text/plain" }));
+      // text の失敗は下の await text で投げる。ここでは未処理のエラーとして残さないだけ
+      blob.catch(() => {});
+      writing = navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]).then(() => null, error => ({ error }));
+    } catch (e) {
+      logCopyError("write", e);
+    }
+  }
+  const value = await text;
+  if (writing) {
+    const failed = await writing;
+    if (!failed) return true;
+    logCopyError("write", failed.error);
+  }
+  return copyText(value);
 }

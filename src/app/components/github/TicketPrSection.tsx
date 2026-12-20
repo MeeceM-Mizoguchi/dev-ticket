@@ -28,7 +28,7 @@ import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
 import {
   fetchTicketLinks, fetchPulls, fetchPull, fetchBranches, fetchPendingBranches, fetchTicketBranches,
-  linkTicket, unlinkTicket, mergePull, mergePullsBulk, precheckMerge, resolveLinkCandidate, GithubApiError,
+  linkTicket, unlinkTicket, mergePull, mergePullsBulk, precheckMerge, type MergeSqlOpts, resolveLinkCandidate, GithubApiError,
   isAwaitingChecks,
 } from "@/app/lib/github";
 import { isPrLinkAlertStatus } from "@/app/lib/prLinkAlert";
@@ -552,9 +552,10 @@ export function TicketPrSection({
   // onMerged は「GitHub 側のマージが終わった」合図。ダイアログの進捗を次の段
   //（この画面の取り直し）へ進めるために呼ぶ
   // reason は「失敗チェックのまま続ける理由」（層A / docs/deploy-verification-design.md）
-  const handleMerge = async (method: GithubMergeMethod, onMerged: () => void, reason: string) => {
+  const handleMerge = async (method: GithubMergeMethod, onMerged: () => void, reason: string, sql?: MergeSqlOpts) => {
     if (!mergeTarget) return;
-    await mergePull(projectId, mergeTarget.number, method, reason, projectSlug, mergeTarget.repo || undefined);
+    await mergePull(projectId, mergeTarget.number, method, reason, projectSlug, mergeTarget.repo || undefined, sql);
+    if (sql?.checkOnly) return;
     onMerged();
     // 完了の知らせはダイアログが全画面で出す（MergeCelebration）。ここでトーストは重ねない
     await load();
@@ -929,13 +930,14 @@ export function TicketPrSection({
       {bulkTargets && bulkTargets.length > 0 && createPortal(
         <div style={{ position: "relative", zIndex: 340 }}>
           <BulkMergeDialog
+            projectId={projectId}
             pulls={bulkTargets}
             repo={bulkTargets[0].repo || repo}
             actorName={userName}
             onClose={() => setBulkTargets(null)}
             onPrecheck={numbers => precheckMerge(projectId, numbers, bulkTargets[0].repo || undefined)}
-            onMerge={(numbers, method, reason, runId) =>
-              mergePullsBulk(projectId, numbers, method, reason, projectSlug, runId, bulkTargets[0].repo || undefined)}
+            onMerge={(numbers, method, reason, runId, sql) =>
+              mergePullsBulk(projectId, numbers, method, reason, projectSlug, runId, bulkTargets[0].repo || undefined, sql)}
             onDone={async () => {
               await load();
               onLinked?.();
@@ -946,6 +948,7 @@ export function TicketPrSection({
       {mergeTarget && createPortal(
         <div style={{ position: "relative", zIndex: 340 }}>
           <MergeConfirmDialog
+            projectId={projectId}
             pull={mergeTarget}
             repo={mergeTarget.repo || repo}
             actorName={userName}

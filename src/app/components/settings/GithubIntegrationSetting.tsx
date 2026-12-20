@@ -1,10 +1,11 @@
-// GitHub連携の接続設定（docs/github-integration-design.md 8-1）。
+// GitHub連携の設定（docs/github-integration-design.md 8-1）。プロジェクトの設定の「GitHub」に出す（KAIZEN202612-049）。
+//
+// 接続しているアカウントとリリースの反映は組織で共通、リポジトリの紐付けと本番反映の確認はこのプロジェクトのもの。
 //
 // 設計方針: GitHub のインストールは Dev Ticket の外へ出る操作なので、
 // 離れる前に「何が起きるか」を必ず出す。そして今どこまで終わっているかを常に見せる。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router";
-import { AlertTriangle, ExternalLink, Plus, RefreshCw, Search, Star, Trash2 } from "lucide-react";
+import { AlertTriangle, ExternalLink, Plus, RefreshCw, Star, Trash2 } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { copyText } from "@/lib/clipboard";
 import { useToast } from "@/app/contexts/ToastContext";
@@ -18,6 +19,9 @@ import {
 import { GithubSetupSteps, GithubSetupDone, type SetupStepState } from "@/app/components/github/GithubSetupSteps";
 import { invalidateGithubAccessCache } from "@/app/hooks/useGithubAccess";
 import { githubPermsFrom, toLegacyGithubLevel } from "@/app/lib/githubPerms";
+import { projectSettingsPath } from "@/app/lib/projectSettingsLink";
+import { GithubDeployCheckSetting } from "./GithubDeployCheckSetting";
+import { OrgWideNote, ReadOnlyNote } from "./parts";
 import { fetchReposForProjects, saveProjectRepos, validateRepoDrafts, type ProjectRepoDraft } from "@/app/lib/githubRepos";
 import type {
   GithubStatus, GithubRepo, GithubAccessLevel, GithubReleaseSyncResult, GithubDeployOverview,
@@ -66,14 +70,22 @@ const toDrafts = (repos: RepoEditRow[]): ProjectRepoDraft[] =>
   repos.map(r => ({ repoFullName: r.repo, defaultBranch: r.branch, displayName: r.displayName, isMain: r.isMain }));
 
 interface Props {
+  projectId: string;
+  /** 今のプロジェクト識別子（接続から戻る場所に使う） */
+  projectSlug: string;
+  /** 接続の設定を変えられる人か（canAccessAdminSettings）。違えば接続の項目は変えられない形で出す */
   isAdmin: boolean;
   orgId?: string | null;
   /** インストールから戻ってきた直後か（?github=success） */
   justConnected?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
+  /** リポジトリの紐付けを保存したとき */
+  onSaved?: () => void;
+  /** ほかの画面（アサイン計画）へ移る */
+  onNavigate: (path: string) => void;
 }
 
-export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Props) {
-  const navigate = useNavigate();
+export function GithubIntegrationSetting({ projectId, projectSlug, isAdmin, orgId, justConnected, onDirtyChange, onSaved, onNavigate }: Props) {
   const { toast } = useToast();
 
   const [status, setStatus] = useState<GithubStatus | null>(null);
@@ -82,12 +94,18 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
   const [repos, setRepos] = useState<GithubRepo[]>([]);
   /** リポジトリ一覧を取れなかった接続アカウント（他のアカウントの一覧は出している） */
   const [unavailableAccounts, setUnavailableAccounts] = useState<string[]>([]);
+  /** このプロジェクトだけの1行（無ければ読み込み中か、読めなかった） */
   const [rows, setRows] = useState<ProjectRow[]>([]);
+  /** ほかのプロジェクトで、そのリポジトリを使っている数 */
+  const [repoUsage, setRepoUsage] = useState<Map<string, number>>(new Map());
+  /** リポジトリの保存のたびに増やし、本番反映の確認の欄に読み直させる */
+  const [repoVersion, setRepoVersion] = useState(0);
+  const [deployDirty, setDeployDirty] = useState(false);
   /** project_github_repos があるか（false なら SQL 未適用。2本以上は保存できない） */
   const [repoTableReady, setRepoTableReady] = useState(true);
   /** await を挟む保存の二重実行よけ（BUG-05）。saving は表示用 */
   const savingRef = useRef(false);
-  const [search, setSearch] = useState("");
+
   const [saving, setSaving] = useState(false);
   const [connecting, setConnecting] = useState(false);
   /** 解除中のインストールID（""=全部）。null なら解除していない */
@@ -135,14 +153,16 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
     }
   }, [orgId]);
 
-  const loadProjects = useCallback(async () => {
+  /** keepEdits … 保存していない変更があれば残す（保存した直後は、DB に入った内容で出し直す） */
+  const loadProjects = useCallback(async (keepEdits = true) => {
     if (!isSupabaseEnabled) return;
     let q = supabase!
       .from("projects")
       .select("id, name, github_repo_full_name, github_default_branch, github_enabled, deploy_check_url, deploy_check_key, deploy_check_mode")
       .order("name")
       .order("id");
-    if (orgId) q = q.eq("organization_id", orgId);
+    // ほかのプロジェクトは「使用中」の数を出すためだけに読む
+    if (orgId) q = q.or(`organization_id.eq.${orgId},id.eq.${projectId}`);
     const { data } = await q;
     const projects = (data ?? []) as any[];
     // リポジトリは project_github_repos から読む。表が無い・行が無いときは projects の列から1本を作る
@@ -155,7 +175,13 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
       deployCheckMode: p.deploy_check_mode,
     })));
     setRepoTableReady(tableReady);
-    setRows(projects.map(p => {
+    const usage = new Map<string, number>();
+    for (const p of projects) {
+      if (p.id === projectId) continue;
+      for (const name of new Set((byProject.get(p.id) ?? []).map(r => r.repoFullName))) usage.set(name, (usage.get(name) ?? 0) + 1);
+    }
+    setRepoUsage(usage);
+    const own = projects.filter(p => p.id === projectId).map((p): ProjectRow => {
       const repos: RepoEditRow[] = (byProject.get(p.id) ?? []).map(r => ({
         key: newRepoKey(),
         repo: r.repoFullName,
@@ -171,18 +197,22 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
         savedKey: reposKey(repos),
         savedCount: repos.length,
       };
+    });
+    setRows(prev => own.map(r => {
+      const before = keepEdits ? prev.find(x => x.id === r.id) : undefined;
+      return before && reposKey(before.repos) !== before.savedKey ? { ...r, repos: before.repos } : r;
     }));
-  }, [orgId]);
+  }, [orgId, projectId]);
 
   /**
-   * ③の付与状況。個別設定 → グループ → ロール既定 の順で解決する
+   * ④の付与状況。個別設定 → グループ → ロール既定 の順で解決する
    * （サーバー側 resolveGithubPerms と同じ優先順位）。
    *
    * 操作ごとの権限（BRU13-054）は、ここでは1段階に畳んで数える。
    * この欄は「何人に配られているか」の概観で、内訳はアサイン計画の画面で見るため。
    */
   const loadGrantCounts = useCallback(async () => {
-    if (!isSupabaseEnabled) return;
+    if (!isSupabaseEnabled || !isAdmin) return;
     let mq = supabase!.from("profiles").select("id, role").eq("status", "active");
     if (orgId) mq = mq.eq("organization_id", orgId);
     const { data: profiles } = await mq;
@@ -226,18 +256,15 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
       }
     }
 
-    // 個別（プロジェクト単位。1つでも付いていれば「付与済み」として数える）
-    const projectIds = rows.map(r => r.id);
-    if (projectIds.length) {
-      const { data: pmp } = await supabase!
-        .from("project_member_permissions").select("member_id, permissions").in("project_id", projectIds);
-      for (const row of pmp ?? []) {
-        const id = (row as any).member_id as string;
-        const p = githubPermsFrom((row as any).permissions);
-        const lv = p ? toLegacyGithubLevel(p) : undefined;
-        if (!lv || !levels.has(id)) continue;
-        levels.set(id, stronger(levels.get(id)!, lv));
-      }
+    // 個別（このプロジェクトで付けたもの）
+    const { data: pmp } = await supabase!
+      .from("project_member_permissions").select("member_id, permissions").eq("project_id", projectId);
+    for (const row of pmp ?? []) {
+      const id = (row as any).member_id as string;
+      const p = githubPermsFrom((row as any).permissions);
+      const lv = p ? toLegacyGithubLevel(p) : undefined;
+      if (!lv || !levels.has(id)) continue;
+      levels.set(id, stronger(levels.get(id)!, lv));
     }
 
     let merge = 0, view = 0, none = 0;
@@ -247,7 +274,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
       else none++;
     }
     setGrantCounts({ merge, view, none });
-  }, [orgId, rows]);
+  }, [orgId, projectId, isAdmin]);
 
   /**
    * 診断は GitHub をリポジトリ件数ぶん叩くので、接続済みのときだけ・別に読む。
@@ -256,16 +283,15 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
   const loadOverview = useCallback(async () => {
     setOverviewLoading(true);
     try {
-      setOverview(await fetchDeployOverview(orgId));
+      setOverview(await fetchDeployOverview(orgId, projectId));
     } catch {
       setOverview(null);
     } finally {
       setOverviewLoading(false);
     }
-  }, [orgId]);
+  }, [orgId, projectId]);
 
   useEffect(() => {
-    if (!isAdmin) { setLoading(false); return; }
     let alive = true;
     (async () => {
       setLoading(true);
@@ -274,7 +300,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
       await loadProjects();
       if (s?.installed && !s.revoked) await loadRepos();
       if (alive) setLoading(false);
-      if (alive && s?.installed && !s.revoked) void loadOverview();
+      if (alive && isAdmin && s?.installed && !s.revoked) void loadOverview();
     })();
     return () => { alive = false; };
   }, [isAdmin, loadStatus, loadProjects, loadRepos, loadOverview]);
@@ -310,40 +336,29 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
     }];
   }, [status]);
 
-  const linkedCount = rows.filter(r => r.savedCount > 0).length;
+  const savedRepoCount = rows[0]?.savedCount ?? 0;
   const grantedCount = (grantCounts?.merge ?? 0) + (grantCounts?.view ?? 0);
   const steps: SetupStepState = {
     installed: !!status?.installed && !status.revoked,
-    linked: linkedCount > 0,
+    linked: savedRepoCount > 0,
     granted: grantedCount > 0,
   };
   const allDone = steps.installed && steps.linked && steps.granted;
   const dirty = rows.some(r => reposKey(r.repos) !== r.savedKey);
+  useEffect(() => { onDirtyChange?.(dirty || deployDirty); }, [dirty, deployDirty]); // eslint-disable-line react-hooks/exhaustive-deps
+  const returnPath = projectSettingsPath(projectSlug || projectId, "github");
 
   const repoOptions = useMemo(() => repos.map(r => ({ value: r.fullName, label: r.fullName })), [repos]);
   /** 登録済みでも、GitHub から取れた一覧に無いリポジトリ（取れなかったアカウントのもの）はそのまま出す */
   const optionsFor = (current: string) =>
     current && !repoOptions.some(o => o.value === current) ? [{ value: current, label: current }, ...repoOptions] : repoOptions;
 
-  const filteredRows = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return q ? rows.filter(r => r.name.toLowerCase().includes(q)) : rows;
-  }, [rows, search]);
-
-  /** 同じリポジトリを複数プロジェクトで使ってよい。エラーにせず件数だけ出す */
-  const repoUsage = useMemo(() => {
-    const m = new Map<string, number>();
-    for (const r of rows) {
-      for (const repo of new Set<string>(r.repos.map((x: RepoEditRow) => x.repo).filter(Boolean))) m.set(repo, (m.get(repo) ?? 0) + 1);
-    }
-    return m;
-  }, [rows]);
 
   // ── 操作 ──────────────────────────────────────────────────
   const handleConnect = async () => {
     setConnecting(true);
     try {
-      await startGithubInstall(orgId);
+      await startGithubInstall(orgId, { projectId, returnPath });
     } catch (e) {
       setConnecting(false);
       toast(e instanceof GithubApiError ? e.message : "接続を開始できませんでした", "error");
@@ -437,12 +452,15 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
         }
       }
 
-      if (failures.length) toast(`保存できなかったプロジェクトがあります。${failures.join(" / ")}`, "error");
+      if (failures.length) toast(`リポジトリの紐付けを保存できませんでした。${failures.join(" / ")}`, "error");
       else if (backfilled) toast(`過去のプルリクエスト ${backfilled}件を確認して紐付けました`, "success");
       else toast("紐付けを保存しました", "success");
 
       // 実際に DB に入った内容で出し直す（成功したように見せない）
-      await loadProjects();
+      await loadProjects(failures.length > 0);
+      setRepoVersion(v => v + 1);
+      onSaved?.();
+      if (isAdmin) void loadOverview();
       // GitHubタブの表示可否はキャッシュしているので、紐付けを変えたら捨てる
       invalidateGithubAccessCache();
     } finally {
@@ -524,7 +542,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
   };
 
   const handleCopyUrl = async () => {
-    if (await copyText(window.location.href)) {
+    if (await copyText(`${window.location.origin}${returnPath}`)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     }
@@ -547,7 +565,6 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
   };
 
   // ── 表示 ──────────────────────────────────────────────────
-  if (!isAdmin) return <p style={{ fontSize: 12, color: "#A09790" }}>管理者またはプロジェクトマネージャーのみ変更できます。</p>;
   if (!isSupabaseEnabled) return <p style={{ fontSize: 12, color: "#A09790" }}>Supabase未接続のため利用できません。</p>;
   if (loading) return <PageLoader label="GitHub連携の状態を確認中" />;
 
@@ -565,12 +582,27 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
   }
 
 
+  // 変える権限が無い人で、まだ接続していない（切れている）とき
+  if (!isAdmin && !steps.installed) {
+    return (
+      <ReadOnlyNote>
+        {error ? `接続の状態を読み込めませんでした（${error}）。` : status?.revoked ? "GitHub との接続が切れています。" : "この組織はまだ GitHub に接続されていません。"}
+        管理者に GitHub 連携の設定を依頼してください。
+      </ReadOnlyNote>
+    );
+  }
+
   return (
     <div style={{ display: "flex", flexDirection: "column" as const, gap: 0 }}>
+      {!isAdmin && (
+        <ReadOnlyNote>
+          GitHub の接続・2本以上のリポジトリの登録・リリースの反映は、管理者だけが変えられます。変更が必要なときは、管理者に依頼してください。
+        </ReadOnlyNote>
+      )}
       {/* 完了しても設定は畳まない。設定画面なのに中身が消えると迷わせるため。 */}
-      {allDone
-        ? <GithubSetupDone linkedCount={linkedCount} grantedCount={grantedCount} />
-        : <GithubSetupSteps state={steps} onJump={jumpTo} />}
+      {isAdmin && (allDone
+        ? <GithubSetupDone repoCount={savedRepoCount} grantedCount={grantedCount} />
+        : <GithubSetupSteps state={steps} onJump={jumpTo} />)}
 
       {error && <Notice tone="warn" title="接続状態を取得できませんでした">{error}</Notice>}
 
@@ -621,7 +653,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
             ・permissionScope="install" … 宣言は足りていて、承認がまだ
           以前は常に「承認してください」と案内していたため、App 側が原因のときは
           案内どおりに操作しても直らず、同じ失敗を繰り返していた。 */}
-      {(status?.missingPermissions?.length ?? 0) > 0 && (
+      {isAdmin && (status?.missingPermissions?.length ?? 0) > 0 && (
         <Notice tone="warn" title={status!.permissionScope === "app"
           ? "GitHub App の設定に権限がありません（承認では直りません）"
           : "GitHub App の権限更新が承認されていません"}>
@@ -674,7 +706,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
           必須権限と同じ強さで出すと「操作が失敗する」と誤読されるので、青い案内にする。
           Vercel の「Deployment was blocked」は Checks ではなく commit status 側に出ることがあり、
           この権限が無いと失敗ですらなく「チェックなし」に見える */}
-      {(status?.optionalMissingPermissions?.length ?? 0) > 0 && (
+      {isAdmin && (status?.optionalMissingPermissions?.length ?? 0) > 0 && (
         <Notice tone="info" title="デプロイの失敗を検知するための権限が不足しています">
           この権限が無くても、閲覧・マージ・リリース反映はこれまでどおり動きます。
           ただし <strong>デプロイが止まっている（blocked）ことを検知できません</strong>。
@@ -700,6 +732,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
 
       {!steps.installed ? (
         <div ref={connectRef}>
+          <OrgWideNote what="GitHub の接続" />
           {/* GitHub側にはインストール済みなのに、こちらに記録が無い状態からの復旧 */}
           {!status?.installed && (status?.unclaimedInstallations?.length ?? 0) > 0 && (
             <div style={{ background: "#F0F9FF", border: "1px solid rgba(2,132,199,0.28)", borderRadius: 12, padding: "16px 18px", marginBottom: 14 }}>
@@ -746,6 +779,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
           {/* ① 接続状態（複数アカウントを接続できる。BRU14-014） */}
           <section ref={connectRef} style={cardStyle}>
             <SectionTitle no="①" title="接続しているGitHubアカウント" />
+            <OrgWideNote what="接続しているアカウント" />
 
             <div style={{ display: "flex", flexDirection: "column" as const, gap: 8 }}>
               {installations.map(inst => (
@@ -755,6 +789,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
                   fallbackRepoCount={installations.length === 1 ? repos.length : null}
                   busy={disconnectingId === inst.installationId}
                   disabled={disconnectingId !== null || connecting}
+                  readOnly={!isAdmin}
                   onManage={handleConnect}
                   onDisconnect={() => handleDisconnect(inst)}
                 />
@@ -763,7 +798,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
 
             {/* GitHub側にはインストール済みなのに、こちらに記録が無いものを足す経路。
                 2つ目以降のアカウントでもコールバックが失敗し得るので、接続済みでも出す */}
-            {(status?.unclaimedInstallations?.length ?? 0) > 0 && (
+            {isAdmin && (status?.unclaimedInstallations?.length ?? 0) > 0 && (
               <div style={{ marginTop: 10, background: "#F0F9FF", border: "1px solid rgba(2,132,199,0.28)", borderRadius: 10, padding: "12px 14px" }}>
                 <p style={{ fontSize: 12, fontWeight: 700, color: "#075985", marginBottom: 8 }}>
                   GitHub 側にインストール済みで、まだ取り込んでいないアカウントがあります
@@ -788,7 +823,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
               </div>
             )}
 
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" as const, marginTop: 12 }}>
+            {isAdmin && <><div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" as const, marginTop: 12 }}>
               <button onClick={handleConnect} disabled={connecting}
                 style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "8px 16px", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "none", background: connecting ? "#9CA3AF" : GITHUB_BLACK, color: "#FFF", cursor: connecting ? "default" : "pointer", whiteSpace: "nowrap" as const }}>
                 <Plus style={{ width: 13, height: 13 }} />
@@ -809,14 +844,14 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
               <br />
               「切断する」を押しても GitHub 上の App インストールは残ります（Dev Ticket 側の接続情報だけを消します）。
               そのアカウントのリポジトリを見ていたプロジェクトだけ GitHub タブが閉じ、他のアカウントのプロジェクトはそのまま使えます。
-            </p>
+            </p></>}
           </section>
 
           {/* ② リポジトリの紐付け */}
           <section ref={linkRef} style={cardStyle}>
-            <SectionTitle no="②" title="プロジェクトとリポジトリの紐付け" />
+            <SectionTitle no="②" title="リポジトリの紐付け" />
             <p style={{ fontSize: 12, color: "#6B6458", marginBottom: 12, lineHeight: 1.7 }}>
-              どのプロジェクトでどのリポジトリを扱うかを設定します。1つのプロジェクトに、リポジトリを何本でも登録できます
+              このプロジェクトで扱うリポジトリを設定します。リポジトリは何本でも登録できます
               （例：フロント・基幹・インフラ）。
               {installations.length > 1 && "接続しているアカウントすべてのリポジトリが並びます。"}
               <br />
@@ -837,41 +872,29 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
               </p>
             )}
 
-            {rows.length > 6 && (
-              <div style={{ position: "relative", marginBottom: 10 }}>
-                <Search style={{ width: 13, height: 13, color: "#B0A9A4", position: "absolute", left: 10, top: 9 }} />
-                <input value={search} onChange={e => setSearch(e.target.value)} placeholder="プロジェクトを検索"
-                  style={{ width: "100%", boxSizing: "border-box" as const, padding: "7px 10px 7px 30px", fontSize: 12, borderRadius: 8, border: "1px solid rgba(26,23,20,0.12)", background: "#F9F8F6", outline: "none" }} />
-              </div>
-            )}
-
             {rows.length === 0 ? (
-              <p style={{ fontSize: 12, color: "#B0A9A4", padding: "16px 0", textAlign: "center" as const }}>プロジェクトがありません。</p>
+              <p style={{ fontSize: 12, color: "#B0A9A4", padding: "16px 0", textAlign: "center" as const }}>プロジェクトを読み込めませんでした。</p>
             ) : (
               <div style={{ border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10, overflow: "visible" }}>
-                {filteredRows.map((r, i) => {
+                {rows.map(r => {
                   const invalid = validateRepoDrafts(toDrafts(r.repos));
-                  const canAdd = repoTableReady || r.repos.length === 0;
+                  // 変える権限が無い人は、今までの設定モーダルと同じく、1本のリポジトリの選び直しまで
+                  const canEditRepos = isAdmin || r.savedCount <= 1;
+                  const canAdd = canEditRepos && (r.repos.length === 0 || (isAdmin && repoTableReady));
                   return (
-                    <div key={r.id} style={{ padding: "10px 12px", borderBottom: i < filteredRows.length - 1 ? "1px solid rgba(26,23,20,0.07)" : "none" }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: r.repos.length ? 8 : 4 }}>
-                        <span style={{ fontSize: 13, color: r.savedCount ? "#059669" : "#C9C4BB", width: 14, textAlign: "center" as const }}>
-                          {r.savedCount ? "✔" : "○"}
-                        </span>
-                        <p style={{ flex: 1, minWidth: 0, fontSize: 13, fontWeight: 700, color: "#1A1714", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{r.name}</p>
-                        {r.savedCount > 0 && <span style={{ fontSize: 10.5, color: "#A09790", flexShrink: 0 }}>{r.savedCount}本</span>}
-                      </div>
-
+                    <fieldset key={r.id} data-repo-links="" disabled={!canEditRepos}
+                      style={{ padding: "10px 12px", margin: 0, border: "none", minWidth: 0, ...(canEditRepos ? {} : { pointerEvents: "none" as const, opacity: 0.7 }) }}>
+                      {r.repos.length === 0 && <p style={{ fontSize: 12, color: "#6B6458" }}>まだリポジトリを登録していません。</p>}
                       {r.repos.length > 0 && (
-                        <div style={{ display: "grid", gridTemplateColumns: "28px 130px 1fr 32px", gap: 8, padding: "0 0 4px 22px", fontSize: 10, fontWeight: 700, color: "#8A837B", letterSpacing: "0.06em" }}>
+                        <div style={{ display: "grid", gridTemplateColumns: REPO_COLS, gap: 8, padding: "0 0 4px", fontSize: 10, fontWeight: 700, color: "#8A837B", letterSpacing: "0.06em" }}>
                           <span style={{ textAlign: "center" as const }}>メイン</span><span>表示名</span><span>リポジトリ</span><span />
                         </div>
                       )}
                       {r.repos.map(x => {
-                        const dup = x.repo ? (repoUsage.get(x.repo) ?? 0) - 1 : 0;
+                        const dup = x.repo ? (repoUsage.get(x.repo) ?? 0) : 0;
                         return (
-                          <div key={x.key} style={{ padding: "3px 0 3px 22px" }}>
-                            <div style={{ display: "grid", gridTemplateColumns: "28px 130px 1fr 32px", gap: 8, alignItems: "center" }}>
+                          <div key={x.key} style={{ padding: "3px 0" }}>
+                            <div style={{ display: "grid", gridTemplateColumns: REPO_COLS, gap: 8, alignItems: "center" }}>
                               <button type="button" onClick={() => handleSetMain(r.id, x.key)}
                                 title={x.isMain ? "メイン（リポジトリの指定が無いときに使う）" : "メインにする"}
                                 aria-pressed={x.isMain}
@@ -893,17 +916,17 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
                       })}
 
                       {invalid && (
-                        <p style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, color: "#DC2626", margin: "4px 0 0 22px" }}>
+                        <p style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, color: "#DC2626", margin: "4px 0 0" }}>
                           <AlertTriangle style={{ width: 11, height: 11, flexShrink: 0 }} />{invalid}
                         </p>
                       )}
 
                       <button type="button" onClick={() => handleAddRepo(r.id)} disabled={!canAdd}
-                        title={canAdd ? undefined : "DB の更新（add_project_github_repos.sql）のあとに、2本目を登録できます"}
-                        style={{ display: "inline-flex", alignItems: "center", gap: 4, margin: "6px 0 0 22px", padding: "5px 10px", fontSize: 11.5, fontWeight: 600, borderRadius: 7, border: "1px dashed rgba(26,23,20,0.20)", background: "#FFF", color: canAdd ? "#4B4540" : "#C9C4BB", cursor: canAdd ? "pointer" : "default" }}>
+                        title={canAdd ? undefined : !isAdmin ? "2本目からは、管理者だけが登録できます" : "DB の更新（add_project_github_repos.sql）のあとに、2本目を登録できます"}
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4, margin: "6px 0 0", padding: "5px 10px", fontSize: 11.5, fontWeight: 600, borderRadius: 7, border: "1px dashed rgba(26,23,20,0.20)", background: "#FFF", color: canAdd ? "#4B4540" : "#C9C4BB", cursor: canAdd ? "pointer" : "default" }}>
                         <Plus style={{ width: 11, height: 11 }} />リポジトリを追加
                       </button>
-                    </div>
+                    </fieldset>
                   );
                 })}
               </div>
@@ -918,17 +941,64 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
 
             <p style={{ fontSize: 11, color: "#A09790", marginTop: 10, lineHeight: 1.7, borderTop: "1px solid rgba(26,23,20,0.06)", paddingTop: 10 }}>
               プルダウンには、GitHub で許可したリポジトリだけが表示されます。
-              目的のリポジトリが無い場合は、①の「リポジトリを追加・変更」から GitHub 側で許可を追加してください。
-              そのリポジトリが別のGitHubアカウント（自分のアカウントや他の Organization）にある場合は、
-              ①の「GitHubアカウントを追加」でそのアカウントを接続してください。
+              {isAdmin ? <>
+                目的のリポジトリが無い場合は、①の「リポジトリを追加・変更」から GitHub 側で許可を追加してください。
+                そのリポジトリが別のGitHubアカウント（自分のアカウントや他の Organization）にある場合は、
+                ①の「GitHubアカウントを追加」でそのアカウントを接続してください。
+              </> : "目的のリポジトリが無い場合は、管理者に依頼してください。"}
               <br />
               リポジトリをすべて削除すると GitHub タブは消えますが、チケットとPRの紐付けデータは保持されます。
             </p>
           </section>
 
-          {/* ③ メンバーの権限 */}
+          {/* ③ マージ前のチェックと本番反映の確認（docs/deploy-verification-design.md 層A・層D） */}
+          <section ref={deployRef} style={cardStyle}>
+            <SectionTitle no="③" title="マージ前のチェックと、本番反映の確認" />
+            <GithubDeployCheckSetting projectId={projectId} reloadKey={repoVersion} onDirtyChange={setDeployDirty}
+              onSaved={() => { if (isAdmin) void loadOverview(); }} />
+
+            {isAdmin && savedRepoCount > 0 && (
+              <div style={{ marginTop: 16, borderTop: "1px solid rgba(26,23,20,0.07)", paddingTop: 14 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" as const, marginBottom: 8 }}>
+                  <p style={{ fontSize: 12, fontWeight: 700, color: "#1A1714" }}>今の反映の状態</p>
+                  <button onClick={() => void loadOverview()} disabled={overviewLoading}
+                    style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 12px", fontSize: 11, fontWeight: 600, borderRadius: 8, border: "1px solid rgba(26,23,20,0.15)", background: "#FFF", color: "#4B4540", cursor: overviewLoading ? "default" : "pointer", opacity: overviewLoading ? 0.6 : 1 }}>
+                    <RefreshCw style={{ width: 10, height: 10 }} />診断を更新{overviewLoading && <BtnSpinner inFlex />}
+                  </button>
+                </div>
+                {overviewLoading && !overview ? (
+                  <p style={{ fontSize: 12, color: "#6B6458", padding: "8px 0" }}><InlineLoading label="診断中" /></p>
+                ) : !overview || overview.rows.length === 0 ? (
+                  <p style={{ fontSize: 12, color: "#6B6458", padding: "8px 0" }}>診断の結果を読み込めませんでした。［診断を更新］を押してください。</p>
+                ) : (
+                  <div style={{ border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10, overflow: "hidden" }}>
+                    {overview.rows.map((r, i) => (
+                      <DeployOverviewRow
+                        key={deployRowKey(r)}
+                        row={r}
+                        last={i === overview.rows.length - 1}
+                        rechecking={recheckingId === deployRowKey(r)}
+                        onRecheck={() => handleRecheckDeploy(r)}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <p style={{ fontSize: 11, color: "#6B7280", marginTop: 10, lineHeight: 1.7, borderTop: "1px solid rgba(26,23,20,0.06)", paddingTop: 10 }}>
+              <strong>ブランチ保護が未設定</strong>のリポジトリでは、チェックが失敗していても GitHub 側はマージを止めません。
+              その場合は上の「マージ前に失敗しているチェックがあるとき」を
+              「理由を入力しないとマージできない」にすると、Dev Ticket 側で同じ関門を作れます。
+              <br />
+              遅れは{DEPLOY_GRACE_LABEL}を過ぎると画面に、{DEPLOY_SLACK_LABEL}を過ぎるとプロジェクトの Slack チャンネルに出ます
+              （Slack通知が有効なプロジェクトのみ）。
+            </p>
+          </section>
+
+          {/* ④ メンバーの権限 */}
           <section ref={permRef} style={cardStyle}>
-            <SectionTitle no="③" title="メンバーの権限" />
+            <SectionTitle no="④" title="メンバーの権限" />
             <div style={{ display: "flex", gap: 8, padding: "10px 13px", background: "#FFFBEB", border: "1px solid rgba(217,119,6,0.22)", borderRadius: 10, marginBottom: 12 }}>
               <AlertTriangle style={{ width: 14, height: 14, color: "#D97706", flexShrink: 0, marginTop: 1 }} />
               <p style={{ fontSize: 12, color: "#92400E", lineHeight: 1.7 }}>
@@ -937,29 +1007,30 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
               </p>
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" as const }}>
+            {isAdmin && <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" as const }}>
               <div>
-                <p style={{ fontSize: 11, fontWeight: 700, color: "#8A837B", letterSpacing: "0.06em", marginBottom: 4 }}>現在の付与状況</p>
+                <p style={{ fontSize: 11, fontWeight: 700, color: "#8A837B", letterSpacing: "0.06em", marginBottom: 4 }}>このプロジェクトでの付与状況</p>
                 <p style={{ fontSize: 13, color: "#1A1714" }}>
                   {grantCounts
                     ? <>マージ可 <strong>{grantCounts.merge}名</strong> ・ 閲覧のみ <strong>{grantCounts.view}名</strong> ・ 権限なし <strong>{grantCounts.none}名</strong></>
                     : <InlineLoading label="集計中" />}
                 </p>
               </div>
-              <button onClick={() => navigate("/permissions")}
+              <button onClick={() => onNavigate("/permissions")}
                 style={{ padding: "8px 16px", fontSize: 12, fontWeight: 600, borderRadius: 9, border: "1px solid rgba(26,23,20,0.15)", background: "#FFF", color: "#1A1714", cursor: "pointer", whiteSpace: "nowrap" as const }}>
                 アサイン計画をひらく →
               </button>
-            </div>
+            </div>}
 
             <p style={{ fontSize: 11, color: "#A09790", marginTop: 10, lineHeight: 1.7 }}>
               GitHub の閲覧・マージ権限は「アサイン計画」でメンバーまたはグループ単位に設定します。
             </p>
           </section>
 
-          {/* ④ リリースノートへの自動反映 */}
-          <section style={cardStyle}>
-            <SectionTitle no="④" title="リリースノートへの自動反映" />
+          {/* ⑤ リリースノートへの自動反映 */}
+          {isAdmin && <section style={cardStyle}>
+            <SectionTitle no="⑤" title="リリースノートへの自動反映" />
+            <OrgWideNote what="［今すぐ反映する］と Webhook" />
             <p style={{ fontSize: 12, color: "#6B6458", marginBottom: 12, lineHeight: 1.8 }}>
               チケットのプルリクエストが本番のブランチへマージされると、
               <strong>「リリース待ち」のチケットを自動で「リリース済み」に</strong>します。
@@ -995,7 +1066,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
                 ))}
                 {(syncResult?.behind ?? 0) > 0 && (
                   <p style={{ fontSize: 11, color: "#B91C1C", marginTop: 3, fontWeight: 600 }}>
-                    本番へ反映されていないプロジェクトが {syncResult!.behind}件あります（下の⑤をご確認ください）。
+                    本番へ反映されていないプロジェクトが {syncResult!.behind}件あります（各プロジェクトの設定の③をご確認ください）。
                   </p>
                 )}
               </div>
@@ -1030,7 +1101,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
             <p style={{ fontSize: 11, color: "#A09790", marginTop: 10, lineHeight: 1.7, borderTop: "1px solid rgba(26,23,20,0.06)", paddingTop: 10 }}>
               既定では、判定に使うのは GitHub 上のPRの状態だけです。
               <strong>本番へのデプロイが止まっていても「リリース済み」になります</strong>。
-              これを防ぐには、下の⑤で本番反映の確認を設定してください。
+              これを防ぐには、上の③で本番反映の確認を設定してください。
               <br />
               前へ進めるのは「リリース待ち」からだけです。他のステータスのチケットは動かしません。
               <br />
@@ -1039,64 +1110,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
               <br />
               未マージのまま閉じたPRは取り下げとみなして無視し、まだ開いているPRが残っているチケットは反映を見送ります。
             </p>
-          </section>
-
-          {/* ⑤ 本番反映の確認（docs/deploy-verification-design.md 層D） */}
-          <section ref={deployRef} style={cardStyle}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" as const, marginBottom: 4 }}>
-              <SectionTitle no="⑤" title="本番反映の確認" />
-              <button onClick={() => void loadOverview()} disabled={overviewLoading}
-                style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 12px", fontSize: 11, fontWeight: 600, borderRadius: 8, border: "1px solid rgba(26,23,20,0.15)", background: "#FFF", color: "#4B4540", cursor: overviewLoading ? "default" : "pointer", opacity: overviewLoading ? 0.6 : 1 }}>
-                <RefreshCw style={{ width: 10, height: 10 }} />診断を更新{overviewLoading && <BtnSpinner inFlex />}
-              </button>
-            </div>
-            <p style={{ fontSize: 12, color: "#6B6458", marginBottom: 12, lineHeight: 1.8 }}>
-              GitHub 上でマージが成功していても、デプロイが止まっていれば本番には何も届きません。
-              その状態はマージの成否からは分からないため、
-              <strong>本番が公開しているバージョン情報を読んで、本番のブランチと突き合わせます</strong>。
-              <br />
-              確認先URLと判定の強さは、各プロジェクトの「設定」ダイアログで指定します。
-            </p>
-
-            {overviewLoading && !overview ? (
-              <p style={{ fontSize: 12, color: "#B0A9A4", padding: "12px 0" }}><InlineLoading label="診断中" /></p>
-            ) : !overview || overview.rows.length === 0 ? (
-              <p style={{ fontSize: 12, color: "#B0A9A4", padding: "12px 0" }}>
-                リポジトリを紐付けたプロジェクトがまだありません。
-              </p>
-            ) : (
-              <div style={{ border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10, overflow: "hidden" }}>
-                <div style={{ display: "grid", gridTemplateColumns: "1.2fr 110px 1fr 92px", gap: 10, padding: "8px 12px", background: "#F9F8F6", borderBottom: "1px solid rgba(26,23,20,0.07)", fontSize: 10, fontWeight: 700, color: "#8A837B", letterSpacing: "0.06em" }}>
-                  <span>プロジェクト</span><span>ブランチ保護</span><span>本番反映</span><span />
-                </div>
-                {overview.rows.map((r, i) => (
-                  <DeployOverviewRow
-                    key={deployRowKey(r)}
-                    row={r}
-                    last={i === overview.rows.length - 1}
-                    rechecking={recheckingId === deployRowKey(r)}
-                    onRecheck={() => handleRecheckDeploy(r)}
-                  />
-                ))}
-              </div>
-            )}
-
-            {/* 打ち切った件数は黙って隠さない。隠すと「全部見た」と読まれる */}
-            {(overview?.truncated ?? 0) > 0 && (
-              <p style={{ fontSize: 11, color: "#B45309", marginTop: 8 }}>
-                プロジェクトが多いため、{overview!.truncated}件は診断していません。
-              </p>
-            )}
-
-            <p style={{ fontSize: 11, color: "#A09790", marginTop: 10, lineHeight: 1.7, borderTop: "1px solid rgba(26,23,20,0.06)", paddingTop: 10 }}>
-              <strong>ブランチ保護が未設定</strong>のリポジトリでは、チェックが失敗していても GitHub 側はマージを止めません。
-              その場合は各プロジェクトの設定で「マージ前に失敗しているチェックがあるとき」を
-              「理由を入力しないとマージできない」にすると、Dev Ticket 側で同じ関門を作れます。
-              <br />
-              遅れは{DEPLOY_GRACE_LABEL}を過ぎると画面に、{DEPLOY_SLACK_LABEL}を過ぎるとプロジェクトの Slack チャンネルに出ます
-              （Slack通知が有効なプロジェクトのみ）。
-            </p>
-          </section>
+          </section>}
         </div>
       )}
     </div>
@@ -1104,6 +1118,9 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
 }
 
 // ── 部品 ─────────────────────────────────────────────────────
+/** リポジトリの行：メイン・表示名・リポジトリ・削除 */
+const REPO_COLS = "28px minmax(0, 130px) minmax(0, 1fr) 32px";
+
 const cardStyle = { background: "#FFF", border: "1px solid #E5E7EB", borderRadius: 12, padding: "18px 20px" } as const;
 
 // サーバー側の閾値（DEPLOY_GRACE_MIN / DEPLOY_SLACK_MIN）と合わせている。
@@ -1141,26 +1158,19 @@ function DeployOverviewRow({ row, last, rechecking, onRecheck }: {
         : d.message ?? "確認できませんでした";
 
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "1.2fr 110px 1fr 92px", gap: 10, padding: "9px 12px", alignItems: "center", borderBottom: last ? "none" : "1px solid rgba(26,23,20,0.05)" }}>
-      <div style={{ minWidth: 0 }}>
-        <p style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, fontSize: 13, fontWeight: 600, color: "#1A1714" }}>
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{row.projectName}</span>
-          {/* リポジトリが2本以上のプロジェクトは、どのリポジトリの行かを表示名で出す */}
-          {row.repoLabel && (
-            <span style={{ fontSize: 10, fontWeight: 700, padding: "1px 7px", borderRadius: 10, background: "#EEF2FF", color: "#4338CA", whiteSpace: "nowrap" as const, flexShrink: 0 }}>
-              {row.isMain ? `★ ${row.repoLabel}` : row.repoLabel}
-            </span>
-          )}
-        </p>
-        <p style={{ fontSize: 10, color: "#A09790", fontFamily: "var(--font-mono)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{row.repo}</p>
+    <div style={{ display: "flex", flexWrap: "wrap" as const, gap: "6px 12px", padding: "9px 12px", alignItems: "center", borderBottom: last ? "none" : "1px solid rgba(26,23,20,0.05)" }}>
+      <div style={{ flex: "1 1 190px", minWidth: 0 }}>
+        {/* リポジトリが2本以上のプロジェクトは、どのリポジトリの行かを表示名で出す */}
+        {row.repoLabel && <p style={{ fontSize: 13, fontWeight: 600, color: "#1A1714" }}>{row.isMain ? `★ ${row.repoLabel}` : row.repoLabel}</p>}
+        <p style={{ fontSize: 11, color: "#6B6458", fontFamily: "var(--font-mono)", wordBreak: "break-all" as const }}>{row.repo}</p>
       </div>
 
       {/* ブランチ保護。未保護＝「失敗していてもマージできる」ので、判定できたときは必ず出す */}
-      <span style={{ fontSize: 11, fontWeight: 700, color: row.branchProtected === null ? "#A09790" : row.branchProtected ? "#059669" : "#D97706" }}>
-        {row.branchProtected === null ? "判定できず" : row.branchProtected ? "✔ 保護あり" : "⚠ 未保護"}
+      <span style={{ fontSize: 11, fontWeight: 700, color: row.branchProtected === null ? "#6B7280" : row.branchProtected ? "#059669" : "#B45309" }}>
+        ブランチ保護：{row.branchProtected === null ? "判定できず" : row.branchProtected ? "あり" : "なし"}
       </span>
 
-      <div style={{ minWidth: 0 }}>
+      <div style={{ flex: "1 1 180px", minWidth: 0 }}>
         <p style={{ fontSize: 12, color, fontWeight: tone === "good" || tone === "muted" ? 500 : 700, lineHeight: 1.5, wordBreak: "break-word" as const }}>
           {text}
         </p>
@@ -1178,7 +1188,7 @@ function DeployOverviewRow({ row, last, rechecking, onRecheck }: {
           今すぐ確認{rechecking && <BtnSpinner />}
         </button>
       ) : (
-        <span style={{ fontSize: 10, color: "#B0A9A4", lineHeight: 1.4 }}>プロジェクト設定で指定</span>
+        <span style={{ fontSize: 11, color: "#6B7280", lineHeight: 1.4 }}>上で指定</span>
       )}
     </div>
   );
@@ -1196,12 +1206,14 @@ function DeployOverviewRow({ row, last, rechecking, onRecheck }: {
  * ＝ 自分のアカウントを新しく足すこともできる。
  * 直リンクは「そのアカウントを管理できる人だけ」と断ったうえで、下に小さく置く。
  */
-function AccountCard({ inst, fallbackRepoCount, busy, disabled, onManage, onDisconnect }: {
+function AccountCard({ inst, fallbackRepoCount, busy, disabled, readOnly, onManage, onDisconnect }: {
   inst: GithubInstallation;
   /** サーバーが件数を返せなかったときの代わり（接続が1つのときだけ意味がある） */
   fallbackRepoCount: number | null;
   busy: boolean;
   disabled: boolean;
+  /** 変える権限が無い人。状態だけを見せる */
+  readOnly: boolean;
   onManage: () => void;
   onDisconnect: () => void;
 }) {
@@ -1230,7 +1242,7 @@ function AccountCard({ inst, fallbackRepoCount, busy, disabled, onManage, onDisc
               : <>GitHub 側でアンインストールされたか、権限が失効しています。</>}
             {inst.connectedAt && ` ・ ${new Date(inst.connectedAt).toLocaleDateString("ja-JP")} に ${inst.connectedByName ?? "―"} が接続`}
           </p>
-          {inst.manageUrl && (
+          {inst.manageUrl && !readOnly && (
             <p style={{ fontSize: 10, color: "#A09790", marginTop: 3, lineHeight: 1.6 }}>
               <a href={inst.manageUrl} target="_blank" rel="noopener noreferrer"
                 style={{ color: "#4B4540", textDecoration: "underline" }}>
@@ -1241,7 +1253,7 @@ function AccountCard({ inst, fallbackRepoCount, busy, disabled, onManage, onDisc
           )}
         </div>
       </div>
-      <div style={{ display: "flex", gap: 8 }}>
+      {!readOnly && <div style={{ display: "flex", flexWrap: "wrap" as const, gap: 8 }}>
         <button onClick={onManage} disabled={disabled}
           style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 12px", fontSize: 12, fontWeight: 600, borderRadius: 7, border: "1px solid rgba(26,23,20,0.15)", background: "#FFF", color: GITHUB_BLACK, cursor: disabled ? "default" : "pointer", opacity: disabled ? 0.6 : 1, whiteSpace: "nowrap" as const }}>
           {ok ? "リポジトリを追加・変更" : "接続し直す"} <ExternalLink style={{ width: 11, height: 11 }} />
@@ -1250,7 +1262,7 @@ function AccountCard({ inst, fallbackRepoCount, busy, disabled, onManage, onDisc
           style={{ padding: "5px 12px", fontSize: 12, fontWeight: 500, borderRadius: 7, border: "1px solid rgba(220,38,38,0.25)", background: "#FEF2F2", color: "#DC2626", cursor: disabled ? "default" : "pointer", opacity: disabled ? 0.6 : 1, whiteSpace: "nowrap" as const }}>
           切断する{busy && <BtnSpinner />}
         </button>
-      </div>
+      </div>}
     </div>
   );
 }
@@ -1311,7 +1323,7 @@ function ConnectCard({ visibility, connecting, copied, onConnect, onCopyUrl }: {
 
       {/* 画面幅を活かすため、広い画面では横2列・狭い画面では自動で縦積みにする */}
       <div style={{ width: "100%", maxWidth: 1240, display: "flex", flexWrap: "wrap" as const, gap: 14, alignItems: "stretch", marginBottom: 22 }}>
-        <div style={{ flex: "1 1 420px", minWidth: 0, background: "#fff", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10, padding: "14px 18px" }}>
+        <div style={{ flex: "1 1 280px", minWidth: 0, background: "#fff", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10, padding: "14px 18px" }}>
           <p style={{ fontSize: 10, fontWeight: 700, color: "#A09790", letterSpacing: "0.08em", textTransform: "uppercase" as const, marginBottom: 10 }}>接続の流れ</p>
           {steps.map((text, i) => (
             <div key={i} style={{ display: "flex", alignItems: "flex-start", gap: 12, padding: "7px 0", borderBottom: i < steps.length - 1 ? "1px solid rgba(26,23,20,0.05)" : "none" }}>
@@ -1331,7 +1343,7 @@ function ConnectCard({ visibility, connecting, copied, onConnect, onCopyUrl }: {
           ))}
         </div>
 
-        <div style={{ flex: "1 1 420px", minWidth: 0, display: "flex", flexDirection: "column" as const, gap: 14 }}>
+        <div style={{ flex: "1 1 280px", minWidth: 0, display: "flex", flexDirection: "column" as const, gap: 14 }}>
           <div style={{ background: "#FFFBEB", border: "1px solid rgba(217,119,6,0.22)", borderRadius: 10, padding: "13px 16px" }}>
             <div style={{ display: "flex", gap: 9 }}>
               <AlertTriangle style={{ width: 14, height: 14, color: "#D97706", flexShrink: 0, marginTop: 2 }} />
