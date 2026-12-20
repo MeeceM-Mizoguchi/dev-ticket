@@ -2937,6 +2937,8 @@ async function applyPullRequestEvent(sb: SupabaseClient, project: any, repo: str
   if (!pr?.number) return;
 
   await autoLink(sb, project.id, repo, [mapPull(pr)]);
+  // 開いているブランチ管理の画面に、読み直すよう知らせる（ENHA2-061-7）
+  if (await flowReady(sb)) await touchFlow(sb, project.id, repo);
   // マージされた知らせのときだけ進める。前にマージしたPRの題名を直しただけで、戻したチケットがまた進むのを防ぐ
   if (action === "closed" && pr.merged_at) {
     await afterFlowMerges(sb, token, {
