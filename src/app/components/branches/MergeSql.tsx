@@ -29,8 +29,8 @@ export interface MergeSql {
   /** チェックが入っていて、SQL も流すマージ先 */
   planFor: (base: string) => SqlPlan | null;
 
-  /** 押したときに、もう一度読み直す。開いたときと違っていれば、一覧を新しくして、止める理由を投げる */
-  recheck: (item: SqlPlanItem) => Promise<SqlPlan>;
+  /** 押したときに、もう一度読み直す。開いたときと違っていれば、一覧を新しくして、止める理由を投げる。merged … もうマージしたものがある（まとめてマージの途中） */
+  recheck: (item: SqlPlanItem, merged?: boolean) => Promise<SqlPlan>;
   /** 読み直した予定のとおりに流す。全部流れたら true */
   run: (plan: SqlPlan, opts: { numbers?: number[]; reason?: string }) => Promise<boolean>;
   /** マージのあとに流す。マージ先を読み直してから流す */
@@ -70,8 +70,8 @@ export async function runSqlFiles(
   return true;
 }
 
-/** items … マージ先と、これから入るもの。中身が変わったら読み直す */
-export function useMergeSql({ projectId, repo, items, locked = false }: { projectId: string; repo: string; items: SqlPlanItem[]; locked?: boolean }): MergeSql {
+/** items … マージ先と、これから入るもの。中身が変わったら読み直す。keep … マージを始めたあと。ブランチを外して items が減っても、チェックをオフに戻さない */
+export function useMergeSql({ projectId, repo, items, locked = false, keep = false }: { projectId: string; repo: string; items: SqlPlanItem[]; locked?: boolean; keep?: boolean }): MergeSql {
   const key = JSON.stringify(items);
   const [loaded, setLoaded] = useState<{ key: string; plans: SqlPlan[]; error: string | null } | null>(null);
   const [on, setOn] = useState<Set<string>>(new Set());
@@ -97,7 +97,8 @@ export function useMergeSql({ projectId, repo, items, locked = false }: { projec
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, repo, key, round, locked]);
   // マージするものが変わったら、チェックはオフに戻す
-  useEffect(() => { setOn(new Set()); }, [key]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { if (!keep) setOn(new Set()); }, [key]);
 
   const ready = !!loaded && loaded.key === key;
   const plans = ready ? loaded!.plans : [];
@@ -114,7 +115,7 @@ export function useMergeSql({ projectId, repo, items, locked = false }: { projec
     setLoaded(v => v && { ...v, plans: v.plans.map(p => (p.base === plan.base ? plan : p)) });
   };
 
-  const recheck = async (item: SqlPlanItem) => {
+  const recheck = async (item: SqlPlanItem, merged = false) => {
     const shown = shownRef.current.get(item.base);
     const now = (await fetchSqlPlans({ projectId, repo, items: [item] })).plans[0];
     const why = !now || !shown ? "SQL を流す DB が決まらなくなりました。"
@@ -124,7 +125,7 @@ export function useMergeSql({ projectId, repo, items, locked = false }: { projec
           : now.files.some(f => !shown.files.some(s => s.path === f.path && s.hash === f.hash)) ? "画面を開いたあとに、流す SQL が変わりました。" : null;
     if (!why) return now;
     if (now) replace(now);
-    throw new Error(`${why}SQL は流していません。マージもしていません。下の一覧を新しくしたので、確かめてから、もう一度押してください。`);
+    throw new Error(`${why}SQL は流していません。${merged ? "残りのマージも" : "マージも"}していません。下の一覧を新しくしたので、確かめてから、もう一度押してください。`);
   };
 
   const run = async (plan: SqlPlan, opts: { numbers?: number[]; reason?: string }) => {

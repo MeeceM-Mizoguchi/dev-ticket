@@ -1,7 +1,7 @@
 // スプリント画面の「ブランチ管理」（ENHA2-061-4）。
 //
 // 左＝マージ元、右＝マージ先の2つの木で、どのチケットがどの親のブランチまで入ったかを見せ、
-// 左のブランチを右へドラッグして次の親へマージする。
+// 左のブランチを右へドラッグして次の親へマージする。チェックを付けると、複数のブランチをまとめてマージできる（KAIZEN202612-055）。
 // 済／未と木の形は GitHub の実際の状態から読む（計算はサーバー）。マージの実行は FlowMergeDialog。
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as RDragEvent, type ReactNode } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
@@ -18,6 +18,7 @@ import type { ProjectSettingsItem } from "@/app/lib/projectSettingsLink";
 import { flowLines, isOnVercel, prevParents, type FlowBranchNode, type FlowKind, type FlowNode, type FlowStopped } from "@/app/lib/githubFlow";
 import type { ProjectGithubRepo, SprintTicket } from "@/app/types";
 import { FlowMergeDialog, type FlowMergeRequest } from "./FlowMergeDialog";
+import { MANY_MAX, type ManyPart } from "./flowMergeMany";
 import { C, Chip, LinkBtn, MONO, Notice, PrimaryBtn, SmallBtn, radioLabel } from "./parts";
 import { ProdUnknownDialog, prodHelpLabel } from "./ProdUnknownDialog";
 import { EnvAddDialog, EnvEditDialog } from "./EnvDialogs";
@@ -106,6 +107,8 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const [onlyNot, setOnlyNot] = useState(false);
   const [showAllNotYet, setShowAllNotYet] = useState(false);
   const [request, setRequest] = useState<FlowMergeRequest | null>(null);
+  /** まとめてマージするために選んだブランチ。at … 選んだときのマージ元とマージ先（変えたら外す） */
+  const [picked, setPicked] = useState<{ at: string; names: string[] }>({ at: "", names: [] });
   const [hoverName, setHoverName] = useState<string | null>(null);
   const [line, setLine] = useState<{ d: string; x1: number; y1: number; x2: number; y2: number } | null>(null);
   const [dragOver, setDragOver] = useState(false);
@@ -228,15 +231,44 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const openPrOf = (name: string) => flow.stopped.find(s => s.source === name && s.state === "open");
   const conflictOf = (name: string) => flow.stopped.find(s => s.source === name && s.state === "conflict");
 
-  const openMerge = (name: string, ids: string[], kind: FlowKind | "env") => {
-    const list = ids.filter(id => !inR(id));
+  /** 1本のブランチで、これから入るチケットと、まだ PR の無いチケット */
+  const partOf = (name: string, ids: string[], kind: FlowKind | "env") => {
     const inside = ids.filter(id => flow.tickets[id]?.branch === name);
     const rest = kind === "dev" ? inside.filter(id => !flow.tickets[id].implemented) : [];
+    return { wbs: wbsOf(ids.filter(id => !inR(id))), unfinished: wbsOf(rest), allUnfinished: rest.length > 0 && rest.length === inside.length };
+  };
+  // 開発ブランチを stg（環境を設定したときは、ほかの環境から進んでくる環境も）に入れるときは、まとめ方を選ぶ
+  const choosesWay = R === "stg" || (flow.configured && flow.envs.includes(R) && prevs.length > 0);
+  const openMerge = (name: string, ids: string[], kind: FlowKind | "env") =>
+    setRequest({ links: [{ from: name, into: R }], choose: kind === "dev" && choosesWay, ...partOf(name, ids, kind) });
+
+  // まとめのブランチは、中の開発ブランチが1つ前の環境に入っていれば、次の環境へ入れられる
+  const canEnter = (ids: string[], kind: FlowKind) => entry.includes(R)
+    || (flow.configured && kind === "bundle" && flow.envs.includes(R) && ids.some(id => prevs.some(p => flow.tickets[id]?.in.includes(p))));
+  // 左から選べるブランチ（ドラッグできる行と同じ）。入れる順番に並べる
+  // … 左が親のときは、その親に入った順（古い順）。「まだ入っていない」のときは、並んでいる順
+  const choices: { name: string; kind: FlowKind; ids: string[] }[] = !canMerge || !rule.ok || rule.unit === "whole" ? []
+    : (rule.unit === "none"
+      ? [...flow.pending.map(b => ({ name: b.name, kind: "dev" as FlowKind, ids: b.ticketIds })), ...openBundles.map(b => ({ name: b.name, kind: "bundle" as FlowKind, ids: b.ticketIds }))]
+        .filter(b => b.ids.length > 0 && canEnter(b.ids, b.kind))
+      : (flow.trees[L] ?? []).filter((n): n is FlowBranchNode => n.type === "branch")
+        .sort((a, b) => String(a.at ?? "").localeCompare(String(b.at ?? "")) || a.name.localeCompare(b.name))
+        .map(n => ({ name: n.name, kind: n.kind, ids: idsOf(n) }))).filter(b => !allIn(b.ids));
+  /** 同じマージ先へのマージが、コンフリクトで止まっている */
+  const blockedBy = (name: string) => flow.stopped.some(s => s.source === name && s.target === R && s.state === "conflict");
+  const free = choices.filter(b => !blockedBy(b.name));
+  const pickAt = `${L}\n${R}`;
+  const chosen = picked.at === pickAt ? free.filter(b => picked.names.includes(b.name)) : [];
+  // マージ元・マージ先を変えた、読み直したらマージ先に入っていた・無くなっていた、ものを選択から外す
+  if (picked.names.length !== chosen.length) setPicked({ at: pickAt, names: chosen.map(b => b.name) });
+  const pick = (name: string, on: boolean) => setPicked({ at: pickAt, names: [...chosen.map(b => b.name).filter(n => n !== name), ...(on ? [name] : [])] });
+  const openMany = () => {
+    if (!chosen.length || chosen.length > MANY_MAX) return;
+    if (chosen.length === 1) { openMerge(chosen[0].name, chosen[0].ids, chosen[0].kind); return; }
+    const many: ManyPart[] = chosen.map(b => ({ name: b.name, kind: b.kind, ...partOf(b.name, b.ids, b.kind) }));
     setRequest({
-      links: [{ from: name, into: R }], wbs: wbsOf(list),
-      // 開発ブランチを stg（環境を設定したときは、ほかの環境から進んでくる環境も）に入れるときは、まとめ方を選ぶ
-      choose: kind === "dev" && (R === "stg" || (flow.configured && flow.envs.includes(R) && prevs.length > 0)),
-      unfinished: wbsOf(rest), allUnfinished: rest.length > 0 && rest.length === inside.length,
+      links: many.map(p => ({ from: p.name, into: R })), many, wbs: Array.from(new Set(many.flatMap(p => p.wbs))),
+      choose: choosesWay && many.some(p => p.kind === "dev"),
     });
   };
   const retry = (s: FlowStopped, fix = false) => setRequest({
@@ -324,6 +356,8 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
     const drag = o.canDrag && !done && rule.ok && canMerge;
     const lit = !!line && hoverName === o.name;
     const conflict = o.side === "left" ? conflictOf(o.name) : undefined;
+    const check = drag && choices.some(b => b.name === o.name);
+    const stuck = check && blockedBy(o.name);
     return (
       <div draggable={drag} onDragStart={drag ? e => startDrag(e, { kind: "branch", name: o.name }) : undefined}
         data-bside={o.side} data-bname={o.name}
@@ -332,10 +366,16 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
         style={{ marginLeft: 8, background: o.dashed ? "#FFF" : done ? "#F6F5F3" : "#F3F1EE", border: o.dashed ? "1.5px dashed #CFCAC3" : `1px solid ${C.line}`, borderRadius: 8, padding: "5px 8px", cursor: drag ? "grab" : "default", opacity: done && !lit ? 0.7 : 1,
           boxShadow: lit ? `0 0 0 2px ${C.blue}` : "none", transition: "box-shadow .15s, opacity .15s" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {check && (
+            <input type="checkbox" checked={chosen.some(b => b.name === o.name)} disabled={stuck} onChange={e => pick(o.name, e.target.checked)}
+              aria-label={`${o.name} をまとめてマージに選ぶ`} title={stuck ? "止まっているマージから進めてください" : "まとめてマージするブランチに選びます"}
+              style={{ width: 15, height: 15, margin: 0, flexShrink: 0, accentColor: C.green, cursor: stuck ? "not-allowed" : "pointer" }} />
+          )}
           <span style={{ display: "flex", alignItems: "center", gap: "2px 8px", flexWrap: "wrap", flex: 1, minWidth: 0 }}>
           <span style={{ fontSize: 12, fontWeight: 700, fontFamily: MONO, color: C.text, wordBreak: "break-all" }}>┐ {o.name}</span>
           {o.kind === "bundle" ? <Chip tone="teal">まとめ</Chip> : o.kind === "dev" ? <Chip tone="blue">開発</Chip> : null}
           <span style={{ fontSize: 10.5, color: C.sub }}>{o.sub}</span>
+          {stuck && <span style={{ fontSize: 10.5, color: C.amber }}>止まっているマージから進めてください</span>}
           </span>
           {conflict && <Chip tone="amber">{conflict.target} へのマージが停止中</Chip>}
           {o.side === "left" && L !== NONE && o.ids.length > 0 && rule.ok && (done ? <Chip tone="gray">{R} に済</Chip> : <Chip tone="amber">{R} に未</Chip>)}
@@ -417,9 +457,6 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const subHeading = (t: string) => <div style={{ fontSize: 11.5, fontWeight: 700, color: C.text, margin: "10px 0 6px" }}>{t}</div>;
   const none = <div style={{ fontSize: 11.5, color: C.sub, padding: "0 0 4px 4px" }}>ありません</div>;
   const noneBody = () => {
-    // まとめのブランチは、中の開発ブランチが1つ前の環境に入っていれば、次の環境へ入れられる
-    const canEnter = (ids: string[], kind: FlowKind) => entry.includes(R)
-      || (flow.configured && kind === "bundle" && flow.envs.includes(R) && ids.some(id => prevs.some(p => flow.tickets[id]?.in.includes(p))));
     const openRow = (name: string, ids: string[], kind: FlowKind) => {
       const pr = openPrOf(name);
       return branchOf(`open-${name}`,
@@ -451,6 +488,20 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
       </>
     );
   };
+
+  /** 1本以上選んだときに、一覧の上に出す操作 */
+  const pickBar = chosen.length > 0 && (
+    <div data-pick-bar="" style={{ background: C.card, border: `1px solid ${C.line}`, borderRadius: 10, padding: "8px 12px", marginBottom: 10 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <span style={{ fontSize: 12.5, fontWeight: 700, color: C.text, marginRight: 4 }}>{chosen.length}本を選択中</span>
+        <SmallBtn onClick={() => setPicked({ at: pickAt, names: free.map(b => b.name) })} disabled={chosen.length === free.length}>すべて選ぶ</SmallBtn>
+        <SmallBtn onClick={() => setPicked({ at: pickAt, names: [] })}>選択を外す</SmallBtn>
+        <span style={{ flex: 1 }} />
+        <PrimaryBtn onClick={openMany} disabled={chosen.length > MANY_MAX}>{R} へまとめてマージ</PrimaryBtn>
+      </div>
+      {chosen.length > MANY_MAX && <p role="alert" style={{ fontSize: 11.5, color: C.red, marginTop: 6 }}>一度にマージできるのは {MANY_MAX}本までです。{chosen.length - MANY_MAX}本の選択を外してください。</p>}
+    </div>
+  );
 
   const parentOptions = parents.map(b => ({ value: b, label: b === flow.prod.branch ? `${b}（本番）` : b }));
   // つなぐ DB を選べるのは、Vercel で動いている環境だけ。本番では変えられない。反映待ちの間は、今公開しているブランチも本番として扱う
@@ -523,7 +574,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
       </>)}
 
       <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 10, fontSize: 12 }}>
-        <span style={{ color: C.sub }}>左のブランチの行を右へドラッグすると、右のブランチにマージします。チケットを押すと、詳細を開きます。</span>
+        <span style={{ color: C.sub }}>左のブランチの行を右へドラッグすると、右のブランチにマージします。{canMerge && "チェックを付けると、複数のブランチをまとめてマージできます。"}チケットを押すと、詳細を開きます。</span>
         <span style={{ flex: 1 }} />
         <label style={{ ...radioLabel, whiteSpace: "nowrap" }}><input type="checkbox" checked={onlyNot} onChange={e => setOnlyNot(e.target.checked)} style={{ accentColor: C.green }} />右に入っていない（未）だけを表示</label>
       </div>
@@ -540,6 +591,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
         )}
         <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) 44px minmax(0,1fr)", alignItems: "stretch" }}>
           <Pane title="マージ元" select={<CustomSelect value={L} options={[{ value: NONE, label: noneLabel }, ...parentOptions]} onChange={setLeft} />}>
+            {pickBar}
             {L === NONE ? noneBody() : trunk(L, whole ? wholePanel() : trunkBody(L, "left"))}
           </Pane>
 
