@@ -4,10 +4,14 @@ import type { Sprint, SprintTicket } from "@/app/types";
 import { daysBetween, formatDate, getSprintStatusMeta, sprintProgress, getTicketStatusMeta, computeSprintStatus } from "@/app/lib/helpers";
 import { usePlan } from "@/app/contexts/PlanContext";
 import { PlanTooltip } from "@/app/components/shared/PlanTooltip";
+import { EdgeNote } from "@/app/components/shared/EdgeNote";
+import { actualSpan, closeDateOf, TERMINAL, type ActualSpan } from "@/app/lib/actualSpan";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { CreateTicketMenu, useCreateTicketMenu, buildCreateTicketDisabled, type BulkCreateMode } from "@/app/components/sprints/CreateTicketMenu";
 
+/** チケットの行の高さ。左の欄と右の線の行で同じ値を使う */
+const TICK_ROW_H = 30;
 const LOCAL_STORAGE_KEY = "sprint_accordion_states";
 
 /** 一括作成の直後に強調表示する行の背景色 */
@@ -191,7 +195,7 @@ export function SprintGanttView({ sprints, onSelectTicket, onCreateTicket, onBul
     return ys;
   }, [calDays]);
 
-  const LEFT_W = 240, ROW_H = 44, TICK_ROW_H = 30;
+  const LEFT_W = 240, ROW_H = 44;
   const YEAR_H = 22, MON_H = 24, DAY_H = 20;
 
   return (
@@ -366,54 +370,19 @@ export function SprintGanttView({ sprints, onSelectTicket, onCreateTicket, onBul
                     )}
                   </div>
                   {isExp && sprint.tickets.filter(t => !t.parentId).map(t => {
-                    const tsm = getTicketStatusMeta(t.status);
-                    const hasBar = !!(t.startDate && t.dueDate);
-                    const tL = t.startDate ? getLeft(t.startDate) : 0;
-                    const tW = hasBar ? getWidth(t.startDate, t.dueDate) : 0;
                     const children = sprint.tickets.filter(c => c.parentId === t.id);
                     const isTicketExpanded = expandedTickets.has(t.id);
 
-                    const isCompleted = ["done", "closed", "waiting-release", "released"].includes(t.status);
-                    const displayProgress = (t.status === "on-hold" || t.status === "withdrawn") ? 0 : isCompleted ? 100 : t.progress;
-
                     return (
                       <div key={t.id}>
-                        <div style={{ height: TICK_ROW_H, borderBottom: "1px solid rgba(26,23,20,0.03)", position: "relative", background: bulkHighlight.has(t.wbs) ? BULK_HL_BG : "rgba(26,23,20,0.012)" }}>
-                          {hasBar && (
-                            <div style={{ position: "absolute", left: tL, top: "50%", transform: "translateY(-50%)", display: "flex", alignItems: "center", gap: 4, zIndex: 1 }}>
-                              <div style={{ width: tW, height: 12, borderRadius: 3, background: tsm.color + "25", border: `1px solid ${tsm.color}50`, overflow: "hidden", flexShrink: 0, position: "relative" }}>
-                                <div style={{ height: "100%", width: `${displayProgress}%`, background: tsm.color + "55", borderRadius: 2 }} />
-                              </div>
-                              <span style={{ fontSize: 8, fontFamily: "var(--font-mono)", color: "#9E9690", whiteSpace: "nowrap" as const }}>{formatDate(t.dueDate)}</span>
-                              <span style={{ fontSize: 8, fontWeight: 700, padding: "1px 4px", borderRadius: 8, background: tsm.bg, color: tsm.color, whiteSpace: "nowrap" as const }}>{tsm.label}</span>
-                            </div>
-                          )}
-                          {!hasBar && (
-                            <div style={{ position: "absolute", left: 8, top: "50%", transform: "translateY(-50%)", fontSize: 8, color: "#D5D0CB", fontStyle: "italic" }}>日程未設定</div>
-                          )}
+                        <div style={{ height: TICK_ROW_H, borderBottom: "1px solid rgba(26,23,20,0.03)", position: "relative", display: "flex", alignItems: "center", background: bulkHighlight.has(t.wbs) ? BULK_HL_BG : "rgba(26,23,20,0.012)" }}>
+                          <TicketBars t={t} actual={actualSpan(t)} minDate={minDate} dayW={DAY_W} />
                         </div>
                         {children.length > 0 && isTicketExpanded && children.map(child => {
-                          const ctsm = getTicketStatusMeta(child.status);
-                          const cHasBar = !!(child.startDate && child.dueDate);
-                          const cL = child.startDate ? getLeft(child.startDate) : 0;
-                          const cW = cHasBar ? getWidth(child.startDate, child.dueDate) : 0;
-
-                          const isChildCompleted = ["done", "closed", "waiting-release", "released"].includes(child.status);
-                          const childDisplayProgress = (child.status === "on-hold" || child.status === "withdrawn") ? 0 : isChildCompleted ? 100 : child.progress;
-
                           return (
-                            <div key={child.id} style={{ height: TICK_ROW_H, borderBottom: "1px solid rgba(26,23,20,0.03)", position: "relative", background: bulkHighlight.has(child.wbs) ? BULK_HL_BG : "rgba(5,150,105,0.02)" }}>
-                              {cHasBar && (
-                                <div style={{ position: "absolute", left: cL, top: "50%", transform: "translateY(-50%)", display: "flex", alignItems: "center", gap: 4, zIndex: 1 }}>
-                                  <div style={{ width: cW, height: 9, borderRadius: 3, background: ctsm.color + "20", border: `1px solid ${ctsm.color}40`, overflow: "hidden", flexShrink: 0, position: "relative" }}>
-                                    <div style={{ height: "100%", width: `${childDisplayProgress}%`, background: ctsm.color + "50", borderRadius: 2 }} />
-                                  </div>
-                                  <span style={{ fontSize: 7, fontFamily: "var(--font-mono)", color: "#B0A9A4", whiteSpace: "nowrap" as const }}>{formatDate(child.dueDate)}</span>
-                                </div>
-                              )}
-                              {!cHasBar && (
-                                <div style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", fontSize: 7, color: "#D5D0CB", fontStyle: "italic" }}>日程未設定</div>
-                              )}
+                            <div key={child.id} style={{ height: TICK_ROW_H, borderBottom: "1px solid rgba(26,23,20,0.03)", position: "relative", display: "flex", alignItems: "center", background: bulkHighlight.has(child.wbs) ? BULK_HL_BG : "rgba(5,150,105,0.02)" }}>
+                              {/* 完了日時が無い子は、親の完了日を使う */}
+                              <TicketBars t={child} child actual={actualSpan(child, closeDateOf(t))} minDate={minDate} dayW={DAY_W} />
                             </div>
                           );
                         })}
@@ -441,5 +410,57 @@ export function SprintGanttView({ sprints, onSelectTicket, onCreateTicket, onBul
         />
       )}
     </div>
+  );
+}
+
+// 親チケット・子チケットの線の見た目。planH2・actualH は、予定と実績を上下2段に並べるときの高さ（タイムラインと同じ）
+const BAR_LOOK = {
+  ticket: { planH: 12, planH2: 10, actualH: 7, font: 8, date: "#9E9690", bg: "25", border: "50", fill: "55" },
+  child: { planH: 9, planH2: 8, actualH: 6, font: 7, date: "#B0A9A4", bg: "20", border: "40", fill: "50" },
+} as const;
+
+/** チケット1行の線。予定（開始日〜期限日）と実績（着手〜完了）の両方があれば、上に予定・下に実績の2段にする */
+function TicketBars({ t, child = false, actual, minDate, dayW }: {
+  t: SprintTicket; child?: boolean; actual: ActualSpan | null;
+  /** カレンダーの最初の日 */
+  minDate: string; dayW: number;
+}) {
+  const look = BAR_LOOK[child ? "child" : "ticket"];
+  const sm = getTicketStatusMeta(t.status);
+  const left = (d: string) => Math.max(0, daysBetween(minDate, d)) * dayW;
+  const width = (s: string, e: string) => Math.max((daysBetween(s, e) + 1) * dayW, 2);
+
+  // 実績がすべてカレンダーより前なら、線の代わりに左端の注記を出す
+  const before = !!actual && actual.end < minDate;
+  // 予定もすべて前のときは、1月に誤った線を出さない（予定だけのチケットは今までどおり）
+  const hasPlan = !!(t.startDate && t.dueDate) && !(before && t.dueDate < minDate);
+  const two = hasPlan && !!actual;
+  const planH = two ? look.planH2 : look.planH;
+  const progress = t.status === "on-hold" || t.status === "withdrawn" ? 0 : TERMINAL.includes(t.status) ? 100 : t.progress;
+  const mono = { fontSize: look.font, fontFamily: "var(--font-mono)", whiteSpace: "nowrap" } as const;
+
+  return (
+    <>
+      {hasPlan && (
+        <div style={{ position: "absolute", left: left(t.startDate), display: "flex", alignItems: "center", gap: 4, zIndex: 1,
+          ...(two ? { top: TICK_ROW_H / 2 - planH - 1, height: planH, lineHeight: 1 } : { top: "50%", transform: "translateY(-50%)" }) }}>
+          <div style={{ width: width(t.startDate, t.dueDate), height: planH, borderRadius: 3, background: sm.color + look.bg, border: `1px solid ${sm.color}${look.border}`, overflow: "hidden", flexShrink: 0, position: "relative" }}>
+            <div style={{ height: "100%", width: `${progress}%`, background: sm.color + look.fill, borderRadius: 2 }} />
+          </div>
+          <span style={{ ...mono, color: look.date }}>{formatDate(t.dueDate)}</span>
+          {!child && <span style={{ fontSize: 8, fontWeight: 700, padding: "1px 4px", borderRadius: 8, background: sm.bg, color: sm.color, whiteSpace: "nowrap" }}>{sm.label}</span>}
+        </div>
+      )}
+      {actual && !before && (
+        <div data-actual="" style={{ position: "absolute", left: left(actual.start), top: two ? TICK_ROW_H / 2 + 1 : (TICK_ROW_H - look.actualH) / 2, height: look.actualH, lineHeight: 1, display: "flex", alignItems: "center", gap: 4, zIndex: 2 }}>
+          {/* カレンダーより前から始まるものは、範囲の中だけ線を出す。完了日を親から借りているものは、点線で薄くして区別する */}
+          <div style={{ width: width(actual.start < minDate ? minDate : actual.start, actual.end), height: look.actualH, borderRadius: 2, flexShrink: 0,
+            background: sm.color + (actual.fallback ? "66" : "CC"), border: `1px ${actual.fallback ? "dotted" : "solid"} ${sm.color}` }} />
+          <span style={{ ...mono, color: "#9E9690" }}>実 {formatDate(actual.end)}{actual.fallback ? "（親）" : ""}</span>
+        </div>
+      )}
+      {before && <EdgeNote side="left" offsetY={two ? 8 : 0}>◀ {formatDate(actual.start)} – {formatDate(actual.end)}</EdgeNote>}
+      {!hasPlan && !actual && <EdgeNote side="left" italic>日程未設定</EdgeNote>}
+    </>
   );
 }
