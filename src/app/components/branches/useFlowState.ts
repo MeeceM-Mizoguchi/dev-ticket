@@ -4,7 +4,7 @@
 // 読み直すのは、画面を開いたとき・［読み直す］・マージの直後・GitHub から PR の知らせが届いたとき。
 // PR の知らせは github_flow_repos.changed_at が進むことで分かる（GitHub は呼ばずに、その1行だけを見る）。
 import { useCallback, useEffect, useRef, useState } from "react";
-import { fetchFlowState, type FlowState } from "@/app/lib/githubFlow";
+import { fetchFlowState, type FlowState, type FlowUrls } from "@/app/lib/githubFlow";
 import { supabase } from "@/lib/supabase";
 
 /** PR の知らせが届いたかを見る間隔 */
@@ -20,6 +20,8 @@ export interface FlowStateHook {
   reloading: boolean;
   /** fresh … 本番のブランチも GitHub のデプロイの記録から決め直す */
   load: (opts?: { fresh?: boolean }) => Promise<void>;
+  /** 環境の URL を保存したあと、GitHub を読み直さずにその場で差し替える */
+  applyUrls: (next: FlowUrls) => void;
 }
 
 export function useFlowState(projectId: string, repo: string | null): FlowStateHook {
@@ -51,6 +53,11 @@ export function useFlowState(projectId: string, repo: string | null): FlowStateH
     }
   }, [projectId, repo]);
 
+  // changedAt も進める。自分の保存を「ほかの人の変更」と見て読み直さないようにする
+  const applyUrls = useCallback((next: FlowUrls) => {
+    setFlow(prev => prev && { ...prev, urls: next.urls, envUrls: next.envUrls, changedAt: next.changedAt ?? prev.changedAt });
+  }, []);
+
   // リポジトリを切り替えたら、前のリポジトリの木を残さない
   useEffect(() => {
     setFlow(null); setStatus("loading"); setError(null);
@@ -73,5 +80,5 @@ export function useFlowState(projectId: string, repo: string | null): FlowStateH
     return () => { alive = false; window.clearInterval(id); };
   }, [ready, seen, projectId, repo, load]);
 
-  return { flow, status, error, reloading, load };
+  return { flow, status, error, reloading, load, applyUrls };
 }

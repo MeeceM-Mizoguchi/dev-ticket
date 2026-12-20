@@ -47,8 +47,8 @@ import crypto from "crypto";
 import dns from "dns";
 import { authenticateApiKey, SCOPE_LABEL, type ApiKeyRow } from "../_lib/apiKeyAuth.js";
 import {
-  addFlowTickets, commitsOf, edgesOf, FIX_BRANCH_RE, FLOW_PARENTS, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, knownInside, loadFlowRows, lowerParents,
-  markImplemented, needsFixBranch, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readParents, releaseFlowTickets, saveFlowBranch,
+  addFlowTickets, commitsOf, edgesOf, FIX_BRANCH_RE, FLOW_PARENTS, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, knownInside, loadEnvUrls, loadFlowRows, lowerParents,
+  markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readParents, releaseFlowTickets, saveEnvUrl, saveFlowBranch,
   saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, walkEntries, type FlowBranchRow, type FlowGh, type FlowMergeRow,
 } from "../_lib/githubFlow.js";
 
@@ -2197,6 +2197,7 @@ export default async function handler(req: any, res: any) {
       case "commits":  return await handleCommits(sb, caller, req, res);
       case "branches": return await handleBranches(sb, caller, req, res);
       case "flow-state": return await handleFlowState(sb, caller, req, res);
+      case "flow-url":   return await handleFlowUrl(sb, caller, req, res);
       case "flow-reserve": return await handleFlowReserve(sb, caller, req, res);
       case "flow-bundle": return await handleFlowBundle(sb, caller, req, res);
       case "flow-pull":  return await handleFlowPull(sb, caller, req, res);
@@ -5287,6 +5288,8 @@ async function prodBranchOf(
  * SQL（supabase/add_github_branch_flow.sql）を当てる前は { ready: false } だけを返す。
  * light  … PRの記録だけで求め、コミットの比較をしない（AIで実装のモーダル用）
  * reload … 本番のブランチも決め直す（画面の「読み直す」）
+ * urls    … 環境の URL。登録したもの（envUrls）を優先し、無ければデプロイの記録の URL
+ * envUrls … 登録した URL だけ。null なら DB の準備がまだなので、画面は登録の入口を出さない
  * prod.branch が null … デプロイの記録からは分からない。判定には既定ブランチを使い（releaseBranch）、
  *                       画面は prod.help から直し方か理由を出す
  */
@@ -5294,8 +5297,10 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
   const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
   if (!await flowReady(sb)) return res.status(200).json({ ready: false });
   // 読んでいる間に知らせが来ても見落とさないよう、目印は GitHub を読む前の値を返す
-  const { data: mark } = await sb.from("github_flow_repos").select("changed_at")
-    .eq("project_id", ctx.id).eq("repo", ctx.repo).maybeSingle();
+  const [{ data: mark }, envUrls] = await Promise.all([
+    sb.from("github_flow_repos").select("changed_at").eq("project_id", ctx.id).eq("repo", ctx.repo).maybeSingle(),
+    loadEnvUrls(sb, ctx.id, ctx.repo),
+  ]);
 
   const token = await installationToken(ctx.installationId);
   const defaultBranch = await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
@@ -5306,11 +5311,39 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
   return res.status(200).json({
     ready: true, repo: ctx.repo, parents, defaultBranch,
     simple: parents.length === 1,
-    prod: { branch: prod.branch, help: prod.help }, releaseBranch: prod.branch ?? defaultBranch, urls: prod.urls,
+    prod: { branch: prod.branch, help: prod.help }, releaseBranch: prod.branch ?? defaultBranch,
+    urls: { ...prod.urls, ...envUrls }, envUrls,
     // 本番のブランチに入ったあと、反映を確かめてからクローズにするか（層B）
     layerB: ctx.deployCheckMode === "gate",
     ...flow.view, stopped: flow.stopped, partial: flow.partial,
     changedAt: (mark as any)?.changed_at ?? null,
+  });
+}
+
+/**
+ * POST /api/github/flow-url { projectId, repo?, branch, url }
+ *
+ * 親のブランチ（dev・stg・main・production）の環境の URL を登録する（KAIZEN202612-045）。url が空なら登録を消す。
+ * 変えられるのは、プロジェクト設定・環境メモと同じく、プロジェクトを開ける人。
+ */
+async function handleFlowUrl(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { repo: body.repo });
+  const parsed = parseEnvUrl(body.url);
+  if ("error" in parsed) throw new HttpError(400, parsed.error);
+  const branch = String(body.branch ?? "").trim();
+  const current = await flowReady(sb) ? await loadEnvUrls(sb, ctx.id, ctx.repo) : null;
+  if (!current) {
+    throw new HttpError(409, "環境の URL を登録する準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。");
+  }
+  const token = await installationToken(ctx.installationId);
+  const parents = await readParents(repoGh(token, ctx.repo), await defaultBranchOf(token, ctx.repo, ctx.defaultBranch));
+  if (!parents.has(branch)) throw new HttpError(400, `「${branch}」は、このリポジトリの親のブランチではありません。`);
+
+  const saved = await saveEnvUrl(sb, ctx.id, ctx.repo, current, branch, parsed.url);
+  return res.status(200).json({
+    ok: true, envUrls: saved.envUrls, urls: { ...saved.recordUrls, ...saved.envUrls }, changedAt: saved.changedAt,
   });
 }
 

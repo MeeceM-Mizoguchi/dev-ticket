@@ -50,8 +50,10 @@ export interface FlowState {
   prod: { branch: string | null; help: FlowProdHelp | null };
   /** リリースの判定に使うブランチ（本番のブランチ。分からなければ既定ブランチ） */
   releaseBranch: string;
-  /** 親のブランチ → 確認先のURL */
+  /** 親のブランチ → 環境のURL。登録したものを優先し、無ければ GitHub のデプロイの記録のもの */
   urls: Record<string, string>;
+  /** 登録したURLだけ。無ければ（null）DB の準備がまだなので、登録の入口を出さない */
+  envUrls?: Record<string, string> | null;
   layerB: boolean;
   /** キーはチケットの id */
   tickets: Record<string, FlowTicketState>;
@@ -72,6 +74,22 @@ export function reachesProd(flow: Pick<FlowState, "parents" | "releaseBranch">, 
   const prod = flow.parents.indexOf(flow.releaseBranch);
   return branch === flow.releaseBranch || (prod >= 0 && flow.parents.indexOf(branch) >= prod);
 }
+
+/** 登録できない URL なら、その理由。空は「登録を消す」なので通す（サーバーの parseEnvUrl と同じ判定） */
+export function envUrlError(raw: string): string | null {
+  const url = raw.trim();
+  if (!url) return null;
+  const bad = "URL は http:// か https:// で始まる形で入力してください。";
+  if (!/^https?:\/\//i.test(url) || /\s/.test(url)) return bad;
+  if (url.length > 2000) return "URL は 2000 文字までです。";
+  try { return new URL(url).hostname ? null : bad; } catch { return bad; }
+}
+
+/** 親のブランチの環境の URL を登録する。url が空なら登録を消す */
+export function saveFlowUrl(p: { projectId: string; repo: string; branch: string; url: string }) {
+  return callGithub<{ ok: true } & FlowUrls>("flow-url", { body: p });
+}
+export type FlowUrls = { urls: Record<string, string>; envUrls: Record<string, string>; changedAt: string | null };
 
 /** AIで実装で選んだブランチと、そこで実装するチケットを記録する（GitHub には何も作らない） */
 export function reserveFlowBranch(p: {
