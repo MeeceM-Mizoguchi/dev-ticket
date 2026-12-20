@@ -1,6 +1,6 @@
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import type { ProjectFile } from "@/app/types";
-import { stageProjectFile, registerStagedFile, type GoogleAppKind, type GoogleCreateKind, type SendOptions } from "@/app/lib/projectFiles";
+import { fetchFileWithRetry, stageProjectFile, registerStagedFile, type GoogleAppKind, type GoogleCreateKind, type SendOptions } from "@/app/lib/projectFiles";
 import { openPendingTab } from "@/app/lib/pendingTab";
 
 // Googleドライブ連携のクライアント側入口（設計: docs/google-drive-integration-design.md）
@@ -185,6 +185,21 @@ export function convertExistingFile(fileId: string): Promise<CreateResult> {
  */
 export function exportGoogleToOffice(fileId: string): Promise<{ file: unknown; fileName: string }> {
   return postApi<{ file: unknown; fileName: string }>("export-office", { fileId });
+}
+
+/**
+ * Googleドライブ上のファイルの中身を受け取る（フォルダごとダウンロード用。ENHA2-058）。
+ * スプレッドシート・ドキュメント・スライドは Office 形式になる。
+ * 中身はサーバーが一時的に置いた場所から取り、受け取ったら消してもらう。
+ */
+export async function fetchGoogleFileBytes(fileId: string): Promise<Uint8Array> {
+  const { url, path } = await postApi<{ url: string; path: string }>("download-temp", { fileId });
+  try {
+    return new Uint8Array(await (await fetchFileWithRetry(url)).arrayBuffer());
+  } finally {
+    // 消せなくても、次にだれかがダウンロードしたときにサーバーが片付ける
+    void postApi("download-temp-done", { path }).catch(() => undefined);
+  }
 }
 
 export interface ImportResult {

@@ -44,6 +44,7 @@ import {
   type GoogleDriveProjectConfig, type GoogleDriveMode, type TrashResult,
 } from "@/app/lib/googleDrive";
 import { GoogleAppsButton } from "@/app/components/files/GoogleAppsButton";
+import { useFolderZip } from "@/app/components/files/useFolderZip";
 import { useGoogleLinkGate } from "@/app/hooks/useGoogleLinkGate";
 import { FileKindIcon } from "@/app/components/files/FileKindIcon";
 import { BlockingSpinner } from "@/app/components/shared/BlockingSpinner";
@@ -420,6 +421,9 @@ export function FileBoxPage() {
   // BRU17-028 Googleアカウントを紐づけていない人には、Googleファイルを開く前に紐づけるかを尋ねる
   const googleLinkGate = useGoogleLinkGate();
   const guardGoogleOpen = googleLinkGate.guard;
+
+  // ENHA2-058 フォルダの中のファイルを、1つの ZIP にまとめてダウンロードする
+  const folderZip = useFolderZip();
 
   // ── Drive 側の変更の取り込み ─────────────────────────────
   // Google の画面で名前を変えても DevTicket は気づけないので、こちらから取りに行く。
@@ -1436,6 +1440,11 @@ export function FileBoxPage() {
                       style={{ background: "none", border: "none", cursor: "pointer", color: "#C9C4BB", padding: 5, display: "flex", alignItems: "center", flexShrink: 0 }}>
                       <Link2 style={{ width: 13, height: 13 }} />
                     </button>
+                    {/* 中のフォルダの形のまま、1つの ZIP にまとめる（ENHA2-058） */}
+                    <button onClick={e => { e.stopPropagation(); void folderZip.start(f); }} title="フォルダごとダウンロード（ZIP）" aria-label="フォルダごとダウンロード（ZIP）"
+                      style={{ background: "none", border: "none", cursor: "pointer", color: "#C9C4BB", padding: 5, display: "flex", alignItems: "center", flexShrink: 0 }}>
+                      <Download style={{ width: 13, height: 13 }} />
+                    </button>
                     {/* ドラッグせずに、移動先のフォルダを選んで移す（BRU22-001） */}
                     <button onClick={e => { e.stopPropagation(); setMoveTarget(f); }} title="移動" aria-label="移動"
                       style={{ background: "none", border: "none", cursor: "pointer", color: "#C9C4BB", padding: 5, display: "flex", alignItems: "center", flexShrink: 0 }}>
@@ -1617,6 +1626,7 @@ export function FileBoxPage() {
       {convertingOpen && <BlockingSpinner label="Google形式にコピーしています" />}
       {exportingOffice && <BlockingSpinner label={`${OFFICE_APP_LABEL[exportingOffice]}に変換しています`} />}
       {googleLinkGate.dialog}
+      {folderZip.dialog}
       {previewTarget && (
         <FileViewerModal file={previewTarget} onClose={closePreview}
           onDownload={handleDownload} onOpenInApp={handleOpenInApp}
