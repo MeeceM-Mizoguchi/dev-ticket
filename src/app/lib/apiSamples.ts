@@ -89,7 +89,7 @@ export const SAMPLE_KINDS: { id: SampleKind; label: string; endpoint: string; pe
     id: "merge", label: "マージ", endpoint: "POST /api/github/ticket-merge",
     permission: "すべて",
     notes: [
-      "そのチケットに紐づいたPRだけを、bot 名義で Squash マージします（dev・stg のあるリポジトリではマージコミット）。紐づいていないPRの番号は 400 になります",
+      "そのチケットに紐づいたPRだけを、bot 名義で Squash マージします（dev・stg などの環境のあるリポジトリではマージコミット）。紐づいていないPRの番号は 400 になります",
       "コンフリクト・CIの失敗・必須のチェックやレビュー承認の不足・理由の入力が必要なときは、マージせずに 409 で理由を返します",
       "キーを発行した人に GitHub のマージ権限が無いと 403 になります",
     ],
@@ -792,7 +792,7 @@ const PULL_CREATE_RULES = [
 ];
 
 const MERGE_RULES = [
-  "wbs のチケットに紐づいたPRだけを、bot 名義で Squash マージする（dev・stg のあるリポジトリではマージコミット。紐づいていないPRは 400）",
+  "wbs のチケットに紐づいたPRだけを、bot 名義で Squash マージする（dev・stg などの環境のあるリポジトリではマージコミット。紐づいていないPRは 400）",
   "409: コンフリクト・CIの失敗・必須のチェックやレビュー承認の不足・理由の入力が必要（人が画面からマージする）",
   "403: キーを発行した人に GitHub のマージ権限が無い",
 ];
