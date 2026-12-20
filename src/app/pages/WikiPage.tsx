@@ -34,6 +34,7 @@ import { readWikiMarkdownFiles, WIKI_MD_ACCEPT } from "@/app/lib/wikiMdImport";
 import { useCopyShareLink } from "@/app/hooks/useCopyShareLink";
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 interface TreeNode extends WikiPageType {
   children: TreeNode[];
@@ -807,7 +808,7 @@ export function WikiPage() {
         {/* 🌟 BRU13-047: タブ(ProjectSubNav)は固定幅。幅が足りない時はこの見出し側が先に縮む */}
         <div style={{ minWidth: 0 }}>
           <h1 style={{ fontSize: 20, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.02em", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>Wiki</h1>
-          <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{project ? `${project.name} · ${pageCount} ページ` : "..."}</p>
+          <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{project ? `${project.name} · ${pageCount} ページ` : <BtnSpinner size={11} inFlex />}</p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
           {permsLoaded && effectiveWikiPerm === "view" && (
@@ -849,7 +850,7 @@ export function WikiPage() {
             <input
               value={sidebarSearch}
               onChange={e => setSidebarSearch(e.target.value)}
-              placeholder="検索..."
+              placeholder="検索"
               style={{ width: "100%", boxSizing: "border-box", padding: "6px 26px 6px 26px", fontSize: 11, background: "#F4F5F6", border: `1px solid ${sidebarSearch ? "rgba(5,150,105,0.25)" : "transparent"}`, borderRadius: 7, outline: "none", fontFamily: "inherit" }}
             />
             {sidebarSearch && (
@@ -956,7 +957,7 @@ export function WikiPage() {
           {loading ? (
             // 🌟 修正: 通信中に「ページを選択してください」等が一瞬表示されてステートが狂うのを防ぐローダー
             <div style={{ padding: "60px 0", textAlign: "center" }}>
-              <p style={{ fontSize: 12, color: "#B0A9A4", margin: 0 }}>読み込み中...</p>
+              <p style={{ fontSize: 12, color: "#B0A9A4", margin: 0 }}><InlineLoading /></p>
             </div>
           ) : !selected ? (
             <div style={{ padding: "60px 0", textAlign: "center" }}>
@@ -1012,7 +1013,7 @@ export function WikiPage() {
                 <RichEditor value={content} readOnly={!canEdit}
                   onChange={v => { setContent(v); scheduleSave(title, v); }}
                   onSubmit={() => { if (canEdit) scheduleSave(title, content, true); }}
-                  placeholder="ページの内容を入力..." minHeight={120}
+                  placeholder="ページの内容を入力" minHeight={120}
                   style={{ flex: 1, minHeight: 0 }}
                   members={suggest.members}
                   tickets={suggest.tickets}

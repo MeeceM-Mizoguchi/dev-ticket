@@ -26,6 +26,7 @@ import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
 import { useScrollRestore } from "@/app/hooks/useScrollRestore";
 import { useUnackedCommentCounts } from "@/app/lib/commentAck";
 import { needsOperationCheck } from "@/app/components/tickets/OperationCheckChip";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 // ENHA2-048 チケット一覧検索。
 // プロジェクト配下のスプリントを横断して、条件に合うチケットを1枚の表に並べる。
@@ -322,7 +323,7 @@ export function TicketSearchPage() {
           <div style={{ minWidth: 0 }}>
             <h1 style={{ fontSize: 20, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.01em", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>一覧検索</h1>
             <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-              {!project ? "..." : loading ? project.name : `${project.name} · ${orderedSprints.length} スプリント / ${rows.length} チケット`}
+              {!project ? <BtnSpinner size={11} inFlex /> : loading ? project.name : `${project.name} · ${orderedSprints.length} スプリント / ${rows.length} チケット`}
             </p>
           </div>
           <ProjectSubNav

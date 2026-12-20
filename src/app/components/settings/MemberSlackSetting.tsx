@@ -3,6 +3,7 @@ import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { getRoleMeta } from "@/app/lib/helpers";
 import { Avatar } from "@/app/components/shared/Avatar";
 import type { Role } from "@/app/types";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 interface MemberRow {
   id: string;
@@ -216,7 +217,7 @@ export function MemberSlackSetting({ orgId }: MemberSlackSettingProps) {
                       disabled={member.saving || !isDirty}
                       style={{ flex: 1, padding: "7px 0", fontSize: 12, fontWeight: 600, borderRadius: 8, border: "none", cursor: member.saving || !isDirty ? "default" : "pointer", background: member.saved ? "#ECFDF5" : isDirty ? "linear-gradient(135deg,#059669,#047857)" : "#F4F5F6", color: member.saved ? "#059669" : isDirty ? "#fff" : "#C0BAB5", transition: "all 0.15s", boxShadow: isDirty && !member.saving ? "0 2px 6px rgba(5,150,105,0.22)" : "none" }}
                     >
-                      {member.saved ? "✓ 保存済み" : member.saving ? "保存中…" : "保存"}
+                      {member.saved ? "✓ 保存済み" : "保存"}{member.saving && <BtnSpinner />}
                     </button>
                     {isLinked && !isDirty && (
                       <button

@@ -280,7 +280,7 @@ export function MembersPage() {
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 20, flexWrap: "wrap" }}>
           <div style={{ position: "relative" }}>
             <Search style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", width: 13, height: 13, color: "#B0A9A4" }} />
-            <input value={search} onChange={e => setSearch(e.target.value)} placeholder="名前、メールで検索..."
+            <input value={search} onChange={e => setSearch(e.target.value)} placeholder="名前、メールで検索"
               style={{ background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.10)", borderRadius: 9, padding: "8px 12px 8px 30px", fontSize: 12, color: "#1A1714", outline: "none", width: 220 }}
               onFocus={e => { e.currentTarget.style.borderColor = "rgba(5,150,105,0.40)"; }}
               onBlur={e => { e.currentTarget.style.borderColor = "rgba(26,23,20,0.10)"; }} />

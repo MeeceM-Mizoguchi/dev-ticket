@@ -27,6 +27,7 @@ import { SkillHistoryView } from "@/app/components/members/SkillHistoryView";
 import { MlBatchLogView, BatchLogFilter } from "@/app/components/members/MlBatchLogView";
 import { SkillRestoreDialog } from "@/app/components/members/SkillRestoreDialog";
 import { submitOnEnter } from "@/app/lib/submitKey";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 interface Row {
   skillId: string;
@@ -154,14 +155,14 @@ export function MemberSkillDialog({ member, orgId, canRestore, onClose, onSaved 
 
   // あるレイヤーで「追加できるスキル」の候補。
   //   ① スキルマスタに登録済みで、このメンバーがまだ持っていないもの
-  //   ② 「自分で入力...」… 新しいスキルを入力してスキルマスタ(DB)に登録して追加
+  //   ② 「自分で入力」… 新しいスキルを入力してスキルマスタ(DB)に登録して追加
   // 内蔵辞書の候補は出さない（登録済み＋自由入力のみ）。
   type AddOption = { key: string; name: string; layer: SkillLayer; skillId?: string };
   const optionsForLayer = (layer: SkillLayer): AddOption[] => {
     const registered: AddOption[] = skills
       .filter(s => s.layer === layer && !rows.some(r => r.skillId === s.id))
       .map(s => ({ key: s.id, name: s.name, layer, skillId: s.id }));
-    const custom: AddOption = { key: "__custom__", name: "＋ 自分で入力...", layer };
+    const custom: AddOption = { key: "__custom__", name: "＋ 自分で入力", layer };
     return [...registered, custom];
   };
 
@@ -308,7 +309,7 @@ export function MemberSkillDialog({ member, orgId, canRestore, onClose, onSaved 
               // 復元できるのはオーナー/管理者のみ。それ以外には閲覧だけ見せる。
               onRestore={canRestore ? entry => setRestoreAt(entry.run.createdAt) : undefined} />
           ) : loading ? (
-            <p style={{ fontSize: 12, color: "#A09790", textAlign: "center", padding: "40px 0" }}>読み込み中...</p>
+            <p style={{ fontSize: 12, color: "#A09790", textAlign: "center", padding: "40px 0" }}><InlineLoading /></p>
           ) : skills.length === 0 ? (
             <p style={{ fontSize: 12, color: "#A09790", textAlign: "center", padding: "40px 0" }}>
               スキルマスタが未登録です。先に「スキル管理」からスキルを登録してください。
@@ -429,7 +430,7 @@ export function MemberSkillDialog({ member, orgId, canRestore, onClose, onSaved 
                     title={!dirty ? "変更がありません" : undefined}
                     style={{ display: "flex", alignItems: "center", gap: 5, padding: "9px 16px", fontSize: 12.5, fontWeight: 600, borderRadius: 9, border: "none", background: disabled ? "#D1D5DB" : "#059669", color: "#fff", cursor: disabled ? "not-allowed" : "pointer", boxShadow: disabled ? "none" : "0 2px 8px rgba(5,150,105,0.25)" }}>
                     <Check style={{ width: 13, height: 13 }} />
-                    {saving ? "保存中..." : "保存"}
+                    保存{saving && <BtnSpinner inFlex />}
                   </button>
                 );
               })()}

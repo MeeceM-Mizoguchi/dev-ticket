@@ -13,7 +13,7 @@ import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
 import { ProjectSubNav } from "@/app/components/layout/ProjectSubNav";
 import { NotFoundView, projectAccessView } from "@/app/components/shared/NotFoundView";
-import { PageLoader } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, PageLoader } from "@/app/components/shared/PageLoader";
 import { WBS_FOCUS_STATE_KEY, WBS_LEVEL_LABELS, loadWbsHolidays, loadWbsItems, loadWbsPermission, loadWbsSheets, loadWbsStatuses } from "@/app/lib/wbsService";
 import { buildWbsMasterRows, buildWbsMasterTimeline, buildWbsRows, todayStr, type WbsMasterScale } from "@/app/lib/wbsCalc";
 import { WbsMasterSchedule } from "@/app/components/wbs/WbsMasterSchedule";
@@ -119,7 +119,7 @@ export function WbsMasterSchedulePage() {
 
   const accessBlocked = projectAccessView(notFound ? null : project, { userRole, userName, userOrgId });
   if (!loading && accessBlocked) return accessBlocked;
-  if (loading && !initializedRef.current) return <PageLoader label="マスタースケジュールを読み込み中..." />;
+  if (loading && !initializedRef.current) return <PageLoader label="マスタースケジュールを読み込み中" />;
   if (!loading && perm === "none") return <NotFoundView kind="no-permission" label="WBS" />;
 
   return (
@@ -130,7 +130,7 @@ export function WbsMasterSchedulePage() {
             マスタースケジュール
           </h1>
           <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-            {project && sheet ? `${project.name} · ${sheet.name} · 大項目 ${rows.length} 件` : "..."}
+            {project && sheet ? `${project.name} · ${sheet.name} · 大項目 ${rows.length} 件` : <BtnSpinner size={11} inFlex />}
           </p>
         </div>
         <ProjectSubNav projectSlug={projectSlug ?? project?.slug ?? ""} active="wbs" marginBottom={0} />

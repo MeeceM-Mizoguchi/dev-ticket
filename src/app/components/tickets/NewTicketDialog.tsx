@@ -522,7 +522,7 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
       }
     };
 
-    // BRU11-031: 作成中は「作成する」ボタンが「作成中...」＋ぐるぐるに変わる。
+    // BRU11-031: 作成中は「作成する」ボタンの横にぐるぐるが出る。
     setCreateError(null);
     setSaving(true);
     let createdWbs: string | undefined; // 作成成功したチケットのWBS（作成後の一覧スクロール&強調用・BRU5-034）
@@ -1032,7 +1032,7 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
 
           <div>
             <label className={labelCls}>詳細</label>
-            <RichEditor value={description} onChange={setDescription} onSubmit={submitByShortcut} placeholder="チケットの詳細説明、要件、受け入れ条件などを入力..." minHeight={300} maxHeight={300} members={currentProjectMembers} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onBacklogClick={id => openPreview("backlog", id)} onWikiClick={id => openPreview("wiki", id)} onMinuteClick={id => openPreview("minute", id)} onFileClick={id => openPreview("file", id)} />
+            <RichEditor value={description} onChange={setDescription} onSubmit={submitByShortcut} placeholder="チケットの詳細説明、要件、受け入れ条件などを入力" minHeight={300} maxHeight={300} members={currentProjectMembers} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onBacklogClick={id => openPreview("backlog", id)} onWikiClick={id => openPreview("wiki", id)} onMinuteClick={id => openPreview("minute", id)} onFileClick={id => openPreview("file", id)} />
           </div>
 
           <div>
@@ -1093,8 +1093,8 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
             const isValid = errs.length === 0;
             return (
               <>
-                {/* BRU11-031: 作成中はボタン自身が「作成中...」＋ぐるぐるになる */}
-                <BtnPrimary onClick={handleSave} disabled={!isValid} loading={saving}>{saving ? "作成中..." : "作成する"}</BtnPrimary>
+                {/* BRU11-031: 作成中はボタンの文字の横にぐるぐるが出る */}
+                <BtnPrimary onClick={handleSave} disabled={!isValid} loading={saving}>作成する</BtnPrimary>
                 <BtnSecondary onClick={handleInterceptClose}>キャンセル</BtnSecondary>
                 {!isValid && (
                   <span style={{ fontSize: 11, color: "#DC2626", marginLeft: 4 }}>

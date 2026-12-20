@@ -6,6 +6,7 @@ import { useAuth } from "@/app/contexts/AuthContext";
 import { biometricAuth } from "@/lib/biometricAuth";
 import { AuthScreen, AuthHeroWord, AuthField, AuthSubmitButton, AuthError } from "@/app/components/auth/AuthScreen";
 import { peekRedirect } from "@/app/lib/authRedirect";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const RECENT_USERS_KEY = "dt_recent_users";
 
@@ -164,9 +165,7 @@ export function LoginPage() {
           </div>
           <button type="button" onClick={runBioLogin} disabled={bioLoading || loading}
             className="w-full rounded-xl py-3 text-[14px] font-bold flex items-center justify-center gap-2 bg-white text-teal-700 border border-teal-200 hover:bg-teal-50 hover:border-teal-300 transition-colors disabled:opacity-60">
-            {bioLoading
-              ? <><span className="w-4 h-4 border-2 border-teal-200 border-t-teal-600 rounded-full animate-spin" />認証中...</>
-              : <><Fingerprint className="w-4 h-4" />生体認証でログイン</>}
+            <Fingerprint className="w-4 h-4" />生体認証でログイン{bioLoading && <BtnSpinner size={16} inFlex />}
           </button>
         </>
       )}

@@ -36,6 +36,7 @@ import { fetchSprintOrder, applySprintOrder, saveSprintOrder, type SprintOrderSc
 import { useScrollRestore } from "@/app/hooks/useScrollRestore";
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 // URLの2セグメント目(例: /PJ/BRU4-016)を「スプリント識別子」と「チケットWBS」に切り分ける。
 // チケット一覧(スプリント詳細)画面を廃止したあとも、配布済みのチケットURLを開けるようにするため
@@ -427,7 +428,7 @@ export function SprintPage() {
               </button>
             </div>
             <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginTop: 3 }}>
-              <p style={{ fontSize: 12, color: "#A09790", margin: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{project ? `${project.name} · ${sprints.length} スプリント` : "..."}</p>
+              <p style={{ fontSize: 12, color: "#A09790", margin: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{project ? `${project.name} · ${sprints.length} スプリント` : <BtnSpinner size={11} inFlex />}</p>
               {/* 追加の入口がここだけなので、0件でも出す */}
               {project && <EnvMemoButton count={envMemos.length} onClick={() => setShowEnvMemos(true)} />}
             </div>

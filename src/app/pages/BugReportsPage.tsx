@@ -6,6 +6,7 @@ import { useAuth } from "@/app/contexts/AuthContext";
 import { mapBugReport } from "@/app/lib/mappers";
 import { BugReportModal } from "@/app/components/bug-report/BugReportModal";
 import type { BugReport, BugCategory, BugSeverity } from "@/app/types";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 const CATEGORY_LABELS: Record<BugCategory, string> = {
   login:  "ログイン・認証",
@@ -97,7 +98,7 @@ export function BugReportsPage() {
         <div style={{ maxWidth: 720, margin: "0 auto", padding: "24px 24px 0" }}>
           {loading && (
             <div style={{ padding: "64px 0", textAlign: "center", color: "#9E9690", fontSize: 13 }}>
-              読み込み中...
+              <InlineLoading />
             </div>
           )}
 

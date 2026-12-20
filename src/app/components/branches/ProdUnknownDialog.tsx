@@ -83,7 +83,7 @@ export function ProdUnknownDialog({ repo, help, releaseBranch, reloading, onRelo
     <DialogShell title={title} onClose={onClose} zIndex={400} minHeight={0}
       footer={<>
         <BtnSecondary onClick={onClose}>閉じる</BtnSecondary>
-        {reloadable && <PrimaryBtn onClick={onReload} disabled={reloading}>{reloading ? "読み直しています..." : "読み直す"}</PrimaryBtn>}
+        {reloadable && <PrimaryBtn onClick={onReload} loading={reloading}>読み直す</PrimaryBtn>}
       </>}>
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <Reason repo={repo} help={help} />

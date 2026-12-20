@@ -10,6 +10,7 @@ import { wbsSnapshotLabel } from "@/app/lib/wbsService";
 import type { WbsSheet, WbsSnapshotMeta } from "@/app/types";
 import { PickerCell } from "@/app/components/shared/PickerCell";
 import { wbsToolBtn, wbsToolLabel } from "./wbsStyles";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 /** WBSを切り替えるプルダウンの、アーカイブ済みの一覧へ移る選択肢の値（WBSの id とは重ならない） */
 const ARCHIVED_OPTION = "__archived__";
@@ -100,7 +101,7 @@ export function WbsSheetBar({
               ]}
               textStyle={{ minWidth: 120, height: 30, padding: "0 10px", fontSize: 12, color: "#1A1714" }} />
           </span>
-          {snapshotLoadingId && <span style={{ fontSize: 11, color: "#A09790", whiteSpace: "nowrap" }}>読み込み中...</span>}
+          {snapshotLoadingId && <span style={{ fontSize: 11, color: "#A09790", whiteSpace: "nowrap" }}><InlineLoading /></span>}
         </>
       )}
 

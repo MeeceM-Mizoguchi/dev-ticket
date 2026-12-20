@@ -65,7 +65,7 @@ export function BulkAssignProgress({
           ) : (
             <>
               <p style={{ fontSize: 13, fontWeight: 600, color: "#1A1714", marginBottom: 4 }}>
-                {phase === "analyzing" ? "推奨担当者を分析しています…" : "担当者を保存しています…"}
+                {phase === "analyzing" ? "推奨担当者を分析しています" : "担当者を保存しています"}
               </p>
               <p style={{ fontSize: 11.5, color: "#A09790", marginBottom: 16, minHeight: 16 }}>
                 {message || (phase === "analyzing" ? "スキル・実績・空き状況から最適な担当者を算出中" : `${current} / ${total} 件`)}

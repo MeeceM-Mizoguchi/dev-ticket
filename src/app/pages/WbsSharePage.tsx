@@ -11,6 +11,7 @@ import { useParams } from "react-router";
 import { Eye } from "lucide-react";
 import { WbsDiffView } from "@/app/components/wbs/WbsDiffView";
 import { checkSharedWbsProposal, loadSharedWbsProposal, type SharedWbsProposal } from "@/app/lib/wbsService";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 /** 開いたままの画面が、案の状態を確かめる間隔 */
 const CHECK_INTERVAL_MS = 30_000;
@@ -94,7 +95,7 @@ export function WbsSharePage() {
           </p>
         </div>
       ) : !data ? (
-        <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, color: "#A09790" }}>読み込み中...</div>
+        <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, color: "#A09790" }}><InlineLoading /></div>
       ) : (
         <WbsDiffView
           title="AIからの更新の案"

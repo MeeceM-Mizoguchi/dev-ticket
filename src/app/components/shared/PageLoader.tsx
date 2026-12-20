@@ -1,4 +1,8 @@
-export function PageLoader({ label = "読み込み中..." }: { label?: string }) {
+import { Loader2 } from "lucide-react";
+
+// 「...」「…」は、長い文字を切ったときだけに使う。処理中・読み込み中は、文字ではなくぐるぐるで表す（KAIZEN202612-043）。
+
+export function PageLoader({ label = "読み込み中" }: { label?: string }) {
   return (
     <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "60vh" }}>
       <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12 }}>
@@ -10,8 +14,22 @@ export function PageLoader({ label = "読み込み中..." }: { label?: string })
   );
 }
 
-export function BtnSpinner() {
+/**
+ * 処理中のボタンで、文字の横に出すぐるぐる。文字は元のまま（「保存する」）にして、後ろに置く。
+ * 色はボタンの文字の色に合わせる。inFlex は、gap を持つ flex の中に置くとき（余白を gap に任せる）
+ */
+export function BtnSpinner({ size = 13, inFlex = false }: { size?: number; inFlex?: boolean }) {
   return (
-    <span style={{ display: "inline-block", width: 13, height: 13, border: "2px solid rgba(255,255,255,0.35)", borderTop: "2px solid #fff", borderRadius: "50%", animation: "pageloader-spin 0.75s linear infinite", verticalAlign: "middle", marginRight: 6 }} />
+    <Loader2 className="animate-spin" aria-hidden="true"
+      style={{ display: "inline-block", width: size, height: size, flexShrink: 0, verticalAlign: "-2px", marginLeft: inFlex ? 0 : 6 }} />
+  );
+}
+
+/** 画面や欄の中の読み込み中。ぐるぐる＋文字。大きさと色は、置いた所の文字に合わせる */
+export function InlineLoading({ label = "読み込み中", size = 13 }: { label?: string; size?: number }) {
+  return (
+    <span role="status" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+      <BtnSpinner size={size} inFlex />{label}
+    </span>
   );
 }

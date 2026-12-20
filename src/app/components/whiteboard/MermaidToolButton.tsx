@@ -14,6 +14,7 @@ import { mermaidToElements, boundsOf, translateElements } from "@/app/lib/whiteb
 import { overlayMount } from "@/app/lib/whiteboardPortal";
 import { MermaidView } from "../shared/MermaidView";
 import { isSubmitShortcut } from "@/app/lib/submitKey";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const BTN_ID = "wb-mermaid-tool";
 
@@ -170,7 +171,7 @@ export function MermaidToolButton({ api, containerRef }: { api: any; containerRe
             </button>
             <button type="button" onClick={generate} disabled={generating}
               style={{ padding: "7px 16px", fontSize: 13, fontWeight: 700, borderRadius: 8, border: "none", background: generating ? "#A7C4B5" : "#059669", color: "#fff", cursor: generating ? "default" : "pointer" }}>
-              {generating ? "生成中…" : "キャンバスに生成"}
+              キャンバスに生成{generating && <BtnSpinner />}
             </button>
           </div>
         </div>

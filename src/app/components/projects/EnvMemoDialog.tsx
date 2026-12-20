@@ -7,6 +7,7 @@ import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { inputCls, labelCls } from "@/app/lib/helpers";
 import { submitOnModEnter } from "@/app/lib/submitKey";
 import type { EnvMemo } from "@/app/types";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 // BRU20-021 環境メモは見出しの下にタグで並べていたが、件数が増えると見出しまわりが
 // タグで埋まってしまう。「環境メモ」ボタン1つにまとめ、押すと横長のモーダルで
@@ -177,7 +178,7 @@ export function EnvMemoDialog({ projectId, memos: initialMemos, onClose, onSaved
               {error && <p style={{ fontSize: 11, color: "#DC2626", marginTop: 8 }}>{error}</p>}
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 12 }}>
                 <BtnSecondary onClick={cancel} disabled={saving}>キャンセル</BtnSecondary>
-                <BtnPrimary onClick={handleSave} disabled={!canSave} loading={saving}>{saving ? "保存中..." : "保存する"}</BtnPrimary>
+                <BtnPrimary onClick={handleSave} disabled={!canSave} loading={saving}>保存する</BtnPrimary>
               </div>
             </>
           ) : !current ? (
@@ -209,7 +210,7 @@ export function EnvMemoDialog({ projectId, memos: initialMemos, onClose, onSaved
                     <BtnSecondary onClick={cancel} disabled={saving}>キャンセル</BtnSecondary>
                     <button type="button" onClick={handleDelete} disabled={saving}
                       style={{ padding: "9px 20px", background: saving ? "#9CA3AF" : "#DC2626", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: saving ? "not-allowed" : "pointer" }}>
-                      {saving ? "削除中..." : "削除する"}
+                      削除する{saving && <BtnSpinner />}
                     </button>
                   </div>
                 </div>

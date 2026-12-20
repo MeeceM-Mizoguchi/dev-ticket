@@ -103,19 +103,19 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
     if (r.create) {
       const running = !r.created;
       out.push({ key: "create", state: running ? "running" : "done",
-        text: running ? `${r.create} を ${flow.defaultBranch} から作っています...` : `${r.create} を ${flow.defaultBranch} から作りました` });
+        text: running ? `${r.create} を ${flow.defaultBranch} から作っています` : `${r.create} を ${flow.defaultBranch} から作りました` });
     }
     r.links.forEach((l, i) => {
       const s = r.states[i];
       const pair = `PR（${l.from} → ${l.into}）`;
       out.push({ key: `pr${i}`, state: s.pr, text: s.pr === "pending" ? `${pair}の作成を待っています`
-        : s.pr === "running" ? `${pair}を用意しています...`
+        : s.pr === "running" ? `${pair}を用意しています`
           : s.pr === "none" ? `${l.from} の変更は、もう ${l.into} に入っています`
             : s.pr === "failed" ? `${pair}を用意できませんでした`
               : l.number ? `PR #${s.number} を使います` : `${pair}を用意しました（#${s.number}）` });
       if (s.pr === "none") return;
       out.push({ key: `merge${i}`, state: s.merge, hint: s.note, text: s.merge === "pending" ? `${l.into} へのマージを待っています`
-        : s.merge === "running" ? `${l.from} を ${l.into} にマージしています...`
+        : s.merge === "running" ? `${l.from} を ${l.into} にマージしています`
           : s.merge === "failed" ? `${l.into} にマージできませんでした` : `${l.from} を ${l.into} にマージしました` });
     });
     setSteps(out);
@@ -242,7 +242,7 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
         : phase === "conflict" ? <>
           <BtnSecondary onClick={onClose} disabled={fixing}>閉じる</BtnSecondary>
           <BtnSecondary onClick={() => void proceed()} disabled={fixing}>もう一度マージ</BtnSecondary>
-          <PrimaryBtn onClick={() => void fixWithAi()} disabled={fixing}>{fixing ? "準備しています..." : "AI で直す"}</PrimaryBtn>
+          <PrimaryBtn onClick={() => void fixWithAi()} loading={fixing}>AI で直す</PrimaryBtn>
         </> : phase === "reason" ? <>
           <BtnSecondary onClick={onClose}>閉じる</BtnSecondary>
           <PrimaryBtn onClick={() => void proceed(reason.trim())} disabled={reasonShort}>理由を残してマージする</PrimaryBtn>
@@ -251,7 +251,7 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
           <PrimaryBtn onClick={() => void proceed()}>もう一度試す</PrimaryBtn>
         </> : <>
           <BtnSecondary onClick={onClose} disabled={running}>キャンセル</BtnSecondary>
-          <PrimaryBtn onClick={start} disabled={running || !!chooseError}>{running ? "マージ中..." : "マージする"}</PrimaryBtn>
+          <PrimaryBtn onClick={start} disabled={!!chooseError} loading={running}>マージする</PrimaryBtn>
         </>}>
       <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
         <p style={{ fontSize: 13, color: C.text }}>{lead}</p>

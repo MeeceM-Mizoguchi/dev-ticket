@@ -44,6 +44,7 @@ import {
 import type { SprintTicket } from "@/app/types";
 import { PeopleBoxes, type PeopleValue } from "./PeopleBoxes";
 import { ScheduleChip, ScheduleDialog, SendSplitButton } from "./ScheduleSend";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 const MAX_TITLE_LENGTH = 200;
 const NO_ITEMS: never[] = [];
@@ -697,7 +698,7 @@ export function RequestDetailPanel({
                   </button>
                   <button type="button" onClick={() => void saveEdit()} disabled={saveDisabled} data-edit="save"
                     style={{ padding: "7px 16px", background: saveDisabled ? "#F4F5F6" : "#059669", color: saveDisabled ? "#B0A9A4" : "#FFF", fontSize: 12, fontWeight: 700, borderRadius: 8, border: "none", cursor: saveDisabled ? "not-allowed" : "pointer", fontFamily: "inherit" }}>
-                    {busy ? "保存中..." : "保存"}
+                    保存{busy && <BtnSpinner />}
                   </button>
                 </div>
               </div>
@@ -716,7 +717,7 @@ export function RequestDetailPanel({
                 <button type="button" onClick={() => void reloadLogs()} style={{ border: "none", background: "transparent", color: "#059669", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", fontSize: 12 }}>もう一度読み込む</button>
               </p>
             ) : !logs ? (
-              <p style={{ fontSize: 12, color: "#A09790", margin: 0 }}>読み込み中...</p>
+              <p style={{ fontSize: 12, color: "#A09790", margin: 0 }}><InlineLoading /></p>
             ) : logs.length === 0 && !request.reopenSchedule ? (
               <p style={{ fontSize: 12, color: "#A09790", margin: 0 }}>まだログはありません</p>
             ) : (
@@ -747,7 +748,7 @@ export function RequestDetailPanel({
           <div style={{ display: "flex", gap: 10, alignItems: "flex-end" }}>
             <div style={{ flex: 1, minWidth: 0 }}>
               <RichEditor value={logText} onChange={onLogChange} onSubmit={() => void postLog()} minHeight={44} maxHeight={180} toolbar={false}
-                placeholder="ログを入力...（@ で人を、# でチケットを入れられます。Ctrl+Enter で登録）"
+                placeholder="ログを入力（@ で人を、# でチケットを入れられます。Ctrl+Enter で登録）"
                 mentionPeople={logMentions} {...suggestions} {...linkHandlers} />
             </div>
             <span data-log-submit="">
@@ -1022,7 +1023,7 @@ function CommentLog({
               <button type="button" onClick={onCancel} disabled={busy} data-log-edit="cancel" style={LOG_SMALL_BTN}>キャンセル</button>
               <button type="button" onClick={onSave} disabled={saveDisabled} data-log-edit="save"
                 style={{ ...LOG_SMALL_BTN, color: "#FFF", borderColor: "transparent", background: saveDisabled ? "#C9C4BB" : "#059669", cursor: saveDisabled ? "not-allowed" : "pointer" }}>
-                {busy ? "保存中..." : "保存"}
+                保存{busy && <BtnSpinner />}
               </button>
             </div>
           </div>
@@ -1035,7 +1036,7 @@ function CommentLog({
             <button type="button" onClick={onCancel} disabled={busy} style={LOG_SMALL_BTN}>キャンセル</button>
             <button type="button" onClick={onDelete} disabled={busy} data-log-confirm="delete"
               style={{ ...LOG_SMALL_BTN, color: "#FFF", background: "#DC2626", borderColor: "transparent" }}>
-              {busy ? "削除中..." : "削除する"}
+              削除する{busy && <BtnSpinner />}
             </button>
           </div>
         )}

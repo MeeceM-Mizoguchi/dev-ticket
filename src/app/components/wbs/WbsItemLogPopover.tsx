@@ -21,6 +21,7 @@ import {
 } from "@/app/lib/wbsService";
 import { notifyWbsLogMentions, type WbsLogNotifyBase } from "@/app/lib/wbsLogNotify";
 import { WBS_COLORS } from "./wbsStyles";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 /**
  * 重なりの順。モーダル（DialogShell は 300〜）より上、リンクのプレビュー（900〜）とトースト（9999）より下。
@@ -326,7 +327,7 @@ export function WbsItemLogPopover({ projectId, projectSlug, sheetId, sheetName, 
 
       {/* ログの一覧（古い順。最新が一番下） */}
       <div ref={listRef} style={{ flex: "1 1 auto", minHeight: 60, overflowY: "auto", padding: "6px 12px" }}>
-        {logs === null && <div style={{ padding: "16px 0", textAlign: "center", fontSize: 12, color: WBS_COLORS.subText }}>読み込み中...</div>}
+        {logs === null && <div style={{ padding: "16px 0", textAlign: "center", fontSize: 12, color: WBS_COLORS.subText }}><InlineLoading /></div>}
         {loadError && <div style={{ padding: "16px 0", textAlign: "center", fontSize: 12, color: "#DC2626" }}>ログを読み込めませんでした</div>}
         {logs && !loadError && logs.length === 0 && (
           <div style={{ padding: "16px 0", textAlign: "center", fontSize: 12, color: WBS_COLORS.subText }}>{canEdit ? "まだログはありません。下の欄に書いて登録してください" : "まだログはありません"}</div>
@@ -357,7 +358,7 @@ export function WbsItemLogPopover({ projectId, projectSlug, sheetId, sheetName, 
                     <button type="button" onClick={() => setEditingId(null)} disabled={posting} style={smallBtn}>キャンセル</button>
                     <button type="button" onClick={() => { void handleSaveEdit(log); }} disabled={posting || isBlankRichText(editDraft)}
                       style={{ ...smallBtn, color: "#FFFFFF", background: posting || isBlankRichText(editDraft) ? "#9CA3AF" : "#059669", borderColor: "transparent", cursor: posting || isBlankRichText(editDraft) ? "default" : "pointer" }}>
-                      {posting ? "保存中..." : "保存"}
+                      保存{posting && <BtnSpinner />}
                     </button>
                   </div>
                 </div>
@@ -370,7 +371,7 @@ export function WbsItemLogPopover({ projectId, projectSlug, sheetId, sheetName, 
                   <button type="button" onClick={() => setConfirmDeleteId(null)} disabled={posting} style={smallBtn}>キャンセル</button>
                   <button type="button" onClick={() => { void handleDelete(log); }} disabled={posting}
                     style={{ ...smallBtn, color: "#FFFFFF", background: "#DC2626", borderColor: "transparent" }}>
-                    {posting ? "削除中..." : "削除する"}
+                    削除する{posting && <BtnSpinner />}
                   </button>
                 </div>
               )}
@@ -383,13 +384,13 @@ export function WbsItemLogPopover({ projectId, projectSlug, sheetId, sheetName, 
       {!loadError && canEdit && (
         <div style={{ flexShrink: 0, padding: "8px 12px 10px", borderTop: "1px solid #E2E6EC", background: "#FAFBFC" }}>
           <RichEditor value={draft} onChange={setDraft} onSubmit={() => { void handleSubmit(); }}
-            placeholder="ログを入力...（@ でメンション、% でファイル、$ でバックログ・Wiki・議事録）"
+            placeholder="ログを入力（@ でメンション、% でファイル、$ でバックログ・Wiki・議事録）"
             toolbar={false} minHeight={56} maxHeight={140} {...suggestionProps} {...linkHandlers} />
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6 }}>
             <span style={{ flex: 1, fontSize: 10, color: WBS_COLORS.subText }}>Ctrl / ⌘ + Enter でも登録できます</span>
             <button type="button" onClick={() => { void handleSubmit(); }} disabled={!canSubmit}
               style={{ ...smallBtn, height: 28, padding: "0 14px", color: "#FFFFFF", background: canSubmit ? "#059669" : "#9CA3AF", borderColor: "transparent", cursor: canSubmit ? "pointer" : "default" }}>
-              {posting ? "登録中..." : "登録"}
+              登録{posting && <BtnSpinner />}
             </button>
           </div>
         </div>

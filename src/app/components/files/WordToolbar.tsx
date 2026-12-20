@@ -10,9 +10,10 @@ import {
   Bold, Italic, Underline, Strikethrough, Superscript, Subscript,
   AlignLeft, AlignCenter, AlignRight, AlignJustify, List, ListOrdered,
   IndentIncrease, IndentDecrease, Undo2, Redo2, Link2, Table as TableIcon,
-  RemoveFormatting, Save, Loader2, Baseline, Highlighter, ChevronDown,
+  RemoveFormatting, Save, Baseline, Highlighter, ChevronDown,
 } from "lucide-react";
 import { styleValue } from "@/app/lib/docxTiptap";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const FONTS = [
   "游ゴシック", "游明朝", "メイリオ", "Meiryo UI", "MS Pゴシック", "MS P明朝",
@@ -148,8 +149,8 @@ export function WordToolbar({ editor, saving, loading, onSave }: Props) {
             background: loading ? "#D4CEC8" : "#059669", color: "#fff", border: "none", borderRadius: 8,
             fontSize: 12, fontWeight: 700, cursor: saving || loading ? "default" : "pointer",
           }}>
-          {saving ? <Loader2 style={{ width: 12, height: 12, animation: "spin 1s linear infinite" }} /> : <Save style={{ width: 12, height: 12 }} />}
-          {saving ? "保存中..." : "保存（新バージョン）"}
+          <Save style={{ width: 12, height: 12 }} />
+          保存（新バージョン）{saving && <BtnSpinner inFlex />}
         </button>
       </div>
     </div>

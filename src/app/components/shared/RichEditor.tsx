@@ -39,6 +39,7 @@ import { parseInternalLink } from "@/app/lib/internalLink";
 import { navigateInActiveTab, getActiveTabPath } from "@/app/contexts/TabContext";
 import { useNavigate } from "react-router";
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
+import { InlineLoading } from "./PageLoader";
 
 // ── Markdown ファイル取り込み ────────────────────────────────
 // 受け付ける拡張子。file.type は環境によって空文字や text/plain になり当てにならないため、
@@ -614,7 +615,7 @@ const TicketMentionList = forwardRef<MentionListHandle, TicketMentionListProps>(
   }));
 
   if (!items.length) return (
-    <div style={{ padding: "10px 14px", fontSize: 11, color: "#B0A9A4" }}>チケットを読み込み中...</div>
+    <div style={{ padding: "10px 14px", fontSize: 11, color: "#B0A9A4" }}><InlineLoading label="チケットを読み込み中" /></div>
   );
 
   return (

@@ -1,6 +1,6 @@
 // チケット詳細の「ブランチ」（ENHA2-061-8）。どの開発ブランチで実装し、どの親のブランチまで入ったかを出す。
 // DB の記録が無いチケットでは GitHub を呼ばない。この欄の読み込みは、ほかの欄（子チケットなど）の表示を待たせない（BUG-04）。
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { GitBranch } from "lucide-react";
 import { useGithubAccess } from "@/app/hooks/useGithubAccess";
 import { reachesProd } from "@/app/lib/githubFlow";
@@ -8,6 +8,7 @@ import { supabase } from "@/lib/supabase";
 import type { TicketStatus } from "@/app/types";
 import { C, Code, MONO } from "./parts";
 import { useFlowState } from "./useFlowState";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 interface Rec { repo: string; ownerId: string }
 
@@ -46,14 +47,14 @@ export function TicketBranchSection({ projectId, projectSlug, ticketId, parentId
   }, [visible, projectId, ticketId, parentId, status]);
 
   if (!visible || recs === "off") return null;
-  const sub = (t: string) => <p style={{ fontSize: 12, color: C.sub, lineHeight: 1.7 }}>{t}</p>;
+  const sub = (t: ReactNode) => <p style={{ fontSize: 12, color: C.sub, lineHeight: 1.7 }}>{t}</p>;
   return (
     <div data-ticket-branch="" style={{ border: "1px solid rgba(26,23,20,0.08)", borderRadius: 12, padding: "14px 16px", background: "#FFF" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
         <GitBranch size={13} style={{ color: "#1A1714" }} />
         <p style={{ fontSize: 11, fontWeight: 700, color: "#1A1714" }}>ブランチ</p>
       </div>
-      {recs === null ? sub("読み込んでいます...")
+      {recs === null ? sub(<InlineLoading />)
         : recs.length === 0 ? sub(status === "todo"
           ? "まだ実装していません（「AIで実装」で、開発ブランチを作るか選んで実装します）。"
           : "ブランチの記録はありません。")
@@ -70,7 +71,7 @@ export function TicketBranchSection({ projectId, projectSlug, ticketId, parentId
 function RepoBranches({ projectId, repo, ticketId, fromParent }: { projectId: string; repo: string; ticketId: string; fromParent: boolean }) {
   const { flow, status, error } = useFlowState(projectId, repo);
   if (status === "error") return <p style={{ fontSize: 12, color: C.red, lineHeight: 1.7 }}>GitHub の状態を読めませんでした（{error}）。</p>;
-  if (!flow) return <p style={{ fontSize: 12, color: C.sub, lineHeight: 1.7 }}>{status === "loading" ? "GitHub の状態を読み込んでいます..." : "ブランチの記録はありません。"}</p>;
+  if (!flow) return <p style={{ fontSize: 12, color: C.sub, lineHeight: 1.7 }}>{status === "loading" ? <InlineLoading label="GitHub の状態を読み込んでいます" /> : "ブランチの記録はありません。"}</p>;
   const t = flow.tickets[ticketId];
   if (!t) return <p style={{ fontSize: 12, color: C.sub, lineHeight: 1.7 }}>ブランチの記録はありません。</p>;
   const stopped = flow.stopped.filter(s => s.state === "conflict" && !s.pullDown && s.ticketIds.includes(ticketId));

@@ -86,7 +86,7 @@ export function useFlowTarget({ projectId, repo, wbsList, initialTarget = "" }: 
   } : null;
 
   /** 手順をコピーできない理由。「ブランチ作成」を選んでいるときだけ見る */
-  const problem: string | null = loading ? "ブランチを読み込んでいます…"
+  const problem: string | null = loading ? "ブランチを読み込んでいます"
     : !multi || direct ? null
       : mode === "new" ? nameError
         : existing ? null : "既にある開発ブランチがありません。「新しい開発ブランチを作る」を選んでください。";
@@ -117,7 +117,7 @@ export function FlowTargetField({ s }: { s: FlowTargetState }) {
   if (s.loading && !s.flow) {
     return (
       <p style={{ ...hint, display: "flex", alignItems: "center", gap: 6 }}>
-        <Loader2 className="animate-spin" style={{ width: 12, height: 12 }} />ブランチを読み込んでいます…
+        <Loader2 className="animate-spin" style={{ width: 12, height: 12 }} />ブランチを読み込んでいます
       </p>
     );
   }

@@ -18,6 +18,7 @@ import { useAuth } from "@/app/contexts/AuthContext";
 import { useOrg } from "@/app/contexts/OrgContext";
 import { OrgSelector } from "@/app/components/shared/OrgSelector";
 import { NotFoundView } from "@/app/components/shared/NotFoundView";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 // Project-level permission flags only (admin-level flags are in ロール設定)
 const PROJECT_PERM_FLAGS: { key: keyof UserPermissions; label: string; desc: string; color: string }[] = [
@@ -654,7 +655,7 @@ export function PermissionsPage() {
   if (loading) {
     return (
       <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "60vh", color: "#A09790", fontSize: 13 }}>
-        読み込み中...
+        <InlineLoading />
       </div>
     );
   }
@@ -806,7 +807,7 @@ function MembersColumn({ members, groups, groupMemberships, onDragStart, current
             <input
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder="メンバーを検索..."
+              placeholder="メンバーを検索"
               style={{ width: "100%", padding: "6px 8px 6px 26px", fontSize: 11, background: "#FFF", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 6, outline: "none", color: "#1A1714", boxSizing: "border-box" }}
               onFocus={e => e.currentTarget.style.borderColor = "rgba(5,150,105,0.40)"}
               onBlur={e => e.currentTarget.style.borderColor = "rgba(26,23,20,0.12)"}
@@ -896,7 +897,7 @@ function GroupsColumn({ groups, members, groupMemberships, dragOver, onDragStart
             <input
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder="グループを検索..."
+              placeholder="グループを検索"
               style={{ width: "100%", padding: "6px 8px 6px 26px", fontSize: 11, background: "#FFF", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 6, outline: "none", color: "#1A1714", boxSizing: "border-box" }}
               onFocus={e => e.currentTarget.style.borderColor = "rgba(5,150,105,0.40)"}
               onBlur={e => e.currentTarget.style.borderColor = "rgba(26,23,20,0.12)"}
@@ -1055,7 +1056,7 @@ function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver,
             <input
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder="プロジェクト名やクライアント名で検索..."
+              placeholder="プロジェクト名やクライアント名で検索"
               style={{ width: "100%", padding: "7px 10px 7px 30px", fontSize: 12, background: "#FFF", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 8, outline: "none", color: "#1A1714", boxSizing: "border-box" }}
               onFocus={e => e.currentTarget.style.borderColor = "rgba(5,150,105,0.40)"}
               onBlur={e => e.currentTarget.style.borderColor = "rgba(26,23,20,0.12)"}
@@ -1671,7 +1672,7 @@ function GroupSettingsModal({ group, onClose, onSave }: {
           </button>
           <button onClick={handleSave} disabled={saving}
             style={{ padding: "10px 40px", background: saving ? "#F4F5F6" : "#059669", color: saving ? "#B0A9A4" : "#FFF", fontSize: 13, fontWeight: 700, borderRadius: 9, border: "none", cursor: saving ? "not-allowed" : "pointer" }}>
-            {saving ? "保存中..." : "保存する"}
+            保存する{saving && <BtnSpinner />}
           </button>
         </div>
       </div>
@@ -1773,7 +1774,7 @@ function IndividualMemberPermModal({ member, projectId, onClose }: {
             このメンバーがこのプロジェクト内で持つ操作権限を設定します。チケット閲覧・コメントは常に可能です。
           </p>
           {!loaded ? (
-            <p style={{ textAlign: "center" as const, color: "#B0A9A4", fontSize: 13, padding: "48px 0" }}>読み込み中...</p>
+            <p style={{ textAlign: "center" as const, color: "#B0A9A4", fontSize: 13, padding: "48px 0" }}><InlineLoading /></p>
           ) : (
             <PermissionColumns perms={local} setPerms={setLocal} />
           )}
@@ -1786,7 +1787,7 @@ function IndividualMemberPermModal({ member, projectId, onClose }: {
           </button>
           <button onClick={handleSave} disabled={saving || !loaded}
             style={{ padding: "10px 40px", background: (saving || !loaded) ? "#F4F5F6" : "#7C3AED", color: (saving || !loaded) ? "#B0A9A4" : "#FFF", fontSize: 13, fontWeight: 700, borderRadius: 9, border: "none", cursor: (saving || !loaded) ? "not-allowed" : "pointer", transition: "background 0.15s" }}>
-            {saving ? "保存中..." : "保存する"}
+            保存する{saving && <BtnSpinner />}
           </button>
         </div>
       </div>

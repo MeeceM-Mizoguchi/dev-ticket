@@ -23,14 +23,14 @@ export interface PrepState {
 const ROWS: Array<{ key: keyof PrepState; label: string; done: string; none: string; failed: string }> = [
   {
     key: "branches",
-    label: "ブランチを読み込んでいます...",
+    label: "ブランチを読み込んでいます",
     done: "ブランチを読み込みました",
     none: "ブランチを読み込みました",
     failed: "ブランチを読み込めませんでした",
   },
   {
     key: "candidates",
-    label: "このチケットのブランチを探しています...",
+    label: "このチケットのブランチを探しています",
     done: "このチケットのブランチが見つかりました",
     none: "このチケットのブランチは見つかりませんでした（作成画面で選べます）",
     failed: "ブランチの検索に失敗しました（作成画面で選べます）",

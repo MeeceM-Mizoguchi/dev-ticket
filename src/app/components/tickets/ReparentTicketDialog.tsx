@@ -7,7 +7,7 @@ import { Search } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
-import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { getTicketStatusMeta } from "@/app/lib/helpers";
 import {
@@ -123,8 +123,7 @@ export function ReparentTicketDialog({ ticketId, ticketWbs, currentParentId, cur
           <BtnSecondary onClick={onClose} disabled={moving}>キャンセル</BtnSecondary>
           <button type="button" onClick={() => void handleMoveClick()} disabled={!canMove}
             style={{ padding: "9px 20px", background: canMove ? "#059669" : "#9CA3AF", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: canMove ? "pointer" : "not-allowed", boxShadow: canMove ? "0 2px 8px rgba(5,150,105,0.30)" : "none", display: "flex", alignItems: "center", gap: 6 }}>
-            {(planning || moving) && <BtnSpinner />}
-            {moving ? "移動中..." : "移す"}
+            移す{(planning || moving) && <BtnSpinner inFlex />}
           </button>
         </>}>
         <p style={{ fontSize: 13, color: "#6B7280", margin: 0 }}>
@@ -156,7 +155,7 @@ export function ReparentTicketDialog({ ticketId, ticketWbs, currentParentId, cur
 
         <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 360, overflowY: "auto" }}>
           {searching && candidates.length === 0 ? (
-            <p style={{ fontSize: 13, color: "#A09790", textAlign: "center", padding: "20px 0" }}>検索中...</p>
+            <p style={{ fontSize: 13, color: "#A09790", textAlign: "center", padding: "20px 0" }}><InlineLoading label="検索中" /></p>
           ) : candidates.length === 0 ? (
             <p style={{ fontSize: 13, color: "#A09790", textAlign: "center", padding: "20px 0" }}>該当する親チケットがありません</p>
           ) : candidates.map(c => {

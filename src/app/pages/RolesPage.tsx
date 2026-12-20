@@ -11,6 +11,7 @@ import { usePlan } from "@/app/contexts/PlanContext";
 const MEECE_ORG_NAME = "Meece株式会社";
 import { useToast } from "@/app/contexts/ToastContext";
 import { escStack } from "@/app/lib/escStack";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 const DEFAULT_PERMS: UserPermissions = {
   // 🌟 追加: プロジェクト作成権限のデフォルトフラグ
@@ -146,7 +147,7 @@ export function RolesPage() {
 
       {/* Role list */}
       {loading ? (
-        <p style={{ textAlign: "center" as const, padding: 48, color: "#9CA3AF", fontSize: 13 }}>読み込み中...</p>
+        <p style={{ textAlign: "center" as const, padding: 48, color: "#9CA3AF", fontSize: 13 }}><InlineLoading /></p>
       ) : (
         <div style={{ display: "flex", flexDirection: "column" as const, gap: 6 }}>
           {roles.map(role => {
@@ -401,7 +402,7 @@ function RoleModal({
             disabled={!canSave || saving}
             style={{ flex: 1, padding: "10px 0", background: (!canSave || saving) ? "#F3F4F6" : "#7C3AED", color: (!canSave || saving) ? "#9CA3AF" : "#FFF", fontSize: 13, fontWeight: 600, borderRadius: 8, border: "none", cursor: (!canSave || saving) ? "not-allowed" : "pointer" }}
           >
-            {saving ? "保存中..." : isEdit ? "変更を保存" : "作成する"}
+            {isEdit ? "変更を保存" : "作成する"}{saving && <BtnSpinner />}
           </button>
           <button onClick={onClose} style={{ padding: "10px 18px", background: "#F3F4F6", color: "#374151", fontSize: 13, fontWeight: 600, borderRadius: 8, border: "none", cursor: "pointer" }}>
             キャンセル
@@ -450,7 +451,7 @@ function DeleteConfirmModal({ role, onClose, onConfirm }: {
             disabled={deleting}
             style={{ flex: 1, padding: "10px 0", background: deleting ? "#F3F4F6" : "#DC2626", color: deleting ? "#9CA3AF" : "#FFF", fontSize: 13, fontWeight: 600, borderRadius: 8, border: "none", cursor: deleting ? "not-allowed" : "pointer" }}
           >
-            {deleting ? "削除中..." : "削除する"}
+            削除する{deleting && <BtnSpinner />}
           </button>
           <button onClick={onClose} style={{ padding: "10px 18px", background: "#F3F4F6", color: "#374151", fontSize: 13, fontWeight: 600, borderRadius: 8, border: "none", cursor: "pointer" }}>
             キャンセル

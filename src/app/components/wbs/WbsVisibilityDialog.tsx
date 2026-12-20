@@ -7,6 +7,7 @@ import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { loadWbsMemberCandidates, loadWbsSheetMemberIds, saveWbsVisibility, wbsWriteFailMessage, type WbsMemberCandidate } from "@/app/lib/wbsService";
 import type { WbsSheet, WbsVisibility } from "@/app/types";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 export function WbsVisibilityDialog({ sheet, orgId, onSaved, onClose }: {
   sheet: WbsSheet;
@@ -98,7 +99,7 @@ export function WbsVisibilityDialog({ sheet, orgId, onSaved, onClose }: {
           <p style={{ fontSize: 11, fontWeight: 700, color: "#A09790", marginBottom: 6 }}>見られるメンバー（{candidates.filter(c => selected.has(c.id)).length}人）</p>
           <div style={{ maxHeight: 240, overflowY: "auto", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10 }}>
             {loading ? (
-              <p style={{ fontSize: 12, color: "#A09790", padding: 14 }}>読み込み中...</p>
+              <p style={{ fontSize: 12, color: "#A09790", padding: 14 }}><InlineLoading /></p>
             ) : candidates.length === 0 ? (
               <p style={{ fontSize: 12, color: "#A09790", padding: 14 }}>選べるメンバーがいません（このプロジェクトにアサインされている人が対象です）。</p>
             ) : candidates.map(c => {

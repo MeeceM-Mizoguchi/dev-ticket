@@ -4,6 +4,7 @@ import { copyText } from "@/lib/clipboard";
 import { Toggle } from "@/app/components/shared/Toggle";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { labelCls, inputCls } from "@/app/lib/helpers";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const LS_KEY = "slack_notification_selected_project";
 
@@ -161,7 +162,7 @@ export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId, orgI
               disabled={disconnecting}
               style={{ padding: "5px 12px", fontSize: 12, fontWeight: 500, borderRadius: 7, border: "1px solid rgba(220,38,38,0.25)", background: "#FEF2F2", color: "#DC2626", cursor: disconnecting ? "default" : "pointer", opacity: disconnecting ? 0.6 : 1, transition: "all 0.15s" }}
             >
-              {disconnecting ? "切断中..." : "切断する"}
+              切断する{disconnecting && <BtnSpinner />}
             </button>
           </div>
 
@@ -237,7 +238,7 @@ export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId, orgI
                 transition: "all 0.15s",
               }}
             >
-              {saved ? "✓ 保存しました" : saving ? "保存中..." : "設定を保存"}
+              {saved ? "✓ 保存しました" : "設定を保存"}{saving && <BtnSpinner />}
             </button>
           </div>
         </div>

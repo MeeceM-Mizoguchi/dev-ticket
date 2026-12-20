@@ -55,7 +55,7 @@ export function FileAttachments({ items, onAdd, onRemove, onDownload, readOnly, 
             ? <Loader2 style={{ width: 13, height: 13, color: "#059669", animation: "fa-spin 0.9s linear infinite" }} />
             : <Paperclip style={{ width: 13, height: 13, color: dragOver ? "#059669" : "#B0A9A4" }} />}
           <span style={{ fontSize: 12, color: dragOver || uploading ? "#059669" : "#B0A9A4" }}>
-            {uploading ? "アップロード中..." : dragOver ? "ドロップして添付" : "クリックしてファイルを追加、またはドラッグ&ドロップ（1ファイル50MBまで）"}
+            {uploading ? "アップロード中" : dragOver ? "ドロップして添付" : "クリックしてファイルを追加、またはドラッグ&ドロップ（1ファイル50MBまで）"}
           </span>
           <input type="file" multiple style={{ display: "none" }} disabled={uploading}
             onChange={e => { handleFiles(e.target.files); e.target.value = ""; }} />

@@ -10,6 +10,7 @@ import { usePlan } from "@/app/contexts/PlanContext";
 import { escStack } from "@/app/lib/escStack";
 import { insertBulkTickets, type BulkInsertTicket } from "@/app/lib/bulkTicketInsert";
 import { isImeComposing } from "@/app/lib/submitKey";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 registerAllModules();
 
@@ -1234,7 +1235,7 @@ export function BulkTicketCreateDialog({
             onMouseEnter={e => { if (!saving && !validationErrors.length) (e.currentTarget as HTMLElement).style.background = "#047857"; }}
             onMouseLeave={e => { if (!saving && !validationErrors.length) (e.currentTarget as HTMLElement).style.background = "#059669"; }}
           >
-            {saving ? "登録中..." : "登録する"}
+            登録する{saving && <BtnSpinner />}
           </button>
         </div>
       </div>

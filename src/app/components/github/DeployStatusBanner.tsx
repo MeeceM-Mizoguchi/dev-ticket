@@ -10,6 +10,7 @@
 import { AlertTriangle, CheckCircle2, ExternalLink, RefreshCw, Clock } from "lucide-react";
 import { DEPLOY_LEVEL_TONE, elapsedSince, relativeTime } from "@/app/lib/github";
 import type { GithubDeployStatus } from "@/app/types";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const MONO = "var(--font-mono)";
 
@@ -274,7 +275,7 @@ function Actions({ deploy, url, onRecheck, checking, canManage, onOpenSettings }
         <button onClick={onRecheck} disabled={checking}
           title={deploy.checkedAt ? `${relativeTime(deploy.checkedAt)}に確認` : undefined}
           style={{ ...ghostBtn, display: "inline-flex", alignItems: "center", gap: 4, opacity: checking ? 0.55 : 0.9, cursor: checking ? "default" : "pointer" }}>
-          <RefreshCw style={{ width: 10, height: 10 }} />{checking ? "確認中..." : "今すぐ確認"}
+          <RefreshCw style={{ width: 10, height: 10 }} />今すぐ確認{checking && <BtnSpinner inFlex />}
         </button>
       )}
       {canManage && onOpenSettings && (

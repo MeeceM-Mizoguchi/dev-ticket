@@ -197,7 +197,7 @@ export function BoardListSidebar({ boards, selectedId, canEdit, loading, userId,
 
       <div style={{ position: "relative", marginBottom: 8 }}>
         <Search style={{ position: "absolute", left: 8, top: "50%", transform: "translateY(-50%)", width: 11, height: 11, color: search ? "#059669" : "#C9C4BB", pointerEvents: "none" }} />
-        <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="検索..."
+        <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="検索"
           style={{ width: "100%", boxSizing: "border-box", padding: "6px 26px", fontSize: 11, background: "#F4F5F6", border: `1px solid ${search ? "rgba(5,150,105,0.25)" : "transparent"}`, borderRadius: 7, outline: "none", fontFamily: "inherit" }} />
         {search && (
           <button onClick={() => setSearch("")} style={{ position: "absolute", right: 6, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", cursor: "pointer", padding: 2, color: "#A09790", display: "flex" }}>
@@ -219,7 +219,7 @@ export function BoardListSidebar({ boards, selectedId, canEdit, loading, userId,
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10, padding: "24px 8px" }}>
             <style>{"@keyframes wbspin{to{transform:rotate(360deg)}}@keyframes wbshimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}"}</style>
             <div style={{ width: 20, height: 20, borderRadius: "50%", border: "2px solid #E7E5E1", borderTopColor: "#059669", animation: "wbspin 0.7s linear infinite" }} />
-            <span style={{ fontSize: 11, color: "#A09790" }}>ボードを読み込み中…</span>
+            <span style={{ fontSize: 11, color: "#A09790" }}>ボードを読み込み中</span>
             <div style={{ width: "100%", display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
               {[0, 1, 2].map((i) => (
                 <div key={i} style={{ height: 30, borderRadius: 8, background: "linear-gradient(90deg,#F4F5F6,#E7E5E1,#F4F5F6)", backgroundSize: "200% 100%", animation: "wbshimmer 1.2s linear infinite", opacity: 1 - i * 0.2 }} />

@@ -22,6 +22,7 @@ import { fetchDeployStatus } from "@/app/lib/github";
 import type { SprintTicket, Project, AccessLevel, UserPermissions, GithubDeployStatus } from "@/app/types";
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 interface ReleaseItem {
   ticket: SprintTicket;
@@ -729,7 +730,7 @@ export function ReleaseNotesPage() {
           {/* 🌟 BRU13-047: タブ(ProjectSubNav)は固定幅。幅が足りない時はこの見出し側が先に縮む */}
           <div style={{ minWidth: 0 }}>
             <h1 style={{ fontSize: 20, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.02em", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>リリースノート</h1>
-            <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{scopedProject?.name ?? "..."}</p>
+            <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{scopedProject?.name ?? <BtnSpinner size={11} inFlex />}</p>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
             <ProjectSubNav projectSlug={projectSlug ?? scopedProject?.slug ?? ""} active="release-notes" marginBottom={0}

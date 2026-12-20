@@ -22,7 +22,7 @@ import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
 import { ProjectSubNav } from "@/app/components/layout/ProjectSubNav";
 import { NotFoundView, projectAccessView } from "@/app/components/shared/NotFoundView";
-import { PageLoader } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, PageLoader } from "@/app/components/shared/PageLoader";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
@@ -566,7 +566,7 @@ export function WbsPage() {
   // 黙ってリダイレクトせず、理由と開こうとしたURLを出す（docs/not-found-page-design.md）。
   const accessBlocked = projectAccessView(notFound ? null : project, { userRole, userName, userOrgId });
   if (!loading && accessBlocked) return accessBlocked;
-  if (loading && !initializedRef.current) return <PageLoader label="WBSを読み込み中..." />;
+  if (loading && !initializedRef.current) return <PageLoader label="WBSを読み込み中" />;
   if (!loading && perm === "none") return <NotFoundView kind="no-permission" label="WBS" />;
 
   // 全画面で隠すのは、表とガントが出ているときだけ（アーカイブ済み・案の比べる画面では隠さない）
@@ -584,7 +584,7 @@ export function WbsPage() {
             {!canEdit && <span style={{ fontSize: 10, fontWeight: 700, color: "#6B6458", background: "#EFEDE9", borderRadius: 6, padding: "2px 7px" }}>閲覧のみ</span>}
           </h1>
           <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-            {project ? `${project.name} · 作業分解表 ${activeSheets.length} 件` : "..."}
+            {project ? `${project.name} · 作業分解表 ${activeSheets.length} 件` : <BtnSpinner size={11} inFlex />}
           </p>
         </div>
         <ProjectSubNav projectSlug={projectSlug ?? project?.slug ?? ""} active="wbs" marginBottom={0} />

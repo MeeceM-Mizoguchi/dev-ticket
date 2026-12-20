@@ -8,6 +8,7 @@ import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { loadDocMembers, saveDocVisibility, type DocMemberCandidate, type DocVisibilityKind } from "@/app/lib/docVisibility";
 import type { DocVisibility } from "@/app/types";
+import { InlineLoading } from "./PageLoader";
 
 export function DocVisibilityDialog({
   kind, doc, itemLabel, canManage, loadCandidates, allDescription, emptyCandidatesText,
@@ -156,7 +157,7 @@ export function DocVisibilityDialog({
           </p>
           <div style={{ maxHeight: 240, overflowY: "auto", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10 }}>
             {loading ? (
-              <p style={{ fontSize: 12, color: "#A09790", padding: 14 }}>読み込み中...</p>
+              <p style={{ fontSize: 12, color: "#A09790", padding: 14 }}><InlineLoading /></p>
             ) : candidates.length === 0 ? (
               <p style={{ fontSize: 12, color: "#A09790", padding: 14 }}>{emptyCandidatesText}</p>
             ) : candidates.map(c => {

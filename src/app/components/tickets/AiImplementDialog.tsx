@@ -42,6 +42,7 @@ import {
   type ImplementSelection, type ImplementStep, type BulkImplementTicket, type FinalStatus,
 } from "@/app/lib/apiImplementPrompt";
 import { FlowFinalNote, FlowMergeNote, FlowTargetField, useFlowTarget } from "@/app/components/branches/useFlowTarget";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -282,7 +283,7 @@ export function AiImplementPanel({
    */
   const blockedReason: string | null =
     !selection.implement ? "「実装」にチェックを入れると、コピーできるようになります"
-      : loading || revealing ? "キーを読み込んでいます…"
+      : loading || revealing ? "キーを読み込んでいます"
         : selection.branch && branchTarget.problem ? branchTarget.problem
         : keyProblem ? keyProblem
           : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
@@ -334,7 +335,7 @@ export function AiImplementPanel({
     if (loading) {
       return (
         <p style={{ fontSize: 11.5, color: "#9E9690", display: "flex", alignItems: "center", gap: 6 }}>
-          <Loader2 className="animate-spin" style={{ width: 13, height: 13, color: GREEN }} />APIキーを読み込んでいます…
+          <Loader2 className="animate-spin" style={{ width: 13, height: 13, color: GREEN }} />APIキーを読み込んでいます
         </p>
       );
     }
@@ -346,8 +347,8 @@ export function AiImplementPanel({
           color: GREEN, background: "#FFFFFF", border: `1px solid ${GREEN}55`, borderRadius: 9,
           cursor: issuing ? "not-allowed" : "pointer", opacity: issuing ? 0.6 : 1,
         }}>
-        {issuing ? <Loader2 className="animate-spin" style={{ width: 13, height: 13 }} /> : <KeyRound style={{ width: 13, height: 13 }} />}
-        {issuing ? "発行中…" : `権限「すべて」のキーを発行する（${QUICK_KEY_DAYS}日間有効）`}
+        <KeyRound style={{ width: 13, height: 13 }} />
+        {`権限「すべて」のキーを発行する（${QUICK_KEY_DAYS}日間有効）`}{issuing && <BtnSpinner inFlex />}
       </button>
     );
 
@@ -379,7 +380,7 @@ export function AiImplementPanel({
         />
         <p style={{ fontSize: 10.5, marginTop: 6, lineHeight: 1.7, color: keyProblem || revealError ? "#DC2626" : keyEmbedded ? GREEN : "#B0A9A4", display: "flex", alignItems: "flex-start", gap: 5 }}>
           {revealing
-            ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます…</>
+            ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます</>
             : keyProblem ? `⚠ ${keyProblem}`
               : revealError ? `⚠ ${revealError}`
                 : keyEmbedded ? "✅ 選択中のキーを埋め込んだ状態でコピーされます。APIキーを別に貼る必要はありません。"
@@ -568,8 +569,8 @@ export function AiImplementPanel({
               fontSize: 12.5, fontWeight: 700, color: "#FFFFFF", background: GREEN, border: "none", borderRadius: 9,
               cursor: blockedReason ? "not-allowed" : "pointer", opacity: blockedReason ? 0.45 : 1, whiteSpace: "nowrap",
             }}>
-            {reserving ? <Loader2 className="animate-spin" style={{ width: 13, height: 13 }} /> : <Copy style={{ width: 13, height: 13 }} />}
-            {reserving ? "ブランチを記録しています…" : keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"}
+            <Copy style={{ width: 13, height: 13 }} />
+            {keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"}{reserving && <BtnSpinner inFlex />}
           </button>
           {reserveError && <p style={{ fontSize: 11.5, color: "#DC2626", marginTop: 7, lineHeight: 1.7 }}>{reserveError}</p>}
           {blockedReason && !keyProblem && (

@@ -36,6 +36,7 @@ import {
   decideWbsProposal, loadWbsEditVersion, loadWbsItemTickets, loadWbsItems, loadWbsProposal, loadWbsStatuses, shareWbsProposal, type WbsProposal,
   loadWbsProposalReview, requestWbsProposalReview, answerWbsProposalReview, cancelWbsProposalReview, wbsReviewFailText, type WbsProposalReview,
 } from "@/app/lib/wbsService";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 function receivedAtText(iso: string): string {
   if (!iso) return "";
@@ -344,7 +345,7 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
     );
   }
   if (!proposal || !model) {
-    return <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, color: "#A09790" }}>案を読み込み中...</div>;
+    return <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, color: "#A09790" }}><InlineLoading label="案を読み込み中" /></div>;
   }
 
   const decided = proposal.status !== "pending";
@@ -369,7 +370,7 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
   const isRequester = !!activeReview && activeReview.requestedBy === userId;
   const requestDisabledReason = !canEdit ? "この WBS を編集する権限が無いため、確認依頼はできません"
     : nothing ? "変わるところが無いため、確認依頼はできません" : undefined;
-  const reviewBtn = (label: string, onClick: () => void, opts?: { disabledReason?: string; tone?: "primary" | "danger" }) => {
+  const reviewBtn = (label: string, onClick: () => void, opts?: { disabledReason?: string; tone?: "primary" | "danger"; loading?: boolean }) => {
     const disabled = !!opts?.disabledReason || reviewBusy || busy;
     const style = disabled ? { ...wbsToolBtnDisabled, pointerEvents: "none" as const }
       : opts?.tone === "primary" ? { ...wbsToolBtn, color: "#FFFFFF", background: "#059669", border: "1px solid #059669" }
@@ -378,7 +379,7 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
     return (
       // 押せないボタンにはマウスを乗せても説明が出ないブラウザがあるので、外側の span に持たせる
       <span key={label} title={opts?.disabledReason} style={{ display: "inline-flex" }}>
-        <button type="button" onClick={onClick} disabled={disabled} style={style}>{label}</button>
+        <button type="button" onClick={onClick} disabled={disabled} style={style}>{label}{opts?.loading && <BtnSpinner />}</button>
       </span>
     );
   };
@@ -386,7 +387,7 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
     reviewBtn("確認依頼", () => setRequesting(true), { disabledReason: requestDisabledReason })
   ) : (
     <>
-      {myAnswer?.answer === "pending" && reviewBtn(reviewBusy ? "処理中…" : hasEdits ? "直して OK" : "OK", () => { void answerReview("ok"); }, { tone: "primary" })}
+      {myAnswer?.answer === "pending" && reviewBtn(hasEdits ? "直して OK" : "OK", () => { void answerReview("ok"); }, { tone: "primary", loading: reviewBusy })}
       {myAnswer?.answer === "pending" && reviewBtn("差し戻し", () => setReturnReason(""), { tone: "danger" })}
       {isRequester && reviewBtn("依頼を取り下げる", () => { void cancelReview(); })}
     </>

@@ -6,6 +6,7 @@
 import { Archive, ArchiveRestore } from "lucide-react";
 import type { WbsSheet } from "@/app/types";
 import { WBS_COLORS, wbsToolBtn, wbsToolBtnDisabled } from "./wbsStyles";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 function archivedAtText(iso: string | null): string {
   if (!iso) return "";
@@ -52,7 +53,7 @@ export function WbsArchivedView({ sheets, selectedId, canEdit, busyId, onUnarchi
                 <button type="button" onClick={() => onUnarchive(s)} disabled={!!busyId}
                   title="このWBSを、行・ステータス・チケットの紐づけ・バックアップの履歴ごと元に戻します"
                   style={busyId ? wbsToolBtnDisabled : { ...wbsToolBtn, color: "#059669" }}>
-                  <ArchiveRestore style={{ width: 12, height: 12 }} />{busy ? "戻しています..." : "アーカイブから戻す"}
+                  <ArchiveRestore style={{ width: 12, height: 12 }} />アーカイブから戻す{busy && <BtnSpinner />}
                 </button>
               )}
             </div>

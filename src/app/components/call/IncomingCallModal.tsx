@@ -33,7 +33,7 @@ export function IncomingCallModal() {
         <style>{`@keyframes incomingSpin { to { transform: rotate(360deg) } }`}</style>
         {accepting ? (
           <div style={{ marginTop: 24, height: 48, borderRadius: 14, background: "#ECFDF5", color: "#047857", fontWeight: 700, fontSize: 14, display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
-            <Loader2 style={{ width: 18, height: 18, animation: "incomingSpin 1s linear infinite" }} /> 接続中…
+            <Loader2 style={{ width: 18, height: 18, animation: "incomingSpin 1s linear infinite" }} /> 接続中
           </div>
         ) : (
           <div style={{ display: "flex", gap: 12, marginTop: 24 }}>

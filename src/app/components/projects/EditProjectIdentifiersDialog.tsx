@@ -54,7 +54,7 @@ export function EditProjectIdentifiersDialog({ project, onClose, onUpdated }: {
 
   return (
     <DialogShell title="識別子の編集" onClose={onClose}
-      footer={<><BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave}>{saving ? "保存中..." : "保存する"}</BtnPrimary></>}>
+      footer={<><BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave} loading={saving}>保存する</BtnPrimary></>}>
       <div>
         <FieldInput
           label="プロジェクト識別子"

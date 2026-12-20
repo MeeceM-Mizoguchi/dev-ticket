@@ -24,14 +24,15 @@ import { syncSprintStatusInDb } from "@/app/lib/syncSprintStatus";
 import { syncProjectStatusBySprintId } from "@/app/lib/syncProjectStatus";
 import { escStack } from "@/app/lib/escStack";
 import { submitOnModEnter } from "@/app/lib/submitKey";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const DRAG_TYPE = "SPRINT_TICKET";
 
 const MODAL_STATUSES: TicketStatus[] = ["in-review", "review-done"];
 
 const MODAL_LABELS: Partial<Record<TicketStatus, { title: string; placeholder: string; commentType: string }>> = {
-  "in-review": { title: "レビュー依頼", placeholder: "レビュー依頼の内容・確認ポイントを入力（任意）...", commentType: "review_request" },
-  "review-done": { title: "レビュー承認", placeholder: "承認コメントを入力（任意）...", commentType: "review_approved" },
+  "in-review": { title: "レビュー依頼", placeholder: "レビュー依頼の内容・確認ポイントを入力（任意）", commentType: "review_request" },
+  "review-done": { title: "レビュー承認", placeholder: "承認コメントを入力（任意）", commentType: "review_approved" },
 };
 
 const STATUS_RANK: Record<TicketStatus, number> = {
@@ -394,7 +395,7 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
           <span className="loading-dot" />
           <span className="loading-dot" />
         </div>
-        <span style={{ fontSize: 12, color: "#A09790", fontWeight: 500 }}>スプリントデータを読み込んでいます...</span>
+        <span style={{ fontSize: 12, color: "#A09790", fontWeight: 500 }}>スプリントデータを読み込んでいます</span>
         <div className="loading-bar-track" style={{ flex: 1, height: 5 }}>
           <div className="loading-bar-fill" />
         </div>
@@ -580,7 +581,7 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
                     style={{ width: "100%", padding: "9px 12px", background: "#F9F8F6", border: "1px solid rgba(26,23,20,0.10)", borderRadius: 10, fontSize: 13, color: reviewerName ? "#1A1714" : "#B0A9A4", cursor: "pointer", boxSizing: "border-box" as const, outline: "none" }}
                     onFocus={e => { e.currentTarget.style.borderColor = "#059669"; e.currentTarget.style.background = "#FFF"; }}
                     onBlur={e => { e.currentTarget.style.borderColor = "rgba(26,23,20,0.10)"; e.currentTarget.style.background = "#F9F8F6"; }}>
-                    <option value="">担当者を選択...</option>
+                    <option value="">担当者を選択</option>
                     {reviewerList.map(name => <option key={name} value={name}>{name}</option>)}
                   </select>
                 </div>
@@ -596,7 +597,7 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
                     onBlur={e => { e.currentTarget.style.borderColor = "rgba(26,23,20,0.10)"; e.currentTarget.style.background = "#F9F8F6"; }} />
                   <label style={{ display: "flex", alignItems: "center", gap: 6, padding: "8px 12px", background: "#F4F5F6", border: "1.5px dashed rgba(26,23,20,0.15)", borderRadius: 9, cursor: "pointer", fontSize: 12, color: sourceFile ? "#1A1714" : "#9E9690", boxSizing: "border-box" as const }}>
                     <Paperclip style={{ width: 13, height: 13, color: "#B0A9A4", flexShrink: 0 }} />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{sourceFile ? sourceFile.name : "ファイルを選択..."}</span>
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{sourceFile ? sourceFile.name : "ファイルを選択"}</span>
                     <input type="file" style={{ display: "none" }} onChange={e => setSourceFile(e.target.files?.[0] ?? null)} />
                   </label>
                   {sourceFile && (
@@ -609,7 +610,7 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
             <div style={{ display: "flex", gap: 8, marginTop: 20 }}>
               <button onClick={confirmModal} disabled={saving}
                 style={{ flex: 1, padding: "10px 0", background: saving ? "#F4F5F6" : "#059669", color: saving ? "#B0A9A4" : "#FFF", fontSize: 13, fontWeight: 700, borderRadius: 9, border: "none", cursor: saving ? "not-allowed" : "pointer" }}>
-                {saving ? "処理中..." : "確定"}
+                確定{saving && <BtnSpinner />}
               </button>
               <button onClick={cancelModal} disabled={saving}
                 style={{ flex: 1, padding: "10px 0", background: "#F4F5F6", color: "#6B6458", fontSize: 13, fontWeight: 600, borderRadius: 9, border: "none", cursor: "pointer" }}>

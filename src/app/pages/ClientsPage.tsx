@@ -150,7 +150,7 @@ export function ClientsPage() {
         </select>
         <div style={{ position: "relative", flex: 1, maxWidth: 320 }}>
           <Search style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", width: 14, height: 14, color: "#B0A9A4" }} />
-          <input value={searchValue} onChange={e => setSearchValue(e.target.value)} placeholder="検索..."
+          <input value={searchValue} onChange={e => setSearchValue(e.target.value)} placeholder="検索"
             style={{ width: "100%", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.10)", borderRadius: 9, padding: "8px 12px 8px 32px", fontSize: 13, color: "#1A1714", outline: "none", boxSizing: "border-box" as const, height: 38 }}
             onFocus={e => { e.currentTarget.style.borderColor = "rgba(5,150,105,0.40)"; }}
             onBlur={e => { e.currentTarget.style.borderColor = "rgba(26,23,20,0.10)"; }} />

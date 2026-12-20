@@ -30,7 +30,7 @@ export function TicketDetailLoadingOverlay({ wbs, title, onClose }: { wbs?: stri
       {title && (
         <div style={{ maxWidth: "72%", textAlign: "center", fontSize: 15, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", lineHeight: 1.35 }}>{title}</div>
       )}
-      <p style={{ fontSize: 12, color: "#A09790", marginTop: 2 }}>読み込み中...</p>
+      <p style={{ fontSize: 12, color: "#A09790", marginTop: 2 }}>読み込み中</p>
     </div>
   );
 }

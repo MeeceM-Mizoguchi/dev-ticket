@@ -49,6 +49,7 @@ import {
 } from "@/app/lib/researchJobs";
 import { ResearchMarkdown, stripSourcesSection } from "@/app/components/research/ResearchMarkdown";
 import { ApiIntegrationDialog } from "@/app/components/tickets/ApiIntegrationDialog";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -613,7 +614,7 @@ export function ResearchPage() {
         <div style={{ position: "fixed", inset: 0, background: "rgba(26,23,20,0.35)", zIndex: 400, display: "flex", alignItems: "center", justifyContent: "center" }}>
           <div role="dialog" aria-modal="true" style={{ width: "min(92vw, 460px)", background: "#FFFFFF", borderRadius: 16, padding: "26px 26px 20px", boxShadow: "0 24px 80px rgba(0,0,0,0.22)", textAlign: "center" }}>
             <Loader2 className="animate-spin" style={{ width: 30, height: 30, color: PURPLE, margin: "0 auto" }} />
-            <p style={{ fontSize: 15, fontWeight: 800, color: "#1A1714", marginTop: 14 }}>AI が調べています…</p>
+            <p style={{ fontSize: 15, fontWeight: 800, color: "#1A1714", marginTop: 14 }}>AI が調べています</p>
             <p style={{ fontSize: 12.5, color: "#4B4640", marginTop: 10, lineHeight: 1.7, background: "#FAFAF8", borderRadius: 8, padding: "10px 12px", textAlign: "left", maxHeight: 120, overflowY: "auto", whiteSpace: "pre-wrap" }}>{runningJob.question}</p>
             <p style={{ fontSize: 12, color: "#9E9690", marginTop: 10, display: "inline-flex", alignItems: "center", gap: 5 }}>
               <Clock style={{ width: 12, height: 12 }} /> 経過時間 {formatElapsed(runningJob.startedAt, now)}
@@ -800,7 +801,7 @@ function ResultPanel({ job, view, onView, onSource, onCancel, onImport }: {
     );
   }
   if (job.status === "running") {
-    return <section style={box}>{head}<p style={{ fontSize: 12.5, color: "#6B6458" }}>AI が調べています…</p></section>;
+    return <section style={box}>{head}<p style={{ fontSize: 12.5, color: "#6B6458" }}><InlineLoading label="AI が調べています" /></p></section>;
   }
   if (job.status === "cancelled") {
     return <section style={box}>{head}<p style={{ fontSize: 12.5, color: "#9E9690" }}>この調査はキャンセルしました。</p></section>;
@@ -921,7 +922,7 @@ function BrowserSteps({
           <p style={{ fontSize: 12, color: "#B91C1C", marginTop: 8 }}>資料の量を数えられませんでした：{materialsError}</p>
         ) : (
           <p style={{ fontSize: 12, color: "#9E9690", marginTop: 8, display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <Loader2 className="animate-spin" style={{ width: 13, height: 13 }} />資料の量を数えています…
+            <Loader2 className="animate-spin" style={{ width: 13, height: 13 }} />資料の量を数えています
           </p>
         )}
       </div>

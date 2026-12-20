@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AssigneeHoursFields, type AssigneeHoursState } from "@/app/components/tickets/AssigneeHoursFields";
 import type { HoldCommentLike } from "@/app/lib/holdHours";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const SEGMENT_LABELS = [
   "開始 → レビュー依頼",
@@ -286,7 +287,7 @@ export function CompletionOverlay({ ticketTitle, initialSegmentHours, skipAnimat
               boxShadow: saving ? "none" : "0 4px 14px rgba(5,150,105,0.30)",
               transition: "all 0.15s",
             }}>
-            {saving ? "保存中..." : "完了する"}
+            完了する{saving && <BtnSpinner />}
           </button>
 
           <button

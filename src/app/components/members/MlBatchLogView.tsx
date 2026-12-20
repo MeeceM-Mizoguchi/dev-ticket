@@ -10,6 +10,7 @@
 import { useState } from "react";
 import { ChevronRight, CheckCircle2, AlertTriangle, MinusCircle } from "lucide-react";
 import type { MlBatchRun, MlBatchResult, MlBatchTrigger, MlBatchMemberStatus, MlBatchMemberRun } from "@/app/types";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 /**
  * 表示範囲の切り替え。
@@ -138,7 +139,7 @@ export function MlBatchLogView({ runs, loading, memberName }: {
   const [openId, setOpenId] = useState<string | null>(null);
 
   if (loading) {
-    return <p style={{ fontSize: 12, color: "#A09790", textAlign: "center", padding: "40px 0" }}>読み込み中...</p>;
+    return <p style={{ fontSize: 12, color: "#A09790", textAlign: "center", padding: "40px 0" }}><InlineLoading /></p>;
   }
   if (runs.length === 0) {
     return (

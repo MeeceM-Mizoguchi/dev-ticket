@@ -12,6 +12,7 @@ import { useCall } from "@/app/contexts/CallContext";
 import { fetchProjectCallMembers } from "@/app/lib/callService";
 import { type CallMember } from "@/app/lib/callConstants";
 import { isArchivedRow } from "@/app/lib/projectArchive";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 interface Proj { id: string; name: string }
 
@@ -107,7 +108,7 @@ export function StartCallDialog({ onClose }: { onClose: () => void }) {
               value={orgId}
               onChange={(e) => setOrgId(e.target.value)}
               style={{ width: "100%", height: 40, borderRadius: 10, border: "1px solid rgba(26,23,20,0.14)", padding: "0 12px", fontSize: 13, color: "#1A1714", background: "#fff", cursor: "pointer" }}>
-              <option value="">組織を選択…</option>
+              <option value="">組織を選択</option>
               {orgs.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
             </select>
           </div>
@@ -120,7 +121,7 @@ export function StartCallDialog({ onClose }: { onClose: () => void }) {
             onChange={(e) => setProjectId(e.target.value)}
             disabled={isOwner && !orgId}
             style={{ width: "100%", height: 40, borderRadius: 10, border: "1px solid rgba(26,23,20,0.14)", padding: "0 12px", fontSize: 13, color: "#1A1714", background: isOwner && !orgId ? "#F5F4F2" : "#fff", cursor: isOwner && !orgId ? "not-allowed" : "pointer" }}>
-            <option value="">{isOwner && !orgId ? "先に組織を選択してください" : "プロジェクトを選択…"}</option>
+            <option value="">{isOwner && !orgId ? "先に組織を選択してください" : "プロジェクトを選択"}</option>
             {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         </div>
@@ -146,7 +147,7 @@ export function StartCallDialog({ onClose }: { onClose: () => void }) {
         )}
 
         <div style={{ flex: 1, overflowY: "auto", padding: "0 10px" }}>
-          {projectId && loadingMembers && <div style={{ padding: 20, textAlign: "center", color: "#B0A9A4", fontSize: 12 }}>読み込み中…</div>}
+          {projectId && loadingMembers && <div style={{ padding: 20, textAlign: "center", color: "#B0A9A4", fontSize: 12 }}><InlineLoading /></div>}
           {projectId && !loadingMembers && filtered.length === 0 && (
             <div style={{ padding: 20, textAlign: "center", color: "#B0A9A4", fontSize: 12 }}>通話できるメンバーがいません</div>
           )}

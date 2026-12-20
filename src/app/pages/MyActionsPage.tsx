@@ -15,6 +15,7 @@ import { usePreviewPanel } from "@/app/contexts/PreviewPanelContext";
 import { TICKET_STATUSES } from "@/app/lib/helpers";
 import type { SprintTicket, ActionMemo, ActionMemoCategory, TicketStatus } from "@/app/types";
 import { isImeComposing } from "@/app/lib/submitKey";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 interface ActionTicket extends SprintTicket {
   projectSlug: string;
@@ -673,7 +674,7 @@ function MemoDetailModal({
                     # でチケットサジェスト
                   </span>
                 </div>
-                <RichEditor value={editContent} onChange={setEditContent} onSubmit={() => { if (!saving && editTitle.trim()) void handleSaveEdit(); }} placeholder="内容を入力... (# でチケットリンク)" minHeight={expanded ? 160 : 80} maxHeight={expanded ? 280 : 120} tickets={suggest.tickets} backlogItems={suggest.backlogItems} wikiItems={suggest.wikiItems} minuteItems={suggest.minuteItems} fileItems={suggest.fileItems} onBacklogClick={id => openPreview("backlog", id)} onWikiClick={id => openPreview("wiki", id)} onMinuteClick={id => openPreview("minute", id)} onFileClick={id => openPreview("file", id)} toolbar={false} />
+                <RichEditor value={editContent} onChange={setEditContent} onSubmit={() => { if (!saving && editTitle.trim()) void handleSaveEdit(); }} placeholder="内容を入力(# でチケットリンク)" minHeight={expanded ? 160 : 80} maxHeight={expanded ? 280 : 120} tickets={suggest.tickets} backlogItems={suggest.backlogItems} wikiItems={suggest.wikiItems} minuteItems={suggest.minuteItems} fileItems={suggest.fileItems} onBacklogClick={id => openPreview("backlog", id)} onWikiClick={id => openPreview("wiki", id)} onMinuteClick={id => openPreview("minute", id)} onFileClick={id => openPreview("file", id)} toolbar={false} />
               </div>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button
@@ -684,7 +685,7 @@ function MemoDetailModal({
                   onClick={handleSaveEdit}
                   disabled={saving || !editTitle.trim()}
                   style={{ padding: "6px 14px", fontSize: 12, fontWeight: 600, color: "#fff", background: editTitle.trim() ? "#059669" : "#D4CEC8", border: "none", borderRadius: 8, cursor: editTitle.trim() ? "pointer" : "default" }}
-                >{saving ? "保存中..." : "保存"}</button>
+                >保存{saving && <BtnSpinner />}</button>
               </div>
             </div>
           ) : (
@@ -936,7 +937,7 @@ function MentionTextarea({
                 >{p.name}</button>
               ))
           ) : ms.loading ? (
-            <div style={{ padding: "10px 12px", fontSize: 11, color: "#B0A9A4" }}>読み込み中...</div>
+            <div style={{ padding: "10px 12px", fontSize: 11, color: "#B0A9A4" }}><InlineLoading /></div>
           ) : filteredTickets.length === 0 ? (
             <div style={{ padding: "10px 12px", fontSize: 11, color: "#B0A9A4" }}>チケットなし</div>
           ) : (
@@ -1063,7 +1064,7 @@ function AddMemoModal({
           value={title}
           onChange={e => setTitle(e.target.value)}
           onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); handleSave(); } }}
-          placeholder="タイトルを入力..."
+          placeholder="タイトルを入力"
           style={{
             width: "100%", boxSizing: "border-box" as const,
             padding: "8px 10px", fontSize: 12, color: "#1A1714",
@@ -1085,7 +1086,7 @@ function AddMemoModal({
             # でチケットサジェスト
           </span>
         </div>
-        <RichEditor value={content} onChange={setContent} onSubmit={() => { if (!saving && title.trim()) void handleSave(); }} placeholder="内容を入力... (# でチケットリンク)" minHeight={100} maxHeight={200} tickets={suggest.tickets} backlogItems={suggest.backlogItems} wikiItems={suggest.wikiItems} minuteItems={suggest.minuteItems} fileItems={suggest.fileItems} onBacklogClick={id => openPreview("backlog", id)} onWikiClick={id => openPreview("wiki", id)} onMinuteClick={id => openPreview("minute", id)} onFileClick={id => openPreview("file", id)} toolbar={false} />
+        <RichEditor value={content} onChange={setContent} onSubmit={() => { if (!saving && title.trim()) void handleSave(); }} placeholder="内容を入力(# でチケットリンク)" minHeight={100} maxHeight={200} tickets={suggest.tickets} backlogItems={suggest.backlogItems} wikiItems={suggest.wikiItems} minuteItems={suggest.minuteItems} fileItems={suggest.fileItems} onBacklogClick={id => openPreview("backlog", id)} onWikiClick={id => openPreview("wiki", id)} onMinuteClick={id => openPreview("minute", id)} onFileClick={id => openPreview("file", id)} toolbar={false} />
       </div>
 
       {/* エラー表示 */}
@@ -1111,7 +1112,7 @@ function AddMemoModal({
             border: "none", borderRadius: 8, cursor: title.trim() ? "pointer" : "default",
             transition: "background 0.15s",
           }}
-        >{saving ? "保存中..." : "保存"}</button>
+        >保存{saving && <BtnSpinner />}</button>
       </div>
     </div>
   );
@@ -1612,7 +1613,7 @@ export function MyActionsPage() {
         {(loading && !ticketsInitializedRef.current) && tab !== "from_notification" ? (
           <div style={{ flex: 1, display: "flex", flexDirection: "column" as const, alignItems: "center", justifyContent: "center", gap: 12 }}>
             <div style={{ width: 32, height: 32, borderRadius: "50%", border: "3px solid #E5E3E0", borderTopColor: "#059669", animation: "spin-ma 0.8s linear infinite" }} />
-            <p style={{ fontSize: 12, color: "#B0A9A4", margin: 0 }}>読み込み中...</p>
+            <p style={{ fontSize: 12, color: "#B0A9A4", margin: 0 }}>読み込み中</p>
           </div>
         ) : tab === "assigned" ? (
           <AssignedTab todo={todo} inProgress={inProgress} inReview={inReview} testing={testing} closed={closedA} onSelect={t => setSelectedTicket(t)} />
@@ -1622,7 +1623,7 @@ export function MyActionsPage() {
           (memosLoading && !memosInitializedRef.current) ? (
             <div style={{ flex: 1, display: "flex", flexDirection: "column" as const, alignItems: "center", justifyContent: "center", gap: 12 }}>
               <div style={{ width: 32, height: 32, borderRadius: "50%", border: "3px solid #E5E3E0", borderTopColor: "#059669", animation: "spin-ma 0.8s linear infinite" }} />
-              <p style={{ fontSize: 12, color: "#B0A9A4", margin: 0 }}>読み込み中...</p>
+              <p style={{ fontSize: 12, color: "#B0A9A4", margin: 0 }}>読み込み中</p>
             </div>
           ) : (
             <FromNotificationTab

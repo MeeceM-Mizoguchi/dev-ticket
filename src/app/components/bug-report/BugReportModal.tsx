@@ -10,6 +10,7 @@ import { APP_VERSION } from "@/lib/version";
 import { emitLinkItemsChanged } from "@/app/lib/linkSuggestSync";
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import type { BugCategory, BugSeverity, BugReport } from "@/app/types";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 const CATEGORY_OPTIONS: { value: BugCategory; label: string }[] = [
   { value: "login",   label: "ログイン・認証" },
@@ -365,7 +366,7 @@ export function BugReportModal({ onClose }: Props) {
               {/* 一覧本体 */}
               <div style={{ flex:1, overflowY:"auto", padding:"12px 16px", animation:"brSlideIn 0.2s ease both" }}>
                 {listLoading && (
-                  <p style={{ textAlign:"center", color:"#9E9690", fontSize:13, padding:"40px 0" }}>読み込み中...</p>
+                  <p style={{ textAlign:"center", color:"#9E9690", fontSize:13, padding:"40px 0" }}><InlineLoading /></p>
                 )}
                 {!listLoading && reports.length === 0 && (
                   <div style={{ textAlign:"center", padding:"40px 0" }}>
@@ -568,7 +569,7 @@ export function BugReportModal({ onClose }: Props) {
                     onClick={handleSubmit}
                     disabled={phase === "submitting"}
                     style={{ padding:"9px 24px", fontSize:13, fontWeight:700, borderRadius:10, border:"none", cursor: phase === "submitting" ? "not-allowed" : "pointer", background: phase === "submitting" ? "rgba(5,150,105,0.25)" : "#059669", color: phase === "submitting" ? "#059669" : "#FFFFFF", boxShadow: phase === "submitting" ? "none" : "0 4px 12px rgba(5,150,105,0.28)", transition:"all 0.15s" }}>
-                    {phase === "submitting" ? "送信中..." : "送信する"}
+                    送信する{phase === "submitting" && <BtnSpinner />}
                   </button>
                 </div>
               </div>

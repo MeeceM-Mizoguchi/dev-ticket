@@ -4,10 +4,11 @@
 // 選んだ瞬間に、その条件に合う担当者候補が下に出る。
 
 import { useEffect, useMemo, useState } from "react";
-import { Zap, Sparkles, Loader2, X, RotateCcw, Wand2 } from "lucide-react";
+import { Zap, Sparkles, X, RotateCcw, Wand2 } from "lucide-react";
 import type { Skill, DevScale, Priority, AssigneeRecommendation } from "@/app/types";
 import { SKILL_LAYERS, DEV_SCALES, layerMeta, detectSkillKeywords, ticketSearchText } from "@/app/lib/skills";
 import { fetchRecommendations, logRecommendationAccepted } from "@/app/lib/skillsApi";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 /** 見積工数(h)から開発規模をざっくり推定する（未入力なら未設定のまま） */
 function estimateScale(hours: number): DevScale | null {
@@ -307,9 +308,7 @@ export function AssigneeRecommendModal({
           <button onClick={() => void runRecommend()} disabled={required.length === 0 || loading}
             title={required.length === 0 ? "必要スキルを1つ以上選んでください" : undefined}
             style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "11px 0", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", background: required.length === 0 || loading ? "#D1D5DB" : "#059669", color: "#fff", cursor: required.length === 0 || loading ? "not-allowed" : "pointer", boxShadow: required.length === 0 || loading ? "none" : "0 2px 8px rgba(5,150,105,0.25)" }}>
-            {loading
-              ? <><Loader2 style={{ width: 14, height: 14, animation: "spin 1s linear infinite" }} />候補を計算中...</>
-              : <><Sparkles style={{ width: 14, height: 14 }} />再レコメンド</>}
+            <Sparkles style={{ width: 14, height: 14 }} />再レコメンド{loading && <BtnSpinner inFlex />}
           </button>
 
           {/* 保存済みスキルで開いた直後は自動でレコメンドしない → 取得を促すヒント */}

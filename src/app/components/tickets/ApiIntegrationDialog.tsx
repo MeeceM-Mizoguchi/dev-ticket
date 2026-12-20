@@ -41,6 +41,7 @@ import {
 } from "@/app/lib/apiSamples";
 import { AiImplementPanel } from "@/app/components/tickets/AiImplementDialog";
 import { MD_STATUS_LABELS, MD_PRIORITY_LABELS } from "@/app/lib/mdTickets/parse";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -194,8 +195,8 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
   const keyEmbedded = !!revealedKey;
   // キーを1本も見られない人（管理者以外。RLS で一覧が空になる）は、キー欄を空にした手順をコピーできる
   const blockedReason: string | null =
-    loading || revealing ? "キーを読み込んでいます…"
-      : !isChild && candidatesLoading ? "担当者・分類の候補を読み込んでいます…"
+    loading || revealing ? "キーを読み込んでいます"
+      : !isChild && candidatesLoading ? "担当者・分類の候補を読み込んでいます"
       : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
         : null;
 
@@ -218,8 +219,8 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
         color: GREEN, background: "#FFFFFF", border: `1px solid ${GREEN}55`, borderRadius: 9,
         cursor: issuing ? "not-allowed" : "pointer", opacity: issuing ? 0.6 : 1,
       }}>
-      {issuing ? <Loader2 className="animate-spin" style={{ width: 13, height: 13 }} /> : <KeyRound style={{ width: 13, height: 13 }} />}
-      {issuing ? "発行中…" : `権限「すべて」のキーを発行する（${UPDATE_KEY_DAYS}日間有効）`}
+      <KeyRound style={{ width: 13, height: 13 }} />
+      {`権限「すべて」のキーを発行する（${UPDATE_KEY_DAYS}日間有効）`}{issuing && <BtnSpinner inFlex />}
     </button>
   );
 
@@ -251,7 +252,7 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
         <p style={sectionTitle}>使用するAPIキー（権限「すべて」のキーだけ使えます）</p>
         {loading ? (
           <p style={{ fontSize: 11.5, color: "#9E9690", display: "flex", alignItems: "center", gap: 6 }}>
-            <Loader2 className="animate-spin" style={{ width: 13, height: 13, color: GREEN }} />APIキーを読み込んでいます…
+            <Loader2 className="animate-spin" style={{ width: 13, height: 13, color: GREEN }} />APIキーを読み込んでいます
           </p>
         ) : keys.length === 0 ? (
           <div style={{ padding: "12px 14px", background: "#FFFBEB", border: "1px solid rgba(217,119,6,0.22)", borderRadius: 10 }}>
@@ -283,7 +284,7 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
             </select>
             <p style={{ fontSize: 10.5, marginTop: 6, lineHeight: 1.7, color: revealError ? "#DC2626" : keyEmbedded ? GREEN : "#B0A9A4", display: "flex", alignItems: "flex-start", gap: 5 }}>
               {revealing
-                ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます…</>
+                ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます</>
                 : revealError ? `⚠ ${revealError}`
                   : keyEmbedded ? "✅ 選択中のキーを埋め込んだ状態でコピーされます。APIキーを別に貼る必要はありません。"
                     : "キーを読み込めませんでした。"}
@@ -303,7 +304,7 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
           {keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"}
         </button>
         {blockedReason && !revealError && (
-          <p style={{ fontSize: 11, color: "#9E9690", marginTop: 7, lineHeight: 1.7 }}>{blockedReason}</p>
+          <p style={{ fontSize: 11, color: "#9E9690", marginTop: 7, lineHeight: 1.7 }}>{!isChild && candidatesLoading ? <InlineLoading label={blockedReason} size={11} /> : blockedReason}</p>
         )}
       </div>
 
@@ -789,7 +790,7 @@ export function ApiIntegrationDialog({
               利用者がキーを控えて貼り直す必要はない。 */}
           <p style={{ fontSize: 10.5, marginTop: 6, lineHeight: 1.7, color: revealError ? "#DC2626" : keyEmbedded ? GREEN : "#B0A9A4", display: "flex", alignItems: "center", gap: 5 }}>
             {revealing
-              ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0 }} />キーを読み込んでいます…</>
+              ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0 }} />キーを読み込んでいます</>
               : revealError
                 ? (revealError.needsReissue
                   ? "⚠ このキーは以前の方式で発行されているため、プロンプトへ埋め込めません。「APIキー」タブで新しく発行し直してください。"
@@ -816,10 +817,8 @@ export function ApiIntegrationDialog({
         <div>
           {/* 復号中に押されるとキー無しのプロンプトがコピーされるため、終わるまで押させない */}
           <Btn onClick={() => void copy(prompt, "プロンプト")} disabled={revealing}>
-            {revealing
-              ? <Loader2 className="animate-spin" style={{ width: 13, height: 13 }} />
-              : <Sparkles style={{ width: 13, height: 13 }} />}
-            {revealing ? "キーを読み込み中…" : keyEmbedded ? "プロンプトをコピー（APIキー入り）" : "プロンプトをコピー"}
+            <Sparkles style={{ width: 13, height: 13 }} />
+            {keyEmbedded ? "プロンプトをコピー（APIキー入り）" : "プロンプトをコピー"}{revealing && <BtnSpinner inFlex />}
           </Btn>
           {/* 「キーも一緒にコピーされている」ことが分からず、キーを別途コピーして貼る手間が
               生まれていたため、何がコピーされたのかをボタンの直下で明示する。 */}
@@ -1229,8 +1228,8 @@ export function ApiIntegrationDialog({
           <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
             <Btn tone="ghost" onClick={() => { setFormOpen(false); setFormError(null); }}>キャンセル</Btn>
             <Btn onClick={() => void handleIssue()} disabled={issuing || !formName.trim()}>
-              {issuing ? <Loader2 style={{ width: 13, height: 13 }} /> : <KeyRound style={{ width: 13, height: 13 }} />}
-              {issuing ? "発行中…" : "発行する"}
+              <KeyRound style={{ width: 13, height: 13 }} />
+              発行する{issuing && <BtnSpinner inFlex />}
             </Btn>
           </div>
         </div>
@@ -1415,7 +1414,7 @@ export function ApiIntegrationDialog({
               ? (
                 <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10, padding: "40px 0" }}>
                   <Loader2 className="animate-spin" style={{ width: 22, height: 22, color: GREEN }} />
-                  <p style={{ fontSize: 12, color: "#9E9690" }}>APIキーを読み込んでいます…</p>
+                  <p style={{ fontSize: 12, color: "#9E9690" }}>APIキーを読み込んでいます</p>
                 </div>
               )
               : issuedKey

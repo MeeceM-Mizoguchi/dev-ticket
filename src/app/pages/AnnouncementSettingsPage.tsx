@@ -6,6 +6,7 @@ import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { AnnouncementModal } from "@/app/components/announcements/AnnouncementModal";
 import { submitOnModEnter } from "@/app/lib/submitKey";
 import type { Announcement, AnnouncementItem } from "@/app/types";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 const MAX_ITEMS = 3;
 const DRAFT_KEY = "announcement_settings_draft";
@@ -210,7 +211,7 @@ export function AnnouncementSettingsPage() {
   };
 
   if (loading) {
-    return <div style={{ padding: 32, color: "#B0A9A4", fontSize: 13 }}>読み込み中...</div>;
+    return <div style={{ padding: 32, color: "#B0A9A4", fontSize: 13 }}><InlineLoading /></div>;
   }
 
   return (
@@ -254,7 +255,7 @@ export function AnnouncementSettingsPage() {
             style={{ display: "flex", alignItems: "center", gap: 6, padding: "7px 16px", fontSize: 12, fontWeight: 600, borderRadius: 9, border: "none", cursor: title.trim() && !saving ? "pointer" : "not-allowed", background: title.trim() && !saving ? "linear-gradient(135deg, #34D399, #059669)" : "#E5E7EB", color: title.trim() && !saving ? "#fff" : "#9CA3AF", boxShadow: title.trim() && !saving ? "0 2px 8px rgba(5,150,105,0.3)" : "none" }}
           >
             <Save style={{ width: 13, height: 13 }} />
-            {saving ? "保存中..." : saved ? "保存しました ✓" : "保存する"}
+            {saved ? "保存しました ✓" : "保存する"}{saving && <BtnSpinner inFlex />}
           </button>
         </div>
       </div>
@@ -369,7 +370,7 @@ export function AnnouncementSettingsPage() {
                   >
                     <ImageIcon style={{ width: 24, height: 24, color: isDragOver ? "#059669" : "#C9C4BB" }} />
                     <span style={{ fontSize: 11, color: isDragOver ? "#059669" : "#9CA3AF", fontWeight: 500, textAlign: "center" as const, lineHeight: 1.6 }}>
-                      {isUploading ? "アップロード中..." : "クリック・Ctrl+V\nドラッグ&ドロップ"}
+                      {isUploading ? <InlineLoading label="アップロード中" /> : "クリック・Ctrl+V\nドラッグ&ドロップ"}
                     </span>
                     <input
                       ref={el => { fileInputRefs.current[idx] = el; }}
@@ -389,7 +390,7 @@ export function AnnouncementSettingsPage() {
                 value={item.description}
                 onChange={e => setItems(prev => prev.map((it, i) => i === idx ? { ...it, description: e.target.value } : it))}
                 onKeyDown={submitOnModEnter(() => { if (!saving && title.trim()) void handleSave(); })}
-                placeholder="説明を入力..."
+                placeholder="説明を入力"
                 rows={3}
                 style={{ flexShrink: 0, width: "100%", padding: "7px 10px", fontSize: 12, border: "1px solid rgba(26,23,20,0.12)", borderRadius: 8, outline: "none", resize: "none" as const, color: "#1A1714", background: "#fff", fontFamily: "inherit", boxSizing: "border-box" as const, lineHeight: 1.6 }}
                 onFocus={e => { (e.currentTarget as HTMLElement).style.borderColor = "#059669"; }}

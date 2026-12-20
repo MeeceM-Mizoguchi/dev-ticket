@@ -16,6 +16,7 @@ import { getBoardMeta, loadWhiteboardPerms, wbUserColor, type BoardMeta, type Wb
 import { buildWhiteboardPath } from "@/app/lib/whiteboardLink";
 import { PrivateBadge } from "./PrivateBadge";
 import type { AccessLevel } from "@/app/types";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 const WhiteboardCanvas = lazy(() => import("@/app/components/whiteboard/WhiteboardCanvas"));
 
@@ -193,7 +194,7 @@ export function WhiteboardLinkPreview({ boardId, elementId, commentId = null, re
         <div style={{ flex: 1, minWidth: 0 }}>
           <div style={{ fontSize: 11, fontWeight: 700, color: "#A09790", letterSpacing: "0.06em" }}>ホワイトボード</div>
           <div style={{ fontSize: 13, fontWeight: 700, color: "#1A1714", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {meta ? `${meta.title || "無題のボード"}` : "読み込み中…"}
+            {meta ? `${meta.title || "無題のボード"}` : <InlineLoading />}
             {meta && <span style={{ fontWeight: 500, color: "#A09790" }}>{` · ${meta.projectName}`}</span>}
           </div>
         </div>
@@ -229,12 +230,12 @@ export function WhiteboardLinkPreview({ boardId, elementId, commentId = null, re
         ) : !meta || meta.id !== boardId || perm === null ? (
           // meta.id !== boardId は「別ボードのリンクに切り替わった直後の1フレーム」。
           // ここを通さないと、前のボードの権限(canEdit)で新しいボードを一瞬マウントしてしまう。
-          <Centered>読み込み中…</Centered>
+          <Centered><InlineLoading /></Centered>
         ) : perm === "none" ? (
           <Centered>このボードを閲覧する権限がありません</Centered>
         ) : (
           <ErrorBoundary resetKeys={[boardId]}>
-            <Suspense fallback={<Centered>ホワイトボードを読み込み中…</Centered>}>
+            <Suspense fallback={<Centered><InlineLoading label="ホワイトボードを読み込み中" /></Centered>}>
               <WhiteboardCanvas
                 key={`${boardId}:${meta.isPrivate ? "private" : "project"}:${meta.privateKey}`}
                 boardId={boardId}

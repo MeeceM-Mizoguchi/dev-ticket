@@ -29,6 +29,7 @@ import {
   textWidth, wrapHeight, spillExtents, shouldWrap, fitColumnWidth, AUTOFIT_MAX_W, type FontSpec,
 } from "@/app/lib/xlsxTextLayout";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 // ENHA2-035 Excel(.xlsx/.xlsm) 画面内エディタ
 //
@@ -2101,7 +2102,7 @@ export const ExcelEditor = forwardRef<EditorHandle, Props>(function ExcelEditor(
       </div>
     </Centered>
   );
-  if (!sheets || !sheet) return <Centered><Loader2 style={{ width: 22, height: 22, animation: "spin 1s linear infinite" }} /> 読み込み中...</Centered>;
+  if (!sheets || !sheet) return <Centered><Loader2 style={{ width: 22, height: 22, animation: "spin 1s linear infinite" }} /> 読み込み中</Centered>;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
@@ -2180,8 +2181,8 @@ export const ExcelEditor = forwardRef<EditorHandle, Props>(function ExcelEditor(
           const canSave = dirty || needsRepair; return (
             <button onClick={handleSave} disabled={saving || !canSave}
               style={{ display: "flex", alignItems: "center", gap: 5, padding: "6px 14px", background: canSave ? "#059669" : "#D4CEC8", color: "#fff", border: "none", borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: canSave && !saving ? "pointer" : "default" }}>
-              {saving ? <Loader2 style={{ width: 12, height: 12, animation: "spin 1s linear infinite" }} /> : <Save style={{ width: 12, height: 12 }} />}
-              {saving ? "保存中..." : needsRepair && !dirty ? "修復して保存" : "保存（新バージョン）"}
+              <Save style={{ width: 12, height: 12 }} />
+              {needsRepair && !dirty ? "修復して保存" : "保存（新バージョン）"}{saving && <BtnSpinner inFlex />}
             </button>
           );
         })()}

@@ -94,7 +94,7 @@ export function EditProjectDialog({ project, onClose, onUpdated }: {
 
   return (
     <DialogShell title="プロジェクト編集" onClose={onClose}
-      footer={<><BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave}>{saving ? "保存中..." : "保存する"}</BtnPrimary></>}>
+      footer={<><BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave} loading={saving}>保存する</BtnPrimary></>}>
       <FieldInput label="プロジェクト名" placeholder="例: ECサイトリニューアル" required value={name} onChange={setName} />
       <div>
         <FieldInput
@@ -108,7 +108,7 @@ export function EditProjectDialog({ project, onClose, onUpdated }: {
         </p>
         {slugError && <p style={{ fontSize: 11, color: "#DC2626", marginTop: 3 }}>{slugError}</p>}
       </div>
-      <FieldTextarea label="説明" placeholder="プロジェクトの概要を入力..." value={description} onChange={setDescription} onSubmit={() => { if (!saving) void handleSave(); }} />
+      <FieldTextarea label="説明" placeholder="プロジェクトの概要を入力" value={description} onChange={setDescription} onSubmit={() => { if (!saving) void handleSave(); }} />
       <div className="grid grid-cols-2 gap-3" style={{ marginBottom: 16 }}>
         <FieldInput label="開始日" type="date" value={startDate} onChange={setStartDate} />
         <FieldInput label="終了日" type="date" value={endDate} onChange={setEndDate} />

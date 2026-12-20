@@ -1,5 +1,6 @@
 // ブランチ管理（ENHA2-061）の画面・モーダルで共用する色と小さな部品。
 import type { CSSProperties, ReactNode } from "react";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 export const MONO = "var(--font-mono)";
 export const C = {
@@ -33,11 +34,11 @@ export function SmallBtn({ disabled, onClick, children, title }: { disabled?: bo
 }
 
 /** モーダルの下に置く、その画面の主なボタン（マージの確認と同じ見た目） */
-export function PrimaryBtn({ onClick, disabled = false, children }: { onClick: () => void; disabled?: boolean; children: ReactNode }) {
+export function PrimaryBtn({ onClick, disabled = false, loading = false, children }: { onClick: () => void; disabled?: boolean; loading?: boolean; children: ReactNode }) {
   return (
-    <button type="button" onClick={onClick} disabled={disabled}
-      style={{ padding: "9px 20px", background: disabled ? "#9CA3AF" : "#1F2328", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: disabled ? "not-allowed" : "pointer" }}>
-      {children}
+    <button type="button" onClick={onClick} disabled={disabled || loading}
+      style={{ padding: "9px 20px", background: disabled ? "#9CA3AF" : "#1F2328", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: disabled ? "not-allowed" : loading ? "progress" : "pointer" }}>
+      {children}{loading && <BtnSpinner />}
     </button>
   );
 }

@@ -6,6 +6,7 @@ import { parseThemePalette, resolveCellColor, resolveFill } from "@/app/lib/xlsx
 import { textWidth, wrapHeight, spillExtents, shouldWrap, fitColumnWidth } from "@/app/lib/xlsxTextLayout";
 import { fetchFileWithRetry } from "@/app/lib/projectFiles";
 import { parseMergeRefs, buildMergeIndex, isMergeMaster, isMergeHidden } from "@/app/lib/xlsxMerge";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 // ENHA2-035 Excel(.xlsx/.xlsm) ビューア
 //
@@ -463,7 +464,7 @@ export function ExcelViewer({ url }: { url: string }) {
   }, [url]);
 
   if (error) return <Centered>{error}</Centered>;
-  if (!sheets) return <Centered>読み込み中...</Centered>;
+  if (!sheets) return <Centered><InlineLoading /></Centered>;
   if (sheets.length === 0) return <Centered>表示できるシートがありません</Centered>;
 
   const sheet = sheets[Math.min(active, sheets.length - 1)];

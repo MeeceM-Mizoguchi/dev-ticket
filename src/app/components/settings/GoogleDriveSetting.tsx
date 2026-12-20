@@ -6,6 +6,7 @@ import {
   resolveGoogleFolder, type GoogleDriveMode,
 } from "@/app/lib/googleDrive";
 import { pickSharedFolder, isPickerConfigured } from "@/app/lib/googlePicker";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 // Googleドライブ連携の組織設定（docs/google-drive-integration-design.md 5.3）
 
@@ -139,7 +140,7 @@ export function GoogleDriveSetting({ isAdmin, orgId }: Props) {
 
   if (!isAdmin) return <p style={{ fontSize: 12, color: "#A09790" }}>管理者のみ変更できます。</p>;
   if (!isSupabaseEnabled) return <p style={{ fontSize: 12, color: "#A09790" }}>Supabase未接続のため利用できません。</p>;
-  if (loading) return <p style={{ fontSize: 12, color: "#A09790" }}>読み込み中...</p>;
+  if (loading) return <p style={{ fontSize: 12, color: "#A09790" }}><InlineLoading /></p>;
 
   // サーバー側の環境変数が未設定なら、設定してもらうまで何も操作させない
   if (!configured) {
@@ -178,7 +179,7 @@ export function GoogleDriveSetting({ isAdmin, orgId }: Props) {
           </div>
           <button onClick={handleDisconnect} disabled={disconnecting}
             style={{ padding: "5px 12px", fontSize: 12, fontWeight: 500, borderRadius: 7, border: "1px solid rgba(220,38,38,0.25)", background: "#FEF2F2", color: "#DC2626", cursor: disconnecting ? "default" : "pointer", opacity: disconnecting ? 0.6 : 1 }}>
-            {disconnecting ? "解除中..." : "連携を解除"}
+            連携を解除{disconnecting && <BtnSpinner />}
           </button>
         </div>
       ) : (
@@ -273,7 +274,7 @@ export function GoogleDriveSetting({ isAdmin, orgId }: Props) {
             )}
             <button onClick={handleSave} disabled={!canSave}
               style={{ padding: "9px 22px", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: canSave ? "pointer" : "not-allowed", background: canSave ? "linear-gradient(135deg,#059669,#047857)" : "#E5E7EB", color: canSave ? "#fff" : "#9CA3AF", letterSpacing: "-0.01em" }}>
-              {saved ? "✓ 保存しました" : saving ? "接続を確認中..." : "設定を保存"}
+              {saved ? "✓ 保存しました" : "設定を保存"}{saving && <BtnSpinner />}
             </button>
           </div>
 

@@ -36,7 +36,7 @@ export function ProjectArchiveGuard({ children }: { children: ReactNode }) {
 
   if (!isSupabaseEnabled || !projectSlug) return <>{children}</>;
   // 読み終わるまでは中の画面を出さない
-  if (!state || state.slug !== projectSlug) return <PageLoader label="読み込み中..." />;
+  if (!state || state.slug !== projectSlug) return <PageLoader />;
 
   const archived = state.value.archived;
   if (!archived) return <>{children}</>;

@@ -8,6 +8,7 @@ import { PROJECTS, SPRINTS, MEMBERS } from "@/app/data/mock";
 import { htmlToText } from "@/app/lib/helpers";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
 import { isArchivedRow } from "@/app/lib/projectArchive";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 interface TicketResult {
   type: "ticket";
@@ -462,7 +463,7 @@ export function GlobalSearch() {
             e.currentTarget.style.boxShadow = "none";
           }}
           onKeyDown={e => { if (e.key === "Escape") { setIsOpen(false); e.currentTarget.blur(); } }}
-          placeholder="チケット・スプリント・プロジェクト・メンバーを検索..."
+          placeholder="チケット・スプリント・プロジェクト・メンバーを検索"
           style={{ width: "100%", background: "#F4F5F6", border: "1px solid transparent", borderRadius: 8, padding: "6px 30px 6px 30px", fontSize: 12, color: "#1A1714", outline: "none", transition: "all 0.15s", boxSizing: "border-box" }}
         />
         {query && (
@@ -481,7 +482,7 @@ export function GlobalSearch() {
           style={{ position: "absolute", top: "calc(100% + 6px)", left: 0, right: 0, background: "#fff", borderRadius: 12, boxShadow: "0 8px 32px rgba(0,0,0,0.14), 0 2px 8px rgba(0,0,0,0.05)", border: "1px solid rgba(26,23,20,0.08)", zIndex: 9999, overflow: "hidden", maxHeight: 520, overflowY: "auto" }}
         >
           {isLoading ? (
-            <div style={{ padding: "22px 16px", textAlign: "center", color: "#A09790", fontSize: 12 }}>検索中...</div>
+            <div style={{ padding: "22px 16px", textAlign: "center", color: "#A09790", fontSize: 12 }}><InlineLoading label="検索中" /></div>
           ) : hasResults ? (
             <>
               {/* チケット一覧 */}

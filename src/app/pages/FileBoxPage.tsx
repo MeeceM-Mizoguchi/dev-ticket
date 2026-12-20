@@ -54,6 +54,7 @@ import {
   collectDropEntries, collectInputEntries,
   MAX_UPLOAD_ENTRIES, type UploadEntry,
 } from "@/app/lib/folderUpload";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 // Office文書に変換できる Googleファイルの種別と、変換先（スプレッドシート → Excel 等）
 const OFFICE_EXPORT_KIND: Partial<Record<FileKind, GoogleAppKind>> = {
@@ -302,7 +303,7 @@ function FileListSkeleton() {
     <div aria-busy="true" aria-label="ファイルを読み込み中">
       <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "0 10px 10px" }}>
         <span className="loading-dot" /><span className="loading-dot" /><span className="loading-dot" />
-        <span style={{ fontSize: 11, color: "#A09790" }}>ファイルを読み込み中…</span>
+        <span style={{ fontSize: 11, color: "#A09790" }}>ファイルを読み込み中</span>
       </div>
       {nameW.map((w, i) => (
         <div key={i} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 10px", borderBottom: "1px solid rgba(26,23,20,0.05)", opacity: 1 - i * 0.15 }}>
@@ -1086,7 +1087,7 @@ export function FileBoxPage() {
    */
   const handleDelete = useCallback(async (file: ProjectFile, alsoDrive: boolean, googleCount: number) => {
     // BUG-05 await を含むので ref で二重起動を止める。
-    // ダイアログは閉じずに「処理中...」を出したままにするので、state だけでは素通りしうる。
+    // ダイアログは閉じずにぐるぐるを出したままにするので、state だけでは素通りしうる。
     if (deletingRef.current) return;
     deletingRef.current = true;
     try {
@@ -1246,7 +1247,7 @@ export function FileBoxPage() {
             <h1 style={{ fontSize: 20, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.02em", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>ファイルボックス</h1>
             {/* 読み込み中に「0 件」と出てから件数が入れ替わるのを避ける */}
             <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-              {!project ? "..." : loading ? project.name : `${project.name} · ${latestOnly.length} 件`}
+              {!project ? <BtnSpinner size={11} inFlex /> : loading ? project.name : `${project.name} · ${latestOnly.length} 件`}
             </p>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
@@ -1262,7 +1263,7 @@ export function FileBoxPage() {
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 12, flexWrap: "wrap" }}>
           <div style={{ position: "relative", width: 320 }}>
             <Search style={{ position: "absolute", left: 9, top: "50%", transform: "translateY(-50%)", width: 12, height: 12, color: search ? "#059669" : "#C9C4BB", pointerEvents: "none" }} />
-            <input value={search} onChange={e => setSearch(e.target.value)} placeholder="ファイル名・アップロード者で検索..."
+            <input value={search} onChange={e => setSearch(e.target.value)} placeholder="ファイル名・アップロード者で検索"
               style={{ width: "100%", boxSizing: "border-box", padding: "7px 28px", fontSize: 12, background: "#F4F5F6", border: `1px solid ${search ? "rgba(5,150,105,0.25)" : "transparent"}`, borderRadius: 8, outline: "none", fontFamily: "inherit" }} />
             {search && (
               <button onClick={() => setSearch("")} style={{ position: "absolute", right: 7, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", cursor: "pointer", padding: 2, color: "#A09790", display: "flex", alignItems: "center" }}>
@@ -1340,7 +1341,7 @@ export function FileBoxPage() {
             <span style={{ fontSize: 12, color: dragOver || uploading ? "#059669" : "#B0A9A4", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {dragOver ? (uploading ? "ドロップしてアップロード待ちに追加" : "ドロップして追加")
                 : uploading
-                ? `アップロード中...${myUploads.length > 1 ? `（${Math.min(uploadFinished + 1, myUploads.length)} / ${myUploads.length}）` : ""}`
+                ? `アップロード中${myUploads.length > 1 ? `（${Math.min(uploadFinished + 1, myUploads.length)} / ${myUploads.length}）` : ""}`
                   + (currentUpload
                     ? isConvertingUpload(currentUpload)
                       ? `「${currentUpload.file.name}」Google形式に変換中`
@@ -1811,7 +1812,7 @@ export function FileBoxPage() {
             </button>
             <button type="button" onClick={handleCreateFolder} disabled={creatingFolder || !newFolderName.trim()}
               style={{ padding: "8px 16px", background: creatingFolder || !newFolderName.trim() ? "#9CA3AF" : "#059669", color: "#fff", fontSize: 12, fontWeight: 700, borderRadius: 8, border: "none", cursor: creatingFolder || !newFolderName.trim() ? "not-allowed" : "pointer", display: "flex", alignItems: "center", gap: 6 }}>
-              {creatingFolder ? "作成中..." : "作成"}
+              作成{creatingFolder && <BtnSpinner inFlex />}
             </button>
           </>}>
           <div style={{ padding: "8px 0" }}>
@@ -1843,7 +1844,7 @@ export function FileBoxPage() {
               </button>
               <button type="button" onClick={handleRename} disabled={disabled}
                 style={{ padding: "8px 16px", background: disabled ? "#9CA3AF" : "#059669", color: "#fff", fontSize: 12, fontWeight: 700, borderRadius: 8, border: "none", cursor: disabled ? "not-allowed" : "pointer", display: "flex", alignItems: "center", gap: 6 }}>
-                {renaming ? "保存中..." : "保存"}
+                保存{renaming && <BtnSpinner inFlex />}
               </button>
             </>}>
             <div style={{ padding: "8px 0" }}>

@@ -10,6 +10,7 @@ import { AssigneeHoursFields, type AssigneeHoursState } from "@/app/components/t
 import { Avatar } from "@/app/components/shared/Avatar";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { escStack } from "@/app/lib/escStack";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 // 工程ラベルの定義
 const SEGMENT_LABELS = [
@@ -349,7 +350,7 @@ export function ProjectMonitor({
                 boxShadow: saving ? "none" : "0 4px 14px rgba(5,150,105,0.30)", transition: "all 0.15s"
               }}
             >
-              {saving ? "保存中..." : "修正を完了する"}
+              修正を完了する{saving && <BtnSpinner />}
             </button>
             <button
               type="button"
@@ -363,7 +364,7 @@ export function ProjectMonitor({
           /* 通常のタイムライン領域 */
           <div style={{ flex: 1, minHeight: 0, padding: "12px 0 24px", overflowY: "auto" }}>
             {loading ? (
-              <div style={{ padding: "32px 0", textAlign: "center", color: "#B0A9A4", fontSize: 12 }}>読み込み中...</div>
+              <div style={{ padding: "32px 0", textAlign: "center", color: "#B0A9A4", fontSize: 12 }}><InlineLoading /></div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column" }}>
                 {MILESTONES.map((milestone, idx) => {

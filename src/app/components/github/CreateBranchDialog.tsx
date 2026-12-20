@@ -16,6 +16,7 @@ import { inputCls, labelCls } from "@/app/lib/helpers";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { RepoSelect } from "@/app/components/github/RepoSelect";
 import type { GithubBranch, ProjectGithubRepo } from "@/app/types";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 const BLACK = "#1F2328";
 
@@ -166,7 +167,7 @@ export function CreateBranchDialog({
         <BtnSecondary onClick={onClose} disabled={busy}>キャンセル</BtnSecondary>
         <button type="button" onClick={handleCreate} disabled={!canCreate}
           style={{ padding: "9px 20px", background: canCreate ? BLACK : "#E5E7EB", color: canCreate ? "#fff" : "#9CA3AF", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: canCreate ? "pointer" : "not-allowed" }}>
-          {phase === "creating" ? "作成中..." : phase === "refreshing" ? "一覧を更新中..." : "作成する"}
+          作成する{(phase === "creating" || phase === "refreshing") && <BtnSpinner />}
         </button>
       </>}>
       <div style={{ display: "flex", flexDirection: "column" as const, gap: 16 }}>
@@ -174,7 +175,7 @@ export function CreateBranchDialog({
           <label className={labelCls} htmlFor="create-branch-repo">リポジトリ</label>
           <RepoSelect id="create-branch-repo" repos={repoChoices} value={targetRepo}
             onChange={v => { void changeRepo(v); }} disabled={busy || loadingBranches} style={{ width: "100%" }} />
-          {loadingBranches && <p style={{ fontSize: 11, color: "#A09790", marginTop: 5 }}>ブランチを取得中...</p>}
+          {loadingBranches && <p style={{ fontSize: 11, color: "#A09790", marginTop: 5 }}><InlineLoading label="ブランチを取得中" /></p>}
         </div>
 
         <div>

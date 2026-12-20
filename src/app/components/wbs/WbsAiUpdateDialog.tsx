@@ -17,6 +17,7 @@ import { useToast } from "@/app/contexts/ToastContext";
 import { listApiKeys, createApiKey, revealApiKey, isActiveKey, maskedKey, scopeLabel, canUpdateStatus, type ApiKeyRow } from "@/app/lib/apiKeys";
 import { buildWbsUpdatePrompt } from "@/app/lib/apiWbsPrompt";
 import type { WbsSheet } from "@/app/types";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -132,7 +133,7 @@ export function WbsAiUpdateDialog({ sheet, projectId, projectName, onClose }: {
    * キーを1本も見られない人（管理者以外。RLS で一覧が空になる）は、キー欄を空にした手順書をコピーできる。
    */
   const blockedReason: string | null =
-    loading || revealing ? "キーを読み込んでいます…"
+    loading || revealing ? "キーを読み込んでいます"
       : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
         : null;
 
@@ -157,8 +158,8 @@ export function WbsAiUpdateDialog({ sheet, projectId, projectName, onClose }: {
         color: GREEN, background: "#FFFFFF", border: `1px solid ${GREEN}55`, borderRadius: 9,
         cursor: issuing ? "not-allowed" : "pointer", opacity: issuing ? 0.6 : 1,
       }}>
-      {issuing ? <Loader2 className="animate-spin" style={{ width: 13, height: 13 }} /> : <KeyRound style={{ width: 13, height: 13 }} />}
-      {issuing ? "発行中…" : `権限「すべて」のキーを発行する（${QUICK_KEY_DAYS}日間有効）`}
+      <KeyRound style={{ width: 13, height: 13 }} />
+      {`権限「すべて」のキーを発行する（${QUICK_KEY_DAYS}日間有効）`}{issuing && <BtnSpinner inFlex />}
     </button>
   );
 
@@ -166,7 +167,7 @@ export function WbsAiUpdateDialog({ sheet, projectId, projectName, onClose }: {
     if (loading) {
       return (
         <p style={{ fontSize: 11.5, color: "#9E9690", display: "flex", alignItems: "center", gap: 6 }}>
-          <Loader2 className="animate-spin" style={{ width: 13, height: 13, color: GREEN }} />APIキーを読み込んでいます…
+          <Loader2 className="animate-spin" style={{ width: 13, height: 13, color: GREEN }} />APIキーを読み込んでいます
         </p>
       );
     }
@@ -196,7 +197,7 @@ export function WbsAiUpdateDialog({ sheet, projectId, projectName, onClose }: {
         </select>
         <p style={{ fontSize: 10.5, marginTop: 6, lineHeight: 1.7, color: revealError ? "#DC2626" : keyEmbedded ? GREEN : "#B0A9A4", display: "flex", alignItems: "flex-start", gap: 5 }}>
           {revealing
-            ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます…</>
+            ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます</>
             : revealError ? `⚠ ${revealError}`
               : keyEmbedded ? "✅ 選択中のキーを埋め込んだ状態でコピーされます。APIキーを別に貼る必要はありません。"
                 : "キーを読み込めませんでした。"}

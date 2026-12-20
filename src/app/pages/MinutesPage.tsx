@@ -39,6 +39,7 @@ import { TruncatedText } from "@/app/components/shared/TruncatedText";
 import { useCopyShareLink } from "@/app/hooks/useCopyShareLink";
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 function formatDate(d: string) {
   if (!d) return "";
@@ -115,7 +116,7 @@ function ActionItemsPanel({
       )}
       {canEdit && (
         <div style={{ display: "flex", gap: 6 }}>
-          <input value={text} onChange={e => setText(e.target.value)} placeholder="アクション項目を入力..."
+          <input value={text} onChange={e => setText(e.target.value)} placeholder="アクション項目を入力"
             onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) handleAdd(); }}
             style={{ flex: 1, padding: "7px 10px", fontSize: 12, border: "1.5px solid rgba(26,23,20,0.12)", borderRadius: 8, outline: "none", fontFamily: "inherit" }} />
           <div style={{ width: 140 }}>
@@ -614,7 +615,7 @@ export function MinutesPage() {
         {/* 🌟 BRU13-047: タブ(ProjectSubNav)は固定幅。幅が足りない時はこの見出し側が先に縮む */}
         <div style={{ minWidth: 0 }}>
           <h1 style={{ fontSize: 20, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.02em", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>議事録</h1>
-          <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{project ? `${project.name} · ${minuteCount} 件` : "..."}</p>
+          <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{project ? `${project.name} · ${minuteCount} 件` : <BtnSpinner size={11} inFlex />}</p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
           {permsLoaded && effectiveMinutesPerm === "view" && (
@@ -646,7 +647,7 @@ export function MinutesPage() {
             <input
               value={sidebarSearch}
               onChange={e => setSidebarSearch(e.target.value)}
-              placeholder="検索..."
+              placeholder="検索"
               style={{ width: "100%", boxSizing: "border-box", padding: "6px 26px 6px 26px", fontSize: 11, background: "#F4F5F6", border: `1px solid ${sidebarSearch ? "rgba(5,150,105,0.25)" : "transparent"}`, borderRadius: 7, outline: "none", fontFamily: "inherit" }}
             />
             {sidebarSearch && (
@@ -960,7 +961,7 @@ export function MinutesPage() {
                                 setShowExternalInput(false);
                               }
                             }}
-                            placeholder="名前を入力..."
+                            placeholder="名前を入力"
                             style={{ padding: "3px 8px", fontSize: 11, border: "1.5px solid #059669", borderRadius: 20, outline: "none", fontFamily: "inherit", width: 100 }}
                           />
                           <button onClick={() => {
@@ -988,7 +989,7 @@ export function MinutesPage() {
                 <RichEditor value={content} readOnly={!canEdit}
                   onChange={v => { setContent(v); scheduleSave({ title, meetingDate, attendees, content: v }); }}
                   onSubmit={() => { if (canEdit) scheduleSave({ title, meetingDate, attendees, content }, true); }}
-                  placeholder="議事内容を入力..." members={project?.members ?? []} minHeight={120}
+                  placeholder="議事内容を入力" members={project?.members ?? []} minHeight={120}
                   style={{ flex: 1, minHeight: 0 }}
                   tickets={suggest.tickets}
                   backlogItems={suggest.backlogItems}

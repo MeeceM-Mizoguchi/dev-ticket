@@ -9,7 +9,7 @@ import { Trash2, Settings, Download, Upload, FilterX, Maximize2, Minimize2, Fold
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
-import { PageLoader } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, PageLoader } from "@/app/components/shared/PageLoader";
 import { computeSortOrder } from "@/app/lib/sortOrder";
 import {
   WBS_SORT_GAP, addWbsItemTickets, createWbsItem, deleteWbsItems, loadWbsEditVersion, loadWbsHolidays, loadWbsItemTickets, loadWbsItems,
@@ -771,7 +771,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
     return true;
   };
 
-  if (loading && !initializedRef.current) return <PageLoader label="WBSを読み込み中..." />;
+  if (loading && !initializedRef.current) return <PageLoader label="WBSを読み込み中" />;
 
   // KAIZEN2611-016 比べる画面。「この内容で反映」を押すまで WBS は変えない。「閉じる」は何も反映せずに戻る
   if (importDiff && importDiffModel) {
@@ -832,7 +832,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
           </button>
         )}
         <button type="button" onClick={handleExport} disabled={exporting} title="このWBSを Excel ファイルにして保存します" style={exporting ? wbsToolBtnDisabled : wbsToolBtn}>
-          <Download style={{ width: 12, height: 12 }} />{exporting ? "作成中..." : "エクスポート"}
+          <Download style={{ width: 12, height: 12 }} />エクスポート{exporting && <BtnSpinner />}
         </button>
         {/* KAIZEN2611-021 ステータス設定・休日設定は「設定」のモーダルへ移した。全画面のときは上の「設定」が
             隠れるので、ここ（全画面の左）に「設定」を出す */}

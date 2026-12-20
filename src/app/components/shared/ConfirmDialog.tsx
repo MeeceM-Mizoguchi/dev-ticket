@@ -41,8 +41,7 @@ export function ConfirmDialog({
           <BtnSecondary onClick={onClose} disabled={loading}>{cancelLabel}</BtnSecondary>
           <button type="button" onClick={handleConfirm} disabled={loading}
             style={{ padding: "9px 20px", background: loading ? "#9CA3AF" : confirmColor, color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: loading ? "not-allowed" : "pointer", boxShadow: loading ? "none" : `0 2px 8px ${confirmColor}4D`, display: "flex", alignItems: "center" }}>
-            {loading && <BtnSpinner />}
-            {loading ? "処理中..." : confirmLabel}
+            {confirmLabel}{loading && <BtnSpinner />}
           </button>
         </>}>
         <p style={{ fontSize: 14, color: "#1A1714", lineHeight: 1.7, whiteSpace: "pre-wrap" }}>{message}</p>

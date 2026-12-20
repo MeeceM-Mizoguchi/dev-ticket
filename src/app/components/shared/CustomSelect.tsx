@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, Check, Plus } from "lucide-react";
+import { BtnSpinner } from "./PageLoader";
 
 export interface SelectOption {
   value: string;
@@ -236,7 +237,7 @@ export function CustomSelect({ value, options, onChange, placeholder = "選択�
                   <input
                     ref={inputRef}
                     type="text"
-                    placeholder="新しい項目名..."
+                    placeholder="新しい項目名"
                     value={inputValue}
                     onChange={e => setInputValue(e.target.value)}
                     onKeyDown={handleKeyDown}
@@ -266,7 +267,7 @@ export function CustomSelect({ value, options, onChange, placeholder = "選択�
                       cursor: inputValue.trim() ? "pointer" : "not-allowed",
                     }}
                   >
-                    {isAdding ? "..." : "追加"}
+                    追加{isAdding && <BtnSpinner />}
                   </button>
                 </div>
               ) : (

@@ -331,9 +331,9 @@ export function AuthField({ icon: Icon, label, type = 'text', placeholder, value
   );
 }
 
-/** 送信ボタン。LPの主ボタンと同じグラデーションと影 */
-export function AuthSubmitButton({ loading, loadingLabel = '認証中...', disabled, children }: {
-  loading?: boolean; loadingLabel?: string; disabled?: boolean; children: ReactNode;
+/** 送信ボタン。LPの主ボタンと同じグラデーションと影。処理中は文字はそのままで、横にぐるぐるを出す */
+export function AuthSubmitButton({ loading, disabled, children }: {
+  loading?: boolean; disabled?: boolean; children: ReactNode;
 }) {
   return (
     <button
@@ -342,9 +342,8 @@ export function AuthSubmitButton({ loading, loadingLabel = '認証中...', disab
       className="w-full rounded-xl py-3.5 text-white text-[15px] font-bold flex items-center justify-center gap-2 border-0 transition-transform hover:-translate-y-0.5 disabled:opacity-60 disabled:hover:translate-y-0"
       style={{ background: 'linear-gradient(135deg,#0d9488 0%,#059669 100%)', boxShadow: '0 14px 30px -10px rgba(5,150,105,0.65)' }}
     >
-      {loading
-        ? <><span className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />{loadingLabel}</>
-        : children}
+      {children}
+      {loading && <span className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />}
     </button>
   );
 }

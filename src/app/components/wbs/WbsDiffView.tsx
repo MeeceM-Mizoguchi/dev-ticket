@@ -26,6 +26,7 @@ import type { WbsStatus } from "@/app/types";
 import {
   wbsDiffCellText, type WbsDiffEditField, type WbsDiffEditPatch, type WbsDiffEdits, type WbsDiffField, type WbsDiffModel, type WbsDiffRow,
 } from "@/app/lib/wbsDiff";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 /** KAIZEN202612-005 値を直すための材料。渡されないときは表示だけ */
 export interface WbsDiffEditProps {
@@ -164,7 +165,7 @@ export function WbsDiffView({
           <span title={share.disabledReason} style={{ display: "inline-flex" }}>
             <button type="button" onClick={share.onShare} disabled={!!share.disabledReason || share.busy}
               style={share.disabledReason || share.busy ? { ...wbsToolBtnDisabled, pointerEvents: "none" } : wbsToolBtn}>
-              {share.busy ? "発行中…" : "リンク発行"}
+              リンク発行{share.busy && <BtnSpinner />}
             </button>
           </span>
         )}
@@ -174,7 +175,7 @@ export function WbsDiffView({
         <span title={applyDisabled && disabledReason ? disabledReason : undefined} style={{ display: "inline-flex" }}>
           <button type="button" onClick={onApply} disabled={applyDisabled}
             style={applyDisabled ? { ...wbsToolBtnDisabled, pointerEvents: "none" } : { ...wbsToolBtn, color: "#FFFFFF", background: PURPLE, border: `1px solid ${PURPLE}` }}>
-            {busy ? "処理中…" : applyLabel}
+            {applyLabel}{busy && <BtnSpinner />}
           </button>
         </span>
         {onReject && (

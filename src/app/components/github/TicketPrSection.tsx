@@ -48,6 +48,7 @@ import type {
   TicketGithubLink, TicketGithubLinkCandidate, TicketGithubBranch, GithubPull, GithubBranch,
   GithubAccessLevel, GithubMergeMethod, GithubPerms, TicketStatus, ProjectGithubRepo,
 } from "@/app/types";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const BLACK = "#1F2328";
 
@@ -617,7 +618,7 @@ export function TicketPrSection({
               <button onClick={() => void openCreateBranch()} disabled={!loaded || busy || preparingBranch}
                 style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "4px 10px", fontSize: 11, fontWeight: 600, borderRadius: 7, border: "1px solid rgba(26,23,20,0.14)", background: "#FFF", color: BLACK, cursor: !loaded || busy || preparingBranch ? "default" : "pointer" }}>
                 <GitBranch style={{ width: 11, height: 11 }} />
-                {preparingBranch ? "準備中..." : "ブランチを作成"}
+                ブランチを作成{preparingBranch && <BtnSpinner inFlex />}
               </button>
             )}
             {/* PRを作るリポジトリ（KAIZEN202612-013）。登録が2本以上のときだけ出す */}
@@ -630,7 +631,7 @@ export function TicketPrSection({
               <button onClick={() => void openCreate()} disabled={!loaded || busy || !!prep}
                 style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "4px 10px", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", background: prep ? "#9CA3AF" : BLACK, color: "#FFF", cursor: !loaded || busy || prep ? "default" : "pointer" }}>
                 <GitPullRequest style={{ width: 11, height: 11 }} />
-                {prep ? "準備中..." : "PRを作成"}
+                PRを作成{prep && <BtnSpinner inFlex />}
               </button>
             )}
             {canEditLinks && (
@@ -654,7 +655,7 @@ export function TicketPrSection({
       {!loaded && (
         <div style={{ display: "flex", alignItems: "center", gap: 7, minHeight: 34 }}>
           <Loader2 style={{ width: 12, height: 12, color: "#0284C7", animation: "tpr-spin 1s linear infinite" }} />
-          <span style={{ fontSize: 11, color: "#8A837B" }}>関連PRを読み込んでいます...</span>
+          <span style={{ fontSize: 11, color: "#8A837B" }}>関連PRを読み込んでいます</span>
         </div>
       )}
 
@@ -707,8 +708,7 @@ export function TicketPrSection({
                   {canEditLinks && (
                     <button onClick={() => handleChooseCandidate(c)} disabled={busy}
                       style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 12px", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", background: busy ? "#9CA3AF" : BLACK, color: "#FFF", cursor: busy ? "default" : "pointer", whiteSpace: "nowrap" as const, flexShrink: 0 }}>
-                      {linkingThis && <Loader2 style={{ width: 11, height: 11, animation: "tpr-spin 1s linear infinite" }} />}
-                      {linkingThis ? "紐付け中..." : "これを紐付ける"}
+                      これを紐付ける{linkingThis && <BtnSpinner inFlex />}
                     </button>
                   )}
                 </div>
@@ -793,14 +793,15 @@ export function TicketPrSection({
                   </button>
                 )}
                 {/* マージはリリース待ち以降だけ。レビュー前に誤って入れられないようにする */}
+                {mergeable && preparingMerge?.key === pullKey(l.repo, l.number) && mergeWaitNote && (
+                  <span style={{ fontSize: 10, color: "#8A837B", flexShrink: 0 }}>CI完了待ち（{mergeWaitNote}）</span>
+                )}
                 {mergeable && (
                   <button onClick={() => openMerge(l)} disabled={busy || preparingMerge !== null}
                     style={{ padding: "4px 12px", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", background: busy || preparingMerge !== null ? "#9CA3AF" : BLACK, color: "#FFF", cursor: busy || preparingMerge !== null ? "default" : "pointer", whiteSpace: "nowrap" as const, flexShrink: 0 }}>
                     {/* 詳細に加えてオープンなPR全件も引くので数秒かかる。
-                        「確認中」だけだと何を待っているのか分からない（BRU14-007） */}
-                    {preparingMerge?.key === pullKey(l.repo, l.number)
-                      ? mergeWaitNote ? `CI完了待ち（${mergeWaitNote}）...` : "他のPRを確認中..."
-                      : "マージする"}
+                        CI を待っているときは、何を待っているのかをボタンの左に出す（BRU14-007） */}
+                    マージする{preparingMerge?.key === pullKey(l.repo, l.number) && <BtnSpinner />}
                   </button>
                 )}
                 {canEditLinks && (

@@ -206,7 +206,7 @@ function ConvertToTicketModal({
           <BtnSecondary onClick={onClose} disabled={saving}>{blockedByParent ? "閉じる" : "キャンセル"}</BtnSecondary>
           {!blockedByParent && <button type="button" onClick={handleConvert} disabled={saving}
             style={{ padding: "9px 20px", background: saving ? "#9CA3AF" : "#059669", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: saving ? "not-allowed" : "pointer", display: "flex", alignItems: "center", gap: 6 }}>
-            {saving && <BtnSpinner />}{saving ? "作成中..." : "チケットを作成"}
+            チケットを作成{saving && <BtnSpinner inFlex />}
           </button>}
         </>}>
         <p style={{ fontSize: 13, color: "#1A1714", margin: 0 }}>{item.title}</p>
@@ -879,7 +879,7 @@ export function BacklogPage() {
         {/* 🌟 BRU13-047: タブ(ProjectSubNav)は固定幅。幅が足りない時はこの見出し側が先に縮む */}
         <div style={{ minWidth: 0 }}>
           <h1 style={{ fontSize: 20, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.02em", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>バックログ</h1>
-          <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{project ? `${project.name} · ${itemCount} 件` : "..."}</p>
+          <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{project ? `${project.name} · ${itemCount} 件` : <BtnSpinner size={11} inFlex />}</p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
           {/* API連携はチケット側と同じ条件（管理者かつ一括作成が使えるプラン）。CreateTicketMenu の buildCreateTicketDisabled を参照 */}
@@ -921,7 +921,7 @@ export function BacklogPage() {
             <input
               value={sidebarSearch}
               onChange={e => setSidebarSearch(e.target.value)}
-              placeholder="検索..."
+              placeholder="検索"
               style={{ width: "100%", boxSizing: "border-box", padding: "6px 26px 6px 26px", fontSize: 11, background: "#F4F5F6", border: `1px solid ${sidebarSearch ? "rgba(5,150,105,0.25)" : "transparent"}`, borderRadius: 7, outline: "none", fontFamily: "inherit" }}
             />
             {sidebarSearch && (
@@ -1177,7 +1177,7 @@ export function BacklogPage() {
                   readOnly={!itemCanEdit}
                   onChange={v => { setEditDescription(v); scheduleSave({ description: v }); }}
                   onSubmit={() => { if (itemCanEdit) scheduleSave({ description: editDescription }, true); }}
-                  placeholder="背景や要件を入力..."
+                  placeholder="背景や要件を入力"
                   members={project?.members ?? []}
                   minHeight={120}
                   style={{ flex: 1, minHeight: 0 }}

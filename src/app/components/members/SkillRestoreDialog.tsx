@@ -13,6 +13,7 @@ import type { Skill, SkillRestoreChange } from "@/app/types";
 import { previewSkillRestore, restoreMemberSkills } from "@/app/lib/skillsApi";
 import { layerMeta } from "@/app/lib/skills";
 import { useToast } from "@/app/contexts/ToastContext";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 export function SkillRestoreDialog({ profileId, memberName, at, skills, actorProfileId, onClose, onRestored }: {
   profileId: string;
@@ -88,7 +89,7 @@ export function SkillRestoreDialog({ profileId, memberName, at, skills, actorPro
 
         <div style={{ flex: 1, overflowY: "auto", padding: "14px 22px" }}>
           {changes === null ? (
-            <p style={{ fontSize: 12, color: "#A09790", textAlign: "center", padding: "30px 0" }}>変更内容を確認中...</p>
+            <p style={{ fontSize: 12, color: "#A09790", textAlign: "center", padding: "30px 0" }}><InlineLoading label="変更内容を確認中" /></p>
           ) : changes.length === 0 ? (
             <div style={{ textAlign: "center", padding: "26px 0" }}>
               <p style={{ fontSize: 12.5, color: "#6B6458", fontWeight: 600 }}>変わるものはありません</p>
@@ -161,7 +162,7 @@ export function SkillRestoreDialog({ profileId, memberName, at, skills, actorPro
           <button onClick={run} disabled={!canRun}
             style={{ display: "flex", alignItems: "center", gap: 5, padding: "9px 16px", fontSize: 12.5, fontWeight: 600, borderRadius: 9, border: "none", background: canRun ? "#D97706" : "#D1D5DB", color: "#fff", cursor: canRun ? "pointer" : "not-allowed", boxShadow: canRun ? "0 2px 8px rgba(217,119,6,0.25)" : "none" }}>
             <RotateCcw style={{ width: 13, height: 13 }} />
-            {busy ? "戻しています..." : "この時点に戻す"}
+            この時点に戻す{busy && <BtnSpinner inFlex />}
           </button>
         </div>
       </div>

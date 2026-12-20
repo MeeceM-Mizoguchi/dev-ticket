@@ -989,7 +989,7 @@ export function CommentLayer({
         {editingThis ? (
           <Composer
             value={editText} onChange={setEditText} onSubmit={() => saveEdit(c)} onCancel={() => setEditing(null)}
-            placeholder="コメントを入力…" submitLabel="保存" autoFocus members={members} selfName={user.name}
+            placeholder="コメントを入力" submitLabel="保存" autoFocus members={members} selfName={user.name}
           />
         ) : (
           <div style={{ fontSize: 12, lineHeight: 1.7, color: "#1A1714", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
@@ -1045,7 +1045,7 @@ export function CommentLayer({
                     {editingReply ? (
                       <Composer
                         value={editText} onChange={setEditText} onSubmit={() => saveEdit(c)} onCancel={() => setEditing(null)}
-                        placeholder="返信を入力…" submitLabel="保存" autoFocus minRows={2} members={members} selfName={user.name}
+                        placeholder="返信を入力" submitLabel="保存" autoFocus minRows={2} members={members} selfName={user.name}
                       />
                     ) : (
                       <div style={{ fontSize: 12, lineHeight: 1.7, color: "#1A1714", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
@@ -1066,7 +1066,7 @@ export function CommentLayer({
               value={replyText} onChange={setReplyText}
               onSubmit={() => saveReply(c)}
               onCancel={() => { setReplyOpen(false); setReplyText(""); }}
-              placeholder="返信を入力…（Enterで改行 / @でメンション）" submitLabel="返信" autoFocus members={members} selfName={user.name}
+              placeholder="返信を入力（Enterで改行 / @でメンション）" submitLabel="返信" autoFocus members={members} selfName={user.name}
             />
           </div>
         )}
@@ -1180,7 +1180,7 @@ export function CommentLayer({
                 onChange={(v) => setDraft((d) => (d ? { ...d, text: v } : d))}
                 onSubmit={saveDraft}
                 onCancel={() => setDraft(null)}
-                placeholder="コメントを入力…（Enterで改行 / @でメンション）"
+                placeholder="コメントを入力（Enterで改行 / @でメンション）"
                 submitLabel="保存"
                 autoFocus
                 minRows={3}
