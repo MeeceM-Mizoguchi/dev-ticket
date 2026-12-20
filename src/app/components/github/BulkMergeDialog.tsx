@@ -108,6 +108,8 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
   const [precheck, setPrecheck] = useState<GithubMergePrecheckResult | null>(null);
   /** マージ自体は終わったが、一覧の取り直しだけが失敗した状態 */
   const [refreshFailed, setRefreshFailed] = useState(false);
+  /** 選んだ方式にかかわらず、この方式で入る（サーバーの確認で分かる） */
+  const [forced, setForced] = useState<GithubMergeMethod | null>(null);
   const [order, setOrder] = useState<GithubPull[]>(() => inCreatedOrder(pulls));
   /** 失敗チェックのまま続ける理由（層A）。サーバーが要求したときだけ必須になる */
   const [reason, setReason] = useState("");
@@ -205,6 +207,7 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
     setPhase("checking");
     try {
       const checked = await onPrecheck(numbers);
+      setForced(checked.forcedMethod ?? null);
       // 失敗チェックがあり、理由がまだ書かれていない（層A）。
       // 全件チェックと同じで、ここで止めた時点では1件もマージしていない
       if (checked.needsReason && reason.trim().length < REASON_MIN) {
@@ -419,7 +422,7 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
 
         {/* 実行が始まったら並べ替えも方式も変えられない。案内は進捗に差し替える */}
         {merging ? (
-          <StepProgressPanel steps={steps} note={`方式: ${MERGE_METHOD_LABELS[method]}／終わるまでこの画面は閉じないでください。`} />
+          <StepProgressPanel steps={steps} note={`方式: ${MERGE_METHOD_LABELS[forced ?? method]}${forced && forced !== method ? "（dev・stg などのブランチどうしのため）" : ""}／終わるまでこの画面は閉じないでください。`} />
         ) : (
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" as const }}>
           <p style={{ fontSize: 11, color: "#6B6458", lineHeight: 1.7 }}>

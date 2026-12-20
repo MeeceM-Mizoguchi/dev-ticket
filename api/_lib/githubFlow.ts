@@ -266,6 +266,15 @@ export function needsFixBranch(parents: string[], source: string, target: string
   return !(target === "main" || target === "production" || parents.length === 1);
 }
 
+/** コンフリクトを直すための一時的なブランチ。開発ブランチとしては扱わない */
+export const FIX_BRANCH_RE = /^merge\/.+-to-.+$/;
+
+/** その親に入ったら、本番に入ったことになるか */
+export function reachesProd(parents: string[], releaseBranch: string, branch: string): boolean {
+  const prod = parents.indexOf(releaseBranch);
+  return branch === releaseBranch || (prod >= 0 && parents.indexOf(branch) >= prod);
+}
+
 // ── 本番のブランチ ────────────────────────────────────────────
 
 export interface ProdResult { branch: string | null; help: ProdHelp | null; urls: Record<string, string> }
@@ -460,6 +469,28 @@ export function walkEntries(branch: string, since: string, edges: FlowEdge[]): M
     out.set(e.target, { at: e.at, via: e });
   }
   return out;
+}
+
+/** 記録にあるマージ済みのPR（古い順） */
+export function edgesOf(rows: FlowRows, repo: string): FlowEdge[] {
+  return rows.merges.filter(m => m.state === "merged" && m.merged_at)
+    .map(m => ({
+      number: m.pr_number, source: m.source_branch, target: m.target_branch, at: m.merged_at!,
+      url: `https://github.com/${repo}/pull/${m.pr_number}`,
+    }))
+    .sort((a, b) => ms(a.at) - ms(b.at) || a.number - b.number);
+}
+
+/** そのPRのマージで、はじめて target に入ったチケット（前から入っていたものは含めない） */
+export function ticketsEnteredBy(rows: FlowRows, view: FlowView, edges: FlowEdge[], number: number, target: string): string[] {
+  const byId = new Map(rows.branches.map(b => [b.id, b]));
+  const out = new Set<string>();
+  for (const t of rows.tickets) {
+    const b = byId.get(t.branch_id);
+    if (!b || !t.implemented_at || view.tickets[t.ticket_id]?.branch !== b.name) continue;
+    if (walkEntries(b.name, t.implemented_at, edges).get(target)?.via?.number === number) out.add(t.ticket_id);
+  }
+  return Array.from(out);
 }
 
 export interface FlowBranchNode {
@@ -676,6 +707,8 @@ export async function readFlow(
     const state: FlowMergeRow["state"] = p.merged_at ? "merged" : p.state !== "open" ? "closed"
       : rec?.state === "conflict" && rec.head_sha === (p.head?.sha ?? null) ? "conflict" : "open";
     if (rec && rec.state === state && rec.target_branch === target) continue;
+    // マージの直後は、一覧がまだ古いことがある。マージ済みと分かっているものは戻さない
+    if (rec?.state === "merged") continue;
     const row: FlowMergeRow = {
       pr_number: number, source_branch: source, target_branch: target, head_branch: String(p.head?.ref ?? ""),
       head_sha: p.head?.sha ?? null, state,
@@ -710,9 +743,7 @@ export async function readFlow(
   }
 
   const url = (n: number) => `https://github.com/${repo}/pull/${n}`;
-  const edges: FlowEdge[] = rows.merges.filter(m => m.state === "merged" && m.merged_at)
-    .map(m => ({ number: m.pr_number, source: m.source_branch, target: m.target_branch, at: m.merged_at!, url: url(m.pr_number) }))
-    .sort((a, b) => ms(a.at) - ms(b.at) || a.number - b.number);
+  const edges = edgesOf(rows, repo);
 
   // PRのたどり方で入っていると分からなかった親だけを、コミットで確かめる
   const extra = new Map<string, Set<string>>();
@@ -810,7 +841,7 @@ async function adoptBranches(
   const landed = pulls.filter(p => p.merged_at && skip.includes(String(p.base?.ref ?? ""))).map(p => String(p.head?.ref ?? ""));
   let adopted = false;
   for (const name of new Set([...heads.keys(), ...landed])) {
-    if (!name || tracked.has(name) || skip.includes(name) || helper.has(name)) continue;
+    if (!name || tracked.has(name) || skip.includes(name) || helper.has(name) || FIX_BRANCH_RE.test(name)) continue;
     const ids = ticketsFor(name);
     if (!ids.length) continue;
     const prs = (pullsOf.get(name) ?? []).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));

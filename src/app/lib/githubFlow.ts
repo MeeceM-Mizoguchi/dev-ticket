@@ -80,6 +80,86 @@ export function reserveFlowBranch(p: {
   return callGithub<{ ready: boolean }>("flow-reserve", { body: p });
 }
 
+/** 本番に入って進んだチケット */
+export interface FlowAdvanced { id: string; wbs: string; title: string; status: "released" | "waiting-release" | "closed" }
+/** コンフリクトを直すPR。head を直して push すると、同じ番号をもう一度マージできる */
+export interface FlowConflict { number: number; url: string; head: string; source: string; target: string; message: string }
+
+type FlowAt = { projectId: string; repo: string };
+
+/** まとめのブランチを作る（既定ブランチから） */
+export function createFlowBundle(p: FlowAt & { name: string; target: string }) {
+  return callGithub<{ ok: true; name: string }>("flow-bundle", { body: p });
+}
+
+/** source を target へ入れるPRを用意する。none … 入れるものが無い／conflict … 直している途中のPRがまたコンフリクトした */
+export function prepareFlowPull(p: FlowAt & { source: string; target: string; pullDown?: boolean; finish?: boolean }) {
+  return callGithub<{ ok: true; none?: boolean; number?: number; url?: string; conflict?: boolean; message?: string }>("flow-pull", { body: p });
+}
+
+/** 用意したPR・止まっていたPRをマージする。コンフリクトなら ok: false で、直すPRが返る */
+export function mergeFlowPull(p: FlowAt & { number: number; reason?: string }) {
+  return callGithub<{ ok: true; number: number; tickets?: FlowAdvanced[] } | ({ ok: false; conflict: true } & FlowConflict)>("flow-merge", { body: p });
+}
+
+/** 止まっているPRを AI で直すための準備をする。もう直っていれば conflict: false */
+export function prepareFlowFix(p: FlowAt & { number: number }) {
+  return callGithub<{ ok: true; conflict: false; number: number } | ({ ok: true; conflict: true } & FlowConflict)>("flow-fix", { body: p });
+}
+
+/**
+ * 「AI で直す」で渡す手順書（AIで実装と同じく、コピーして AI に貼る）。
+ * マージは画面の［もう一度マージ］で人が行うので、APIキーは要らない。
+ */
+export function buildConflictPrompt(repo: string, c: FlowConflict): string {
+  const own = c.head === c.source;
+  return `# コンフリクトを直す手順書
+
+ブランチ \`${c.source}\` を \`${c.target}\` に入れるプルリクエストが、コンフリクトで止まっています。
+コンフリクトを直して push してください。**マージは Dev Ticket の画面で人が行うので、あなたはマージしません。**
+
+- リポジトリ: ${repo}
+- プルリクエスト: ${c.url}（#${c.number}）
+- 直すブランチ: \`${c.head}\`${own ? "" : `（このプルリクエストのための一時的なブランチ。\`${c.source}\` には \`${c.target}\` を混ぜません）`}
+- 取り込むブランチ: \`${c.target}\`
+
+## 進め方
+
+1. \`git remote get-url origin\` が ${repo} を指していることと、\`git status --porcelain\` が空であることを確かめる。違うときは、何も変えずに利用者に伝えて止まる。
+2. 直すブランチを最新にする。
+   \`\`\`
+   git fetch origin
+   git switch ${c.head}
+   git pull --ff-only
+   \`\`\`
+3. 取り込む。${own ? "" : `先に \`${c.source}\` の新しい変更を入れ、そのあと \`${c.target}\` を入れる（「Already up to date.」ならそのまま次へ進む）。`}
+   \`\`\`
+${own ? "" : `   git merge origin/${c.source}\n`}   git merge origin/${c.target}
+   \`\`\`
+4. コンフリクトしたファイルを1つずつ直す。
+   - 両方の変更の目的を、\`git log\` と変更の前後のコードで確かめてから直す。**片方の変更を消さない。**
+   - どちらを残すべきか、コードから決められないときは、推測で進めず利用者に聞く。
+   - コンフリクトと関係の無い修正は混ぜない。
+5. 印（\`<<<<<<<\`・\`=======\`・\`>>>>>>>\`）が残っていないことを確かめ、リポジトリの検証（ビルド・テスト・型チェック。README や package.json にあるもの）を通す。
+6. コミットして push する。
+   \`\`\`
+   git add <直したファイル>
+   git commit --no-edit
+   git push origin ${c.head}
+   \`\`\`
+
+## やらないこと
+
+- プルリクエストのマージ・クローズ・作り直し
+- 強制 push（\`--force\`）・rebase・ほかのブランチへの push
+- ${own ? `\`${c.target}\` への push` : `\`${c.source}\`・\`${c.target}\` への push`}
+
+## 終わったら
+
+利用者に、直したファイルと直し方、検証の結果を伝える。最後に「Dev Ticket の『ブランチ管理』で［もう一度マージ］を押してください」と書く。
+`;
+}
+
 /**
  * ブランチの流れの今の状態を、GitHub から読む。DB の準備（add_github_branch_flow.sql）がまだなら null。
  * light … コミットの比較をしない速い読み方／reload … 本番のブランチも決め直す
