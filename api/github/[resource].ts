@@ -47,7 +47,7 @@ import crypto from "crypto";
 import dns from "dns";
 import { authenticateApiKey, SCOPE_LABEL, type ApiKeyRow } from "../_lib/apiKeyAuth.js";
 import {
-  addFlowTickets, edgesOf, FIX_BRANCH_RE, FLOW_PARENTS, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, loadFlowRows, lowerParents,
+  addFlowTickets, commitsOf, edgesOf, FIX_BRANCH_RE, FLOW_PARENTS, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, knownInside, loadFlowRows, lowerParents,
   markImplemented, needsFixBranch, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readParents, releaseFlowTickets, saveFlowBranch,
   saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, walkEntries, type FlowBranchRow, type FlowGh, type FlowMergeRow,
 } from "../_lib/githubFlow.js";
@@ -5636,8 +5636,9 @@ async function unfinishedElsewhere(
       const done = mine.some(t => {
         const b = rows.branches.find(x => x.id === t.branch_id);
         if (!b || !t.implemented_at) return false;
-        const sha = t.implemented_sha ?? b.head_sha ?? "";
-        return walkEntries(b.name, t.implemented_at, edges).has(release) || b.contained?.[sha]?.[release] === "yes";
+        const walked = walkEntries(b.name, t.implemented_at, edges);
+        const { head, merged } = commitsOf(rows, b, t.implemented_sha, walked);
+        return walked.has(release) || knownInside(b, [...(head ? [head] : []), ...merged], release);
       });
       if (mine.length && !done) busy.add(id);
     }
