@@ -11,6 +11,7 @@ import { inputCls } from "@/app/lib/helpers";
 import { MEMO_MAX, PLACE_LABEL, PLACES, saveEnvPlace, type EnvPlaces, type InfraState, type Place } from "@/app/lib/infra";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { ErrorNote } from "./parts";
+import { ServerDeploy } from "./ServerDeploy";
 import { message } from "./VercelConnectForm";
 
 const UNSET = "unset";
@@ -48,7 +49,9 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
   const urlChanged = !!place && !!infra.envUrls && url.trim() !== savedUrl;
   const memoChanged = hasMemo && memo.trim() !== now.memo;
   const changed = canEdit && (urlChanged || memoChanged);
-  useEffect(() => { onDirtyChange(changed); }, [changed]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** サーバーの接続先の欄に、保存していない入力があるか */
+  const [serverDirty, setServerDirty] = useState(false);
+  useEffect(() => { onDirtyChange(changed || serverDirty); }, [changed, serverDirty]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const run = async (fn: () => Promise<void>) => {
     if (busyRef.current) return;
@@ -93,7 +96,7 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
     `${branch} の動いている場所を、「${PLACE_LABEL[place]}」から「${asking ? PLACE_LABEL[asking] : "未設定"}」に変えます。`,
     place === "vercel"
       ? `Vercel の結びつけと、選んだ「つなぐ DB」は消さずに残し、${branch} では使わなくなります。Vercel の設定（環境変数・公開の設定）は変わりません。「Vercel」に戻すと、また使えます。`
-      : "登録した URL とメモは、消さずに残します。戻すと、また使えます。",
+      : `登録した URL とメモ${place === "server" ? "・サーバーの接続先・送った記録" : ""}は、消さずに残します。戻すと、また使えます。`,
     place === "vercel" && asking && isProd && infra.vercel?.canChangeProd ? "本番のブランチは、Vercel の設定ではなく、GitHub のデプロイの記録から決めるようになります。" : "",
   ].filter(Boolean).join("\n") : "";
 
@@ -151,6 +154,7 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
             )}
             {(infra.envUrls || hasMemo) && <div><BtnPrimary onClick={() => void save()} disabled={!changed} loading={busy && changed}>保存する</BtnPrimary></div>}
           </>}
+          {place === "server" && canEdit && <ServerDeploy projectId={projectId} repo={repo} branch={branch} onDirtyChange={setServerDirty} />}
           {place === "vercel" && infra.vercel?.dbs && (branch === infra.prod.branch || branch === infra.prod.live
             ? <p style={{ fontSize: 11.5, color: "#6B6458" }}>つなぐ DB は、本番では Vercel の設定のものを使います（Dev Ticket からは変えられません）。</p>
             : <EnvDbLine branch={branch} db={infra.vercel.dbs[branch]} onChange={canEdit && infra.vercel.state === "ok" ? onChooseDb : undefined} />)}

@@ -12,7 +12,7 @@ import crypto from "crypto";
 const CIPHER_VERSION = "v1";
 
 /** 何の値か。暗号鍵を分けて、別の用途の暗号文を取り違えても復号できないようにする */
-export type SecretPurpose = "api-key" | "vercel-token" | "vercel-db";
+export type SecretPurpose = "api-key" | "vercel-token" | "vercel-db" | "server-password";
 
 /**
  * 暗号鍵。専用の環境変数があればそれを、無ければ service_role キーから導出する。

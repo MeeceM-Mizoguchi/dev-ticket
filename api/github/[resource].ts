@@ -52,6 +52,7 @@ import {
   saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, vercelProdOf, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
 } from "../_lib/githubFlow.js";
 import { guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
+import * as server from "../_lib/serverDeploy.js";
 import { applyEnvDb, DbError, deleteTarget, listTargets, loadEnvDbs, refreshEnvDb, releaseEnvDb, saveTarget } from "../_lib/vercelDb.js";
 import { PROJECTS_PATH, projectSettingsPath, withResult } from "../_lib/projectSettingsUrl.js";
 import { changeProdBranch, loadLink, prodPending, reconnectMessage, vercelProd, VercelError, vercelUrls, type VercelLink } from "../_lib/vercel.js";
@@ -2210,6 +2211,15 @@ export default async function handler(req: any, res: any) {
       case "flow-url":   return await handleFlowUrl(sb, caller, req, res);
       case "flow-places": return await handleFlowPlaces(sb, caller, req, res);
       case "flow-place":  return await handleFlowPlace(sb, caller, req, res);
+      case "server-state":
+      case "server-target":
+      case "server-delete":
+      case "server-check":
+      case "server-plan":
+      case "server-send":
+      case "server-step":
+      case "server-resume":
+      case "server-stop": return await handleServer(sb, caller, resource, req, res);
       case "flow-envs":  return await handleFlowEnvs(sb, caller, req, res);
       case "flow-prod-preview": return await handleFlowProdPreview(sb, caller, req, res);
       case "flow-prod":  return await handleFlowProd(sb, caller, req, res);
@@ -5486,6 +5496,72 @@ async function handleFlowPlace(sb: SupabaseClient, caller: Caller, req: any, res
   await writeLog(sb, ctx, caller, "update_env_place", 0, "ok", now.place === place ? `${branch} のメモ` : `${branch}：${label(now.place)} → ${label(place)}`);
   const saved: SavedPlaces = { saved: next };
   return res.status(200).json({ ok: true, places: Object.fromEntries(topo.parents.map(b => [b, placeOf(saved, link, b)])) });
+}
+
+/**
+ * POST /api/github/server-* { projectId, repo?, branch, … }
+ *
+ * レンタルサーバーの環境へ、GitHub のファイルを送る（KAIZEN202612-052）。中身は api/_lib/serverDeploy.ts。オーナー・管理者だけ。
+ *   server-state                                          … 接続先（パスワードは入れない）と、送った記録
+ *   server-target { protocol, host, port, username, password?, remoteDir, sourceDir, before } … 接続先を保存する
+ *   server-delete                                         … 接続先を消す（送った記録は残す）
+ *   server-check  { acceptKey? }                          … 接続を確かめる
+ *   server-plan   { all? }                                … 送るファイルの一覧
+ *   server-send   { commit, base, count, all?, confirmProd? } … 送信を始める
+ *   server-step   { sendId }                              … 続きを送る（終わるまで、くり返し呼ぶ）
+ *   server-resume { sendId, confirmProd? }                … 止まった送信を、残りから続ける
+ *   server-stop   { sendId }
+ */
+async function handleServer(sb: SupabaseClient, caller: Caller, resource: string, req: any, res: any) {
+  if (caller.role !== "owner" && caller.role !== "admin") throw new HttpError(403, "サーバーの接続先の登録と、サーバーへの送信ができるのは、オーナーと管理者だけです。");
+  const { body, ctx, token, f, defaultBranch } = await flowContext(sb, caller, req, "view");
+  const env: server.ServerEnv = { projectId: ctx.id, repo: ctx.repo, branch: String(body.branch ?? "").trim() };
+  const log = (action: string, detail: string) => writeLog(sb, ctx, caller, action, 0, "ok", `${env.branch}：${detail}`);
+  try {
+    // 続きを送る・止めるは何度も呼ぶので、環境の確かめは、始めるときに済ませたものを使う
+    if (resource === "server-step") return res.status(200).json(await server.stepSend(sb, f, env, body.sendId, body.peek === true));
+    if (resource === "server-stop") return res.status(200).json(await server.stopSend(sb, env, body.sendId, caller));
+
+    const [topo, places] = await Promise.all([readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), loadEnvPlaces(sb, ctx.id, ctx.repo)]);
+    const head = topo.heads.get(env.branch);
+    if (!head) throw new HttpError(400, notParent(env.branch));
+    if (places?.saved?.[env.branch]?.place !== "server") throw new HttpError(409, `「${env.branch}」は、動いている場所が「レンタルサーバー」ではありません。画面を読み直してください。`);
+
+    // 本番かどうか。デプロイの記録が無くて決められないときは、本番になり得るブランチ（main・production・既定ブランチ）を本番として扱う
+    const readIsProd = async () => {
+      const prod = (await prodBranchFor(sb, repoGh(token, ctx.repo), ctx.id, ctx.repo, defaultBranch, { parents: topo.heads })).branch;
+      return prod ? env.branch === prod : ["main", "production", defaultBranch].includes(env.branch);
+    };
+
+    switch (resource) {
+      case "server-state": {
+        const [state, isProd] = await Promise.all([server.serverState(sb, env), readIsProd()]);
+        return res.status(200).json({ ...state, isProd });
+      }
+      case "server-target": {
+        const r = await server.saveTarget(sb, env, body, caller);
+        await log("save_server_target", "接続先を保存");
+        return res.status(200).json(r);
+      }
+      case "server-delete": {
+        const r = await server.deleteTarget(sb, env);
+        await log("delete_server_target", "接続先を削除");
+        return res.status(200).json(r);
+      }
+      case "server-check": return res.status(200).json(await server.checkTarget(sb, env, body.acceptKey));
+    }
+    const isProd = await readIsProd();
+    if (resource === "server-plan") return res.status(200).json({ ...await server.planSend(sb, f, env, head, body.all === true), isProd });
+    const r = resource === "server-send" ? await server.startSend(sb, f, env, head, isProd, body, caller) : await server.resumeSend(sb, env, isProd, body);
+    await log(resource === "server-send" ? "send_to_server" : "resume_server_send", `${r.send.commit.slice(0, 7)} を ${r.send.total}件`);
+    return res.status(200).json(r);
+  } catch (e) {
+    if (e instanceof server.ServerError) throw new HttpError(e.status, e.message);
+    if (e instanceof HttpError || e instanceof GithubError) throw e;
+    // 何が起きたかは残すが、接続の情報が入らないように、種類だけにする
+    console.error("[github]", resource, (e as Error)?.name, (e as any)?.code ?? "");
+    throw new HttpError(500, "サーバーへ送る処理で、エラーが発生しました。時間をおいて、もう一度お試しください。");
+  }
 }
 
 const NOT_LINKED = "このリポジトリは、Vercel のプロジェクトに結びつけていません。プロジェクトの「設定」の「インフラ」で結びつけてください。";

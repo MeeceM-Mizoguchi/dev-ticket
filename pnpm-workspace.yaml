@@ -3,6 +3,9 @@ packages:
 allowBuilds:
   '@tailwindcss/oxide': true
   core-js: true
+  # サーバーへ送る機能（KAIZEN202612-052）で入れた ssh2 の、速くするための部品。無くても動くので、ビルドしない
+  cpu-features: false
+  ssh2: false
   esbuild: true
   # ナレッジAI で入れた @huggingface/transformers の Node 向け依存。
   # 埋め込みはブラウザ(WebGPU/WASM)で動かすため、ネイティブビルドは不要。
