@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, GitBranch } from "lucide-react";
+import { EdgeNote } from "@/app/components/shared/EdgeNote";
 import type { Project, Sprint, SprintTicket } from "@/app/types";
+import { actualSpan, closeDateOf, TERMINAL, toIso } from "@/app/lib/actualSpan";
 import { computeSprintStatus, formatDate, getSprintStatusMeta, getTicketStatusMeta, sprintProgress } from "@/app/lib/helpers";
 
 // BRU11-020 プロジェクト推移（ガント）
@@ -27,51 +29,17 @@ const PLAN_H2 = { project: 16, sprint: 14, ticket: 10, child: 8 } as const;
 const ACTUAL_H = { project: 9, sprint: 8, ticket: 7, child: 6 } as const;
 const DELAY_COLOR = "#DC2626";
 
-const TERMINAL = ["done", "closed", "waiting-release", "released"];
-
 // ── ローカルタイムで完結する日付ユーティリティ ──
 // new Date("YYYY-MM-DD") は UTC 解釈になり、負のオフセットの環境で日がずれるため使わない。
 function parseIso(s: string): Date {
   const [y, m, d] = s.split("-").map(Number);
   return new Date(y, (m || 1) - 1, d || 1);
 }
-function toIso(d: Date): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-}
 function diffDays(a: string, b: string): number {
   return Math.round((parseIso(b).getTime() - parseIso(a).getTime()) / 86400000);
 }
 function isIsoDate(v: string | null | undefined): v is string {
   return !!v && /^\d{4}-\d{2}-\d{2}/.test(v);
-}
-
-// ── 実績（着手 → クローズ） ──
-// マイルストーンはタイムスタンプなので、ローカル日付に落としてから軸に載せる。
-function tsToDate(v: string | null | undefined): string {
-  if (!v) return "";
-  const d = new Date(v);
-  return isNaN(d.getTime()) ? "" : toIso(d);
-}
-
-/** チケット自身の完了日時。優先順は ReportsPage と揃える（closedAt → releasedAt） */
-function closeDateOf(t: SprintTicket): string {
-  return tsToDate(t.closedAt || t.releasedAt);
-}
-
-/**
- * 完了チケットの実績期間（着手 → 完了）。
- * 子チケットの完了日は BRU11-020 以前に完了したものには入っていないため、
- * その場合だけ親チケットの完了日で代替する（fallback=true でその旨を表示に出す）。
- * 着手日が無いものは推測しようがないので実績なし扱い。
- */
-function actualSpan(t: SprintTicket, fallbackEnd = ""): { start: string; end: string; fallback: boolean } | null {
-  if (!TERMINAL.includes(t.status)) return null;
-  const start = tsToDate(t.startedAt);
-  if (!start) return null;
-  const own = closeDateOf(t);
-  const end = own || fallbackEnd;
-  if (!end) return null;
-  return { start, end: end < start ? start : end, fallback: !own };
 }
 
 /** スプリント/プロジェクト行用。配下の実績を最早着手〜最終完了にまとめる */
@@ -668,27 +636,6 @@ function BarCell({ row, plan, actual, outOf, onShowTip, onHideTip }: { row: Row;
       {!plan && !actual && !outOf && (
         <EdgeNote side="left" italic>日程未設定</EdgeNote>
       )}
-    </div>
-  );
-}
-
-/**
- * バーが無い行に出す注記。横スクロールしても消えないよう sticky で貼り付ける。
- * 幅0の箱を sticky にして、中の文字だけを絶対配置ではみ出させることで行の高さ・配置に影響させない。
- */
-function EdgeNote({ side, italic, children }: { side: "left" | "right"; italic?: boolean; children: ReactNode }) {
-  const box: CSSProperties = side === "left"
-    ? { position: "sticky", left: 8, width: 0, height: 0, zIndex: 3 }
-    : { position: "sticky", right: 8, width: 0, height: 0, zIndex: 3, marginLeft: "auto" };
-  const text: CSSProperties = {
-    position: "absolute", top: 0, transform: "translateY(-50%)", whiteSpace: "nowrap",
-    fontSize: 8, fontFamily: "var(--font-mono)", color: italic ? "#D5D0CB" : "#C9C4BB",
-    fontStyle: italic ? "italic" : undefined,
-    ...(side === "left" ? { left: 0 } : { right: 0 }),
-  };
-  return (
-    <div style={box}>
-      <span style={text}>{children}</span>
     </div>
   );
 }
