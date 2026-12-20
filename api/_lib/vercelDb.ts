@@ -273,11 +273,12 @@ const listOf = (v: unknown): any[] => (Array.isArray(v) ? v : v ? [v] : []);
  * targetId が空なら、設定した変数を消して Vercel の設定のままに戻す。
  * デプロイが終わるのは待たない（進み具合は refreshEnvDb で読む）。
  * 途中で失敗したら、どこまで変わったかを message に残して state を failed にする。
+ * checkOnly … 切り替えられるかを確かめるだけで、何も変えない（null を返す）。先に SQL を流すとき
  */
 export async function applyEnvDb(
   sb: SupabaseClient, link: VercelLink, by: string,
-  p: { branch: string; targetId: string; confirmProduction: boolean; overwrite: boolean },
-): Promise<EnvDb> {
+  p: { branch: string; targetId: string; confirmProduction: boolean; overwrite: boolean; checkOnly?: boolean },
+): Promise<EnvDb | null> {
   const { project, prod } = await readProjectNow(sb, link);
   if (!prod.branch) throw new DbError(409, "Vercel から、本番のブランチを読めませんでした。本番を変えてしまわないように止めました。");
   if (p.branch === prod.branch || p.branch === prod.live) {
@@ -306,6 +307,7 @@ export async function applyEnvDb(
   // 同時に2人が切り替えないよう、行を取ってから進める（読んだときから変わっていれば、ほかの人が先に始めている）
   const claim = { state: "applying", message: null, vercel_project_id: link.projectId, applied: prev, changed_by_name: by, changed_at: new Date().toISOString() };
   const working = b?.state === "applying" && Date.now() - new Date(b.changed_at).getTime() <= STUCK_MS;
+  if (p.checkOnly && !working) return null;
   const { data: got, error: claimError } = working ? { data: null, error: null }
     : b ? await at(sb.from("vercel_env_dbs").update(claim), link).eq("branch", p.branch).eq("changed_at", b.changed_at).select("branch")
     : await sb.from("vercel_env_dbs").insert({ ...claim, organization_id: link.organizationId, repo: link.repo, branch: p.branch }).select("branch");

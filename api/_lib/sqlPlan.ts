@@ -104,6 +104,62 @@ export interface SqlPlanBody {
   done: string[];
 }
 
+/** つなぐ DB を変えるときの、変える前の DB には入っていて、変えた先には入っていない SQL */
+export interface SqlDiff {
+  /** 変える前の接続先。「Vercel の設定のまま」などで分からなければ null */
+  before: any | null;
+  after: any | null;
+  /** 差を確かめられない理由 */
+  reason: string | null;
+  /** 環境のブランチにあり、流せるもの。流す順 */
+  files: SqlPlanFile[];
+  /** 変える前の DB には入っているが、環境のブランチに無いもの。流さない */
+  outside: { path: string; pull: number | null }[];
+  /** 変えた先に、もう入っているもの */
+  done: string[];
+}
+
+const unready = (t: any): string | null => (!t.sql_cipher ? `「${t.name}」に、SQLを流すための接続文字列が登録されていません。`
+  : !t.sql_checked_at ? `「${t.name}」は、どの SQL まで実行済みかを、まだ確かめていません。` : null);
+
+/**
+ * 環境 base がつなぐ DB を targetId（空なら Vercel の設定のまま）に変えるときの差。同じ DB のままなら null。
+ * 変える前の DB が分からないときは、環境のブランチにあるファイルのうち、変えた先に入っていないもの。
+ * 比べるのは Dev Ticket の記録で、DB の中身ではない
+ */
+export async function sqlDiffOf(r: SqlRepo, base: string, targetId: string): Promise<SqlDiff | null> {
+  if (!r.topo.parents.includes(base) || !r.onVercel(base) || base === r.prod.branch || base === r.prod.live) return null;
+  const db = r.dbs[base] ?? null;
+  // 切り替えに失敗したまま・登録した値が変わったままの環境は、今どの DB を見ているかが決まらない（sqlEnvOf と同じ）
+  const beforeId = db?.state === "failed" || db?.stale ? null : db?.targetId ?? null;
+  if (beforeId === (targetId || null)) return null;
+  const [before, after] = await Promise.all([beforeId, targetId || null].map(id => (id ? findTarget(r.sb, r.link, id) : null)));
+  const out: SqlDiff = { before, after, reason: null, files: [], outside: [], done: [] };
+  out.reason = !after ? "「Vercel の設定のまま」では、どの DB につながるかが Dev Ticket では分かりません。" : unready(after) ?? (before && unready(before));
+  if (out.reason) return out;
+  const [plan, had] = await Promise.all([
+    sqlPlanOf(r, { base, isProd: false, sqlFirst: !!after.is_production, target: after, reason: null }, []),
+    before ? loadRuns(r.sb, before) : Promise.resolve(null),
+  ]);
+  out.done = plan.done;
+  out.files = had ? plan.files.filter(f => isDone(had.get(f.path))) : plan.files;
+  if (!had) return out;
+  const here = new Set([...plan.files.map(f => f.path), ...plan.done]);
+  const now = await loadRuns(r.sb, after);
+  const gone = Array.from(had.values()).filter(x => isDone(x) && !here.has(x.path) && !isDone(now.get(x.path))).sort((a, b) => (a.path < b.path ? -1 : 1));
+  if (!gone.length) return out;
+  // ほかの環境のブランチにあれば、追加した PR が分かる
+  const trees = await listSqlFiles(r.gql, r.repo, r.link.sqlFolder!, Array.from(r.topo.heads.values()));
+  const pulls = new Map<string, number | null>();
+  for (const [sha, tree] of trees) {
+    const mine = gone.map(x => x.path).filter(p => !pulls.has(p) && tree.has(p));
+    for (const p of mine) pulls.set(p, null);
+    for (const [p, i] of await addedInfo(r.gql, r.repo, sha, mine)) pulls.set(p, i.pr);
+  }
+  out.outside = gone.map(x => ({ path: x.path, pull: pulls.get(x.path) ?? x.pulls[0] ?? null }));
+  return out;
+}
+
 const MIXED = "このファイルは、マージ先と、入れるブランチの両方で変わっているので、マージしたあとの中身が決まりません。自動では流せません。";
 const HAND = "手で実行して、「実行済み」の印を付けてください。";
 

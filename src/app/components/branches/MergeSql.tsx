@@ -46,6 +46,30 @@ export interface MergeSql {
   drop: (base: string) => void;
 }
 
+/** 上から1本ずつ流す。1本でも流れなければ、そこで止めて false を返す。again … 結果が届かなかったときに押すボタン */
+export async function runSqlFiles(
+  files: SqlPlanFile[], call: (f: SqlPlanFile) => ReturnType<typeof runSqlFile>, set: (patch: Partial<SqlStage>) => void, again: string, before: SqlRan[] = [],
+): Promise<boolean> {
+  let ran = before;
+  const stop = (r: SqlRan) => { set({ ran: [...ran, r], state: "failed", current: null }); return false; };
+  for (const f of files) {
+    if (f.stop) return stop({ path: f.path, state: "stopped", error: f.stop });
+    set({ current: f.path });
+    try {
+      const r = await call(f);
+      if (r.state === "failed" || r.state === "unknown") return stop({ path: f.path, state: r.state, error: r.error });
+      ran = [...ran, { path: f.path, state: r.state, error: r.error }];
+      set({ ran });
+    } catch (e) {
+      // 断られた（流していない）か、応答が届かなかったか。届かなかったときは、流れたかもしれない
+      const refused = typeof (e as { status?: number })?.status === "number" && (e as { status: number }).status < 500;
+      return stop({ path: f.path, state: refused ? "stopped" : "unknown", error: refused ? messageOf(e) : `応答が届かなかったので、結果が分かりません。少し待ってから［${again}］を押すと、今の状態を読み直します。` });
+    }
+  }
+  set({ state: "done", current: null });
+  return true;
+}
+
 /** items … マージ先と、これから入るもの。中身が変わったら読み直す */
 export function useMergeSql({ projectId, repo, items, locked = false }: { projectId: string; repo: string; items: SqlPlanItem[]; locked?: boolean }): MergeSql {
   const key = JSON.stringify(items);
@@ -107,27 +131,10 @@ export function useMergeSql({ projectId, repo, items, locked = false }: { projec
     const { base } = plan;
     const before = stagesRef.current[base]?.ran.filter(r => r.state === "success" || r.state === "already") ?? [];
     setStage(base, { base, target: plan.target!.name, state: "running", total: before.length + plan.files.length, ran: before, current: null, error: null });
-    const add = (r: SqlRan) => setStage(base, { ran: [...stagesRef.current[base].ran, r] });
-    for (const f of plan.files) {
-      if (f.stop) { add({ path: f.path, state: "stopped", error: f.stop }); setStage(base, { state: "failed", current: null }); return false; }
-      setStage(base, { current: f.path });
-      try {
-        const r = await runSqlFile({
-          projectId, repo, base, targetId: plan.target!.id, sqlFirst: plan.sqlFirst, path: f.path, hash: f.hash,
-          ...(opts.numbers?.length ? { numbers: opts.numbers, heads: plan.heads, reason: opts.reason || undefined } : {}),
-        });
-        add({ path: f.path, state: r.state, error: r.error });
-        if (r.state === "failed" || r.state === "unknown") { setStage(base, { state: "failed", current: null }); return false; }
-      } catch (e) {
-        // 断られた（流していない）か、応答が届かなかったか。届かなかったときは、流れたかもしれない
-        const refused = typeof (e as { status?: number })?.status === "number" && (e as { status: number }).status < 500;
-        add({ path: f.path, state: refused ? "stopped" : "unknown", error: refused ? messageOf(e) : "応答が届かなかったので、結果が分かりません。少し待ってから［残りを実行］を押すと、今の状態を読み直します。" });
-        setStage(base, { state: "failed", current: null });
-        return false;
-      }
-    }
-    setStage(base, { state: "done", current: null });
-    return true;
+    return runSqlFiles(plan.files, f => runSqlFile({
+      projectId, repo, base, targetId: plan.target!.id, sqlFirst: plan.sqlFirst, path: f.path, hash: f.hash,
+      ...(opts.numbers?.length ? { numbers: opts.numbers, heads: plan.heads, reason: opts.reason || undefined } : {}),
+    }), patch => setStage(base, patch), "残りを実行", before);
   };
 
   const runAfterMerge = async (plan: SqlPlan) => {
@@ -161,17 +168,8 @@ export function useMergeSql({ projectId, repo, items, locked = false }: { projec
 
   const stepOf = (base: string): ProgressStep | null => {
     const s = stages[base], plan = planFor(base);
-    if (!s && !plan) return null;
-    const name = s?.target ?? plan!.target!.name;
-    if (!s) return { key: `sql-${base}`, state: "pending", text: `「${name}」への SQL の実行を待っています（${plan!.files.length}本）` };
-    const n = s.ran.filter(r => r.state === "success" || r.state === "already").length;
-    return {
-      key: `sql-${base}`, state: s.state,
-      text: s.state === "running" ? (s.current ? `SQL を実行しています（${s.total}本中 ${n + 1}本目）` : `「${name}」に流す SQL を確かめています`)
-        : s.state === "done" ? `「${name}」で SQL を ${n}本 実行しました` : `「${name}」の SQL が ${s.total}本中 ${n}本 で止まりました`,
-      hint: s.current ? `${name}：${sqlFileName(s.current)}` : undefined,
-      ...(s.state === "running" && s.total ? { percent: Math.round((n / s.total) * 100) } : {}),
-    };
+    if (s) return sqlStep(s);
+    return plan && { key: `sql-${base}`, state: "pending", text: `「${plan.target!.name}」への SQL の実行を待っています（${plan.files.length}本）` };
   };
 
   const done = Object.values(stages);
@@ -194,6 +192,18 @@ export function useMergeSql({ projectId, repo, items, locked = false }: { projec
   };
 }
 
+/** 進み具合の1行 */
+export function sqlStep(s: SqlStage): ProgressStep {
+  const n = s.ran.filter(r => r.state === "success" || r.state === "already").length;
+  return {
+    key: `sql-${s.base}`, state: s.state,
+    text: s.state === "running" ? (s.current ? `SQL を実行しています（${s.total}本中 ${n + 1}本目）` : `「${s.target}」に流す SQL を確かめています`)
+      : s.state === "done" ? `「${s.target}」で SQL を ${n}本 実行しました` : `「${s.target}」の SQL が ${s.total}本中 ${n}本 で止まりました`,
+    hint: s.current ? `${s.target}：${sqlFileName(s.current)}` : undefined,
+    ...(s.state === "running" && s.total ? { percent: Math.round((n / s.total) * 100) } : {}),
+  };
+}
+
 /** マージ先1つ分の、SQL の一覧とチェック */
 function PlanBox({ projectId, repo, plan, many, checked, usable, onCheck }: {
   projectId: string; repo: string; plan: SqlPlan; many: boolean; checked: boolean; usable: boolean; onCheck: (v: boolean) => void;
@@ -210,11 +220,9 @@ function PlanBox({ projectId, repo, plan, many, checked, usable, onCheck }: {
         {!reason && <span style={{ color: "#6B6458" }}>{files.length ? `まだ流していない SQL が ${files.length}本あります` : "流していない SQL はありません"}</span>}
       </div>
       {files.length > 0 && (
-        <div data-sql-plan="" style={{ border: `1px solid ${C.line}`, borderRadius: 8, maxHeight: 240, overflowY: "auto" }}>
-          {files.map((f, i) => <FileRow key={f.path} projectId={projectId} repo={repo} f={f} top={i > 0} after={stopAt >= 0 && i > stopAt} />)}
-        </div>
+        <SqlFileList projectId={projectId} repo={repo} files={files} stopAt={stopAt} />
       )}
-      {files.length > 0 && <p style={{ fontSize: 11.5, color: C.sub }}>上から順に流します。赤い印は、データや列を消す・書き換える文を、文字の検索で見つけたものです。見つけられないこともあるので、中身も確かめてください。</p>}
+      {files.length > 0 && <p style={{ fontSize: 11.5, color: C.sub }}>上から順に流します。{SQL_MARK_NOTE}</p>}
       {plan.changed.length > 0 && <p style={{ fontSize: 11.5, color: C.amber }}>流したあとに、中身が変わっています（もう一度は流しません）：{plan.changed.map(sqlFileName).join("、")}</p>}
       {(files.length > 0 || reason) && (
         <label style={{ ...radioLabel, display: "flex", width: "fit-content", alignItems: "flex-start", gap: 7, fontSize: 13, fontWeight: 600, opacity: usable ? 1 : 0.5, cursor: usable ? "pointer" : "not-allowed" }}>
@@ -241,7 +249,28 @@ function PlanBox({ projectId, repo, plan, many, checked, usable, onCheck }: {
   );
 }
 
-function FileRow({ projectId, repo, f, top, after }: { projectId: string; repo: string; f: SqlPlanFile; top: boolean; after: boolean }) {
+export const SQL_MARK_NOTE = "赤い印は、データや列を消す・書き換える文を、文字の検索で見つけたものです。見つけられないこともあるので、中身も確かめてください。";
+
+/** SQL の一覧。stopAt … 自動では流せないファイルの位置（そこから先を薄くする。無ければ -1）。nameOnly … チケットが分からないものは、ファイル名だけを出す */
+export function SqlFileList({ projectId, repo, files, stopAt, nameOnly }: { projectId: string; repo: string; files: SqlPlanFile[]; stopAt: number; nameOnly?: boolean }) {
+  return (
+    <div data-sql-plan="" style={{ border: `1px solid ${C.line}`, borderRadius: 8, maxHeight: 240, overflowY: "auto" }}>
+      {files.map((f, i) => <FileRow key={f.path} projectId={projectId} repo={repo} f={f} top={i > 0} after={stopAt >= 0 && i > stopAt} nameOnly={nameOnly} />)}
+    </div>
+  );
+}
+
+/** どのチケットの対応か。分からなければ、追加した PR */
+export function SqlTickets({ f, nameOnly }: { f: Pick<SqlPlanFile, "tickets" | "pull">; nameOnly?: boolean }) {
+  if (nameOnly && !f.tickets.length) return null;
+  return (
+    <div style={{ fontSize: 11.5, color: C.sub }}>
+      {f.tickets.length ? f.tickets.map(t => <div key={t.wbs}>{t.wbs} {t.title}</div>) : f.pull ? `#${f.pull} で追加` : "チケットは分かりません"}
+    </div>
+  );
+}
+
+function FileRow({ projectId, repo, f, top, after, nameOnly }: { projectId: string; repo: string; f: SqlPlanFile; top: boolean; after: boolean; nameOnly?: boolean }) {
   const [open, setOpen] = useState(false);
   const [body, setBody] = useState<{ text: string; marks: { start: number; end: number; word: string }[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -259,9 +288,7 @@ function FileRow({ projectId, repo, f, top, after }: { projectId: string; repo: 
             <span style={{ fontFamily: MONO, fontSize: 12, fontWeight: 600, wordBreak: "break-all" }}>{sqlFileName(f.path)}</span>
             {f.danger.map(w => <span key={w} style={{ fontSize: 10.5, fontWeight: 700, background: C.redBg, color: C.red, borderRadius: 999, padding: "2px 8px", whiteSpace: "nowrap" }}>{w}</span>)}
           </div>
-          <div style={{ fontSize: 11.5, color: C.sub }}>
-            {f.tickets.length ? f.tickets.map(t => <div key={t.wbs}>{t.wbs} {t.title}</div>) : f.pull ? `#${f.pull} で追加` : "チケットは分かりません"}
-          </div>
+          <SqlTickets f={f} nameOnly={nameOnly} />
           {f.stop && <p style={{ fontSize: 11.5, color: C.amber }}>{f.stop}</p>}
           {f.failed && <p style={{ fontSize: 11.5, color: C.red, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>前に失敗しました：{f.failed}</p>}
         </div>
@@ -305,7 +332,7 @@ const RAN: Record<SqlRan["state"], [string, string, string]> = {
   success: ["✔", C.green, "成功"], already: ["✔", C.green, "もう流れていました"], failed: ["✕", C.red, "失敗（この1本は取り消しました）"], unknown: ["？", C.red, "結果が分かりません"], stopped: ["—", C.amber, "流していません"],
 };
 /** 環境1つ分の、流した結果 */
-function StageResult({ s }: { s: SqlStage }) {
+export function StageResult({ s }: { s: SqlStage }) {
   const n = s.ran.filter(r => r.state === "success" || r.state === "already").length;
   return (
     <div data-sql-result={s.base} style={{ border: `1px solid ${C.line}`, borderRadius: 10, overflow: "hidden", fontSize: 12.5, color: C.text, lineHeight: 1.7 }}>

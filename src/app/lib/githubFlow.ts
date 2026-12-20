@@ -258,6 +258,26 @@ export function runSqlFile(p: FlowAt & { base: string; targetId: string; sqlFirs
   return callGithub<{ state: "success" | "failed" | "unknown" | "already"; error: string | null }>("flow-sql-run", { body: p });
 }
 
+/** つなぐ DB を変えるときの、変える前の DB には入っていて、変えた先には入っていない SQL（KAIZEN202612-054-4） */
+export interface SqlDiff {
+  branch: string;
+  /** 変える前の接続先。「Vercel の設定のまま」などで分からなければ null（環境のブランチにあるファイルと比べている） */
+  before: { id: string; name: string; isProduction: boolean } | null;
+  after: { id: string; name: string; isProduction: boolean } | null;
+  /** 差を確かめられない理由 */
+  reason: string | null;
+  files: SqlPlanFile[];
+  /** 環境のブランチに無いので、流せないもの */
+  outside: { path: string; pull: number | null; tickets: { wbs: string; title: string }[] }[];
+}
+/** オーナー・管理者だけ。比べる準備ができていない・同じ DB のままなら null */
+export function fetchSqlDiff(p: FlowAt & { branch: string; targetId: string }) {
+  return callGithub<{ diff: SqlDiff | null }>("flow-sql-diff", { body: p });
+}
+export function runSqlDiffFile(p: FlowAt & { branch: string; targetId: string; fromId: string; path: string; hash: string; confirmProduction?: boolean }) {
+  return callGithub<{ state: "success" | "failed" | "unknown" | "already"; error: string | null }>("flow-sql-diff-run", { body: p });
+}
+
 export interface FlowDbTarget {
   /** SQL を流すための接続文字列。準備（データベースの更新）がまだなら無い（KAIZEN202612-054） */
   sql?: { registered: boolean; checkedAt: string | null; checkedBy: string | null };
@@ -278,7 +298,7 @@ export function deleteDbTarget(p: FlowAt & { id: string }) {
  * overwrite が返ったら、まだ何も変わっていない（Vercel の画面で設定した変数がある。上書きしてよければ overwrite: true で送り直す）。
  * release … 一覧から外した環境・本番になったブランチに残っている設定を外す
  */
-export function changeFlowEnvDb(p: FlowAt & { branch: string; targetId?: string; confirmProduction?: boolean; overwrite?: boolean; release?: boolean }) {
+export function changeFlowEnvDb(p: FlowAt & { branch: string; targetId?: string; confirmProduction?: boolean; overwrite?: boolean; release?: boolean; /** 切り替えられるかを確かめるだけ */ checkOnly?: boolean }) {
   return callGithub<{ db: FlowEnvDb | null; overwrite?: string[] }>("flow-env-db", { body: p });
 }
 export function fetchFlowEnvDb(p: FlowAt & { branch: string }) {

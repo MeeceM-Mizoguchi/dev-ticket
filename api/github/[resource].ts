@@ -57,7 +57,7 @@ import * as server from "../_lib/serverDeploy.js";
 import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, releaseEnvDb, saveTarget, sqlUrlOf } from "../_lib/vercelDb.js";
 import { checkSqlUrl, runSqlText, SQL_RUN_MAX_MS, SqlConnError, type SqlOutcome } from "../_lib/sqlConn.js";
 import { addedInfo, inAddedOrder, listSqlFiles, parseSqlFolder, readSqlTexts, type AddedInfo, type Gql } from "../_lib/sqlFiles.js";
-import { loadSqlRepo, sqlEnvOf, sqlPlanOf, type SqlEnv, type SqlHead, type SqlPlanBody, type SqlRepo } from "../_lib/sqlPlan.js";
+import { loadSqlRepo, sqlDiffOf, sqlEnvOf, sqlPlanOf, type SqlEnv, type SqlHead, type SqlPlanBody, type SqlRepo } from "../_lib/sqlPlan.js";
 import { claimRun, findSqlTarget, loadRuns, markRuns, saveSqlFolder, saveSqlProdTarget } from "../_lib/sqlRuns.js";
 import { scanSql } from "../_lib/sqlScan.js";
 import { PROJECTS_PATH, projectSettingsPath, withResult } from "../_lib/projectSettingsUrl.js";
@@ -2239,6 +2239,8 @@ export default async function handler(req: any, res: any) {
       case "flow-sql-plan":  return await handleFlowSqlPlan(sb, caller, req, res);
       case "flow-sql-text":  return await handleFlowSqlText(sb, caller, req, res);
       case "flow-sql-run":   return await handleFlowSqlRun(sb, caller, req, res);
+      case "flow-sql-diff":  return await handleFlowSqlDiff(sb, caller, req, res, false);
+      case "flow-sql-diff-run": return await handleFlowSqlDiff(sb, caller, req, res, true);
       case "flow-env-db":    return await handleFlowEnvDb(sb, caller, req, res);
       case "flow-env-db-status": return await handleFlowEnvDbStatus(sb, caller, req, res);
       case "flow-env-add": return await handleFlowEnvAdd(sb, caller, req, res);
@@ -6066,8 +6068,50 @@ async function containsCommit(r: SqlRepo, base: string, sha: string): Promise<bo
 }
 
 /**
- * POST /api/github/flow-env-db { projectId, repo?, branch, targetId, confirmProduction?, overwrite? }
+ * つなぐ DB を変えるときの、足りない SQL（KAIZEN202612-054-4）。オーナー・管理者だけ。
+ *   POST /api/github/flow-sql-diff     { projectId, repo?, branch, targetId } … 変える前の DB に入っていて、変えた先に入っていない SQL
+ *   POST /api/github/flow-sql-diff-run { …, fromId, path, hash, confirmProduction? } … そのいちばん前の1本を、変えた先に流す。画面が、切り替える前に1本ずつくり返し呼ぶ
+ * 準備ができていないリポジトリ・同じ DB のままのときは { diff: null }（画面は何も足さない）。
+ * fromId … 画面で見せた、変える前の接続先（分からなければ空）。変わっていたら流さない
+ */
+async function handleFlowSqlDiff(sb: SupabaseClient, caller: Caller, req: any, res: any, run: boolean) {
+  const startedAt = Date.now();
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  assertVercelAdmin(caller, "つなぐ DB ");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { repo: body.repo });
+  const branch = String(body.branch ?? "").trim();
+  try {
+    const token = await installationToken(ctx.installationId);
+    const r = await sqlRepoOf(sb, ctx, token);
+    const d = r && await sqlDiffOf(r, branch, String(body.targetId ?? ""));
+    if (!run) {
+      if (!d) return res.status(200).json({ diff: null });
+      const tickets = await ticketsOfSql(sb, ctx, [...d.files, ...d.outside]);
+      const view = (t: any) => (t ? { id: String(t.id), name: String(t.name), isProduction: !!t.is_production } : null);
+      const withTickets = <T extends { path: string }>(list: T[]) => list.map(f => ({ ...f, tickets: tickets.get(f.path) ?? [] }));
+      return res.status(200).json({ diff: { branch, before: view(d.before), after: view(d.after), reason: d.reason, files: withTickets(d.files), outside: withTickets(d.outside) } });
+    }
+    if (!r || !d || String(d.before?.id ?? "") !== String(body.fromId ?? "")) {
+      throw new HttpError(409, `${branch} がつなぐ DB が、画面を開いたあとに変わりました。この SQL は流していません。画面を開き直して、確かめてください。`);
+    }
+    if (d.reason) throw new HttpError(409, `${d.reason}この SQL は流していません。`);
+    if (d.after.is_production && body.confirmProduction !== true) throw new HttpError(409, "本番の DB です。本番のデータが変わることを確かめてから、もう一度実行してください。");
+    const path = String(body.path ?? "");
+    if (d.done.includes(path)) return res.status(200).json({ state: "already", error: null });
+    const file = d.files[0];
+    if (!file || file.path !== path || file.hash !== String(body.hash ?? "")) throw new HttpError(409, "画面で見せたあとに、流す SQL が変わりました。この SQL は流していません。画面を開き直して、確かめてください。");
+    if (file.stop) throw new HttpError(409, file.stop);
+    return res.status(200).json(await execSqlFile(sb, ctx, caller, r, d.after, file, { branch, pulls: file.pull ? [file.pull] : [] }, startedAt));
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
+
+/**
+ * POST /api/github/flow-env-db { projectId, repo?, branch, targetId, confirmProduction?, overwrite?, checkOnly? }
  *
+ * checkOnly … 切り替えられるかを確かめるだけで、何も変えない。先に SQL を流すとき（KAIZEN202612-054-4）
  * 環境のつなぎ先を変える（ENHA2-063-5）。オーナー・管理者だけ。本番のブランチでは止める。targetId が空なら Vercel の設定のままに戻す。
  * release: true … 一覧から外した環境・本番になったブランチに残っている設定を外す（デプロイはしない）。
  * 本番の DB を選んだときは confirmProduction が要る（無ければ 409）。
@@ -6095,8 +6139,9 @@ async function handleFlowEnvDb(sb: SupabaseClient, caller: Caller, req: any, res
     if (!parent) throw new HttpError(400, notParent(branch));
     if (!onVercel) throw new HttpError(400, `「${branch}」は、動いている場所が Vercel ではないので、つなぐ DB を選べません。プロジェクトの「設定」の「インフラ」で確かめてください。`);
     const db = await applyEnvDb(sb, link, caller.name, {
-      branch, targetId: String(body.targetId ?? ""), confirmProduction: body.confirmProduction === true, overwrite: body.overwrite === true,
+      branch, targetId: String(body.targetId ?? ""), confirmProduction: body.confirmProduction === true, overwrite: body.overwrite === true, checkOnly: body.checkOnly === true,
     });
+    if (!db) return res.status(200).json({ db: null, checked: true });
     await writeLog(sb, ctx, caller, "change_env_db", 0, db.state === "failed" ? "error" : "ok", `${branch} → ${db.name ?? "Vercel の設定のまま"}${db.message ? ` / ${db.message}` : ""}`);
     await touchFlow(sb, ctx.id, ctx.repo);
     return res.status(200).json({ db });

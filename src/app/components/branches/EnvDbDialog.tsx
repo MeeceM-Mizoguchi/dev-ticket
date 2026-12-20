@@ -14,6 +14,8 @@ import {
 } from "@/app/lib/githubFlow";
 import { inputCls } from "@/app/lib/helpers";
 import { submitOnEnter } from "@/app/lib/submitKey";
+import { useEnvDbSql } from "./EnvDbSql";
+import { sqlStep, StageResult } from "./MergeSql";
 import { C, Chip, Code, LinkBtn, MONO, Notice, PrimaryBtn, SmallBtn } from "./parts";
 import { dayTime, SqlDoneDialog } from "./SqlDoneDialog";
 
@@ -94,16 +96,32 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
   const same = choice === (db?.targetId ?? KEEP) && !(db && (db.state === "failed" || db.stale));
   const canRun = !!targets && !same && !deploying && (!target?.isProduction || confirmed) && (!overwrite || overwriteOk);
 
+  // 同じ DB のままのとき・SQL を流す準備（データベースの更新）がまだのときは、差を調べない
+  const sql = useEnvDbSql({
+    projectId, repo, branch: branch ?? "", targetId: target?.id ?? "", db, disabled: busy,
+    active: branch !== null && !!targets && sqlFolder !== undefined && !same && !deploying && !form && !sqlOf && !started,
+  });
+  const sqlStage = sql.stage;
+
   const apply = () => run(async () => {
     if (branch === null) return;
+    const p = { projectId, repo, branch, targetId: target?.id ?? "", confirmProduction: confirmed, overwrite: overwriteOk };
+    const withSql = sql.on;
+    if (withSql) {
+      // 切り替えられないものに、SQL だけを流してしまわないように、先に確かめる
+      const c = await changeFlowEnvDb({ ...p, checkOnly: true });
+      if (c.overwrite) { setOverwrite(c.overwrite); return; }
+      if (!await sql.run(confirmed, () => setStarted(true))) return;
+    }
     setStarted(true);
     try {
-      const r = await changeFlowEnvDb({ projectId, repo, branch, targetId: target?.id ?? "", confirmProduction: confirmed, overwrite: overwriteOk });
-      if (r.overwrite) { setOverwrite(r.overwrite); setStarted(false); return; }
+      const r = await changeFlowEnvDb(p);
+      if (r.overwrite) { setOverwrite(r.overwrite); setStarted(false); sql.reset(); return; }
       onChanged(branch, r.db);
     } catch (e) {
       setStarted(false);
-      throw e;
+      sql.reset();
+      throw withSql ? new Error(`SQL は「${target?.name}」に流し終わりましたが、つなぐ DB は切り替えられませんでした。${messageOf(e)}`) : e;
     }
   });
   const remove = (t: FlowDbTarget) => run(async () => {
@@ -137,19 +155,22 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
       onSaved={list => { setTargets(list); setSqlOf(null); onTargetsChanged(); }} />;
   }
 
-  if (started && (busy || db)) {
-    const s = db?.state;
+  if (started && (busy || db || sqlStage)) {
+    const sqlFailed = sqlStage?.state === "failed";
+    // SQL が止まったときは切り替えていない。前からの状態を、今回の結果として出さない
+    const s = sqlFailed ? undefined : db?.state;
     // 失敗の文が「デプロイ」まで進んだものかは、環境変数を設定し終えたかで分かる
     const atDeploy = s === "failed" && !!db?.message?.startsWith("環境変数は設定できましたが");
-    const one: StepState = busy ? "running" : s === "failed" && !atDeploy ? "failed" : "done";
+    const one: StepState = sqlFailed || sqlStage?.state === "running" ? "pending" : busy ? "running" : s === "failed" && !atDeploy ? "failed" : "done";
     const two: StepState = busy ? "pending" : s === "deploying" ? "running" : s === "ready" ? "done" : atDeploy ? "failed" : "pending";
     return (
       <DialogShell title={`${branch} がつなぐ DB を切り替える`} onClose={onClose} minHeight={0} zIndex={320} busy={busy}
-        footer={s === "failed" && !busy
-          ? <><BtnSecondary onClick={onClose}>閉じる</BtnSecondary><PrimaryBtn onClick={() => setStarted(false)}>選び直す</PrimaryBtn></>
+        footer={(s === "failed" || sqlFailed) && !busy
+          ? <><BtnSecondary onClick={onClose}>閉じる</BtnSecondary><PrimaryBtn onClick={() => { setStarted(false); sql.reset(); }}>選び直す</PrimaryBtn></>
           : <BtnSecondary onClick={onClose} disabled={busy}>閉じる</BtnSecondary>}>
         <StepProgressPanel
           steps={[
+            ...(sqlStage ? [sqlStep(sqlStage)] : []),
             { key: "env", text: `${branch} だけの環境変数を Vercel に設定`, state: one },
             { key: "deploy", text: `${branch} をデプロイし直す`, state: two },
           ]}
@@ -158,6 +179,12 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
           切り替わりました。{branch} の画面は、{db?.name ? <>「{db.name}」につながります。</> : "Vercel の設定のとおりの DB につながります。"}
         </p>}
         {!busy && s === "failed" && <div role="alert"><Notice tone="red">{db?.message}</Notice></div>}
+        {!busy && sqlFailed && (
+          <div role="alert"><Notice tone="red">
+            <b>SQL が途中で止まったので、つなぐ DB は切り替えていません。</b>原因を直してから［選び直す］を押すと、残りから流せます。
+          </Notice></div>
+        )}
+        {!busy && sqlStage && <StageResult s={sqlStage} />}
       </DialogShell>
     );
   }
@@ -167,7 +194,7 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
       <DialogShell title={branch === null ? "DB の接続先" : `${branch} がつなぐ DB を選ぶ`} onClose={onClose} minHeight={0} zIndex={320} busy={busy}
         footer={branch === null ? <BtnSecondary onClick={onClose} disabled={busy}>閉じる</BtnSecondary> : <>
           <BtnSecondary onClick={onClose} disabled={busy}>キャンセル</BtnSecondary>
-          <PrimaryBtn onClick={() => void apply()} disabled={!canRun} loading={busy}>切り替えてデプロイし直す</PrimaryBtn>
+          <PrimaryBtn onClick={() => void apply()} disabled={!canRun} loading={busy}>{sql.on ? "SQL を流してから切り替える" : "切り替えてデプロイし直す"}</PrimaryBtn>
         </>}>
         <div style={{ display: "flex", flexDirection: "column", gap: 14, fontSize: 12.5, color: C.text, lineHeight: 1.8 }}>
           {db?.state === "failed" && db.message && <Notice tone="amber">前回の切り替えは失敗しました。{db.message}</Notice>}
@@ -186,6 +213,7 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
                 <CheckRow checked={confirmed} onChange={setConfirmed} disabled={busy}>本番のデータが変わることを確かめました</CheckRow>
               </Notice></div>
             )}
+            {sql.section}
             {overwrite && (
               <div data-overwrite=""><Notice tone="amber">
                 <b>{branch} には、Vercel の画面で設定した {overwrite.join("・")} があります。</b>切り替えると上書きされ、元の値には戻せません（まだ何も変えていません）。
