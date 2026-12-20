@@ -47,8 +47,8 @@ import crypto from "crypto";
 import dns from "dns";
 import { authenticateApiKey, SCOPE_LABEL, type ApiKeyRow } from "../_lib/apiKeyAuth.js";
 import {
-  addFlowTickets, commitsOf, edgesOf, envListError, FIX_BRANCH_RE, FLOW_PARENTS, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, knownInside, loadEnvUrls, loadFlowRows, lowerParents,
-  markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readParents, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
+  addFlowTickets, commitsOf, edgesOf, enterError, envListError, FIX_BRANCH_RE, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, isParentName, knownInside, loadEnvUrls, loadFlowRows, lowerParents,
+  markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
   saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
 } from "../_lib/githubFlow.js";
 
@@ -5291,6 +5291,7 @@ async function prodBranchOf(
  * reload … 本番のブランチも決め直す（画面の「読み直す」）
  * urls    … 環境の URL。登録したもの（envUrls）を優先し、無ければデプロイの記録の URL
  * envUrls … 登録した URL だけ。null なら DB の準備がまだなので、画面は登録の入口を出さない
+ * envs・next・entry・base … 親のうちの環境・親ごとの「次に進む先」・最初に入れられる親・環境の先の親（main）。マージできる組み合わせは next で決まる
  * envSettings … 環境の設定（ENHA2-062）。null なら DB の準備がまだなので、画面は環境を追加・編集する入口を出さない
  * prod.branch が null … デプロイの記録からは分からない。判定には既定ブランチを使い（releaseBranch）、
  *                       画面は prod.help から直し方か理由を出す
@@ -5308,12 +5309,12 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
   const defaultBranch = await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
   const f = repoGh(token, ctx.repo);
   const flow = await readFlow(sb, f, ctx.id, ctx.repo, defaultBranch, { light: req.query?.light === "1" });
-  const parents = Array.from(flow.parents.keys());
-  const prod = await prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { fresh: req.query?.reload === "1", parents: flow.parents });
-  const topo = await readTopo(sb, f, ctx.id, ctx.repo, defaultBranch);
+  const { topo } = flow;
+  const prod = await prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { fresh: req.query?.reload === "1", parents: topo.heads });
   return res.status(200).json({
-    ready: true, repo: ctx.repo, parents, defaultBranch,
-    simple: parents.length === 1,
+    ready: true, repo: ctx.repo, parents: topo.parents, defaultBranch,
+    envs: topo.envs, next: topo.next, entry: topo.entry, base: topo.base, configured: topo.configured,
+    simple: topo.parents.length === 1,
     prod: { branch: prod.branch, help: prod.help }, releaseBranch: prod.branch ?? defaultBranch,
     urls: { ...prod.urls, ...envUrls }, envUrls,
     envSettings: topo.ready ? topo.settings : null,
@@ -5327,7 +5328,7 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
 /**
  * POST /api/github/flow-url { projectId, repo?, branch, url }
  *
- * 親のブランチ（dev・stg・main・production）の環境の URL を登録する（KAIZEN202612-045）。url が空なら登録を消す。
+ * 親のブランチ（環境・main・production）の環境の URL を登録する（KAIZEN202612-045）。url が空なら登録を消す。
  * 変えられるのは、プロジェクト設定・環境メモと同じく、プロジェクトを開ける人。
  */
 async function handleFlowUrl(sb: SupabaseClient, caller: Caller, req: any, res: any) {
@@ -5342,8 +5343,8 @@ async function handleFlowUrl(sb: SupabaseClient, caller: Caller, req: any, res: 
     throw new HttpError(409, "環境の URL を登録する準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。");
   }
   const token = await installationToken(ctx.installationId);
-  const parents = await readParents(repoGh(token, ctx.repo), await defaultBranchOf(token, ctx.repo, ctx.defaultBranch));
-  if (!parents.has(branch)) throw new HttpError(400, `「${branch}」は、このリポジトリの親のブランチではありません。`);
+  const topo = await readTopo(sb, repoGh(token, ctx.repo), ctx.id, ctx.repo, await defaultBranchOf(token, ctx.repo, ctx.defaultBranch));
+  if (!topo.parents.includes(branch)) throw new HttpError(400, `「${branch}」は、このリポジトリの親のブランチではありません。`);
 
   const saved = await saveEnvUrl(sb, ctx.id, ctx.repo, current, branch, parsed.url);
   return res.status(200).json({
@@ -5439,11 +5440,11 @@ async function handleFlowReserve(sb: SupabaseClient, caller: Caller, req: any, r
   const token = await installationToken(ctx.installationId);
   const f = repoGh(token, ctx.repo);
   const defaultBranch = await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
-  const parents = await readParents(f, defaultBranch);
+  const topo = await readTopo(sb, f, ctx.id, ctx.repo, defaultBranch);
   const target = String(body.target ?? "").trim();
-  if (!parents.has(target)) throw new HttpError(400, `入れ先のブランチ「${target}」がリポジトリにありません。画面を開き直してください。`);
-  // main・production には開発ブランチを作らない。dev・stg には hotfix を使わない
-  if ((mode === "hotfix") === (target === "dev" || target === "stg")) throw new HttpError(400, `「${target}」には、この入れ方はできません。`);
+  if (!topo.parents.includes(target)) throw new HttpError(400, `入れ先のブランチ「${target}」がリポジトリにありません。画面を開き直してください。`);
+  // main・production には開発ブランチを作らない。環境（dev・stg など）には hotfix を使わない
+  if ((mode === "hotfix") === topo.envs.includes(target)) throw new HttpError(400, `「${target}」には、この入れ方はできません。`);
 
   const by = { id: caller.id, name: caller.name };
   const rows = await loadFlowRows(sb, ctx.id, ctx.repo);
@@ -5460,7 +5461,7 @@ async function handleFlowReserve(sb: SupabaseClient, caller: Caller, req: any, r
     if (mode === "existing") {
       if (!rec || rec.kind !== "dev" || !live) throw new HttpError(409, `開発ブランチ「${name}」が見つかりません。画面を開き直して選び直してください。`);
     } else if (mode === "new") {
-      if (live || parents.has(name) || (FLOW_PARENTS as readonly string[]).includes(name) || rec?.kind === "bundle" || rec?.deleted_at) {
+      if (live || isParentName(topo, name) || rec?.kind === "bundle" || rec?.deleted_at) {
         throw new HttpError(409, `ブランチ「${name}」は既にあります（前に使った名前も使えません）。別の名前にするか、既にある開発ブランチから選んでください。`);
       }
     } else if (live) {
@@ -5469,7 +5470,7 @@ async function handleFlowReserve(sb: SupabaseClient, caller: Caller, req: any, r
   }
 
   const baseName = mode === "hotfix" ? target : defaultBranch;
-  const baseSha = mode === "existing" ? null : (parents.get(baseName) ?? await readHead(f, baseName));
+  const baseSha = mode === "existing" ? null : (topo.heads.get(baseName) ?? await readHead(f, baseName));
   for (const { name, ids } of plan) {
     const id = await saveFlowBranch(sb, ctx.id, ctx.repo, mode === "existing"
       ? { name, kind: "dev" }
@@ -5489,7 +5490,7 @@ const MERGE_COMMIT_REFUSED_RE = /merge commits? (is|are) not allowed/i;
 /** マージコミットが許可されていないリポジトリで止めるときの文 */
 function mergeCommitRefused(repo: string): string {
   return `リポジトリ ${repo} は、GitHub の設定でマージコミットが許可されていないため、マージしていません。`
-    + "dev・stg のあるリポジトリのブランチどうしは、どのブランチが入ったかを履歴に残すためにマージコミットで入れます。"
+    + "環境（dev・stg など）のあるリポジトリのブランチどうしは、どのブランチが入ったかを履歴に残すためにマージコミットで入れます。"
     + "GitHub のリポジトリの Settings → General → Pull Requests で「Allow merge commits」にチェックを入れてから、もう一度お試しください。";
 }
 
@@ -5504,14 +5505,13 @@ interface FlowMethods {
 async function flowMethods(sb: SupabaseClient, token: string, projectId: string, repo: string): Promise<FlowMethods> {
   if (!await flowReady(sb)) return { forced: () => false, allowed: true };
   const info = await gh(token, `/repos/${repo}`);
-  const [parentMap, { data: bundles }] = await Promise.all([
-    readParents(repoGh(token, repo), String(info?.default_branch || "main")),
+  const [topo, { data: bundles }] = await Promise.all([
+    readTopo(sb, repoGh(token, repo), projectId, repo, String(info?.default_branch || "main")),
     sb.from("github_flow_branches").select("name").eq("project_id", projectId).eq("repo", repo).eq("kind", "bundle"),
   ]);
-  const parents = Array.from(parentMap.keys());
-  const inFlow = new Set([...parents, ...((bundles ?? []) as any[]).map(b => String(b.name))]);
+  const inFlow = new Set([...topo.parents, ...((bundles ?? []) as any[]).map(b => String(b.name))]);
   return {
-    forced: (head, base) => inFlow.has(base) && flowMergeMethod(parents, head) === "merge",
+    forced: (head, base) => inFlow.has(base) && flowMergeMethod(topo, head) === "merge",
     allowed: info?.allow_merge_commit !== false,
   };
 }
@@ -5577,11 +5577,10 @@ async function afterFlowMerges(
 
     const f = repoGh(token, repo);
     const defaultBranch = await defaultBranchOf(token, repo, project.defaultBranch);
-    const parentMap = await readParents(f, defaultBranch);
-    const parents = Array.from(parentMap.keys());
-    if (parents.length === 1 && !opts.closeInSimple) return [];
-    const release = (await prodBranchFor(sb, f, project.id, repo, defaultBranch, { parents: parentMap })).branch ?? defaultBranch;
-    const landed = prs.filter(p => !recs.get(Number(p.number))?.pull_down && reachesProd(parents, release, String(p.base?.ref ?? "")));
+    const topo = await readTopo(sb, f, project.id, repo, defaultBranch);
+    if (topo.parents.length === 1 && !opts.closeInSimple) return [];
+    const release = (await prodBranchFor(sb, f, project.id, repo, defaultBranch, { parents: topo.heads })).branch ?? defaultBranch;
+    const landed = prs.filter(p => !recs.get(Number(p.number))?.pull_down && reachesProd(topo, release, String(p.base?.ref ?? "")));
     if (!landed.length) return [];
 
     const flow = await readFlow(sb, f, project.id, repo, defaultBranch, { light: true });
@@ -5762,8 +5761,8 @@ async function handleFlowBundle(sb: SupabaseClient, caller: Caller, req: any, re
   const name = String(body.name ?? "").trim().replace(/^refs\/heads\//, "");
   const bad = branchNameError(name);
   if (bad) throw new HttpError(400, bad);
-  const rec = await findFlowBranch(sb, ctx.id, ctx.repo, name);
-  if (rec || (FLOW_PARENTS as readonly string[]).includes(name) || FIX_BRANCH_RE.test(name) || await readHead(f, name)) {
+  const [rec, topo] = await Promise.all([findFlowBranch(sb, ctx.id, ctx.repo, name), readTopo(sb, f, ctx.id, ctx.repo, defaultBranch)]);
+  if (rec || isParentName(topo, name) || FIX_BRANCH_RE.test(name) || await readHead(f, name)) {
     throw new HttpError(409, `ブランチ「${name}」は既にあります（前に使った名前も使えません）。別の名前にしてください。`);
   }
   await assertPermitted(ctx.installationId, "create-branch");
@@ -5788,8 +5787,8 @@ async function handleFlowBundle(sb: SupabaseClient, caller: Caller, req: any, re
  *
  * source を target へ入れるPRを1つ用意する（bot の名義）。開いたままのPRがあればそれを使い、
  * 入れるものが無ければ { none: true } を返す。マージは flow-merge で行う。
- * 入れられるのは、開発ブランチ・まとめのブランチ → 親、開発ブランチ → まとめのブランチ、main → production（丸ごと）、
- * 直接入れた直しの取り込み（pullDown。production → main など）。
+ * 入れられるのは、開発ブランチ・まとめのブランチ → 親（環境の「次に進む先」の順。enterError）、開発ブランチ → まとめのブランチ、
+ * main → production（丸ごと）、 * 直接入れた直しの取り込み（pullDown。production → main など）。
  * finish … まだPRの無いチケットも、実装し終えたものとして一緒に進める
  */
 async function handleFlowPull(sb: SupabaseClient, caller: Caller, req: any, res: any) {
@@ -5797,14 +5796,16 @@ async function handleFlowPull(sb: SupabaseClient, caller: Caller, req: any, res:
   const source = String(body.source ?? "").trim();
   const target = String(body.target ?? "").trim();
   const pullDown = body.pullDown === true;
-  const [parentMap, rows] = await Promise.all([readParents(f, defaultBranch), loadFlowRows(sb, ctx.id, ctx.repo)]);
-  const parents = Array.from(parentMap.keys());
+  const [topo, rows] = await Promise.all([readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), loadFlowRows(sb, ctx.id, ctx.repo)]);
+  const { parents } = topo;
   const src = rows.branches.find(b => b.name === source) ?? null;
   const tgt = rows.branches.find(b => b.name === target) ?? null;
-  const allowed = pullDown ? parents.includes(source) && lowerParents(parents, source).includes(target)
-    : parents.includes(source) ? source === "main" && target === "production" && parents.includes(target)
+  const allowed = pullDown ? parents.includes(source) && lowerParents(topo, source).includes(target)
+    : parents.includes(source) ? source === topo.base && topo.next[source] === target
       : !!src && src.kind !== "hotfix" && (parents.includes(target) || (tgt?.kind === "bundle" && src.kind === "dev"));
   if (!allowed) throw new HttpError(400, `「${source}」から「${target}」へは入れられません。`);
+  const early = !pullDown && src && parents.includes(target) ? await enterError(f, rows, ctx.repo, topo, src, target) : null;
+  if (early) throw new HttpError(400, early);
 
   const sourceSha = await readHead(f, source);
   if (!sourceSha || !await readHead(f, target)) {
@@ -5885,7 +5886,7 @@ async function handleFlowMerge(sb: SupabaseClient, caller: Caller, req: any, res
     return res.status(r.status).json({ ...r.body, number });
   } catch (e) {
     if (!(e instanceof HttpError) || !Number((e.payload as any)?.precheck?.conflicts)) throw e;
-    const fix = await prepareFix(sb, ctx, caller, token, Array.from((await readParents(f, defaultBranch)).keys()), rec, before);
+    const fix = await prepareFix(sb, ctx, caller, token, await readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), rec, before);
     return res.status(200).json({ ok: false, conflict: true, ...fix });
   }
 }
@@ -5903,23 +5904,23 @@ async function handleFlowFix(sb: SupabaseClient, caller: Caller, req: any, res: 
   if (pr?.state !== "open") throw new HttpError(409, `PR #${number} はもう開いていません。画面を読み直してください。`);
   const behind = rec.head_branch !== rec.source_branch && !await isInside(f, rec.head_branch, rec.source_branch);
   if (!behind && !mergeBlockReasonOf(pr)?.conflict) return res.status(200).json({ ok: true, conflict: false, number });
-  const fix = await prepareFix(sb, ctx, caller, token, Array.from((await readParents(f, defaultBranch)).keys()), rec, pr);
+  const fix = await prepareFix(sb, ctx, caller, token, await readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), rec, pr);
   return res.status(200).json({ ok: true, conflict: true, ...fix });
 }
 
 /**
  * コンフリクトを直せる形にする。
- * 開発ブランチに dev・stg を取り込むと、ほかの作りかけまで一緒に次の親へ進んでしまうため、
+ * 開発ブランチに環境（dev・stg など）を取り込むと、ほかの作りかけまで一緒に次の親へ進んでしまうため、
  * そのときは source の先頭から一時的なブランチを作り、PRをそちらに作り直す（元のPRは閉じる）。
  * 以後は、このPRを直して、同じ番号をもう一度マージする。
  */
 async function prepareFix(
-  sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, token: string, parents: string[], rec: FlowMergeRow, pr: any,
+  sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, token: string, topo: FlowTopo, rec: FlowMergeRow, pr: any,
 ): Promise<{ number: number; url: string; head: string; source: string; target: string; message: string }> {
   const { source_branch: source, target_branch: target } = rec;
   const message = `${source} と ${target} の変更がコンフリクトしています。`;
   const done = (p: any, head: string) => ({ number: Number(p.number), url: p.html_url ?? "", head, source, target, message });
-  if (rec.head_branch !== source || !needsFixBranch(parents, source, target)) {
+  if (rec.head_branch !== source || !needsFixBranch(topo, source, target)) {
     await recordConflict(sb, ctx.id, ctx.repo, pr, message);
     return done(pr, rec.head_branch);
   }
@@ -5965,7 +5966,7 @@ async function prepareFix(
  *
  * repo … PRのリポジトリ。省略したらメイン。登録していなければ 400（KAIZEN202612-013）。
  * そのチケットに紐づいたPRだけを、bot 名義で Squash マージする
- * （dev・stg のあるリポジトリのブランチどうしは、mergePull がマージコミットに切り替える。ENHA2-061-5）。
+ * （環境のあるリポジトリのブランチどうしは、mergePull がマージコミットに切り替える。ENHA2-061-5）。
  * 確認（権限・衝突・CI・層A）は画面からのマージと同じ mergePull を通す。
  * 層Aが reason のときは、押し切る理由を書くのは人なので、APIではマージせずに止める。
  */

@@ -14,7 +14,7 @@
 // ============================================================
 import type { SupabaseClient } from "@supabase/supabase-js";
 
-/** 親のブランチ。進む順に並べる */
+/** 環境の設定が無いリポジトリの、親のブランチ（進む順）。開発ブランチ・まとめのブランチの名前には使わせない */
 export const FLOW_PARENTS = ["dev", "stg", "main", "production"] as const;
 
 export type FlowKind = "dev" | "bundle" | "hotfix";
@@ -351,6 +351,8 @@ export interface FlowTopo {
   envs: string[];
   /** 親 → 次に進む親。最後の親には無い */
   next: Record<string, string>;
+  /** まだどこにも入っていない開発ブランチを、最初に入れられる親 */
+  entry: string[];
   /** 環境の先にある親（main。無ければ production、それも無ければ既定ブランチ）。無ければ空 */
   base: string;
   /** 環境の設定。設定が無ければ、今の dev・stg を設定の形にしたもの */
@@ -406,59 +408,59 @@ export async function readTopo(sb: SupabaseClient, gh: FlowGh, projectId: string
   if (trunk.length > 1) next[trunk[0]] = trunk[1];
 
   const parents = [...envs, ...trunk];
+  // 設定あり … どこからも進んでこない環境。設定なし … 今までどおり、dev・stg のどれにでも入れられる
+  const starts = list ? envs.filter(n => !envs.some(x => next[x] === n)) : envs;
   return {
     heads: new Map(parents.map(n => [n, shas.get(n)!])), parents, envs, next, base,
+    entry: starts.length ? starts : parents.slice(0, 1),
     settings: list ?? live.map(n => ({ name: n, next: next[n] ?? base })), configured: !!list, ready,
   };
 }
 
-/** リポジトリにある親のブランチと、その先頭のコミット（進む順） */
-export async function readParents(gh: FlowGh, defaultBranch: string): Promise<Map<string, string>> {
-  const shas = await Promise.all(FLOW_PARENTS.map(n => readHead(gh, n)));
-  const out = new Map<string, string>();
-  FLOW_PARENTS.forEach((n, i) => { if (shas[i]) out.set(n, shas[i]); });
-  // 4つのどれも無いリポジトリ（master だけ など）は、既定ブランチを1本だけの親として扱う
-  if (!out.size && defaultBranch) {
-    const sha = await readHead(gh, defaultBranch);
-    if (sha) out.set(defaultBranch, sha);
-  }
-  return out;
+/** 親のブランチの名前か。リポジトリに無いもの（設定だけあるもの・dev などの決まった名前）も含む */
+export function isParentName(topo: FlowTopo, name: string): boolean {
+  return [...FLOW_PARENTS, ...topo.parents, ...topo.settings.map(e => e.name)].includes(name);
 }
 
 /**
  * マージの方式。
- *   dev か stg があるリポジトリ・親から親へのマージ … ふつうのマージ（どのブランチが入ったかを履歴で追えるように）
- *   それ以外（親が main だけ など）               … 今までどおり squash
+ *   環境（dev・stg など）があるリポジトリ・親から親へのマージ … ふつうのマージ（どのブランチが入ったかを履歴で追えるように）
+ *   それ以外（親が main だけ など）                         … 今までどおり squash
  */
-export function flowMergeMethod(parents: string[], source: string): "merge" | "squash" {
-  if (parents.includes("dev") || parents.includes("stg")) return "merge";
-  return parents.length > 1 && parents.includes(source) ? "merge" : "squash";
+export function flowMergeMethod(topo: FlowTopo, source: string): "merge" | "squash" {
+  if (topo.envs.length) return "merge";
+  return topo.parents.length > 1 && topo.parents.includes(source) ? "merge" : "squash";
 }
 
-/** 直接入れた直しを取り込む先（上から順に）。main からは stg と dev の両方へ入れる */
-export function lowerParents(parents: string[], from: string): string[] {
-  const order = from === "production" ? ["main", "stg", "dev"] : from === "main" ? ["stg", "dev"] : [];
-  return order.filter(p => parents.includes(p));
+/** 直接入れた直しを取り込む先（上から順に）。main からは、すべての環境へ入れる。production からは main にも戻す */
+export function lowerParents(topo: FlowTopo, from: string): string[] {
+  const envs = [...topo.envs].reverse();
+  if (from === topo.base) return envs;
+  return topo.next[topo.base] === from ? [topo.base, ...envs] : [];
 }
 
 /**
  * コンフリクトを直すときに、一時的なブランチを使うか。
- * ふつうの直し方は「マージ先をPRのブランチに取り込む」だが、開発ブランチに dev や stg を取り込むと、
+ * ふつうの直し方は「マージ先をPRのブランチに取り込む」だが、開発ブランチに環境（dev や stg など）を取り込むと、
  * そのブランチを次に main へ入れたときに、ほかの作りかけまで main に入ってしまう。
  * 取り込んでも困らないのは、main・production へ入れる子のブランチだけ。
  */
-export function needsFixBranch(parents: string[], source: string, target: string): boolean {
-  if (parents.includes(source)) return true;
-  return !(target === "main" || target === "production" || parents.length === 1);
+export function needsFixBranch(topo: FlowTopo, source: string, target: string): boolean {
+  if (topo.parents.includes(source)) return true;
+  return topo.parents.length > 1 && (topo.envs.includes(target) || !topo.parents.includes(target));
 }
 
 /** コンフリクトを直すための一時的なブランチ。開発ブランチとしては扱わない */
 export const FIX_BRANCH_RE = /^merge\/.+-to-.+$/;
 
-/** その親に入ったら、本番に入ったことになるか */
-export function reachesProd(parents: string[], releaseBranch: string, branch: string): boolean {
-  const prod = parents.indexOf(releaseBranch);
-  return branch === releaseBranch || (prod >= 0 && parents.indexOf(branch) >= prod);
+/** その親に入ったら、本番に入ったことになるか（本番のブランチか、その先の親） */
+export function reachesProd(topo: Pick<FlowTopo, "next">, releaseBranch: string, branch: string): boolean {
+  const seen = new Set<string>();
+  for (let p: string | undefined = releaseBranch; p && !seen.has(p); p = topo.next[p]) {
+    if (p === branch) return true;
+    seen.add(p);
+  }
+  return false;
 }
 
 // ── 本番のブランチ ────────────────────────────────────────────
@@ -620,7 +622,7 @@ export async function prodBranchFor(
   }
   let value: ProdResult;
   try {
-    value = await resolveProd(gh, opts?.parents ?? await readParents(gh, defaultBranch));
+    value = await resolveProd(gh, opts?.parents ?? (await readTopo(sb, gh, projectId, repo, defaultBranch)).heads);
   } catch (e) {
     // 一時的に読めなかっただけなら、前に分かった本番のブランチを使い続ける
     console.error("[github flow] prod", repo, (e as Error)?.message);
@@ -737,7 +739,8 @@ export interface FlowView {
  * 画面に出す形を作る（GitHub は呼ばない）。
  * extra … PRを使わずに入っていると分かったもの（"ブランチのid#チケット" → 親の名前）
  */
-export function buildFlowView(rows: FlowRows, parents: string[], edges: FlowEdge[], extra: Map<string, Set<string>>): FlowView {
+export function buildFlowView(rows: FlowRows, topo: FlowTopo, edges: FlowEdge[], extra: Map<string, Set<string>>): FlowView {
+  const { parents } = topo;
   const byId = new Map(rows.branches.map(b => [b.id, b]));
   const kindOf = new Map(rows.branches.map(b => [b.name, b.kind]));
   const latest = (source: string, target: string) =>
@@ -823,7 +826,7 @@ export function buildFlowView(rows: FlowRows, parents: string[], edges: FlowEdge
     const ids = (own.get(b.name) ?? []).filter(id => tickets[id]?.branch === b.name && tickets[id].direct);
     if (!ids.length) continue;
     const d = tickets[ids[0]].direct!;
-    const missing = lowerParents(parents, d.into).filter(p => !tickets[ids[0]].in.includes(p));
+    const missing = lowerParents(topo, d.into).filter(p => !tickets[ids[0]].in.includes(p));
     if (missing.length) pullDown.push({ name: b.name, into: d.into, number: d.number, url: d.url, ticketIds: ids, missing });
   }
 
@@ -864,7 +867,7 @@ export interface FlowStopped {
   number: number; url: string; source: string; target: string; head: string;
   state: "open" | "conflict"; pullDown: boolean; ticketIds: string[]; message: string | null;
 }
-export interface FlowRead { view: FlowView; parents: Map<string, string>; stopped: FlowStopped[]; partial: boolean; rows: FlowRows }
+export interface FlowRead { view: FlowView; topo: FlowTopo; stopped: FlowStopped[]; partial: boolean; rows: FlowRows }
 
 /**
  * GitHub の今の状態を読み、記録と合わせる。
@@ -877,19 +880,19 @@ export async function readFlow(
   sb: SupabaseClient, gh: FlowGh, projectId: string, repo: string, defaultBranch: string,
   opts?: { light?: boolean },
 ): Promise<FlowRead> {
-  const [parents, pulls, refs, first] = await Promise.all([
-    readParents(gh, defaultBranch),
+  const [topo, pulls, refs, first] = await Promise.all([
+    readTopo(sb, gh, projectId, repo, defaultBranch),
     paged(gh, `/pulls?state=all&sort=updated&direction=desc`, PULL_PAGES),
     paged(gh, `/branches`, BRANCH_PAGES),
     loadFlowRows(sb, projectId, repo),
   ]);
   const heads = new Map<string, string>(refs.map(r => [String(r.name), String(r.commit?.sha ?? "")]));
-  const names = Array.from(parents.keys());
+  const { heads: parents, parents: names } = topo;
   // fork からのPRは、同じ名前でも別のブランチなので混ぜない。
   // PRのブランチが消えたものは repo が null になる（fork が消えたときも null だが、見分けられないので残す）
   const own = pulls.filter(p => String(p.head?.repo?.full_name ?? repo).toLowerCase() === repo.toLowerCase());
 
-  const adoption = await adoptBranches(sb, projectId, repo, first, own, heads, [...names, defaultBranch]);
+  const adoption = await adoptBranches(sb, projectId, repo, first, own, heads, [...names, ...topo.settings.map(e => e.name), defaultBranch]);
   const rows = adoption.adopted ? await loadFlowRows(sb, projectId, repo) : first;
 
   // ブランチの先頭と、消えたかどうか
@@ -995,13 +998,44 @@ export async function readFlow(
   await Promise.all(Array.from(dirty).map(b => patchFlowBranch(sb, b.id, { contained: b.contained })));
 
   return {
-    view: buildFlowView(rows, names, edges, extra), parents, rows,
+    view: buildFlowView(rows, topo, edges, extra), topo, rows,
     partial: !opts?.light && groups.size > todo.length,
     stopped: rows.merges.filter(m => m.state === "open" || m.state === "conflict").map(m => ({
       number: m.pr_number, url: url(m.pr_number), source: m.source_branch, target: m.target_branch, head: m.head_branch,
       state: m.state as "open" | "conflict", pullDown: m.pull_down, ticketIds: m.ticket_ids ?? [], message: m.message,
     })),
   };
+}
+
+/**
+ * 開発ブランチ・まとめのブランチ source を target に入れられない理由。入れられるなら null。
+ *   ・最初に入れられる親には、いつでも入れられる
+ *   ・ほかの環境・main へは、「次に進む先」が target の環境に、もう入っていること
+ *   ・main から先（production）へは、開発ブランチは入れない（main を丸ごと入れる）
+ * まとめのブランチは、中の開発ブランチのどれかが入っていればよい（まとめてから次の環境へ入れるため）
+ */
+export async function enterError(gh: FlowGh, rows: FlowRows, repo: string, topo: FlowTopo, source: FlowBranchRow, target: string): Promise<string | null> {
+  if (topo.entry.includes(target)) return null;
+  const from = topo.envs.filter(p => topo.next[p] === target);
+  if (!from.length) return `「${target}」へは、「${topo.parents.find(p => topo.next[p] === target)}」を丸ごと入れます。開発ブランチは入れられません。`;
+  const edges = edgesOf(rows, repo);
+  const inside = new Set([source.id, ...rows.members.filter(m => m.bundle_id === source.id).map(m => m.branch_id)]);
+  const shas = new Set<string>();
+  for (const b of rows.branches.filter(x => inside.has(x.id))) {
+    if (edges.some(e => e.source === b.name && from.includes(e.target))) return null;
+    for (const t of rows.tickets.filter(x => x.branch_id === b.id && x.implemented_at)) {
+      const walked = walkEntries(b.name, t.implemented_at!, edges);
+      if (from.some(p => walked.has(p))) return null;
+      const { head, merged } = commitsOf(rows, b, t.implemented_sha, walked);
+      for (const sha of [...(head ? [head] : []), ...merged]) {
+        if (from.some(p => knownInside(b, [sha], p))) return null;
+        shas.add(sha);
+      }
+    }
+  }
+  // 控えには無くても、GitHub では入っているもの（PRを使わない push など）
+  for (const sha of shas) for (const p of from) if (await isInside(gh, p, sha)) return null;
+  return `「${source.name}」は、まだ ${from.join("・")} に入っていないため、${target} へは入れられません。先に ${from.join("・")} へ入れてください。`;
 }
 
 const WBS_IN_NAME = /[A-Za-z][A-Za-z0-9]*-\d+(?:-\d+)*/g;

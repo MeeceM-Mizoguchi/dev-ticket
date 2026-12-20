@@ -12,7 +12,7 @@ import { useToast } from "@/app/contexts/ToastContext";
 import { useGithubAccess } from "@/app/hooks/useGithubAccess";
 import { fetchProjectRepos, mainRepoOf, repoLabel } from "@/app/lib/githubRepos";
 import { getTicketStatusMeta } from "@/app/lib/helpers";
-import type { FlowBranchNode, FlowKind, FlowNode, FlowStopped } from "@/app/lib/githubFlow";
+import { flowLines, prevParents, type FlowBranchNode, type FlowKind, type FlowNode, type FlowStopped } from "@/app/lib/githubFlow";
 import type { ProjectGithubRepo, SprintTicket } from "@/app/types";
 import { FlowMergeDialog, type FlowMergeRequest } from "./FlowMergeDialog";
 import { C, Chip, LinkBtn, MONO, Notice, PrimaryBtn, SmallBtn, radioLabel } from "./parts";
@@ -20,7 +20,7 @@ import { ProdUnknownDialog, prodHelpLabel } from "./ProdUnknownDialog";
 import { EnvUrlDialog } from "./EnvUrlDialog";
 import { useFlowState } from "./useFlowState";
 
-/** 左の「まだ dev・stg に入っていない」 */
+/** 左の「まだ dev・stg に入っていない」（名前は、最初に入れられる環境で変わる） */
 const NONE = "__none__";
 /** まだ実装していないチケットを、最初に出す件数 */
 const NOT_YET_MAX = 30;
@@ -147,7 +147,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
       <span style={{ flex: 1 }} />
       {flow && (
         <span style={{ fontSize: 12, color: C.text }}>
-          親のブランチ：<code style={{ fontFamily: MONO }}>{flow.parents.join(" → ")}</code>
+          親のブランチ：{flowLines(flow).map((l, i) => <span key={l}>{i > 0 && " ／ "}<code style={{ fontFamily: MONO }}>{l}</code></span>)}
           <span style={{ margin: "0 8px", color: "#CFCAC3" }}>|</span>
           本番：{flow.prod.branch
             ? <code style={{ fontFamily: MONO, color: C.prod }}>{flow.prod.branch}</code>
@@ -172,25 +172,24 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
     );
   }
 
-  const { parents } = flow;
-  /** 開発ブランチを最初に入れられる親。dev・stg があればそのどれか、無ければ先頭の親 */
-  const entry = (() => { const e = parents.filter(p => p === "dev" || p === "stg"); return e.length ? e : parents.slice(0, 1); })();
+  const { parents, entry, next } = flow;
   const noneLabel = `まだ ${entry.join("・")} に入っていない`;
   // 親が1本だけなら、左は「まだ入っていない」しか選ぶ意味が無い
   const L = left === NONE || parents.includes(left) ? left : flow.simple ? NONE : parents[0];
-  const R = parents.includes(right) ? right : (parents[parents.indexOf(L) + 1] ?? parents[0] ?? "");
-  const prev = parents[parents.indexOf(R) - 1];
+  const R = parents.includes(right) ? right : (next[L] ?? parents[0] ?? "");
+  const prevs = prevParents(flow, R);
+  const prev = prevs.join("・");
 
   const rule: Rule = (() => {
     if (L === R) return { ok: false, msg: `マージ元とマージ先が同じブランチ（${R}）です。別のブランチを選んでください。` };
     // まだ実装していないチケットは、どの親にも入れられる（main・production には一時的なブランチで直接入れる）
     if (L === NONE) return { ok: true, unit: "none" };
-    if (parents.indexOf(R) !== parents.indexOf(L) + 1) {
+    if (next[L] !== R) {
       if (!prev) return { ok: false, msg: `${R} へは、まだどこにも入っていない開発ブランチを入れます。マージ元で「${noneLabel}」を選んでください。` };
       if (entry.includes(R)) return { ok: false, msg: `${R} へは、${prev} の開発ブランチか、まだどこにも入っていない開発ブランチを入れます。` };
       return { ok: false, msg: `${L} から ${R} へは入れられません。${R} へは ${prev} から入れます。` };
     }
-    return { ok: true, unit: L === "main" && R === "production" ? "whole" : "child" };
+    return { ok: true, unit: flow.envs.includes(L) ? "child" : "whole" };
   })();
 
   const inR = (id: string) => !!flow.tickets[id]?.in.includes(R);
@@ -216,8 +215,8 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
     const rest = kind === "dev" ? inside.filter(id => !flow.tickets[id].implemented) : [];
     setRequest({
       links: [{ from: name, into: R }], wbs: wbsOf(list),
-      // 開発ブランチを stg に入れるときは、まとめ方を選ぶ
-      choose: R === "stg" && kind === "dev",
+      // 開発ブランチを stg（環境を設定したときは、ほかの環境から進んでくる環境も）に入れるときは、まとめ方を選ぶ
+      choose: kind === "dev" && (R === "stg" || (flow.configured && flow.envs.includes(R) && prevs.length > 0)),
       unfinished: wbsOf(rest), allUnfinished: rest.length > 0 && rest.length === inside.length,
     });
   };
@@ -226,11 +225,10 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
     links: [{ from: s.source, into: s.target, number: s.number, pullDown: s.pullDown }], wbs: wbsOf(s.ticketIds),
   });
 
-  // main・production に直接入れた直しで、下の親（main・stg・dev）にまだ入っていないもの。
-  // 上から順に入れる（production → main、main → stg、main → dev）。リポジトリに無い親・もう入っている親は飛ばす
-  const downMissing = parents.filter(p => flow.pullDown.some(x => x.missing.includes(p)));
-  const downLinks = ["main", "stg", "dev"].filter(p => downMissing.includes(p))
-    .map(p => ({ from: p === "main" || !parents.includes("main") ? "production" : "main", into: p, pullDown: true }));
+  // main・production に直接入れた直しで、下の親（main と環境）にまだ入っていないもの。
+  // 上から順に入れる（production → main、main → stg、main → dev）。もう入っている親は飛ばす
+  const downLinks = [...parents].reverse().filter(p => flow.pullDown.some(x => x.missing.includes(p)))
+    .map(p => ({ from: p === flow.base ? next[p] : flow.base, into: p, pullDown: true }));
   const pullDownAll = () => setRequest({ links: downLinks, wbs: wbsOf(flow.pullDown.flatMap(x => x.ticketIds)) });
 
   // ── ドラッグ＆ドロップ ────────────────────────────────────────
@@ -395,12 +393,14 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const subHeading = (t: string) => <div style={{ fontSize: 11.5, fontWeight: 700, color: C.text, margin: "10px 0 6px" }}>{t}</div>;
   const none = <div style={{ fontSize: 11.5, color: C.sub, padding: "0 0 4px 4px" }}>ありません</div>;
   const noneBody = () => {
-    const canEnter = entry.includes(R);
+    // まとめのブランチは、中の開発ブランチが1つ前の環境に入っていれば、次の環境へ入れられる
+    const canEnter = (ids: string[], kind: FlowKind) => entry.includes(R)
+      || (flow.configured && kind === "bundle" && flow.envs.includes(R) && ids.some(id => prevs.some(p => flow.tickets[id]?.in.includes(p))));
     const openRow = (name: string, ids: string[], kind: FlowKind) => {
       const pr = openPrOf(name);
       return branchOf(`open-${name}`,
         branchRow({
-          name, ids, side: "left", kind, canDrag: canEnter && ids.length > 0, dashed: true,
+          name, ids, side: "left", kind, canDrag: ids.length > 0 && canEnter(ids, kind), dashed: true,
           sub: `まだどの親にも入っていない・${known(ids).length}件${pr ? `・PR #${pr.number} が開いています（${pr.target} 行き）` : ""}`,
         }),
         known(ids).map(t => ticketLeaf(t, "left", {

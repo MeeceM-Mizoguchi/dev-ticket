@@ -1,7 +1,7 @@
 // AIで実装のモーダルの「入れ先」と「開発ブランチ」の選択（ENHA2-061-3）。
 //
-//   dev・stg          … 新しい開発ブランチを作る（既定ブランチから）／既にある開発ブランチに入れる
-//   main・production … 一時的なブランチ hotfix/〈番号〉 を作り、PRでマージしたら消す（子ブランチは残さない）
+//   環境（dev・stg など） … 新しい開発ブランチを作る（既定ブランチから）／既にある開発ブランチに入れる
+//   main・production      … 一時的なブランチ hotfix/〈番号〉 を作り、PRでマージしたら消す（子ブランチは残さない）
 //
 // 親のブランチが1本だけ（main だけ など）のリポジトリでは、入れ先はその1本だけで、手順書も今までと同じ。
 // 選んだ組み合わせは、手順をコピーするときに reserve で記録する（番号の無いブランチ名でもチケットが分かるように）。
@@ -31,8 +31,6 @@ function existingChoices(flow: FlowState, parent: string): Choice[] {
   for (const b of flow.pending) add(b.name, `・まだ ${parent} に入っていない`);
   return Array.from(out, ([name, label]) => ({ name, label }));
 }
-
-const isDirect = (parent: string) => parent !== "dev" && parent !== "stg";
 
 export function useFlowTarget({ projectId, repo, wbsList, initialTarget = "" }: {
   projectId: string; repo: string | null; wbsList: string[];
@@ -69,7 +67,7 @@ export function useFlowTarget({ projectId, repo, wbsList, initialTarget = "" }: 
   const parents = flow?.parents ?? [];
   const multi = !!flow && !flow.simple;
   const parent = parents.includes(parentSel) ? parentSel : (parents[0] ?? "");
-  const direct = isDirect(parent);
+  const direct = !!flow && !flow.envs.includes(parent);
   const choices = flow && multi && !direct ? existingChoices(flow, parent) : [];
   const existing = choices.some(x => x.name === existingSel) ? existingSel : (choices[0]?.name ?? "");
   const newName = name.trim().replace(/^refs\/heads\//, "");

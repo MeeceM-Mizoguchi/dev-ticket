@@ -39,11 +39,26 @@ export interface FlowStopped {
   state: "open" | "conflict"; pullDown: boolean; ticketIds: string[]; message: string | null;
 }
 
+/** 環境のブランチと、次に進む先（ほかの環境か main） */
+export interface FlowEnv { name: string; next: string }
+
 export interface FlowState {
   ready: true;
   repo: string;
-  /** リポジトリにある親のブランチ（dev・stg・main・production の順） */
+  /** リポジトリにある親のブランチ（進む順。環境 → main → production） */
   parents: string[];
+  /** 親のうちの環境（dev・stg や、追加したもの）。ここに無い親には、一時的なブランチで直接入れる */
+  envs: string[];
+  /** 親 → 次に進む親。マージできる組み合わせはこれで決まる */
+  next: Record<string, string>;
+  /** まだどこにも入っていない開発ブランチを、最初に入れられる親 */
+  entry: string[];
+  /** 環境の先にある親（ふつうは main） */
+  base: string;
+  /** 環境の設定を保存してあるか。false なら、GitHub にある dev・stg を環境として扱っている */
+  configured: boolean;
+  /** 環境の設定。null なら DB の準備がまだなので、環境を追加・編集する入口を出さない */
+  envSettings: FlowEnv[] | null;
   defaultBranch: string;
   /** 親が1本だけ（main だけ など）。今までと同じ流れで扱う */
   simple: boolean;
@@ -70,9 +85,34 @@ export interface FlowState {
 }
 
 /** その親のブランチに入ったら本番に入ったことになるか。本番が分からないときは既定ブランチを本番として扱う */
-export function reachesProd(flow: Pick<FlowState, "parents" | "releaseBranch">, branch: string): boolean {
-  const prod = flow.parents.indexOf(flow.releaseBranch);
-  return branch === flow.releaseBranch || (prod >= 0 && flow.parents.indexOf(branch) >= prod);
+export function reachesProd(flow: Pick<FlowState, "next" | "releaseBranch">, branch: string): boolean {
+  const seen = new Set<string>();
+  for (let p: string | undefined = flow.releaseBranch; p && !seen.has(p); p = flow.next[p]) {
+    if (p === branch) return true;
+    seen.add(p);
+  }
+  return false;
+}
+
+/** 次に進む先が branch の親 */
+export const prevParents = (flow: Pick<FlowState, "parents" | "next">, branch: string) => flow.parents.filter(p => flow.next[p] === branch);
+
+/**
+ * 親のブランチの流れを、1行ずつの文字にする。並んだ環境は「・」でつなぐ。
+ * 例：dev・dev2 → stg → main → production ／ 合流する所が違うものは「qa → main」のように分ける
+ */
+export function flowLines(flow: Pick<FlowState, "parents" | "next">): string[] {
+  const groups = new Map<string, string[]>();
+  for (const p of flow.parents.filter(x => !prevParents(flow, x).length)) groups.set(flow.next[p] ?? "", [...(groups.get(flow.next[p] ?? "") ?? []), p]);
+  const shown = new Set<string>();
+  // 長いものを先に出し、あとの行は、もう出した所に合流したら止める
+  const path = (from: string) => { const out: string[] = []; for (let p = from; p && !out.includes(p); p = flow.next[p]) out.push(p); return out; };
+  return [...groups].map(([to, names]) => ({ names, rest: path(to) })).sort((a, b) => b.rest.length - a.rest.length).map(({ names, rest }) => {
+    const stop = rest.findIndex(p => shown.has(p));
+    const tail = stop < 0 ? rest : rest.slice(0, stop + 1);
+    tail.forEach(p => shown.add(p));
+    return [names.join("・"), ...tail].join(" → ");
+  });
 }
 
 /** 登録できない URL なら、その理由。空は「登録を消す」なので通す（サーバーの parseEnvUrl と同じ判定） */
