@@ -318,7 +318,7 @@ export function VercelSetting({ orgId }: { orgId?: string | null }) {
 
       {askDisconnect && (
         <ConfirmDialog title="Vercel との連携を解除" confirmLabel="解除する" hasWarningText={false} onConfirm={disconnect} onClose={() => setAskDisconnect(false)}
-          message="保存したキーと、リポジトリの結びつけを消します。Vercel の設定は変わりません。キーそのものは Vercel に残るので、使わないときは Vercel の画面で消してください。" />
+          message="保存したキーと、リポジトリの結びつけを消します。Vercel の設定は変わりません（ブランチ管理で環境につないだ DB も、そのままです）。キーそのものは Vercel に残るので、使わないときは Vercel の画面で消してください。" />
       )}
     </div>
   );

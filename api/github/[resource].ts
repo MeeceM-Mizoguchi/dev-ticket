@@ -51,6 +51,7 @@ import {
   markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
   saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
 } from "../_lib/githubFlow.js";
+import { applyEnvDb, DbError, deleteTarget, listTargets, loadEnvDbs, refreshEnvDb, releaseEnvDb, saveTarget } from "../_lib/vercelDb.js";
 import { changeProdBranch, loadLink, prodPending, reconnectMessage, vercelProd, VercelError, vercelUrls, type VercelLink } from "../_lib/vercel.js";
 
 const GITHUB_API = "https://api.github.com";
@@ -2206,6 +2207,11 @@ export default async function handler(req: any, res: any) {
       case "flow-envs":  return await handleFlowEnvs(sb, caller, req, res);
       case "flow-prod-preview": return await handleFlowProdPreview(sb, caller, req, res);
       case "flow-prod":  return await handleFlowProd(sb, caller, req, res);
+      case "flow-dbs":       return await handleFlowDbs(sb, caller, req, res, "list");
+      case "flow-db-save":   return await handleFlowDbs(sb, caller, req, res, "save");
+      case "flow-db-delete": return await handleFlowDbs(sb, caller, req, res, "delete");
+      case "flow-env-db":    return await handleFlowEnvDb(sb, caller, req, res);
+      case "flow-env-db-status": return await handleFlowEnvDbStatus(sb, caller, req, res);
       case "flow-env-add": return await handleFlowEnvAdd(sb, caller, req, res);
       case "flow-reserve": return await handleFlowReserve(sb, caller, req, res);
       case "flow-bundle": return await handleFlowBundle(sb, caller, req, res);
@@ -5306,6 +5312,7 @@ async function prodBranchOf(
  * envUrls … 登録した URL だけ。null なら DB の準備がまだなので、画面は登録の入口を出さない
  * envs・next・entry・base … 親のうちの環境・親ごとの「次に進む先」・最初に入れられる親・環境の先の親（main）。マージできる組み合わせは next で決まる
  * envSettings … 環境の設定（ENHA2-062）。null なら DB の準備がまだなので、画面は環境を追加・編集する入口を出さない
+ * vercel.dbs … 環境ごとに選んだ DB の接続先（名前と進み具合だけ。値は入れない）。null なら DB の準備がまだ
  * vercel  … Vercel 連携（ENHA2-063）。結びつけていなければ null。state が ok 以外なら、画面に「つなぎ直してください」を出す
  * prod.pending … 本番のブランチを変えたあとで、まだ公開されていない（公開しているのは prod.live）
  * prod.branch が null … デプロイの記録からは分からない。判定には既定ブランチを使い（releaseBranch）、
@@ -5327,7 +5334,9 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
   const flow = await readFlow(sb, f, ctx.id, ctx.repo, defaultBranch, { light: req.query?.light === "1" });
   const { topo } = flow;
   const prod = await prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { fresh: req.query?.reload === "1", parents: topo.heads });
-  const autoUrls = vercel ? await vercelUrls(sb, vercel, topo.parents, { fresh: req.query?.reload === "1" }) : {};
+  const [autoUrls, dbs] = vercel ? await Promise.all([
+    vercelUrls(sb, vercel, topo.parents, { fresh: req.query?.reload === "1" }), loadEnvDbs(sb, vercel),
+  ]) : [{}, null];
   return res.status(200).json({
     ready: true, repo: ctx.repo, parents: topo.parents, defaultBranch,
     envs: topo.envs, next: topo.next, entry: topo.entry, base: topo.base, configured: topo.configured,
@@ -5335,7 +5344,7 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
     prod: { branch: prod.branch, help: prod.help, live: prod.live, pending: prod.pending }, releaseBranch: prod.branch ?? defaultBranch,
     urls: { ...prod.urls, ...autoUrls, ...envUrls }, envUrls,
     envSettings: topo.ready ? topo.settings : null,
-    vercel: vercel && { state: vercel.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel },
+    vercel: vercel && { state: vercel.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel, dbs },
     // 本番のブランチに入ったあと、反映を確かめてからクローズにするか（層B）
     layerB: ctx.deployCheckMode === "gate",
     ...flow.view, stopped: flow.stopped, partial: flow.partial,
@@ -5373,20 +5382,114 @@ async function handleFlowUrl(sb: SupabaseClient, caller: Caller, req: any, res: 
   });
 }
 
-/** 本番のブランチを変える操作で共通の準備（ENHA2-063-4）。オーナー・管理者だけ */
-async function flowProdContext(sb: SupabaseClient, caller: Caller, req: any) {
-  if (caller.role !== "owner" && caller.role !== "admin") throw new HttpError(403, "本番のブランチを変えられるのは、オーナーと管理者だけです。");
-  const c = await flowContext(sb, caller, req, "view");
-  const [topo, link] = await Promise.all([readTopo(sb, c.f, c.ctx.id, c.ctx.repo, c.defaultBranch), loadLink(sb, c.ctx.organizationId, c.ctx.repo)]);
-  if (!link) throw new HttpError(409, "このリポジトリは、Vercel のプロジェクトに結びつけていません。外部連携の「Vercel連携」で結びつけてください。");
+const NOT_LINKED = "このリポジトリは、Vercel のプロジェクトに結びつけていません。外部連携の「Vercel連携」で結びつけてください。";
+
+/** 使える Vercel のつなぎ先。無ければ理由を付けて止める */
+async function requireLink(sb: SupabaseClient, ctx: ProjectCtx): Promise<VercelLink> {
+  const link = await loadLink(sb, ctx.organizationId, ctx.repo);
+  if (!link) throw new HttpError(409, NOT_LINKED);
   if (link.conn.state !== "ok") throw new HttpError(409, reconnectMessage(link.conn.state));
-  const branch = String(c.body.branch ?? "").trim();
-  if (!topo.parents.includes(branch)) throw new HttpError(400, `「${branch}」は、このリポジトリの親のブランチではありません。`);
-  return { ...c, link: link as VercelLink, branch };
+  return link;
 }
 
-/** Vercel の失敗を、画面に出す理由にする */
-const vercelHttpError = (e: unknown) => (e instanceof VercelError ? new HttpError(e.status, e.message) : e);
+/** 本番のブランチを変える操作で共通の準備（ENHA2-063-4）。オーナー・管理者だけ */
+async function flowProdContext(sb: SupabaseClient, caller: Caller, req: any) {
+  assertVercelAdmin(caller, "本番のブランチ");
+  const c = await flowContext(sb, caller, req, "view");
+  const [topo, link] = await Promise.all([readTopo(sb, c.f, c.ctx.id, c.ctx.repo, c.defaultBranch), requireLink(sb, c.ctx)]);
+  const branch = String(c.body.branch ?? "").trim();
+  if (!topo.parents.includes(branch)) throw new HttpError(400, notParent(branch));
+  return { ...c, link, branch };
+}
+
+const notParent = (branch: string) => `「${branch}」は、このリポジトリの親のブランチではありません。`;
+
+function assertVercelAdmin(caller: Caller, what: string) {
+  if (caller.role !== "owner" && caller.role !== "admin") throw new HttpError(403, `${what}を変えられるのは、オーナーと管理者だけです。`);
+}
+
+/** Vercel・接続先の処理の失敗を、画面に出す理由にする */
+const vercelHttpError = (e: unknown) => (e instanceof VercelError ? new HttpError(e.status, e.message)
+  : e instanceof DbError ? new HttpError(e.status, e.message, e.payload) : e);
+
+/**
+ * つなぐ DB の接続先の一覧・登録・削除（ENHA2-063-5）。オーナー・管理者だけ。
+ *   POST /api/github/flow-dbs       { projectId, repo? }                                        → { targets }（値は返さない）
+ *   POST /api/github/flow-db-save   { projectId, repo?, id?, name, isProduction, vars: [{ name, value }] }
+ *   POST /api/github/flow-db-delete { projectId, repo?, id }
+ */
+async function handleFlowDbs(sb: SupabaseClient, caller: Caller, req: any, res: any, action: "list" | "save" | "delete") {
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  assertVercelAdmin(caller, "つなぐ DB の接続先");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
+  const link = await loadLink(sb, ctx.organizationId, ctx.repo);
+  if (!link) throw new HttpError(409, NOT_LINKED);
+  try {
+    if (action === "save") {
+      const id = await saveTarget(sb, link, caller.name, body);
+      await writeLog(sb, ctx, caller, "save_db_target", 0, "ok", String(body.name ?? "").trim());
+      await touchFlow(sb, ctx.id, ctx.repo);
+      return res.status(200).json({ ok: true, id, targets: await listTargets(sb, link) });
+    }
+    if (action === "delete") {
+      await writeLog(sb, ctx, caller, "delete_db_target", 0, "ok", await deleteTarget(sb, link, String(body.id ?? "")));
+    }
+    return res.status(200).json({ ok: true, targets: await listTargets(sb, link) });
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
+
+/**
+ * POST /api/github/flow-env-db { projectId, repo?, branch, targetId, confirmProduction?, overwrite? }
+ *
+ * 環境のつなぎ先を変える（ENHA2-063-5）。オーナー・管理者だけ。本番のブランチでは止める。targetId が空なら Vercel の設定のままに戻す。
+ * release: true … 一覧から外した環境・本番になったブランチに残っている設定を外す（デプロイはしない）。
+ * 本番の DB を選んだときは confirmProduction が要る（無ければ 409）。
+ * Vercel の画面で設定した変数を上書きするときは overwrite が要る（無ければ何も変えずに、その名前を { overwrite } で返す）
+ */
+async function handleFlowEnvDb(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  assertVercelAdmin(caller, "つなぐ DB ");
+  const { body, ctx, f, defaultBranch } = await flowContext(sb, caller, req, "view");
+  const [topo, link] = await Promise.all([readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), requireLink(sb, ctx)]);
+  const branch = String(body.branch ?? "").trim();
+  const parent = topo.parents.includes(branch);
+  try {
+    if (body.release === true) {
+      const prod = await vercelProd(sb, link, { fresh: true });
+      if (!prod?.branch) throw new HttpError(409, "Vercel から、本番のブランチを読めませんでした。時間をおいて、もう一度お試しください。");
+      if (parent && branch !== prod.branch && branch !== prod.live) throw new HttpError(400, `${branch} は今も使っている環境です。「DB を選ぶ」から「Vercel の設定のまま」に戻してください。`);
+      await releaseEnvDb(sb, link, branch);
+      await writeLog(sb, ctx, caller, "change_env_db", 0, "ok", `${branch} の設定を外した`);
+      await touchFlow(sb, ctx.id, ctx.repo);
+      return res.status(200).json({ db: null });
+    }
+    if (!parent) throw new HttpError(400, notParent(branch));
+    const db = await applyEnvDb(sb, link, caller.name, {
+      branch, targetId: String(body.targetId ?? ""), confirmProduction: body.confirmProduction === true, overwrite: body.overwrite === true,
+    });
+    await writeLog(sb, ctx, caller, "change_env_db", 0, db.state === "failed" ? "error" : "ok", `${branch} → ${db.name ?? "Vercel の設定のまま"}${db.message ? ` / ${db.message}` : ""}`);
+    await touchFlow(sb, ctx.id, ctx.repo);
+    return res.status(200).json({ db });
+  } catch (e) {
+    // まだ何も変えていない。画面で、上書きしてよいかを確かめてもらう
+    if (e instanceof DbError && e.payload?.needsOverwrite) return res.status(200).json({ db: null, overwrite: e.payload.needsOverwrite });
+    throw vercelHttpError(e);
+  }
+}
+
+/** POST /api/github/flow-env-db-status { projectId, repo?, branch } 切り替えたあとのデプロイの進み具合。プロジェクトを見られる人が使う */
+async function handleFlowEnvDbStatus(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
+  try {
+    return res.status(200).json({ db: await refreshEnvDb(sb, await requireLink(sb, ctx), String(body.branch ?? "")) });
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
 
 /**
  * POST /api/github/flow-prod-preview { projectId, repo?, branch }

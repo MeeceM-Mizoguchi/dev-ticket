@@ -1,0 +1,327 @@
+// ============================================================
+// 環境ごとにつなぐ DB（ENHA2-063-5）。接続先の登録と、Vercel の環境変数の切り替え。
+//
+// ★ 登録した値を外に出さない ★
+//   応答・ログ・エラー文に入れない。画面に返すのは、名前と環境変数の名前だけ。
+// ★ 本番には触らない ★
+//   設定するのは「preview（確認用）」で、かつ「そのブランチだけ」の環境変数に限る。
+//
+// 表は supabase/add_vercel_db_targets_ENHA2-063.sql。SQL を当てる前は loadEnvDbs が null を返し、画面は入口を出さない。
+// 失敗は DbError（HTTP の番号つき）か VercelError。
+// ============================================================
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { decryptSecret, encryptSecret } from "./secretBox.js";
+import { callSaved, isMissingTable, projectPath, readProjectNow, VercelError, type VercelLink } from "./vercel.js";
+
+export class DbError extends Error {
+  constructor(readonly status: number, message: string, readonly payload?: Record<string, unknown>) { super(message); }
+}
+const NOT_READY = "つなぐ DB を選ぶ準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。";
+
+const NAME_MAX = 50, VARS_MAX = 30, VAR_NAME_MAX = 100, VALUE_MAX = 10_000;
+/** 切り替えの途中で止まったままになったとき、次の切り替えを受け付けるまでの時間 */
+const STUCK_MS = 2 * 60_000;
+
+type Vars = Record<string, string>;
+type Place = { organizationId: string; repo: string };
+const at = (q: any, p: Place) => q.eq("organization_id", p.organizationId).eq("repo", p.repo);
+const check = (error: { code?: string; message: string } | null) => {
+  if (!error) return;
+  if (isMissingTable(error)) throw new DbError(409, NOT_READY);
+  throw new Error(error.message);
+};
+
+export type EnvDbState = "applying" | "deploying" | "ready" | "failed";
+/** 画面に返す、環境ごとのつなぎ先。値は入れない */
+export interface EnvDb {
+  targetId: string | null; name: string | null; isProduction: boolean; state: EnvDbState; message: string | null;
+  /** 切り替えたあとに、登録した値が変わった（切り替え直すまで反映されない） */
+  stale: boolean;
+  by: string | null; at: string;
+}
+
+function toEnvDb(row: any, t: any): EnvDb {
+  // 処理が途中で落ちて「設定中」のまま残ったものは、失敗として出す（もう一度切り替えられる）
+  const stuck = row.state === "applying" && Date.now() - new Date(row.changed_at).getTime() > STUCK_MS;
+  return {
+    targetId: row.target_id ?? null, name: t?.name ?? null, isProduction: !!t?.is_production,
+    state: stuck ? "failed" : row.state,
+    message: stuck ? "切り替えが途中で止まりました。どこまで変わったかを確かめられないので、もう一度切り替えてください。" : row.message ?? null,
+    stale: !!t && row.state !== "applying" && Number(row.target_version) !== Number(t.version), by: row.changed_by_name ?? null, at: row.changed_at,
+  };
+}
+
+/** 環境（ブランチ）→ つなぎ先。表がまだ無ければ null。ブランチ管理を開くたびに読むので、読めなくても止めない */
+export async function loadEnvDbs(sb: SupabaseClient, link: VercelLink): Promise<Record<string, EnvDb> | null> {
+  const [rows, targets] = await Promise.all([
+    at(sb.from("vercel_env_dbs").select("branch, vercel_project_id, target_id, target_version, state, message, changed_by_name, changed_at"), link),
+    at(sb.from("vercel_db_targets").select("id, name, is_production, version"), link),
+  ]);
+  const error = rows.error ?? targets.error;
+  if (error) {
+    if (!isMissingTable(error)) console.error("[vercel db] load", error.message);
+    return null;
+  }
+  const byId = new Map(((targets.data ?? []) as any[]).map(t => [String(t.id), t]));
+  return Object.fromEntries(((rows.data ?? []) as any[]).filter(r => r.vercel_project_id === link.projectId)
+    .map(r => [String(r.branch), toEnvDb(r, byId.get(String(r.target_id)))]));
+}
+
+// ── 接続先の登録 ──────────────────────────────────────────────
+
+export interface DbTarget {
+  id: string; name: string; isProduction: boolean; varNames: string[]; updatedBy: string | null; updatedAt: string;
+  /** この接続先を選んでいる環境 */
+  usedBy: string[];
+}
+
+export async function listTargets(sb: SupabaseClient, p: Place): Promise<DbTarget[]> {
+  const [targets, envs] = await Promise.all([
+    at(sb.from("vercel_db_targets").select("id, name, is_production, var_names, updated_by_name, updated_at"), p)
+      .order("created_at", { ascending: true }).order("id", { ascending: true }),
+    at(sb.from("vercel_env_dbs").select("branch, target_id"), p).order("branch", { ascending: true }),
+  ]);
+  check(targets.error); check(envs.error);
+  return ((targets.data ?? []) as any[]).map(t => ({
+    id: String(t.id), name: t.name, isProduction: !!t.is_production, varNames: t.var_names ?? [],
+    updatedBy: t.updated_by_name ?? null, updatedAt: t.updated_at,
+    usedBy: ((envs.data ?? []) as any[]).filter(e => e.target_id === t.id).map(e => String(e.branch)),
+  }));
+}
+
+async function findTarget(sb: SupabaseClient, p: Place, id: string): Promise<any> {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) throw new DbError(400, "接続先の指定が不正です。");
+  const { data, error } = await at(sb.from("vercel_db_targets").select("id, name, is_production, vars_cipher, version"), p).eq("id", id).maybeSingle();
+  check(error);
+  if (!data) throw new DbError(404, "接続先が見つかりません。ほかの人が削除した可能性があります。画面を読み直してください。");
+  return data;
+}
+
+function varsOf(target: any): Vars | null {
+  const text = decryptSecret(target.vars_cipher, "vercel-db");
+  try { return text ? JSON.parse(text) as Vars : null; } catch { return null; }
+}
+
+/**
+ * 接続先を登録・編集する。id が無ければ新しく登録する。
+ * 編集で値が空の変数は、登録してある値をそのまま使う（画面には値を返さないため）
+ */
+export async function saveTarget(sb: SupabaseClient, p: Place, by: string, body: any): Promise<string> {
+  const name = String(body?.name ?? "").trim();
+  if (!name) throw new DbError(400, "接続先の名前を入力してください。");
+  if (name.length > NAME_MAX) throw new DbError(400, `接続先の名前は ${NAME_MAX} 文字までです。`);
+  const id = String(body?.id ?? "");
+  const old = id ? await findTarget(sb, p, id) : null;
+  const oldVars = old ? varsOf(old) : {};
+
+  const raw = Array.isArray(body?.vars) ? body.vars as any[] : [];
+  if (!raw.length) throw new DbError(400, "環境変数を1つ以上入力してください。");
+  if (raw.length > VARS_MAX) throw new DbError(400, `環境変数は ${VARS_MAX} 個までです。`);
+  const vars: Vars = {};
+  for (const v of raw) {
+    const key = String(v?.name ?? "").trim();
+    if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(key) || key.length > VAR_NAME_MAX) {
+      throw new DbError(400, `環境変数の名前「${key.slice(0, VAR_NAME_MAX)}」は使えません。英字で始め、英数字と _ だけで入力してください。`);
+    }
+    if (/^(VERCEL|NOW)_/i.test(key)) throw new DbError(400, `「${key}」は、Vercel が使う名前なので登録できません。`);
+    if (key in vars) throw new DbError(400, `環境変数の名前「${key}」が2つあります。`);
+    const value = String(v?.value ?? "").trim() || (oldVars ?? {})[key];
+    if (!value) {
+      throw new DbError(400, oldVars ? `「${key}」の値を入力してください。` : "保存してある値を読めなくなっています。すべての値を入れ直してください。");
+    }
+    if (value.length > VALUE_MAX) throw new DbError(400, `「${key}」の値が長すぎます。`);
+    vars[key] = value;
+  }
+
+  const same = !!oldVars && !!old && JSON.stringify(Object.entries(vars).sort()) === JSON.stringify(Object.entries(oldVars).sort());
+  const row = {
+    name, is_production: body?.isProduction === true, var_names: Object.keys(vars), updated_by_name: by, updated_at: new Date().toISOString(),
+    ...(same ? {} : { vars_cipher: encryptSecret(JSON.stringify(vars), "vercel-db"), version: Number(old?.version ?? 0) + 1 }),
+  };
+  const { data, error } = old
+    ? await at(sb.from("vercel_db_targets").update(row), p).eq("id", id).select("id")
+    : await sb.from("vercel_db_targets").insert({ ...row, organization_id: p.organizationId, repo: p.repo }).select("id");
+  if (error?.code === "23505") throw new DbError(409, `「${name}」という名前の接続先は、もう登録されています。`);
+  check(error);
+  if (!data?.length) throw new DbError(404, "接続先が見つかりません。画面を読み直してください。");
+  return String((data as any[])[0].id);
+}
+
+export async function deleteTarget(sb: SupabaseClient, p: Place, id: string): Promise<string> {
+  const target = await findTarget(sb, p, id);
+  const used = (await listTargets(sb, p)).find(t => t.id === String(target.id))?.usedBy ?? [];
+  const inUse = (names: string[]) => new DbError(409, `この接続先は ${names.join("・") || "環境"} で使っています。先に、その環境のつなぎ先を変えてください。`);
+  if (used.length) throw inUse(used);
+  const { error } = await at(sb.from("vercel_db_targets").delete(), p).eq("id", id);
+  if (error?.code === "23503") throw inUse([]);
+  check(error);
+  return String(target.name);
+}
+
+// ── 切り替え ──────────────────────────────────────────────────
+
+interface Applied { id: string; key: string }
+const listOf = (v: unknown): any[] => (Array.isArray(v) ? v : v ? [v] : []);
+
+/**
+ * 環境（本番ではないブランチ）のつなぎ先を変える。
+ *   ① そのブランチだけの環境変数を Vercel に設定する ② 前の接続先だけにあった変数を消す ③ デプロイし直す
+ * targetId が空なら、設定した変数を消して Vercel の設定のままに戻す。
+ * デプロイが終わるのは待たない（進み具合は refreshEnvDb で読む）。
+ * 途中で失敗したら、どこまで変わったかを message に残して state を failed にする。
+ */
+export async function applyEnvDb(
+  sb: SupabaseClient, link: VercelLink, by: string,
+  p: { branch: string; targetId: string; confirmProduction: boolean; overwrite: boolean },
+): Promise<EnvDb> {
+  const { project, prod } = await readProjectNow(sb, link);
+  if (!prod.branch) throw new DbError(409, "Vercel から、本番のブランチを読めませんでした。本番を変えてしまわないように止めました。");
+  if (p.branch === prod.branch || p.branch === prod.live) {
+    throw new DbError(400, `「${p.branch}」は本番のブランチなので、つなぐ DB をここでは変えられません。`);
+  }
+  const target = p.targetId ? await findTarget(sb, link, p.targetId) : null;
+  const vars = target ? varsOf(target) : {};
+  if (!vars) throw new DbError(409, "登録してある値を読めなくなっています。接続先を編集して、値をすべて入れ直してください。");
+  if (target?.is_production && !p.confirmProduction) {
+    throw new DbError(409, "本番の DB です。この環境での操作で、本番のデータが変わります。確かめてから、もう一度実行してください。", { needsProductionConfirm: true });
+  }
+
+  const { data: before, error } = await at(sb.from("vercel_env_dbs").select("vercel_project_id, target_id, applied, state, changed_at"), link).eq("branch", p.branch).maybeSingle();
+  check(error);
+  const b = before as any;
+  // 別の Vercel のプロジェクトに結びつけ直したあとは、前のプロジェクトに設定したものを引き継がない
+  const prev: Applied[] = b?.vercel_project_id === link.projectId ? b.applied ?? [] : [];
+  const branchEnvs = async () => listOf((await callSaved(sb, link.conn, `${projectPath(link)}/env`))?.envs)
+    .filter(e => e?.gitBranch === p.branch && listOf(e?.target).includes("preview"));
+  const existing = await branchEnvs();
+  const others = existing.filter(e => e.key in vars && !prev.some(x => x.id === e.id)).map(e => String(e.key));
+  if (others.length && !p.overwrite) {
+    throw new DbError(409, `${p.branch} には、Vercel の画面で設定した ${others.join("・")} があります。切り替えると上書きされ、元の値には戻せません。`, { needsOverwrite: others });
+  }
+
+  // 同時に2人が切り替えないよう、行を取ってから進める（読んだときから変わっていれば、ほかの人が先に始めている）
+  const claim = { state: "applying", message: null, vercel_project_id: link.projectId, applied: prev, changed_by_name: by, changed_at: new Date().toISOString() };
+  const working = b?.state === "applying" && Date.now() - new Date(b.changed_at).getTime() <= STUCK_MS;
+  const { data: got, error: claimError } = working ? { data: null, error: null }
+    : b ? await at(sb.from("vercel_env_dbs").update(claim), link).eq("branch", p.branch).eq("changed_at", b.changed_at).select("branch")
+    : await sb.from("vercel_env_dbs").insert({ ...claim, organization_id: link.organizationId, repo: link.repo, branch: p.branch }).select("branch");
+  if (claimError?.code !== "23505") check(claimError);
+  if (!got?.length) throw new DbError(409, "ほかの人が、この環境のつなぎ先を切り替えている途中です。少し待ってから、もう一度お試しください。");
+
+  let applied = prev;
+  const save = async (patch: Record<string, unknown>): Promise<EnvDb> => {
+    const row = { target_id: target?.id ?? null, target_version: target?.version ?? null, applied, changed_at: new Date().toISOString(), ...patch };
+    const { error: e } = await at(sb.from("vercel_env_dbs").update(row), link).eq("branch", p.branch);
+    check(e);
+    return toEnvDb({ ...row, changed_by_name: by }, target);
+  };
+  const reason = (e: unknown) => (e instanceof VercelError ? e.message : "処理に失敗しました。");
+  const fail = async (message: string) => {
+    // 途中まで変わったので、次に切り替えたときに片付けられるよう、設定した分を残しておく
+    return save({ state: "failed", message: message.slice(0, 900), deployment_id: null });
+  };
+
+  // ① 環境変数の設定
+  const names = Object.keys(vars);
+  if (names.length) {
+    let created: any[] = [], failed: string[] = [], why = "";
+    try {
+      const res = await callSaved(sb, link.conn, `/v10/projects/${encodeURIComponent(link.projectId)}/env?upsert=true`, {
+        method: "POST", timeoutMs: 20_000,
+        body: names.map(k => ({ key: k, value: vars[k], type: "sensitive", target: ["preview"], gitBranch: p.branch })),
+      });
+      created = listOf(res?.created);
+      failed = names.filter(k => !created.some(x => x?.key === k));
+    } catch (e) {
+      why = reason(e);
+      // 応答が途中で切れただけのときは、設定できていることがある。増えたものを、自分が設定した分として扱う（全部あれば、そのまま進める）
+      created = (await branchEnvs().catch(() => [])).filter(x => x.key in vars && !existing.some(y => y.id === x.id));
+      failed = names.filter(k => !created.some(x => x.key === k));
+    }
+    applied = [...prev.filter(x => !created.some(y => y.key === x.key)), ...created.map(x => ({ id: String(x.id), key: String(x.key) }))];
+    if (failed.length) {
+      return fail(`${why || "Vercel が、一部の環境変数を受け付けませんでした。"}`
+        + (created.length ? `設定できたもの：${created.map(x => x.key).join("・")}。設定できなかったもの：${failed.join("・")}。` : "環境変数は変わっていない見込みです。")
+        + `デプロイはしていないので、${p.branch} の画面は今までのつなぎ先のままです。もう一度切り替えるか、「Vercel の設定のまま」に戻してください。`);
+    }
+  }
+
+  // ② 前の接続先だけにあった変数を消す
+  const left: string[] = [];
+  for (const x of applied.filter(a => !(a.key in vars))) {
+    try {
+      await callSaved(sb, link.conn, `${projectPath(link)}/env/${encodeURIComponent(x.id)}`, { method: "DELETE" });
+      applied = applied.filter(a => a.id !== x.id);
+    } catch (e) {
+      if (e instanceof VercelError && e.kind === "missing") applied = applied.filter(a => a.id !== x.id);
+      else left.push(x.key);
+    }
+  }
+  if (left.length) {
+    return fail(`前の接続先の環境変数（${left.join("・")}）を消せませんでした。${names.length ? "新しい接続先の環境変数は設定できています。" : ""}`
+      + `デプロイはしていないので、${p.branch} の画面は今までのつなぎ先のままです。もう一度切り替えてください。`);
+  }
+
+  // ③ デプロイし直す（環境変数は、デプロイしたときの値が使われる）
+  try {
+    const d = await callSaved(sb, link.conn, "/v13/deployments?forceNew=1", {
+      method: "POST", timeoutMs: 20_000,
+      body: { name: project.name, project: link.projectId, gitSource: { type: "github", repoId: project.link.repoId, ref: p.branch } },
+    });
+    return await save({ state: "deploying", message: null, deployment_id: String(d?.id ?? d?.uid ?? "") });
+  } catch (e) {
+    return fail(`環境変数は設定できましたが、デプロイし直せませんでした（${reason(e)}）${p.branch} の画面は、次にデプロイされるまで今までのつなぎ先のままです。もう一度切り替えてください。`);
+  }
+}
+
+/**
+ * 一覧から外した環境・本番になったブランチに残っている設定を外す。入れた変数を Vercel から消し、選んだ記録も消す。デプロイはしない。
+ * （確認用の変数だけを消すので、本番のつなぎ先は変わらない）
+ */
+export async function releaseEnvDb(sb: SupabaseClient, link: VercelLink, branch: string): Promise<void> {
+  const { data, error } = await at(sb.from("vercel_env_dbs").select("vercel_project_id, applied"), link).eq("branch", branch).maybeSingle();
+  check(error);
+  const row = data as any;
+  if (!row) return;
+  for (const x of (row.vercel_project_id === link.projectId ? row.applied ?? [] : []) as Applied[]) {
+    try {
+      await callSaved(sb, link.conn, `${projectPath(link)}/env/${encodeURIComponent(x.id)}`, { method: "DELETE" });
+    } catch (e) {
+      if (!(e instanceof VercelError && e.kind === "missing")) throw e;
+    }
+  }
+  const { error: e2 } = await at(sb.from("vercel_env_dbs").delete(), link).eq("branch", branch);
+  check(e2);
+}
+
+/** デプロイの進み具合を Vercel から読み、終わっていれば控えを書き換える */
+export async function refreshEnvDb(sb: SupabaseClient, link: VercelLink, branch: string): Promise<EnvDb | null> {
+  const { data, error } = await at(sb.from("vercel_env_dbs").select("*"), link).eq("branch", branch).maybeSingle();
+  check(error);
+  const row = data as any;
+  if (!row || row.vercel_project_id !== link.projectId) return null;
+  const { data: t } = row.target_id
+    ? await at(sb.from("vercel_db_targets").select("id, name, is_production, version"), link).eq("id", row.target_id).maybeSingle() : { data: null };
+  if (row.state !== "deploying" || !row.deployment_id) return toEnvDb(row, t);
+
+  let patch: Record<string, unknown> | null = null;
+  try {
+    const s = String((await callSaved(sb, link.conn, `/v13/deployments/${encodeURIComponent(row.deployment_id)}`))?.readyState ?? "");
+    if (s === "READY") patch = { state: "ready", message: null };
+    else if (s === "ERROR" || s === "CANCELED") {
+      patch = {
+        state: "failed",
+        message: `環境変数は設定できましたが、デプロイが${s === "ERROR" ? "失敗しました" : "取り消されました"}。${branch} の画面は、今までのつなぎ先のままです。`
+          + (s === "ERROR" ? "Vercel の画面でデプロイの記録を見て、原因を直してから、もう一度切り替えてください。" : "もう一度切り替えてください（あとから別のデプロイが始まっていれば、そちらに反映されます）。"),
+      };
+    }
+  } catch (e) {
+    if (!(e instanceof VercelError && e.kind === "missing")) throw e;
+    patch = { state: "failed", message: "環境変数は設定できましたが、デプロイの記録が Vercel に見つかりません。もう一度切り替えてください。" };
+  }
+  if (!patch) return toEnvDb(row, t);
+  // 読んでいる間に別の切り替えが始まっていたら、上書きしない
+  const { error: e2 } = await at(sb.from("vercel_env_dbs").update(patch), link).eq("branch", branch).eq("deployment_id", row.deployment_id).eq("state", "deploying");
+  check(e2);
+  return toEnvDb({ ...row, ...patch }, t);
+}

@@ -78,6 +78,8 @@ export interface FlowState {
     urls: Record<string, string>;
     /** Vercel の設定を読めていて、本番のブランチを変えられる */
     canChangeProd: boolean;
+    /** 環境（親のブランチ）ごとに選んだ DB の接続先。無ければ（null）DB の準備がまだなので、入口を出さない */
+    dbs?: Record<string, FlowEnvDb> | null;
   } | null;
   layerB: boolean;
   /** キーはチケットの id */
@@ -161,6 +163,42 @@ export function previewFlowProd(p: FlowAt & { branch: string }) {
 /** 本番のブランチを変える（オーナー・管理者だけ）。before … 画面で見ていた値。Vercel の今の設定と違えば止まる */
 export function changeFlowProd(p: FlowAt & { branch: string; before: string }) {
   return callGithub<{ ok: true; branch: string; live: string | null; pending: boolean }>("flow-prod", { body: p });
+}
+
+/** 環境ごとに選んだ DB の接続先（ENHA2-063-5）。値は画面に返らない */
+export interface FlowEnvDb {
+  /** null は Vercel の設定のまま */
+  targetId: string | null; name: string | null; isProduction: boolean;
+  /** applying … 環境変数を設定している／deploying … デプロイし直している */
+  state: "applying" | "deploying" | "ready" | "failed";
+  message: string | null;
+  /** 切り替えたあとに、登録した値が変わった（切り替え直すまで反映されない） */
+  stale: boolean;
+  by: string | null; at: string;
+}
+export interface FlowDbTarget {
+  id: string; name: string; isProduction: boolean; varNames: string[]; updatedBy: string | null; updatedAt: string; usedBy: string[];
+}
+/** 登録した接続先の一覧・登録と編集・削除（オーナー・管理者だけ）。編集で value が空の変数は、登録してある値のまま */
+export function fetchDbTargets(p: FlowAt) {
+  return callGithub<{ targets: FlowDbTarget[] }>("flow-dbs", { body: p });
+}
+export function saveDbTarget(p: FlowAt & { id?: string; name: string; isProduction: boolean; vars: { name: string; value: string }[] }) {
+  return callGithub<{ id: string; targets: FlowDbTarget[] }>("flow-db-save", { body: p });
+}
+export function deleteDbTarget(p: FlowAt & { id: string }) {
+  return callGithub<{ targets: FlowDbTarget[] }>("flow-db-delete", { body: p });
+}
+/**
+ * 環境のつなぎ先を変える（オーナー・管理者だけ）。targetId が空なら Vercel の設定のままに戻す。デプロイの終わりは待たない。
+ * overwrite が返ったら、まだ何も変わっていない（Vercel の画面で設定した変数がある。上書きしてよければ overwrite: true で送り直す）。
+ * release … 一覧から外した環境・本番になったブランチに残っている設定を外す
+ */
+export function changeFlowEnvDb(p: FlowAt & { branch: string; targetId?: string; confirmProduction?: boolean; overwrite?: boolean; release?: boolean }) {
+  return callGithub<{ db: FlowEnvDb | null; overwrite?: string[] }>("flow-env-db", { body: p });
+}
+export function fetchFlowEnvDb(p: FlowAt & { branch: string }) {
+  return callGithub<{ db: FlowEnvDb | null }>("flow-env-db-status", { body: p });
 }
 
 /** 環境の設定をまとめて書き換える（オーナー・管理者だけ）。before … 画面で見ていた設定（ほかの人の変更を消さないため） */

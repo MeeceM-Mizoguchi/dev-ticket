@@ -215,7 +215,7 @@ async function readInfo<T>(link: VercelLink, kind: string, saved: T | null, usab
   }
 }
 
-const projectPath = (link: VercelLink) => `/v9/projects/${encodeURIComponent(link.projectId)}`;
+export const projectPath = (link: VercelLink) => `/v9/projects/${encodeURIComponent(link.projectId)}`;
 
 export const toProd = (project: any): VercelProd => ({
   at: new Date().toISOString(),
@@ -241,23 +241,29 @@ export async function vercelProd(sb: SupabaseClient, link: VercelLink, opts?: { 
 }
 
 /**
+ * 設定を変える直前に、プロジェクトの今の設定を必ず読む（控えは使わない。読めなければ例外）。
+ * 結びつけたあとに、Vercel 側で別のリポジトリにつなぎ替えられていたら止める
+ */
+export async function readProjectNow(sb: SupabaseClient, link: VercelLink): Promise<{ project: any; prod: VercelProd }> {
+  const project = await callSaved(sb, link.conn, projectPath(link));
+  const repo = project?.link?.type === "github" ? `${project.link.org}/${project.link.repo}` : "";
+  if (repo.toLowerCase() !== link.repo.toLowerCase()) {
+    throw new VercelError("input", `Vercel の「${link.projectName}」は、リポジトリ「${link.repo}」につながっていません。外部連携の「Vercel連携」で、結びつけを確かめてください。`);
+  }
+  const prod = toProd(project);
+  link.prodInfo = prod;
+  await saveInfo(sb, link, { prod_info: prod });
+  return { project, prod };
+}
+
+/**
  * 本番のブランチを変える（ENHA2-063-4）。before は画面で見ていた値で、今の設定と違えば変えずに止める。
  *
  * ⚠️ Vercel の公式の説明に無い呼び出し方（PATCH /v9/projects/:id/branch）を使う。
  *    予告なく使えなくなるおそれがあるので、変わったことを必ず読み直して確かめ、だめなときは Vercel の画面での変え方を案内する。
  */
 export async function changeProdBranch(sb: SupabaseClient, link: VercelLink, before: string, branch: string): Promise<VercelProd> {
-  const read = async () => {
-    const p = await callSaved(sb, link.conn, projectPath(link));
-    const prod = toProd(p);
-    link.prodInfo = prod;
-    await saveInfo(sb, link, { prod_info: prod });
-    return { prod, repo: p?.link?.type === "github" ? `${p.link.org}/${p.link.repo}` : "" };
-  };
-  const now = await read();
-  if (now.repo.toLowerCase() !== link.repo.toLowerCase()) {
-    throw new VercelError("input", `Vercel の「${link.projectName}」は、リポジトリ「${link.repo}」につながっていません。外部連携の「Vercel連携」で、結びつけを確かめてください。`);
-  }
+  const now = await readProjectNow(sb, link);
   if (now.prod.branch !== before) {
     throw new VercelError("changed", `Vercel の設定が、先に「${now.prod.branch ?? "未設定"}」に変わっていました。上書きせずに止めました。画面を読み直してから、もう一度お試しください。`);
   }
@@ -273,7 +279,7 @@ export async function changeProdBranch(sb: SupabaseClient, link: VercelLink, bef
   // 応答が途中で切れても、変わっていることがある。結果は必ず読み直して決める
   let after: VercelProd;
   try {
-    after = (await read()).prod;
+    after = (await readProjectNow(sb, link)).prod;
   } catch (e) {
     throw new VercelError("down", `変わったかどうかを確かめられませんでした。「読み直す」を押して、本番のブランチを確かめてください。（${(e as Error).message}）`);
   }
