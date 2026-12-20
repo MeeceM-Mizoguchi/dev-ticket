@@ -223,6 +223,13 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
     links: [{ from: s.source, into: s.target, number: s.number, pullDown: s.pullDown }], wbs: wbsOf(s.ticketIds),
   });
 
+  // main・production に直接入れた直しで、下の親（main・stg・dev）にまだ入っていないもの。
+  // 上から順に入れる（production → main、main → stg、main → dev）。リポジトリに無い親・もう入っている親は飛ばす
+  const downMissing = parents.filter(p => flow.pullDown.some(x => x.missing.includes(p)));
+  const downLinks = ["main", "stg", "dev"].filter(p => downMissing.includes(p))
+    .map(p => ({ from: p === "main" || !parents.includes("main") ? "production" : "main", into: p, pullDown: true }));
+  const pullDownAll = () => setRequest({ links: downLinks, wbs: wbsOf(flow.pullDown.flatMap(x => x.ticketIds)) });
+
   // ── ドラッグ＆ドロップ ────────────────────────────────────────
   const startDrag = (e: RDragEvent, data: DragData) => {
     setHoverName(null);
@@ -434,6 +441,23 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
         )}
         {perms && !canMerge && <Notice tone="amber">ブランチをマージするには、GitHub の「プルリクエストの作成」と「マージ」の権限が必要です。今は見るだけです。</Notice>}
       </>)}
+
+      {flow.pullDown.length > 0 && downLinks.length > 0 && card(
+        <div data-pull-down="" style={{ display: "flex", alignItems: "center", gap: 12, fontSize: 12, color: C.text }}>
+          <div style={{ flex: 1, minWidth: 0, lineHeight: 1.8 }}>
+            <p style={{ fontWeight: 700 }}>直接入れた直しが、下の親に入っていません</p>
+            {flow.pullDown.map(x => (
+              <p key={x.name} style={{ wordBreak: "break-word" }}>
+                {known(x.ticketIds).map((t, i) => <span key={t.id}>{i > 0 && "・"}<LinkBtn onClick={() => onOpenTicket(t)}>{t.wbs}</LinkBtn></span>)}
+                （<code style={{ fontFamily: MONO }}>{x.into}</code> に直接入れた <a href={x.url} target="_blank" rel="noreferrer" style={{ color: C.blue }}>PR #{x.number}</a>）：
+                <span style={{ color: C.amber }}>{x.missing.join("・")} に入っていません</span>
+              </p>
+            ))}
+            <p style={{ color: C.sub }}>このままだと、次に下から上げたときに、直しが消えたりコンフリクトしたりします。</p>
+          </div>
+          <SmallBtn onClick={pullDownAll} disabled={!canMerge}>下の親に取り込む</SmallBtn>
+        </div>,
+      )}
 
       {stopped.length > 0 && card(<>
         <p style={{ fontSize: 12, fontWeight: 700, color: C.text, marginBottom: 4 }}>止まっているマージ</p>

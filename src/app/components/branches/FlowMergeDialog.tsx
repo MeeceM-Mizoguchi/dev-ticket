@@ -266,7 +266,7 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
                 {via && row("経由", <>{code(via)}（まとめのブランチ）</>)}
                 {row("マージ先", <>{code(finalInto)}{finalInto === flow.prod.branch ? "（本番）" : ""}</>)}
               </>}
-            {row(pullDown ? "直したチケット" : "入るチケット", wbs.join("・") || "—")}
+            {row(pullDown ? "チケット" : "入るチケット", wbs.join("・") || "—")}
           </div>
         )}
 
