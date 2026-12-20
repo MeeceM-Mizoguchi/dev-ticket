@@ -16,7 +16,7 @@ import { GithubIntegrationSetting } from "@/app/components/settings/GithubIntegr
 import { GoogleDriveSetting } from "@/app/components/settings/GoogleDriveSetting";
 import { InfraSetting } from "@/app/components/settings/InfraSetting";
 import { MemberSlackDialog } from "@/app/components/settings/MemberSlackDialog";
-import { OrgWideNote, PanelHead } from "@/app/components/settings/parts";
+import { PanelHead } from "@/app/components/settings/parts";
 import { SlackNotificationSetting } from "@/app/components/settings/SlackNotificationSetting";
 import { useIsMobile } from "@/app/components/ui/use-mobile";
 import { projectSettingsPath, type ProjectSettingsItem, type SettingsNotice } from "@/app/lib/projectSettingsLink";
@@ -132,8 +132,7 @@ export function ProjectSettingsDialog({ project, initialItem = "basic", notice: 
       case "files": return <>
         <PanelHead title="ファイル保存先" desc="ファイルボックスから作る Googleスプレッドシート／ドキュメント／スライドの保存先を設定します"
           save={canEdit ? "保存先は、［保存する］を押すと保存します" : undefined} />
-        <OrgWideNote what="Googleドライブの保存先" />
-        <GoogleDriveSetting isAdmin={canEdit} orgId={orgId} returnPath={projectSettingsPath(slug, "files")} onDirtyChange={v => markDirty("files", v)} />
+        <GoogleDriveSetting isAdmin={canEdit} projectId={project.id} returnPath={projectSettingsPath(slug, "files")} onDirtyChange={v => markDirty("files", v)} />
         <div style={{ ...sideBox, background: "#FFFBEB", borderColor: "#FDE68A" }}>
           <p style={{ fontSize: 12, fontWeight: 700, color: "#92400E", marginBottom: 4 }}>データの置き場所</p>
           <p style={{ fontSize: 12, color: "#92400E", lineHeight: 1.7 }}>

@@ -6,6 +6,10 @@ import {
 } from "../_lib/fileAccess.js";
 import { fileQuotaBlocker } from "../_lib/fileQuota.js";
 import { googleExportPlan, textFromGoogleExport, saveFileText } from "../_lib/fileText.js";
+import {
+  canSetDestination, driveConfig, orgConfig, projectOwnConfig, publicConfig, toColumns,
+  type DriveConfig, type OrgConfig,
+} from "../_lib/driveDestination.js";
 
 // Googleドライブ連携（ファイルボックス）
 // 設計: docs/google-drive-integration-design.md
@@ -52,6 +56,8 @@ import { googleExportPlan, textFromGoogleExport, saveFileText } from "../_lib/fi
 //   POST /api/google/extract-text     { fileId }                          → { ok, skipped?, error? }（ENHA2-056 高度検索）
 //   POST /api/google/resolve-folder   { folderId }                        → { id, name, driveId }
 //   POST /api/google/test-connection  { folderId }                        → { ok } / 400
+//   POST /api/google/destination      { projectId }                       → { ready, org, project, inheriting, ... }（KAIZEN202612-051）
+//   POST /api/google/save-destination { projectId, scope, mode, folderId?, before } → destination と同じ形
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const REVOKE_URL = "https://oauth2.googleapis.com/revoke";
@@ -374,7 +380,7 @@ function projectFolderName(projectName: unknown): string {
 
 /**
  * フォルダIDを覚える単位。
- *   shared_drive … 組織で1つ。保存先フォルダの設定を変えたら別の置き場所として扱う（古い場所の ID を使わない）
+ *   shared_drive … 保存先フォルダごとに1つ。保存先フォルダの設定を変えたら別の置き場所として扱う（古い場所の ID を使わない）
  *   my_drive     … 人ごと。フォルダはファイルを作った人それぞれのマイドライブにある
  */
 function folderScopeKey(cfg: OrgConfig, userId: string): string {
@@ -733,13 +739,6 @@ function sanitizeFileName(name: string): string {
   return name.replace(/[\\/:*?"<>|\x00-\x1f]/g, "").trim().replace(/^\.+/, "").slice(0, 200).trim();
 }
 
-type OrgConfig = {
-  mode: string;
-  sharedDriveId: string | null;
-  sharedFolderId: string | null;
-  sharedDriveName: string | null;
-};
-
 /**
  * DevTicket 側の置き場所（フォルダ）を検証する。
  * 他プロジェクトのフォルダや、フォルダでない行を親に指定させない。
@@ -805,20 +804,6 @@ async function collectDriveDescendants(
   return out;
 }
 
-/** 組織の連携設定を引く */
-async function orgConfig(sb: SupabaseClient, orgId: string | null): Promise<OrgConfig> {
-  const empty: OrgConfig = { mode: "off", sharedDriveId: null, sharedFolderId: null, sharedDriveName: null };
-  if (!orgId) return empty;
-  const { data } = await sb.from("organizations")
-    .select("google_drive_mode, google_shared_drive_id, google_shared_folder_id, google_shared_drive_name")
-    .eq("id", orgId).maybeSingle();
-  return {
-    mode: String(data?.google_drive_mode ?? "off"),
-    sharedDriveId: (data?.google_shared_drive_id as string | null) ?? null,
-    sharedFolderId: (data?.google_shared_folder_id as string | null) ?? null,
-    sharedDriveName: (data?.google_shared_drive_name as string | null) ?? null,
-  };
-}
 
 // ── 共有ドライブの代行 ──────────────────────────────────────
 // drive.file スコープでは、トークンから触れるのは「その人がこのアプリで作った／Picker で選んだ」
@@ -833,61 +818,91 @@ async function orgConfig(sb: SupabaseClient, orgId: string | null): Promise<OrgC
 //
 // ★ 呼ぶ前に必ず isMember を通すこと。代行は「プロジェクトのメンバーの操作」であることが前提。
 // ★ my_drive では代行しない。個人のドライブに他人のトークンで書き込むことになるため。
+//
+// KAIZEN202612-051 保存先はプロジェクトごとに変えられ、選ぶのは管理者ロールの人とは限らない。
+// 代行する人は「保存先を選んだ人 → 組織の管理者」の順に探す。
+// また、保存先を変える前に共有ドライブへ保存したファイルは、今の保存先が共有ドライブでなくても代行で触る（existing）。
 const MAX_DELEGATES = 5;
+
+/** 代行できる人を、試す順に並べる（連携していない人も含む） */
+function delegateIds(cfg: DriveConfig, people: { id: unknown; role: unknown }[]): string[] {
+  // 組織の管理者を先に試す（owner は運営の立場で設定していることがある）
+  const admins = people.filter(r => r.role === "admin" || r.role === "owner")
+    .sort((a, b) => (a.role === "admin" ? 0 : 1) - (b.role === "admin" ? 0 : 1)).map(r => String(r.id));
+  const known = new Set(people.map(r => String(r.id)));
+  return [...new Set([...cfg.setters.filter(id => known.has(id)), ...admins])];
+}
+
+/** 代行の候補になる人：組織の人と、保存先を選んだ運営の人（別の組織へ移った人は含めない） */
+async function delegatePeople(sb: SupabaseClient, cfg: DriveConfig): Promise<{ id: string; name: string; role: string }[]> {
+  if (!cfg.orgId) return [];
+  const { data: inOrg } = await sb.from("profiles")
+    .select("id, name, role").eq("organization_id", cfg.orgId).order("id", { ascending: true });
+  const people = (inOrg ?? []).map(r => ({ id: String(r.id), name: String(r.name), role: String(r.role) }));
+  const others = cfg.setters.filter(id => !people.some(p => p.id === id));
+  if (others.length === 0) return people;
+  const { data: owners } = await sb.from("profiles").select("id, name, role").in("id", others).eq("role", "owner")
+    .order("id", { ascending: true });
+  return [...people, ...(owners ?? []).map(r => ({ id: String(r.id), name: "", role: "owner" }))];
+}
 
 type DriveActor = { accessToken: string; email: string };
 
+/** @param existing 前に保存したファイルの操作か。新しく作る・送るときは false（今の保存先だけを見る） */
 async function driveActors(
-  sb: SupabaseClient, profile: { id: string; google_email?: string | null }, cfg: OrgConfig, orgId: string | null,
+  sb: SupabaseClient, profile: { id: string; google_email?: string | null }, cfg: DriveConfig, existing = false,
 ) {
+  const delegated = existing ? cfg.everShared : cfg.mode === "shared_drive";
   // 本人が未連携なら、ここで従来どおり 428（連携してください）を返す
   const self: DriveActor = {
     accessToken: await getAccessToken(sb, profile.id), email: String(profile.google_email ?? ""),
   };
-  let candidates: { id: string; email: string }[] | null = null;
-  const tokens = new Map<string, DriveActor | null>();
+  // 何件か同時に試すこと（sync-names）があるので、読み終わるのを全員が待てるように Promise のまま覚えておく
+  let candidates: Promise<{ id: string; email: string }[]> | null = null;
+  const tokens = new Map<string, Promise<DriveActor | null>>();
 
-  // 保存先フォルダを選べるのは管理者だけ（resolve-folder / test-connection）なので、代行者も管理者に絞る
-  const loadCandidates = async () => {
-    if (candidates) return candidates;
-    candidates = [];
-    if (cfg.mode !== "shared_drive" || !orgId) return candidates;
-    const { data: admins } = await sb.from("profiles")
-      .select("id, role").eq("organization_id", orgId).in("role", ["admin", "owner"])
-      .order("id", { ascending: true });
-    const ids = (admins ?? [])
-      .filter(r => String(r.id) !== profile.id)
-      // 組織の管理者を先に試す（owner は運営の立場で設定していることがある）
-      .sort((a, b) => (a.role === "admin" ? 0 : 1) - (b.role === "admin" ? 0 : 1))
-      .map(r => String(r.id));
-    if (ids.length === 0) return candidates;
+  // 保存先フォルダを選べる人だけが保存先を見られるので、代行者もその人たちに絞る
+  const loadCandidates = () => (candidates ??= readCandidates());
+  const readCandidates = async (): Promise<{ id: string; email: string }[]> => {
+    if (!delegated) return [];
+    const ids = delegateIds(cfg, await delegatePeople(sb, cfg)).filter(id => id !== profile.id);
+    if (ids.length === 0) return [];
     const { data: rows } = await sb.from("google_drive_tokens")
       .select("user_id, google_email").in("user_id", ids);
     const emailById = new Map((rows ?? []).map(r => [String(r.user_id), String(r.google_email ?? "")]));
-    candidates = ids.filter(id => emailById.has(id)).slice(0, MAX_DELEGATES)
+    return ids.filter(id => emailById.has(id)).slice(0, MAX_DELEGATES)
       .map(id => ({ id, email: emailById.get(id) as string }));
-    return candidates;
   };
 
-  const delegate = async (c: { id: string; email: string }): Promise<DriveActor | null> => {
-    if (!tokens.has(c.id)) {
+  const delegate = (c: { id: string; email: string }): Promise<DriveActor | null> => {
+    let token = tokens.get(c.id);
+    if (!token) {
       // 連携が切れている管理者は飛ばす（本人の操作を管理者側の事情で止めない）
-      const accessToken = await getAccessToken(sb, c.id).catch(() => "");
-      tokens.set(c.id, accessToken ? { accessToken, email: c.email } : null);
+      token = getAccessToken(sb, c.id)
+        .then(accessToken => (accessToken ? { accessToken, email: c.email } : null), () => null);
+      tokens.set(c.id, token);
     }
-    return tokens.get(c.id) ?? null;
+    return token;
   };
 
-  /** 本人 → 管理者 の順に fn を試す（管理者は共有ドライブ運用のときだけ）。404 以外の失敗はそのまま投げる */
-  const run = async function run<T>(fn: (actor: DriveActor) => Promise<T>): Promise<T> {
+  /**
+   * 本人 → 代行する人 の順に fn を試す（代行は共有ドライブ運用のときだけ）。404 以外の失敗はそのまま投げる。
+   * fileId … 操作するファイル。保存先を変えたことがあると、個人のドライブのファイルが混ざっていることがあるので、
+   *          代行する前に共有ドライブのファイルかを確かめる（他人のトークンで個人のドライブを書き換えないため）
+   */
+  const run = async function run<T>(fn: (actor: DriveActor) => Promise<T>, fileId?: string): Promise<T> {
     try {
       return await fn(self);
     } catch (e) {
-      if (!(e instanceof HttpError) || e.status !== 404 || cfg.mode !== "shared_drive") throw e;
+      if (!(e instanceof HttpError) || e.status !== 404 || !delegated) throw e;
       for (const c of await loadCandidates()) {
         const actor = await delegate(c);
         if (!actor) continue;
         try {
+          if (fileId && cfg.changedAt) {
+            const at = await drive(actor.accessToken, `/files/${encodeURIComponent(fileId)}?supportsAllDrives=true&fields=driveId`);
+            if (!at?.driveId) continue;
+          }
           return await fn(actor);
         } catch (e2) {
           if (e2 instanceof HttpError && e2.status === 404) continue;
@@ -901,14 +916,70 @@ async function driveActors(
   return Object.assign(run, { self });
 }
 
-/** プロジェクトが属する組織の driveActors を作る（ファイル単位の操作用） */
+/** プロジェクトの driveActors を作る（今あるファイルの操作用） */
 async function driveActorsForProject(
   sb: SupabaseClient, profile: { id: string; google_email?: string | null }, projectId: string,
 ) {
-  const { data: project } = await sb.from("projects")
-    .select("organization_id").eq("id", projectId).maybeSingle();
-  const orgId = project?.organization_id ? String(project.organization_id) : null;
-  return driveActors(sb, profile, await orgConfig(sb, orgId), orgId);
+  return driveActors(sb, profile, await driveConfig(sb, projectId), true);
+}
+
+/**
+ * 保存先のフォルダに、実際に「作る」「配る」まで試す。後片付けまでして初めて成功と見なす。
+ * 設定だけ保存できて誰もファイルを開けない、という状態を本番で作らないための関門。
+ */
+async function testFolder(
+  sb: SupabaseClient, accessToken: string, folderId: string,
+  project: { organization_id: string | null; members: string[] | null } | null, selfEmail: unknown,
+): Promise<string | null> {
+  let fileId = "";
+  try {
+    const created = await drive(accessToken, "/files?supportsAllDrives=true&fields=id", {
+      method: "POST",
+      body: { name: "DevTicket 接続テスト", mimeType: MIME.spreadsheet, parents: [folderId] },
+    });
+    fileId = String(created?.id ?? "");
+    if (!fileId) throw new HttpError(502, "テストファイルを作成できませんでした");
+
+    // 「作れる」だけでは不十分。外部共有が管理者設定で止められていると、
+    // 作れるのに配れない＝誰も開けない状態になる。配布まで試す。
+    const people = project ? await projectMemberEmails(sb, project) : [];
+    const other = people.find(p => p.email.toLowerCase() !== String(selfEmail ?? "").toLowerCase());
+    if (other) {
+      await drive(accessToken,
+        `/files/${encodeURIComponent(fileId)}/permissions?supportsAllDrives=true&sendNotificationEmail=false`,
+        { method: "POST", body: { type: "user", role: "writer", emailAddress: other.email } });
+    }
+    return other?.name ?? null;
+  } finally {
+    // 成否に関わらずテストファイルは残さない
+    if (fileId) {
+      await drive(accessToken, `/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`, { method: "DELETE" })
+        .catch(() => undefined);
+    }
+  }
+}
+
+/** Picker で選ばれた ID が、共有ドライブの中のフォルダかを確かめる */
+async function sharedFolderInfo(accessToken: string, folderId: string): Promise<{ id: string; name: string; driveId: string }> {
+  const info = await drive(accessToken,
+    `/files/${encodeURIComponent(folderId)}?supportsAllDrives=true&fields=id,name,mimeType,driveId`);
+  if (info?.mimeType !== FOLDER_MIME) throw new HttpError(400, "フォルダを選択してください");
+  // マイドライブのフォルダを選ばれた場合。共有ドライブ運用の意味が無くなるので弾く
+  if (!info?.driveId) throw new HttpError(400, "共有ドライブの中のフォルダを選択してください（マイドライブのフォルダは使えません）");
+  return { id: String(info.id), name: String(info.name), driveId: String(info.driveId) };
+}
+
+/** 「ファイル保存先」の画面に出す、組織とプロジェクトの保存先 */
+async function destinationState(sb: SupabaseClient, projectId: string) {
+  const { ready, orgId, own } = await projectOwnConfig(sb, projectId);
+  const org = await orgConfig(sb, orgId);
+  // 組織の保存先を変えると効くプロジェクトの数
+  let inheriting = 0;
+  if (orgId) {
+    const { data } = await sb.from("projects").select("*").eq("organization_id", orgId).order("id", { ascending: true });
+    inheriting = (data ?? []).filter(p => !p.google_drive_mode).length;
+  }
+  return { ready, hasOrg: !!orgId, org: publicConfig(org), project: own ? publicConfig(own) : null, inheriting };
 }
 
 // ── 紐づけたGoogleアカウントへの権限付与（grant-self / ensure-access 共通） ──
@@ -927,20 +998,16 @@ type GrantContext = {
 };
 
 async function grantContext(
-  sb: SupabaseClient, orgId: string, cfg: OrgConfig, selfId: string,
+  sb: SupabaseClient, cfg: DriveConfig, selfId: string,
 ): Promise<GrantContext> {
-  // 作成者（uploaded_by は名前）→ id、と管理者の一覧。トークンを持つ人だけ候補にする
-  const { data: people } = await sb.from("profiles")
-    .select("id, name, role").eq("organization_id", orgId).order("id", { ascending: true });
+  // 作成者（uploaded_by は名前）→ id、と代行できる人の一覧。トークンを持つ人だけ候補にする
+  const people = await delegatePeople(sb, cfg);
   const { data: tokenRows } = await sb.from("google_drive_tokens")
-    .select("user_id").in("user_id", (people ?? []).map(r => String(r.id)));
+    .select("user_id").in("user_id", people.map(r => r.id));
   const hasToken = new Set((tokenRows ?? []).map(r => String(r.user_id)));
-  const idByName = new Map((people ?? []).map(r => [String(r.name), String(r.id)]));
-  const admins = cfg.mode === "shared_drive"
-    ? (people ?? [])
-      .filter(r => (r.role === "admin" || r.role === "owner") && hasToken.has(String(r.id)))
-      .sort((a, b) => (a.role === "admin" ? 0 : 1) - (b.role === "admin" ? 0 : 1))
-      .slice(0, MAX_DELEGATES).map(r => String(r.id))
+  const idByName = new Map(people.filter(r => r.name).map(r => [r.name, r.id]));
+  const admins = cfg.everShared
+    ? delegateIds(cfg, people).filter(id => hasToken.has(id)).slice(0, MAX_DELEGATES)
     : [];
 
   const tokens = new Map<string, string>();
@@ -1170,20 +1237,101 @@ export default async function handler(req: any, res: any) {
       const { data: token } = await sb.from("google_drive_tokens")
         .select("google_email").eq("user_id", profile.id).maybeSingle();
 
-      // プロジェクト指定があれば、その所属組織の設定を返す（別組織のPJを見ているケースがあるため）
-      let orgId = String(profile.organization_id ?? "");
+      // プロジェクト指定があれば、そのプロジェクトの保存先を返す（別組織のPJを見ているケースがあるため）
       const projectId = String(body.projectId ?? "");
-      if (projectId) {
-        const { data: p } = await sb.from("projects").select("organization_id").eq("id", projectId).maybeSingle();
-        if (p?.organization_id) orgId = String(p.organization_id);
-      }
-      const cfg = await orgConfig(sb, orgId || null);
+      const cfg = projectId && await isMember(sb, projectId, profile)
+        ? await driveConfig(sb, projectId)
+        : await orgConfig(sb, profile.organization_id ? String(profile.organization_id) : null);
       return res.json({
         connected: !!token,
         googleEmail: token?.google_email ?? null,
         configured: !!process.env.GOOGLE_CLIENT_ID,
-        ...cfg,
+        ...publicConfig(cfg),
       });
+    }
+
+    // ── ファイルの保存先（プロジェクトの「設定」の「ファイル保存先」） ──
+    if (action === "destination") {
+      const projectId = String(body.projectId ?? "");
+      if (!projectId) return res.status(400).json({ error: "projectId が必要です" });
+      if (!(await isMember(sb, projectId, profile))) return res.status(403).json({ error: "Forbidden" });
+      const { data: token } = await sb.from("google_drive_tokens")
+        .select("google_email").eq("user_id", profile.id).maybeSingle();
+      return res.json({
+        connected: !!token,
+        googleEmail: token?.google_email ?? null,
+        configured: !!process.env.GOOGLE_CLIENT_ID,
+        ...await destinationState(sb, projectId),
+      });
+    }
+
+    // ── 保存先を変える（KAIZEN202612-051） ──────────────────
+    // scope: project … このプロジェクトだけ（mode: inherit で「組織の設定を使う」に戻す）
+    //        org     … 組織の設定（引き継いでいるプロジェクトすべてに効く）
+    // 今あるファイルには触らない。これから追加するファイルの置き場所だけが変わる。
+    if (action === "save-destination") {
+      const projectId = String(body.projectId ?? "");
+      const forOrg = body.scope === "org";
+      const mode = String(body.mode ?? "");
+      const modes = ["off", "shared_drive", "my_drive", ...(forOrg ? [] : ["inherit"])];
+      if (!projectId || (!forOrg && body.scope !== "project") || !modes.includes(mode)) {
+        return res.status(400).json({ error: "保存先の指定が正しくありません" });
+      }
+      if (!(await isMember(sb, projectId, profile))) return res.status(403).json({ error: "Forbidden" });
+      if (!(await canSetDestination(sb, profile.role))) {
+        return res.status(403).json({ error: "ファイルの保存先を変える権限がありません" });
+      }
+      const { ready, orgId, own } = await projectOwnConfig(sb, projectId);
+      if (forOrg && !orgId) return res.status(400).json({ error: "組織が見つかりません" });
+      // 別の組織のプロジェクトに入っていても、その組織の設定までは変えさせない
+      if (profile.role !== "owner" && orgId !== String(profile.organization_id ?? "")) {
+        return res.status(403).json({ error: "ファイルの保存先を変える権限がありません" });
+      }
+      if (!forOrg && !ready) {
+        return res.status(409).json({ error: "プロジェクトごとの保存先の準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください" });
+      }
+
+      // 画面を開いたあとに、ほかの人が変えていないか
+      const org = await orgConfig(sb, orgId);
+      const now = forOrg ? org : own;
+      const before = (body.before ?? {}) as { mode?: unknown; folderId?: unknown };
+      if (String(before.mode ?? "") !== (now?.mode ?? "inherit") || String(before.folderId ?? "") !== String(now?.sharedFolderId ?? "")) {
+        return res.status(409).json({ error: "ほかの人が保存先を変えました。今の設定を確かめてから、もう一度お試しください" });
+      }
+
+      let next: OrgConfig = { mode, sharedDriveId: null, sharedFolderId: null, sharedDriveName: null };
+      if (mode === "shared_drive") {
+        const folderId = String(body.folderId ?? "");
+        if (!folderId) return res.status(400).json({ error: "保存先フォルダを選択してください" });
+        const accessToken = await getAccessToken(sb, profile.id);
+        const info = await sharedFolderInfo(accessToken, folderId);
+        const { data: project } = await sb.from("projects").select("organization_id, members").eq("id", projectId).maybeSingle();
+        await testFolder(sb, accessToken, info.id, project as { organization_id: string | null; members: string[] | null } | null, profile.google_email);
+        next = { mode, sharedDriveId: info.driveId, sharedFolderId: info.id, sharedDriveName: info.name };
+      }
+
+      const inherit = mode === "inherit";
+      const columns = inherit
+        ? { google_drive_mode: null, google_shared_drive_id: null, google_shared_folder_id: null, google_shared_drive_name: null }
+        : toColumns(next);
+      // 変えた記録を先に残す。記録だけ残って保存に失敗しても、前のファイルを個別に確かめるようになるだけで害は無い。
+      // 逆（保存だけ成功）だと、前の場所のファイルが「削除済み」に見えてしまう
+      if (ready) {
+        const effective = forOrg ? org : own ?? org;
+        const after = inherit ? org : next;
+        const { error: logErr } = await sb.from("google_drive_destination_logs").insert({
+          organization_id: orgId, project_id: forOrg ? null : projectId, mode,
+          folder_id: after.sharedFolderId, drive_id: after.sharedDriveId, folder_name: after.sharedDriveName,
+          prev_mode: effective.mode, prev_folder_id: effective.sharedFolderId, prev_drive_id: effective.sharedDriveId,
+          set_by: profile.id, set_by_name: String(profile.name ?? ""),
+        });
+        if (logErr) throw new HttpError(500, `保存先を変えた記録を残せなかったため、変えていません（${logErr.message}）`);
+      }
+      const { error: saveErr } = forOrg
+        ? await sb.from("organizations").update(columns).eq("id", orgId as string)
+        : await sb.from("projects").update(columns).eq("id", projectId);
+      if (saveErr) throw new HttpError(500, `保存できませんでした（${saveErr.message}）`);
+      return res.json(await destinationState(sb, projectId));
     }
 
     // ── 連携の解除 ────────────────────────────────────────
@@ -1226,62 +1374,25 @@ export default async function handler(req: any, res: any) {
     if (action === "resolve-folder") {
       const folderId = String(body.folderId ?? "");
       if (!folderId) return res.status(400).json({ error: "folderId が必要です" });
-      if (profile.role !== "owner" && profile.role !== "admin") {
-        return res.status(403).json({ error: "管理者のみ実行できます" });
+      if (!(await canSetDestination(sb, profile.role))) {
+        return res.status(403).json({ error: "ファイルの保存先を変える権限がありません" });
       }
-
-      const accessToken = await getAccessToken(sb, profile.id);
-      const info = await drive(accessToken,
-        `/files/${encodeURIComponent(folderId)}?supportsAllDrives=true&fields=id,name,mimeType,driveId`);
-      if (info?.mimeType !== FOLDER_MIME) {
-        return res.status(400).json({ error: "フォルダを選択してください" });
-      }
-      if (!info?.driveId) {
-        // マイドライブのフォルダを選ばれた場合。共有ドライブ運用の意味が無くなるので弾く
-        return res.status(400).json({ error: "共有ドライブの中のフォルダを選択してください（マイドライブのフォルダは使えません）" });
-      }
-      return res.json({ id: String(info.id), name: String(info.name), driveId: String(info.driveId) });
+      return res.json(await sharedFolderInfo(await getAccessToken(sb, profile.id), folderId));
     }
 
-    // ── 接続テスト（組織設定の保存前に必ず通す） ──────────
-    // 設定だけ保存できて誰もファイルを開けない、という状態を本番で作らないための関門。
-    // 実際に「作る」「配る」まで試し、後片付けまでして初めて成功と見なす。
+    // ── 接続テスト ────────────────────────────────────────
+    // 今の画面は save-destination の中で試す。更新前から開いたままの画面のために残している。
     if (action === "test-connection") {
       const folderId = String(body.folderId ?? "");
       if (!folderId) return res.status(400).json({ error: "保存先フォルダが選択されていません" });
-      if (profile.role !== "owner" && profile.role !== "admin") {
-        return res.status(403).json({ error: "管理者のみ実行できます" });
+      if (!(await canSetDestination(sb, profile.role))) {
+        return res.status(403).json({ error: "ファイルの保存先を変える権限がありません" });
       }
-
-      const accessToken = await getAccessToken(sb, profile.id);
-      let fileId = "";
-      try {
-        const created = await drive(accessToken, "/files?supportsAllDrives=true&fields=id", {
-          method: "POST",
-          body: { name: "DevTicket 接続テスト", mimeType: MIME.spreadsheet, parents: [folderId] },
-        });
-        fileId = String(created?.id ?? "");
-        if (!fileId) throw new HttpError(502, "テストファイルを作成できませんでした");
-
-        // 「作れる」だけでは不十分。外部共有が管理者設定で止められていると、
-        // 作れるのに配れない＝誰も開けない状態になる。配布まで試す。
-        const { data: proj } = await sb.from("projects")
-          .select("organization_id, members").eq("organization_id", profile.organization_id).limit(1).maybeSingle();
-        const people = proj ? await projectMemberEmails(sb, proj as any) : [];
-        const other = people.find(p => p.email.toLowerCase() !== String(profile.google_email ?? "").toLowerCase());
-        if (other) {
-          await drive(accessToken,
-            `/files/${encodeURIComponent(fileId)}/permissions?supportsAllDrives=true&sendNotificationEmail=false`,
-            { method: "POST", body: { type: "user", role: "writer", emailAddress: other.email } });
-        }
-        return res.json({ ok: true, sharedTo: other?.name ?? null });
-      } finally {
-        // 成否に関わらずテストファイルは残さない
-        if (fileId) {
-          await drive(accessToken, `/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`, { method: "DELETE" })
-            .catch(() => undefined);
-        }
-      }
+      const { data: proj } = await sb.from("projects")
+        .select("organization_id, members").eq("organization_id", profile.organization_id)
+        .order("created_at", { ascending: true }).order("id", { ascending: true }).limit(1).maybeSingle();
+      const sharedTo = await testFolder(sb, await getAccessToken(sb, profile.id), folderId, proj as any, profile.google_email);
+      return res.json({ ok: true, sharedTo });
     }
 
     // ── 新規作成 ──────────────────────────────────────────
@@ -1296,8 +1407,8 @@ export default async function handler(req: any, res: any) {
         .select("id, name, organization_id, members").eq("id", projectId).maybeSingle();
       if (!project) return res.status(404).json({ error: "プロジェクトが見つかりません" });
 
-      const cfg = await orgConfig(sb, project.organization_id ? String(project.organization_id) : null);
-      if (cfg.mode === "off") return res.status(403).json({ error: "この組織ではGoogleドライブ連携が有効になっていません" });
+      const cfg = await driveConfig(sb, String(project.id));
+      if (cfg.mode === "off") return res.status(403).json({ error: "このプロジェクトではGoogleドライブ連携が有効になっていません" });
       if (cfg.mode === "shared_drive" && !cfg.sharedFolderId) {
         return res.status(400).json({ error: "保存先フォルダが設定されていません。プロジェクトの「設定」の「ファイル保存先」を確認してください" });
       }
@@ -1305,7 +1416,7 @@ export default async function handler(req: any, res: any) {
       const parentId = await resolveParent(sb, projectId, body.parentId ?? null);
       if (parentId === false) return res.status(400).json({ error: "保存先のフォルダが見つかりません" });
 
-      const run = await driveActors(sb, profile, cfg, project.organization_id ? String(project.organization_id) : null);
+      const run = await driveActors(sb, profile, cfg);
       const { actor, folderId } = await run(async a =>
         ({ actor: a, folderId: await resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id) }));
       const accessToken = actor.accessToken;
@@ -1389,8 +1500,8 @@ export default async function handler(req: any, res: any) {
         .select("id, name, organization_id, members").eq("id", projectId).maybeSingle();
       if (!project) return res.status(404).json({ error: "プロジェクトが見つかりません" });
 
-      const cfg = await orgConfig(sb, project.organization_id ? String(project.organization_id) : null);
-      if (cfg.mode === "off") return res.status(403).json({ error: "この組織ではGoogleドライブ連携が有効になっていません" });
+      const cfg = await driveConfig(sb, String(project.id));
+      if (cfg.mode === "off") return res.status(403).json({ error: "このプロジェクトではGoogleドライブ連携が有効になっていません" });
       if (cfg.mode === "shared_drive" && !cfg.sharedFolderId) {
         return res.status(400).json({ error: "保存先フォルダが設定されていません。プロジェクトの「設定」の「ファイル保存先」を確認してください" });
       }
@@ -1403,7 +1514,7 @@ export default async function handler(req: any, res: any) {
       if (dlErr || !blob) throw new HttpError(502, "アップロードしたファイルを読み出せませんでした");
       const bytes = Buffer.from(await blob.arrayBuffer());
 
-      const run = await driveActors(sb, profile, cfg, project.organization_id ? String(project.organization_id) : null);
+      const run = await driveActors(sb, profile, cfg);
       const { actor, folderId } = await run(async a =>
         ({ actor: a, folderId: await resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id) }));
       const accessToken = actor.accessToken;
@@ -1485,8 +1596,8 @@ export default async function handler(req: any, res: any) {
         .select("id, name, organization_id, members").eq("id", src.project_id).maybeSingle();
       if (!project) return res.status(404).json({ error: "プロジェクトが見つかりません" });
 
-      const cfg = await orgConfig(sb, project.organization_id ? String(project.organization_id) : null);
-      if (cfg.mode === "off") return res.status(403).json({ error: "この組織ではGoogleドライブ連携が有効になっていません" });
+      const cfg = await driveConfig(sb, String(project.id));
+      if (cfg.mode === "off") return res.status(403).json({ error: "このプロジェクトではGoogleドライブ連携が有効になっていません" });
       if (cfg.mode === "shared_drive" && !cfg.sharedFolderId) {
         return res.status(400).json({ error: "保存先フォルダが設定されていません。プロジェクトの「設定」の「ファイル保存先」を確認してください" });
       }
@@ -1495,7 +1606,7 @@ export default async function handler(req: any, res: any) {
       if (dlErr || !blob) throw new HttpError(502, "ファイルを読み出せませんでした");
       const bytes = Buffer.from(await blob.arrayBuffer());
 
-      const run = await driveActors(sb, profile, cfg, project.organization_id ? String(project.organization_id) : null);
+      const run = await driveActors(sb, profile, cfg);
       const { actor, folderId } = await run(async a =>
         ({ actor: a, folderId: await resolveTargetFolder(sb, a.accessToken, cfg, project, profile.id) }));
       const accessToken = actor.accessToken;
@@ -1573,17 +1684,14 @@ export default async function handler(req: any, res: any) {
         return res.status(400).json({ error: "スプレッドシート・ドキュメント・スライド以外のファイルは変換できません" });
       }
 
-      const { data: project } = await sb.from("projects")
-        .select("organization_id").eq("id", String(src.project_id)).maybeSingle();
-      const orgId = project?.organization_id ? String(project.organization_id) : "";
-      const cfg = await orgConfig(sb, orgId || null);
-      if (!orgId || cfg.mode === "off") {
-        return res.status(403).json({ error: "この組織ではGoogleドライブ連携が有効になっていません" });
+      const cfg = await driveConfig(sb, String(src.project_id));
+      if (!cfg.orgId || !cfg.usable) {
+        return res.status(403).json({ error: "このプロジェクトではGoogleドライブ連携が有効になっていません" });
       }
 
       const exportMime = GOOGLE_EXPORT[kind];
       const exportPath = `/files/${encodeURIComponent(String(src.external_id))}/export?mimeType=${encodeURIComponent(exportMime)}`;
-      const ctx = await grantContext(sb, orgId, cfg, profile.id);
+      const ctx = await grantContext(sb, cfg, profile.id);
       const bytes = await readDriveFile(ctx, String(src.uploaded_by ?? ""), exportPath, "Office形式に変換");
 
       // Office文書は storage に実体を持つので、容量の上限を見る（Googleファイルのままなら使わない）
@@ -1655,16 +1763,13 @@ export default async function handler(req: any, res: any) {
         return res.status(400).json({ error: "この形式は書き出せません" });
       }
 
-      const { data: project } = await sb.from("projects")
-        .select("organization_id").eq("id", String(src.project_id)).maybeSingle();
-      const orgId = project?.organization_id ? String(project.organization_id) : "";
-      const cfg = await orgConfig(sb, orgId || null);
-      if (!orgId || cfg.mode === "off") {
-        return res.status(403).json({ error: "この組織ではGoogleドライブ連携が有効になっていません" });
+      const cfg = await driveConfig(sb, String(src.project_id));
+      if (!cfg.orgId || !cfg.usable) {
+        return res.status(403).json({ error: "このプロジェクトではGoogleドライブ連携が有効になっていません" });
       }
 
       const gid = encodeURIComponent(String(src.external_id));
-      const ctx = await grantContext(sb, orgId, cfg, profile.id);
+      const ctx = await grantContext(sb, cfg, profile.id);
       const bytes = await readDriveFile(ctx, String(src.uploaded_by ?? ""),
         kind ? `/files/${gid}/export?mimeType=${encodeURIComponent(GOOGLE_EXPORT[kind])}` : `/files/${gid}?alt=media&supportsAllDrives=true`,
         "ダウンロード");
@@ -1747,8 +1852,8 @@ export default async function handler(req: any, res: any) {
         .select("id, name, organization_id, members").eq("id", projectId).maybeSingle();
       if (!project) return res.status(404).json({ error: "プロジェクトが見つかりません" });
 
-      const cfg = await orgConfig(sb, project.organization_id ? String(project.organization_id) : null);
-      if (cfg.mode === "off") return res.status(403).json({ error: "この組織ではGoogleドライブ連携が有効になっていません" });
+      const cfg = await driveConfig(sb, String(project.id));
+      if (cfg.mode === "off") return res.status(403).json({ error: "このプロジェクトではGoogleドライブ連携が有効になっていません" });
       if (cfg.mode === "shared_drive" && !cfg.sharedFolderId) {
         return res.status(400).json({ error: "保存先フォルダが設定されていません。プロジェクトの「設定」の「ファイル保存先」を確認してください" });
       }
@@ -1761,7 +1866,7 @@ export default async function handler(req: any, res: any) {
       //   ・共有ドライブの保存先フォルダ … 保存先を Picker で選んだ管理者のトークンでしか見えないことがある
       //     （BRU18-003 と同じ。driveActors で本人 → 管理者の順に試す）
       //   本人から保存先が見えないと、以前は保存先を探す段階の 404 で全件失敗していた。
-      const run = await driveActors(sb, profile, cfg, project.organization_id ? String(project.organization_id) : null);
+      const run = await driveActors(sb, profile, cfg);
       const self = run.self;
       const accessToken = self.accessToken;
       const { actor: dest, folderId } = await run(async a =>
@@ -1944,8 +2049,8 @@ export default async function handler(req: any, res: any) {
         .select("id, name, organization_id").eq("id", projectId).maybeSingle();
       if (!project) return res.status(404).json({ error: "プロジェクトが見つかりません" });
 
-      const cfg = await orgConfig(sb, project.organization_id ? String(project.organization_id) : null);
-      if (cfg.mode === "off") return res.json({ renamed: [], missing: [], skipped: true });
+      const cfg = await driveConfig(sb, String(project.id));
+      if (!cfg.usable) return res.json({ renamed: [], missing: [], skipped: true });
 
       // Googleを連携していない人が見ているときは何もしない。
       // 連携済みの誰かが開いたときに揃うので、ここで止めても実害は無い。
@@ -1959,50 +2064,95 @@ export default async function handler(req: any, res: any) {
       // KAIZEN2611-024 共有ドライブ運用では、Googleのファイルはファイルボックスのフォルダに対応する
       // Drive のフォルダ（写し）の中にもある。プロジェクトのフォルダに加えて、写したフォルダも1つずつ見る
       // （写すのは KAIZEN2611-027 で、残った写しの片付けは KAIZEN202612-001 でやめたが、原本が写しのフォルダに残っていることがある）
-      const folderRows = (cfg.mode === "shared_drive"
+      const folderRows = (cfg.everShared
         ? (await sb.from("project_files").select("*").eq("project_id", projectId).eq("is_folder", true)
           .order("created_at", { ascending: true }).order("id", { ascending: true })).data
         : []) as PfRow[] | null;
       const mirrorFolderIds = [...new Set((folderRows ?? [])
         .map(r => String(r.drive_mirror_id ?? "")).filter(Boolean))];
 
-      const run = await driveActors(sb, profile, cfg, project.organization_id ? String(project.organization_id) : null);
+      const run = await driveActors(sb, profile, cfg, true);
       // 中を一覧できたフォルダ。一覧できなかったフォルダ（このトークンから見えない）にあるはずのファイルは、
       // 見つからなくても「削除済み」にしない
       const listedFolders = new Set<string>();
       let rootFolderId = "";
-      const live = linkedRows.length === targets.length ? new Map<string, string>() : await run(async ({ accessToken }) => {
+      const listFolder = async (accessToken: string, fid: string, driveId: string | null, found: Map<string, string>) => {
+        let pageToken = "";
+        for (let page = 0; page < 20; page++) {
+          const params = new URLSearchParams({
+            q: `'${q(fid)}' in parents and trashed=false`,
+            fields: "nextPageToken,files(id,name)",
+            pageSize: "100",
+            supportsAllDrives: "true",
+            includeItemsFromAllDrives: "true",
+          });
+          if (driveId) { params.set("corpora", "drive"); params.set("driveId", driveId); }
+          if (pageToken) params.set("pageToken", pageToken);
+          const listed = await drive(accessToken, `/files?${params}`);
+          for (const f of listed?.files ?? []) found.set(String(f.id), String(f.name));
+          pageToken = String(listed?.nextPageToken ?? "");
+          if (!pageToken) break;
+        }
+        listedFolders.add(fid);
+      };
+      const hasOwnFiles = linkedRows.length < targets.length;
+      const nowDrive = cfg.mode === "shared_drive" ? cfg.sharedDriveId : null;
+      const readPlace = (r: typeof run) => r(async ({ accessToken }) => {
         const folderId = await resolveTargetFolder(sb, accessToken, cfg, project, profile.id);
         rootFolderId = folderId;
         const found = new Map<string, string>(); // fileId → name
-        const listFolder = async (fid: string) => {
-          let pageToken = "";
-          for (let page = 0; page < 20; page++) {
-            const params = new URLSearchParams({
-              q: `'${q(fid)}' in parents and trashed=false`,
-              fields: "nextPageToken,files(id,name)",
-              pageSize: "100",
-              supportsAllDrives: "true",
-              includeItemsFromAllDrives: "true",
-            });
-            if (cfg.mode === "shared_drive" && cfg.sharedDriveId) {
-              params.set("corpora", "drive"); params.set("driveId", cfg.sharedDriveId);
-            }
-            if (pageToken) params.set("pageToken", pageToken);
-            const listed = await drive(accessToken, `/files?${params}`);
-            for (const f of listed?.files ?? []) found.set(String(f.id), String(f.name));
-            pageToken = String(listed?.nextPageToken ?? "");
-            if (!pageToken) break;
-          }
-          listedFolders.add(fid);
-        };
-        await listFolder(folderId);
+        await listFolder(accessToken, folderId, nowDrive, found);
         for (const fid of mirrorFolderIds) {
           if (fid === folderId) continue;
-          try { await listFolder(fid); } catch { /* 見えない・消えたフォルダは確かめられない */ }
+          try { await listFolder(accessToken, fid, nowDrive, found); } catch { /* 見えない・消えたフォルダは確かめられない */ }
         }
         return found;
       });
+      let live = new Map<string, string>();
+      // ゴミ箱に入っていると、1件ずつ確かめて分かったもの
+      const trashedOld = new Set<string>();
+      if (hasOwnFiles && !cfg.changedAt) {
+        live = await readPlace(run);
+      } else if (hasOwnFiles) {
+        // KAIZEN202612-051 保存先を変えたことがあるプロジェクト。前の保存先に残っているファイルも今までどおり扱う。
+        // 今の保存先 → 前の保存先のフォルダの順に一覧し、それでも見つからないものは1件ずつ確かめる。
+        // どこか1つが読めなくても、ほかの場所のファイルの名前は揃える
+        if (cfg.mode !== "off") {
+          try {
+            live = await readPlace(await driveActors(sb, profile, cfg));
+          } catch (e) {
+            console.warn("[google] 今の保存先を一覧できませんでした:", (e as Error)?.message);
+          }
+        }
+        const { data: places } = await sb.from("google_project_folders")
+          .select("scope_key, folder_id").eq("project_id", projectId).order("scope_key", { ascending: true });
+        for (const p of places ?? []) {
+          const scope = String(p.scope_key);
+          const fid = String(p.folder_id);
+          // マイドライブのフォルダは本人のものだけ（ほかの人のマイドライブは見られない）
+          if (listedFolders.has(fid) || (!scope.startsWith("shared:") && scope !== `user:${profile.id}`)) continue;
+          const driveId = scope.startsWith("shared:") ? cfg.driveOf.get(scope.slice("shared:".length)) ?? null : null;
+          try {
+            await run(({ accessToken }) => listFolder(accessToken, fid, driveId, live));
+          } catch { /* 見えない・消えたフォルダは確かめられない */ }
+        }
+        // 見つからないものは多くても50件まで。確かめられなかったものは、削除済みにせずそのまま出す
+        const unknown = targets.filter(r => !r.external_linked && !live.has(String(r.external_id))).slice(0, 50);
+        for (let i = 0; i < unknown.length; i += 5) {
+          await Promise.all(unknown.slice(i, i + 5).map(async r => {
+            const gid = String(r.external_id);
+            try {
+              const f = await run(({ accessToken }) =>
+                drive(accessToken, `/files/${encodeURIComponent(gid)}?supportsAllDrives=true&fields=id,name,trashed`));
+              if (f?.trashed) trashedOld.add(gid); else live.set(gid, String(f?.name ?? ""));
+            } catch { /* 見えないだけのことがある */ }
+          }));
+        }
+      }
+      // 今の保存先にあるはずのファイルか。保存先を変える前のものは、今の保存先に無くても「削除済み」にしない
+      // （変えた前後に作っている途中だったものを取り違えないよう、5分の余裕をみる）
+      const inNowPlace = (row: { created_at?: unknown }) => !cfg.changedAt
+        || (cfg.mode === "shared_drive" && Date.parse(String(row.created_at)) > Date.parse(cfg.changedAt) + 5 * 60 * 1000);
 
       // 元ファイルのまま追加した行は、追加した人のトークンで1件ずつ見る。
       // drive.file スコープでは Picker で選んだ本人にしか見えず、他の人のトークンでは 404 になる。
@@ -2058,7 +2208,9 @@ export default async function handler(req: any, res: any) {
         if (liveName === undefined) {
           // 置いたはずのフォルダ（KAIZEN2611-024 で移したもの。移していなければプロジェクトのフォルダ）を一覧できたときだけ
           const place = String(row.drive_mirror_parent ?? "") || rootFolderId;
-          const gone = row.external_linked ? trashedLinked.has(String(row.external_id)) : listedFolders.has(place);
+          const gone = row.external_linked
+            ? trashedLinked.has(String(row.external_id))
+            : trashedOld.has(String(row.external_id)) || (inNowPlace(row) && listedFolders.has(place));
           if (gone && seesFileRow(profile, row, shared)) missing.push(String(row.id));
           continue;
         }
@@ -2121,7 +2273,7 @@ export default async function handler(req: any, res: any) {
       await run(({ accessToken }) =>
         drive(accessToken, `/files/${encodeURIComponent(String(file.external_id))}?supportsAllDrives=true`, {
           method: "PATCH", body: { name: newName },
-        }));
+        }), String(file.external_id));
       return res.json({ ok: true });
     }
 
@@ -2149,7 +2301,7 @@ export default async function handler(req: any, res: any) {
       if (!project) return res.status(404).json({ error: "プロジェクトが見つかりません" });
 
       const orgId = project.organization_id ? String(project.organization_id) : null;
-      const cfg = await orgConfig(sb, orgId);
+      const cfg = await driveConfig(sb, projectId);
       const skipped = (reason: string) => res.json({ renamed: false, skipped: true, reason });
       if (cfg.mode === "off") return skipped("off");
       if (cfg.mode === "shared_drive" && !cfg.sharedFolderId) return skipped("no_folder");
@@ -2196,7 +2348,7 @@ export default async function handler(req: any, res: any) {
       };
 
       const NOT_FOUND = "プロジェクトのフォルダが見つかりません";
-      const run = await driveActors(sb, profile, cfg, orgId);
+      const run = await driveActors(sb, profile, cfg);
       try {
         const result = await run(async ({ accessToken }) => {
           let folderId = await rememberedFolder(sb, projectId, scopeKey);
@@ -2299,7 +2451,7 @@ export default async function handler(req: any, res: any) {
           await run(({ accessToken }) =>
             drive(accessToken, `/files/${encodeURIComponent(t.external_id)}?supportsAllDrives=true`, {
               method: "PATCH", body: { trashed: true },
-            }));
+            }), t.external_id);
           trashed++;
         } catch (e) {
           // drive() の 403/404 の文言は「管理者設定」「共有ドライブへのアクセス権」向けなので、
@@ -2350,11 +2502,11 @@ export default async function handler(req: any, res: any) {
             method: "POST",
             // allowFileDiscovery=false で検索には出さない（URLを知っている人だけ）
             body: { type: "anyone", role: "writer", allowFileDiscovery: false },
-          }));
+          }), String(file.external_id));
       } else {
         // type=anyone の権限IDは固定で "anyone"
         await run(({ accessToken }) =>
-          drive(accessToken, `/files/${gid}/permissions/anyone?supportsAllDrives=true`, { method: "DELETE" }))
+          drive(accessToken, `/files/${gid}/permissions/anyone?supportsAllDrives=true`, { method: "DELETE" }), String(file.external_id))
           .catch(() => undefined); // 既に無い場合は成功扱い
       }
 
@@ -2392,8 +2544,7 @@ export default async function handler(req: any, res: any) {
       const targets = (files ?? []).filter(f => !!f.external_id && !f.acl_id && !f.external_linked);
       if (targets.length === 0) return res.json({ granted: 0, failed: [] });
 
-      const orgId = project.organization_id ? String(project.organization_id) : null;
-      const run = await driveActors(sb, profile, await orgConfig(sb, orgId), orgId);
+      const run = await driveActorsForProject(sb, profile, projectId);
       const people = await projectMemberEmails(sb, project as any);
 
       let granted = 0;
@@ -2406,7 +2557,7 @@ export default async function handler(req: any, res: any) {
             await drive(a.accessToken,
               `/files/${encodeURIComponent(String(f.external_id))}?supportsAllDrives=true&fields=id`);
             return a;
-          });
+          }, String(f.external_id));
         } catch (e) {
           failed.push({ name: String(f.file_name), reason: e instanceof Error ? e.message : "ファイルを確認できませんでした" });
           continue;
@@ -2430,8 +2581,6 @@ export default async function handler(req: any, res: any) {
       if (profile.role === "owner" || !profile.organization_id) return res.json({ granted: 0, failed: [] });
 
       const orgId = String(profile.organization_id);
-      const cfg = await orgConfig(sb, orgId);
-      if (cfg.mode === "off") return res.json({ granted: 0, failed: [] });
 
       // 本人が見てよいプロジェクトだけ（RLS と同じ規則。isMember 参照）
       const { data: projects } = await sb.from("projects")
@@ -2444,7 +2593,7 @@ export default async function handler(req: any, res: any) {
 
       // BUG-01 同じ順序で処理する（途中で止まったとき、どこまで終わったかが再現する）
       const { data: files } = await sb.from("project_files")
-        .select("id, file_name, external_id, uploaded_by, owner_id, acl_id, external_linked")
+        .select("id, project_id, file_name, external_id, uploaded_by, owner_id, acl_id, external_linked")
         .in("project_id", projectIds).eq("external_provider", "google")
         .order("created_at", { ascending: true }).order("id", { ascending: true });
       // 本人から見えない限定公開のファイルには権限を付けない。
@@ -2453,12 +2602,22 @@ export default async function handler(req: any, res: any) {
       const targets = (files ?? []).filter(f => !!f.external_id && !f.external_linked && seesFileRow(profile, f, shared));
       if (targets.length === 0) return res.json({ granted: 0, failed: [] });
 
-      const ctx = await grantContext(sb, orgId, cfg, profile.id);
+      // 保存先はプロジェクトごとに違うことがあるので、試すトークンもプロジェクトごとに決める
+      const contexts = new Map<string, GrantContext | null>();
+      const contextOf = async (projectId: string) => {
+        if (!contexts.has(projectId)) {
+          const cfg = await driveConfig(sb, projectId);
+          contexts.set(projectId, cfg.usable ? await grantContext(sb, cfg, profile.id) : null);
+        }
+        return contexts.get(projectId) ?? null;
+      };
       const recordEmail = googleEmail.toLowerCase();
 
       let granted = 0;
       const failed: { name: string; reason: string }[] = [];
       for (const f of targets) {
+        const ctx = await contextOf(String(f.project_id));
+        if (!ctx) continue;
         const r = await grantEmailOnFile(ctx, f, googleEmail);
         if (r.ok) {
           granted++;
@@ -2546,14 +2705,11 @@ export default async function handler(req: any, res: any) {
       const recordEmail = googleEmail.toLowerCase();
       if (await hasFreshGrant(sb, String(file.id), recordEmail)) return res.json({ ok: true, cached: true });
 
-      const { data: project } = await sb.from("projects")
-        .select("organization_id").eq("id", String(file.project_id)).maybeSingle();
-      const orgId = project?.organization_id ? String(project.organization_id) : "";
-      if (!orgId) return res.json({ ok: false, skipped: "no-org" });
-      const cfg = await orgConfig(sb, orgId);
-      if (cfg.mode === "off") return res.json({ ok: false, skipped: "off" });
+      const cfg = await driveConfig(sb, String(file.project_id));
+      if (!cfg.orgId) return res.json({ ok: false, skipped: "no-org" });
+      if (!cfg.usable) return res.json({ ok: false, skipped: "off" });
 
-      const ctx = await grantContext(sb, orgId, cfg, profile.id);
+      const ctx = await grantContext(sb, cfg, profile.id);
       const r = await grantEmailOnFile(ctx, file, googleEmail);
       if (!r.ok) return res.json({ ok: false, reason: r.reason });
 
@@ -2597,16 +2753,16 @@ export default async function handler(req: any, res: any) {
         .select("id, organization_id, members").eq("id", String(file.project_id)).maybeSingle();
       if (!project) return res.status(404).json({ error: "プロジェクトが見つかりません" });
       const orgId = project.organization_id ? String(project.organization_id) : null;
-      const cfg = await orgConfig(sb, orgId);
-      if (cfg.mode === "off") return res.json({ removed: 0, granted: 0, failed: [], skipped: true });
+      const cfg = await driveConfig(sb, String(file.project_id));
+      if (!cfg.usable) return res.json({ removed: 0, granted: 0, failed: [], skipped: true });
 
-      const run = await driveActors(sb, profile, cfg, orgId);
+      const run = await driveActors(sb, profile, cfg, true);
       const gid = encodeURIComponent(String(file.external_id));
       const people = await projectMemberEmails(sb, project as any);
 
       // 公開に戻したとき: 作成時と同じく、メンバー全員へ配り直す
       if (!file.acl_id) {
-        const r = await run(a => grantMembers(a.accessToken, String(file.external_id), people, a.email));
+        const r = await run(a => grantMembers(a.accessToken, String(file.external_id), people, a.email), String(file.external_id));
         return res.json({ removed: 0, granted: r.granted, failed: r.failed, skipped: false });
       }
 
@@ -2672,7 +2828,7 @@ export default async function handler(req: any, res: any) {
           .filter(p => !!p.email && !present.has(p.email.toLowerCase()));
         const g = await grantMembers(accessToken, String(file.external_id), targets, actorEmail);
         return { removed, granted: g.granted, failed: [...failed, ...g.failed] };
-      });
+      }, String(file.external_id));
 
       if (file.link_shared) {
         await sb.from("project_files")

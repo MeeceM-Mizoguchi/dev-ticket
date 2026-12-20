@@ -14,7 +14,7 @@ export interface GoogleAccountLink {
   /** null = まだ読み込めていない */
   linked: boolean | null;
   googleEmail: string | null;
-  /** 自分の組織でGoogleドライブ連携が有効か。null = まだ読み込めていない */
+  /** 自分の組織か、その中のプロジェクトのどれかで、Googleドライブ連携が有効か。null = まだ読み込めていない */
   driveEnabled: boolean | null;
 }
 
@@ -46,10 +46,19 @@ async function load(userId: string, orgId: string | null, force: boolean): Promi
         : Promise.resolve({ data: null }),
     ]);
     const email = (me?.google_email as string | null | undefined) ?? null;
+    let driveEnabled = (org.data?.google_drive_mode ?? "off") !== "off";
+    if (!driveEnabled && orgId) {
+      // 組織では使っていなくても、プロジェクトだけの保存先で使っていることがある（KAIZEN202612-051）。
+      // DB の準備ができていない環境では読めないが、そのときは組織の設定だけで決めてよい
+      const { data: own } = await supabase!.from("projects").select("id")
+        .eq("organization_id", orgId).in("google_drive_mode", ["shared_drive", "my_drive"])
+        .order("id", { ascending: true }).limit(1);
+      driveEnabled = !!own?.length;
+    }
     publish({
       linked: !!email,
       googleEmail: email,
-      driveEnabled: (org.data?.google_drive_mode ?? "off") !== "off",
+      driveEnabled,
     });
   })()
     // 読めなかったときは次の呼び出しで取り直せるようにしておく

@@ -33,7 +33,8 @@ export interface GoogleDriveStatus {
 /**
  * ファイルボックスが「Googleアプリ」ボタンを出すために必要な最小限の設定。
  *
- * 画面側はこれを organizations の行から**直接**読む（/api/google/status を経由しない）。
+ * 画面側はこれを projects の行（プロジェクトだけの保存先）か、無ければ organizations の行から
+ * **直接**読む（/api/google/status を経由しない）。
  * サーバーを挟むと、プロジェクトの解決 → 一覧取得 → 連携状態の取得、と往復が数珠つなぎになり、
  * 一覧が描かれた後にボタンだけ遅れて生えてくる（BUG-04 と同じ見え方）。
  * 一覧と同じ Promise.all に並べることで、必ず同時に出る。
@@ -334,9 +335,39 @@ export function resolveGoogleFolder(folderId: string): Promise<{ id: string; nam
   return postApi<{ id: string; name: string; driveId: string }>("resolve-folder", { folderId });
 }
 
-/** 選んだフォルダに実際に作成・共有できるか試す（設定の保存前の関門） */
-export function testGoogleConnection(folderId: string): Promise<{ ok: boolean; sharedTo: string | null }> {
-  return postApi<{ ok: boolean; sharedTo: string | null }>("test-connection", { folderId });
+
+/** ファイルの保存先（組織の設定・プロジェクトだけの設定で同じ形） */
+export interface DriveDestination {
+  mode: GoogleDriveMode;
+  sharedDriveId: string | null;
+  sharedFolderId: string | null;
+  sharedDriveName: string | null;
+}
+export interface DestinationState {
+  /** プロジェクトごとの保存先を使えるか（DB の準備ができているか） */
+  ready: boolean;
+  hasOrg: boolean;
+  org: DriveDestination;
+  /** このプロジェクトだけの保存先。null は「組織の設定を使う」 */
+  project: DriveDestination | null;
+  /** 組織の設定を引き継いでいるプロジェクトの数 */
+  inheriting: number;
+}
+export function fetchDestination(
+  projectId: string,
+): Promise<DestinationState & { connected: boolean; googleEmail: string | null; configured: boolean }> {
+  return postApi("destination", { projectId });
+}
+/** 保存先を変える。共有ドライブのときは、サーバーが「作る・配る」を実際に試してから保存する */
+export function saveDestination(projectId: string, req: {
+  scope: "org" | "project"; mode: GoogleDriveMode | "inherit"; folderId?: string | null;
+  /** 画面で見ていた保存先（ほかの人が先に変えていたら止めるため） */
+  before: DriveDestination | null;
+}): Promise<DestinationState> {
+  const { before, ...rest } = req;
+  return postApi("save-destination", {
+    projectId, ...rest, before: { mode: before?.mode ?? "inherit", folderId: before?.sharedFolderId ?? null },
+  });
 }
 
 /**
