@@ -90,6 +90,7 @@
     "mermaid": "^11.12.1",
     "motion": "12.23.24",
     "next-themes": "0.4.6",
+    "pg": "^8.23.1",
     "react-day-picker": "8.10.1",
     "react-dnd": "16.0.1",
     "react-dnd-html5-backend": "16.0.1",
@@ -113,6 +114,7 @@
   "devDependencies": {
     "@tailwindcss/vite": "4.1.12",
     "@types/node": "^25.9.1",
+    "@types/pg": "^8.23.1",
     "@types/ssh2": "^1.15.6",
     "@vercel/node": "^5.8.21",
     "@vitejs/plugin-react": "4.7.0",

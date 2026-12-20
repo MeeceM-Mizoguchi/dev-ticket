@@ -1,6 +1,6 @@
 // dev・stg・main・production のブランチの流れ（ENHA2-061）のフロント側クライアント。
 // 計算はすべてサーバー（api/_lib/githubFlow.ts）で行い、ここは型と呼び出しだけを持つ。
-import { callGithub } from "@/app/lib/github";
+import { callGithub, type MergeSqlOpts } from "@/app/lib/github";
 import type { Place } from "@/app/lib/infra";
 import type { VercelState } from "@/app/lib/vercel";
 
@@ -182,14 +182,112 @@ export interface FlowEnvDb {
   stale: boolean;
   by: string | null; at: string;
 }
+/** DB に流す SQL のファイルと、その DB での実行の記録（KAIZEN202612-054） */
+export interface SqlFileRow {
+  path: string; hash: string; addedAt: string | null; pull: number | null;
+  /** 今あるブランチ */
+  branches: string[];
+  /** この接続先を使っている環境のブランチにあるか */
+  inScope: boolean;
+  /** changed … 流した（実行済みにした）ときから、ファイルの中身が変わっている */
+  run: { state: "running" | "success" | "failed" | "unknown" | "manual"; error: string | null; branch: string | null; pulls: number[]; by: string | null; at: string; changed: boolean } | null;
+}
+export interface SqlFileList {
+  target: { id: string; name: string; isProduction: boolean; since: string; confirmed: boolean };
+  folder: string;
+  /** used … この接続先を使っている環境がある。無ければ scope は全部の環境 */
+  scope: string[]; used: boolean;
+  /** リポジトリに追加された順 */
+  files: SqlFileRow[];
+}
+export function fetchSqlFiles(p: FlowAt & { id: string }) {
+  return callGithub<SqlFileList>("flow-sql-files", { body: p });
+}
+/** confirm … 接続文字列を登録したあとの、最初の確かめ */
+export function markSqlDone(p: FlowAt & { id: string; since: string; confirm: boolean; marks: { path: string; hash: string; done: boolean }[] }) {
+  return callGithub<{ targets: FlowDbTarget[] }>("flow-sql-mark", { body: p });
+}
+/** 接続文字列で DB につながるかを確かめる。sqlUrl が空なら、登録してあるもの */
+export function checkDbSql(p: FlowAt & { id?: string; sqlUrl: string }) {
+  return callGithub<{ ok: true; notOwned: number }>("flow-sql-check", { body: p });
+}
+export function saveSqlFolder(p: FlowAt & { folder: string }) {
+  return callGithub<{ sqlFolder: string; targets: FlowDbTarget[] }>("flow-sql-settings", { body: p });
+}
+/** 本番の環境で SQL を流す接続先。空なら外す */
+export function saveSqlProdTarget(p: FlowAt & { prodTargetId: string }) {
+  return callGithub<{ prodTargetId: string | null }>("flow-sql-settings", { body: p });
+}
+
+/** マージすると流れる SQL の1本 */
+export interface SqlPlanFile {
+  path: string; hash: string; sha: string;
+  /** まだマージ先に無い（今回のマージで入る） */
+  incoming: boolean;
+  pull: number | null; tickets: { wbs: string; title: string }[];
+  /** データや列を消す・書き換える文（文字の検索なので、漏れることがある） */
+  danger: string[];
+  /** 自動では流せない理由。この手前で止まる */
+  stop: string | null;
+  /** 前に失敗したときの理由 */
+  failed: string | null;
+}
+/** マージ先の環境1つ分の、SQL の予定（KAIZEN202612-054）。sqlFirst … SQL を全部流してからマージする（本番の環境・本番の DB） */
+export interface SqlPlan {
+  base: string; isProd: boolean; sqlFirst: boolean;
+  target: { id: string; name: string; isProduction: boolean } | null;
+  /** 流す先が決まらない理由。あるときは自動で流せない */
+  reason: { code: string; text: string } | null;
+  /** 一覧を作ったときの、PR の先頭のコミット */
+  heads: Record<string, string>;
+  files: SqlPlanFile[];
+  /** 流したあとに中身が変わったもの／もう流し終わっているもの */
+  changed: string[]; done: string[];
+}
+/** numbers … これからマージする PR／sources … まだ PR の無い、これから入れるブランチ */
+export interface SqlPlanItem { base: string; numbers?: number[]; sources?: string[] }
+/** 環境ではないブランチ・SQL を流す準備をしていないリポジトリの分は、返らない */
+export function fetchSqlPlans(p: FlowAt & { items: SqlPlanItem[] }) {
+  return callGithub<{ plans: SqlPlan[] }>("flow-sql-plan", { body: p });
+}
+export function fetchSqlText(p: FlowAt & { path: string; hash: string; sha: string }) {
+  return callGithub<{ text: string; marks: { start: number; end: number; word: string }[] }>("flow-sql-text", { body: p });
+}
+/** already … ほかの人が先に流していた */
+export function runSqlFile(p: FlowAt & { base: string; targetId: string; sqlFirst: boolean; path: string; hash: string; numbers?: number[]; heads?: Record<string, string>; reason?: string }) {
+  return callGithub<{ state: "success" | "failed" | "unknown" | "already"; error: string | null }>("flow-sql-run", { body: p });
+}
+
+/** つなぐ DB を変えるときの、変える前の DB には入っていて、変えた先には入っていない SQL（KAIZEN202612-054-4） */
+export interface SqlDiff {
+  branch: string;
+  /** 変える前の接続先。「Vercel の設定のまま」などで分からなければ null（環境のブランチにあるファイルと比べている） */
+  before: { id: string; name: string; isProduction: boolean } | null;
+  after: { id: string; name: string; isProduction: boolean } | null;
+  /** 差を確かめられない理由 */
+  reason: string | null;
+  files: SqlPlanFile[];
+  /** 環境のブランチに無いので、流せないもの */
+  outside: { path: string; pull: number | null; tickets: { wbs: string; title: string }[] }[];
+}
+/** オーナー・管理者だけ。比べる準備ができていない・同じ DB のままなら null */
+export function fetchSqlDiff(p: FlowAt & { branch: string; targetId: string }) {
+  return callGithub<{ diff: SqlDiff | null }>("flow-sql-diff", { body: p });
+}
+export function runSqlDiffFile(p: FlowAt & { branch: string; targetId: string; fromId: string; path: string; hash: string; confirmProduction?: boolean }) {
+  return callGithub<{ state: "success" | "failed" | "unknown" | "already"; error: string | null }>("flow-sql-diff-run", { body: p });
+}
+
 export interface FlowDbTarget {
+  /** SQL を流すための接続文字列。準備（データベースの更新）がまだなら無い（KAIZEN202612-054） */
+  sql?: { registered: boolean; checkedAt: string | null; checkedBy: string | null };
   id: string; name: string; isProduction: boolean; varNames: string[]; updatedBy: string | null; updatedAt: string; usedBy: string[];
 }
 /** 登録した接続先の一覧・登録と編集・削除（オーナー・管理者だけ）。編集で value が空の変数は、登録してある値のまま */
 export function fetchDbTargets(p: FlowAt) {
-  return callGithub<{ targets: FlowDbTarget[] }>("flow-dbs", { body: p });
+  return callGithub<{ targets: FlowDbTarget[]; sqlFolder?: string }>("flow-dbs", { body: p });
 }
-export function saveDbTarget(p: FlowAt & { id?: string; name: string; isProduction: boolean; vars: { name: string; value: string }[] }) {
+export function saveDbTarget(p: FlowAt & { id?: string; name: string; isProduction: boolean; vars: { name: string; value: string }[]; sqlUrl?: string; sqlRemove?: boolean }) {
   return callGithub<{ id: string; targets: FlowDbTarget[] }>("flow-db-save", { body: p });
 }
 export function deleteDbTarget(p: FlowAt & { id: string }) {
@@ -200,7 +298,7 @@ export function deleteDbTarget(p: FlowAt & { id: string }) {
  * overwrite が返ったら、まだ何も変わっていない（Vercel の画面で設定した変数がある。上書きしてよければ overwrite: true で送り直す）。
  * release … 一覧から外した環境・本番になったブランチに残っている設定を外す
  */
-export function changeFlowEnvDb(p: FlowAt & { branch: string; targetId?: string; confirmProduction?: boolean; overwrite?: boolean; release?: boolean }) {
+export function changeFlowEnvDb(p: FlowAt & { branch: string; targetId?: string; confirmProduction?: boolean; overwrite?: boolean; release?: boolean; /** 切り替えられるかを確かめるだけ */ checkOnly?: boolean }) {
   return callGithub<{ db: FlowEnvDb | null; overwrite?: string[] }>("flow-env-db", { body: p });
 }
 export function fetchFlowEnvDb(p: FlowAt & { branch: string }) {
@@ -237,8 +335,8 @@ export function prepareFlowPull(p: FlowAt & { source: string; target: string; pu
 }
 
 /** 用意したPR・止まっていたPRをマージする。コンフリクトなら ok: false で、直すPRが返る */
-export function mergeFlowPull(p: FlowAt & { number: number; reason?: string }) {
-  return callGithub<{ ok: true; number: number; tickets?: FlowAdvanced[] } | ({ ok: false; conflict: true } & FlowConflict)>("flow-merge", { body: p });
+export function mergeFlowPull(p: FlowAt & { number: number; reason?: string } & MergeSqlOpts) {
+  return callGithub<{ ok: true; number: number; checked?: boolean; already?: boolean; tickets?: FlowAdvanced[] } | ({ ok: false; conflict: true } & FlowConflict)>("flow-merge", { body: p });
 }
 
 /** 止まっているPRを AI で直すための準備をする。もう直っていれば conflict: false */

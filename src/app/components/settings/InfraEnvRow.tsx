@@ -6,7 +6,7 @@ import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { EnvDbLine } from "@/app/components/branches/EnvDbDialog";
 import { Chip, MONO, SmallBtn } from "@/app/components/branches/parts";
 import { useToast } from "@/app/contexts/ToastContext";
-import { envUrlError, saveFlowUrl, type FlowUrls } from "@/app/lib/githubFlow";
+import { envUrlError, saveFlowUrl, saveSqlProdTarget, type FlowUrls } from "@/app/lib/githubFlow";
 import { inputCls } from "@/app/lib/helpers";
 import { MEMO_MAX, PLACE_LABEL, PLACES, saveEnvPlace, type EnvPlaces, type InfraState, type Place } from "@/app/lib/infra";
 import { submitOnEnter } from "@/app/lib/submitKey";
@@ -17,10 +17,10 @@ import { message } from "./VercelConnectForm";
 const UNSET = "unset";
 const fieldLabel = { display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 6 } as const;
 
-export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces, onReload, onUrls, onChooseDb, onDirtyChange }: {
+export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces, onReload, onUrls, onChooseDb, onManageDbs, onSqlProd, onDirtyChange }: {
   projectId: string; infra: InfraState; branch: string; canEdit: boolean; first: boolean;
   onPlaces: (p: EnvPlaces) => void; onReload: () => Promise<void>; onUrls: (n: FlowUrls) => void;
-  onChooseDb: () => void; onDirtyChange: (dirty: boolean) => void;
+  onChooseDb: () => void; onManageDbs: () => void; onSqlProd: (targetId: string | null) => void; onDirtyChange: (dirty: boolean) => void;
 }) {
   const { toast } = useToast();
   const { repo } = infra;
@@ -89,6 +89,16 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
   });
 
   const isProd = branch === infra.prod.branch;
+  const sqlProd = isProd ? infra.vercel?.sqlProd : null;
+  const sqlTarget = sqlProd?.targets.find(t => t.id === sqlProd.targetId);
+  const pickSqlProd = (id: string) => {
+    if (id === (sqlProd?.targetId ?? UNSET)) return;
+    void run(async () => {
+      const r = await saveSqlProdTarget({ projectId, repo, prodTargetId: id === UNSET ? "" : id });
+      onSqlProd(r.prodTargetId);
+      toast(r.prodTargetId ? "SQLを流す本番DB を保存しました" : "SQLを流す本番DB を、選んでいない状態にしました");
+    });
+  };
   const shownUrl = infra.urls[branch] ?? "";
   const auto = infra.vercel?.urls[branch];
   const id = `infra-${repo}-${branch}`.replace(/[^\w-]/g, "_");
@@ -158,6 +168,21 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
           {place === "vercel" && infra.vercel?.dbs && (branch === infra.prod.branch || branch === infra.prod.live
             ? <p style={{ fontSize: 11.5, color: "#6B6458" }}>つなぐ DB は、本番では Vercel の設定のものを使います（Dev Ticket からは変えられません）。</p>
             : <EnvDbLine branch={branch} db={infra.vercel.dbs[branch]} onChange={canEdit && infra.vercel.state === "ok" ? onChooseDb : undefined} />)}
+          {place === "vercel" && sqlProd && (
+            <div data-sql-prod={branch} style={{ fontSize: 11.5, color: "#6B6458", lineHeight: 1.7 }}>
+              <p style={fieldLabel}>SQLを流す本番DB</p>
+              {!canEdit ? <p style={{ fontSize: 13, color: "#1A1714" }}>{sqlTarget?.name ?? "選んでいません"}</p> : sqlProd.targets.length ? (
+                <div style={{ maxWidth: 320, pointerEvents: busy ? "none" : undefined, opacity: busy ? 0.5 : 1 }}>
+                  <CustomSelect value={sqlProd.targetId ?? UNSET} onChange={pickSqlProd}
+                    options={[{ value: UNSET, label: "選んでいない" }, ...sqlProd.targets.map(t => ({ value: t.id, label: t.name }))]} />
+                </div>
+              ) : <p>「本番の DB」の印が付いた接続先が、まだありません。接続先を登録すると、ここで選べます。</p>}
+              {canEdit && sqlTarget && !sqlTarget.registered && <p style={{ color: "#92400E" }}>「{sqlTarget.name}」に、SQLを流すための接続文字列がありません。接続先を編集して登録してください。</p>}
+              {canEdit && sqlTarget?.registered && !sqlTarget.confirmed && <p style={{ color: "#92400E" }}>「{sqlTarget.name}」は、どの SQL まで実行済みかを、まだ確かめていません。</p>}
+              <p style={{ margin: "4px 0 6px" }}>{branch} へマージするときに、SQL を流す先です。選んでも、Vercel の設定は変わらず、デプロイもしません。</p>
+              {canEdit && <SmallBtn onClick={onManageDbs} disabled={busy}>DB の接続先を登録・編集</SmallBtn>}
+            </div>
+          )}
           {place === "vercel" && !infra.vercel && <p style={{ fontSize: 11.5, color: "#6B6458" }}>つなぐ DB は、下の「Vercel のつなぎ先」で結びつけると選べます。</p>}
         </div>
       )}

@@ -8,9 +8,13 @@
 //
 // 表は supabase/add_vercel_db_targets_ENHA2-063.sql。SQL を当てる前は loadEnvDbs が null を返し、画面は入口を出さない。
 // 失敗は DbError（HTTP の番号つき）か VercelError。
+//
+// 接続先には、SQL を流すための接続文字列も登録できる（KAIZEN202612-054。supabase/add_db_sql_runs_KAIZEN202612-054.sql）。
+// 環境変数とは別に暗号化して持ち、Vercel には設定しない。実行の記録は sqlRuns.ts。
 // ============================================================
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { decryptSecret, encryptSecret } from "./secretBox.js";
+import { dbKeyOf, parseSqlUrl, SqlConnError, supabaseRefsIn } from "./sqlConn.js";
 import { callSaved, isMissingTable, projectPath, readProjectNow, VercelError, type VercelLink } from "./vercel.js";
 
 export class DbError extends Error {
@@ -21,11 +25,13 @@ const NOT_READY = "つなぐ DB を選ぶ準備（データベースの更新）
 const NAME_MAX = 50, VARS_MAX = 30, VAR_NAME_MAX = 100, VALUE_MAX = 10_000;
 /** 切り替えの途中で止まったままになったとき、次の切り替えを受け付けるまでの時間 */
 const STUCK_MS = 2 * 60_000;
+/** これより長く「実行中」のままの SQL は、途中で止まったものとする（関数の時間の上限 60 秒より長くする） */
+export const SQL_RUN_STALE_MS = 90_000;
 
 type Vars = Record<string, string>;
-type Place = { organizationId: string; repo: string };
-const at = (q: any, p: Place) => q.eq("organization_id", p.organizationId).eq("repo", p.repo);
-const check = (error: { code?: string; message: string } | null) => {
+export type Place = { organizationId: string; repo: string };
+export const at = (q: any, p: Place) => q.eq("organization_id", p.organizationId).eq("repo", p.repo);
+export const check = (error: { code?: string; message: string } | null) => {
   if (!error) return;
   if (isMissingTable(error)) throw new DbError(409, NOT_READY);
   throw new Error(error.message);
@@ -69,15 +75,34 @@ export async function loadEnvDbs(sb: SupabaseClient, link: VercelLink): Promise<
 
 // ── 接続先の登録 ──────────────────────────────────────────────
 
+const SQL_NOT_READY = "SQL を自動で流す準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。";
+const READY_TTL_MS = 60_000;
+let sqlReadyCache: { at: number; ok: boolean } | null = null;
+
+/** SQL を流すための列と表があるか（SQL を当てる前は false）。当てたあと、この時間のうちに切り替わる */
+export async function sqlReady(sb: SupabaseClient): Promise<boolean> {
+  if (sqlReadyCache && Date.now() - sqlReadyCache.at < READY_TTL_MS) return sqlReadyCache.ok;
+  const { error } = await sb.from("vercel_db_sql_runs").select("id").limit(1);
+  if (error && !isMissingTable(error)) return sqlReadyCache?.ok ?? false;
+  sqlReadyCache = { at: Date.now(), ok: !error };
+  return !error;
+}
+export async function needSql(sb: SupabaseClient) {
+  if (!await sqlReady(sb)) throw new DbError(409, SQL_NOT_READY);
+}
+
 export interface DbTarget {
   id: string; name: string; isProduction: boolean; varNames: string[]; updatedBy: string | null; updatedAt: string;
   /** この接続先を選んでいる環境 */
   usedBy: string[];
+  /** SQL を流すための接続文字列（値は返さない）。準備がまだなら無い */
+  sql?: { registered: boolean; checkedAt: string | null; checkedBy: string | null };
 }
 
 export async function listTargets(sb: SupabaseClient, p: Place): Promise<DbTarget[]> {
+  const sql = await sqlReady(sb);
   const [targets, envs] = await Promise.all([
-    at(sb.from("vercel_db_targets").select("id, name, is_production, var_names, updated_by_name, updated_at"), p)
+    at(sb.from("vercel_db_targets").select(`id, name, is_production, var_names, updated_by_name, updated_at${sql ? ", sql_cipher, sql_checked_at, sql_checked_by_name" : ""}`), p)
       .order("created_at", { ascending: true }).order("id", { ascending: true }),
     at(sb.from("vercel_env_dbs").select("branch, target_id"), p).order("branch", { ascending: true }),
   ]);
@@ -86,12 +111,14 @@ export async function listTargets(sb: SupabaseClient, p: Place): Promise<DbTarge
     id: String(t.id), name: t.name, isProduction: !!t.is_production, varNames: t.var_names ?? [],
     updatedBy: t.updated_by_name ?? null, updatedAt: t.updated_at,
     usedBy: ((envs.data ?? []) as any[]).filter(e => e.target_id === t.id).map(e => String(e.branch)),
+    ...(sql ? { sql: { registered: !!t.sql_cipher, checkedAt: t.sql_checked_at ?? null, checkedBy: t.sql_checked_by_name ?? null } } : {}),
   }));
 }
 
-async function findTarget(sb: SupabaseClient, p: Place, id: string): Promise<any> {
+export async function findTarget(sb: SupabaseClient, p: Place, id: string): Promise<any> {
   if (!/^[0-9a-f-]{36}$/i.test(id)) throw new DbError(400, "接続先の指定が不正です。");
-  const { data, error } = await at(sb.from("vercel_db_targets").select("id, name, is_production, vars_cipher, version"), p).eq("id", id).maybeSingle();
+  const sql = await sqlReady(sb) ? ", sql_cipher, sql_db_key, sql_since, sql_checked_at" : "";
+  const { data, error } = await at(sb.from("vercel_db_targets").select(`id, name, is_production, vars_cipher, version${sql}`), p).eq("id", id).maybeSingle();
   check(error);
   if (!data) throw new DbError(404, "接続先が見つかりません。ほかの人が削除した可能性があります。画面を読み直してください。");
   return data;
@@ -102,9 +129,67 @@ function varsOf(target: any): Vars | null {
   try { return text ? JSON.parse(text) as Vars : null; } catch { return null; }
 }
 
+/** 登録してある、SQL 用の接続文字列。無ければ空、復号できなければ止める。応答・ログに入れないこと */
+export function sqlUrlOf(target: any): string {
+  if (!target.sql_cipher) return "";
+  const url = decryptSecret(target.sql_cipher, "db-sql");
+  if (!url) throw new DbError(409, `「${target.name}」の接続文字列を読めなくなっています。接続先を編集して、接続文字列を入れ直してください。`);
+  return url;
+}
+
+/** 本番の環境で SQL を流す先に選ばれている接続先か */
+async function isSqlProd(sb: SupabaseClient, p: Place, id: string): Promise<boolean> {
+  const { data, error } = await at(sb.from("vercel_links").select("sql_prod_target_id"), p).maybeSingle();
+  check(error);
+  return (data as any)?.sql_prod_target_id === id;
+}
+
+/**
+ * SQL 用の接続文字列の分の、書き換える列。接続文字列が空なら登録してあるものを使う（sqlRemove なら登録を消す）。
+ * reset … 別の DB になったので、前の DB の実行の記録を引き継がない
+ */
+async function sqlColumns(sb: SupabaseClient, p: Place, old: any, body: any, vars: Vars): Promise<{ row: Record<string, unknown>; reset: boolean }> {
+  const raw = String(body?.sqlUrl ?? "").trim(), remove = body?.sqlRemove === true;
+  if (!await sqlReady(sb)) {
+    if (raw || remove) throw new DbError(409, SQL_NOT_READY);
+    return { row: {}, reset: false };
+  }
+  if (old && !body?.isProduction && old.is_production && await isSqlProd(sb, p, String(old.id))) {
+    throw new DbError(409, "この接続先は「SQLを流す本番DB」に選ばれているので、「本番の DB」の印を外せません。先に、インフラの本番の環境で、別の接続先を選んでください。");
+  }
+  if (remove && !raw) {
+    return old?.sql_cipher
+      ? { row: { sql_cipher: null, sql_db_key: null, sql_since: null, sql_checked_at: null, sql_checked_by_name: null }, reset: true } : { row: {}, reset: false };
+  }
+  const url = raw || (old?.sql_cipher ? decryptSecret(old.sql_cipher, "db-sql") ?? "" : "");
+  if (!url) return { row: {}, reset: false };
+
+  let key: string, ref: string | null;
+  try {
+    const t = parseSqlUrl(url);
+    key = dbKeyOf(t); ref = t.supabaseRef;
+  } catch (e) {
+    throw e instanceof SqlConnError ? new DbError(400, e.message) : e;
+  }
+  const refs = supabaseRefsIn(Object.values(vars));
+  if (ref && refs.length && !refs.includes(ref)) {
+    throw new DbError(409, "接続文字列の Supabase のプロジェクトが、環境変数の Supabase の URL のプロジェクトと違います。画面が見ている DB と違う DB に SQL を流してしまうので、保存していません。同じプロジェクトの接続文字列を貼ってください。");
+  }
+  if (!raw) return { row: {}, reset: false };
+  const { data: same, error } = await at(sb.from("vercel_db_targets").select("id, name"), p).eq("sql_db_key", key)
+    .order("created_at", { ascending: true }).order("id", { ascending: true });
+  check(error);
+  const other = ((same ?? []) as any[]).find(t => t.id !== old?.id);
+  if (other) throw new DbError(409, `この接続文字列は、登録してある「${other.name}」と同じ DB です。同じ DB は、1つのリポジトリに1つだけ登録できます。`);
+  const cipher = encryptSecret(raw, "db-sql");
+  // パスワードやつなぎ方だけが変わったときは、同じ DB なので記録をそのまま使う
+  if (old?.sql_db_key === key) return { row: { sql_cipher: cipher }, reset: false };
+  return { row: { sql_cipher: cipher, sql_db_key: key, sql_since: new Date().toISOString(), sql_checked_at: null, sql_checked_by_name: null }, reset: !!old?.sql_db_key };
+}
+
 /**
  * 接続先を登録・編集する。id が無ければ新しく登録する。
- * 編集で値が空の変数は、登録してある値をそのまま使う（画面には値を返さないため）
+ * 編集で値が空の変数・接続文字列は、登録してある値をそのまま使う（画面には値を返さないため）
  */
 export async function saveTarget(sb: SupabaseClient, p: Place, by: string, body: any): Promise<string> {
   const name = String(body?.name ?? "").trim();
@@ -133,17 +218,33 @@ export async function saveTarget(sb: SupabaseClient, p: Place, by: string, body:
     vars[key] = value;
   }
 
+  const sql = await sqlColumns(sb, p, old, body, vars);
+  if (sql.reset) {
+    const { data: running, error } = await sb.from("vercel_db_sql_runs").select("run_at").eq("target_id", id).eq("state", "running").limit(1);
+    check(error);
+    if ((running as any[])?.some(r => Date.now() - new Date(r.run_at).getTime() < SQL_RUN_STALE_MS)) {
+      throw new DbError(409, "今、この接続先に SQL を流している途中です。終わってから、もう一度お試しください。");
+    }
+  }
   const same = !!oldVars && !!old && JSON.stringify(Object.entries(vars).sort()) === JSON.stringify(Object.entries(oldVars).sort());
   const row = {
     name, is_production: body?.isProduction === true, var_names: Object.keys(vars), updated_by_name: by, updated_at: new Date().toISOString(),
     ...(same ? {} : { vars_cipher: encryptSecret(JSON.stringify(vars), "vercel-db"), version: Number(old?.version ?? 0) + 1 }),
+    ...sql.row,
   };
   const { data, error } = old
     ? await at(sb.from("vercel_db_targets").update(row), p).eq("id", id).select("id")
     : await sb.from("vercel_db_targets").insert({ ...row, organization_id: p.organizationId, repo: p.repo }).select("id");
-  if (error?.code === "23505") throw new DbError(409, `「${name}」という名前の接続先は、もう登録されています。`);
+  if (error?.code === "23505") {
+    throw new DbError(409, /sql_db_key/.test(error.message) ? "同じ DB の接続文字列が、別の接続先にもう登録されています。画面を読み直してください。" : `「${name}」という名前の接続先は、もう登録されています。`);
+  }
   check(error);
   if (!data?.length) throw new DbError(404, "接続先が見つかりません。画面を読み直してください。");
+  // 前の DB の記録を消す。消せなくても、sql_since より前の記録は使わない
+  if (sql.reset) {
+    const { error: e } = await sb.from("vercel_db_sql_runs").delete().eq("target_id", id);
+    if (e) console.error("[vercel db] sql runs", e.message);
+  }
   return String((data as any[])[0].id);
 }
 
@@ -152,6 +253,9 @@ export async function deleteTarget(sb: SupabaseClient, p: Place, id: string): Pr
   const used = (await listTargets(sb, p)).find(t => t.id === String(target.id))?.usedBy ?? [];
   const inUse = (names: string[]) => new DbError(409, `この接続先は ${names.join("・") || "環境"} で使っています。先に、その環境のつなぎ先を変えてください。`);
   if (used.length) throw inUse(used);
+  if (await sqlReady(sb) && await isSqlProd(sb, p, id)) {
+    throw new DbError(409, "この接続先は「SQLを流す本番DB」に選ばれています。先に、インフラの本番の環境で、別の接続先を選んでください。");
+  }
   const { error } = await at(sb.from("vercel_db_targets").delete(), p).eq("id", id);
   if (error?.code === "23503") throw inUse([]);
   check(error);
@@ -169,11 +273,12 @@ const listOf = (v: unknown): any[] => (Array.isArray(v) ? v : v ? [v] : []);
  * targetId が空なら、設定した変数を消して Vercel の設定のままに戻す。
  * デプロイが終わるのは待たない（進み具合は refreshEnvDb で読む）。
  * 途中で失敗したら、どこまで変わったかを message に残して state を failed にする。
+ * checkOnly … 切り替えられるかを確かめるだけで、何も変えない（null を返す）。先に SQL を流すとき
  */
 export async function applyEnvDb(
   sb: SupabaseClient, link: VercelLink, by: string,
-  p: { branch: string; targetId: string; confirmProduction: boolean; overwrite: boolean },
-): Promise<EnvDb> {
+  p: { branch: string; targetId: string; confirmProduction: boolean; overwrite: boolean; checkOnly?: boolean },
+): Promise<EnvDb | null> {
   const { project, prod } = await readProjectNow(sb, link);
   if (!prod.branch) throw new DbError(409, "Vercel から、本番のブランチを読めませんでした。本番を変えてしまわないように止めました。");
   if (p.branch === prod.branch || p.branch === prod.live) {
@@ -202,6 +307,7 @@ export async function applyEnvDb(
   // 同時に2人が切り替えないよう、行を取ってから進める（読んだときから変わっていれば、ほかの人が先に始めている）
   const claim = { state: "applying", message: null, vercel_project_id: link.projectId, applied: prev, changed_by_name: by, changed_at: new Date().toISOString() };
   const working = b?.state === "applying" && Date.now() - new Date(b.changed_at).getTime() <= STUCK_MS;
+  if (p.checkOnly && !working) return null;
   const { data: got, error: claimError } = working ? { data: null, error: null }
     : b ? await at(sb.from("vercel_env_dbs").update(claim), link).eq("branch", p.branch).eq("changed_at", b.changed_at).select("branch")
     : await sb.from("vercel_env_dbs").insert({ ...claim, organization_id: link.organizationId, repo: link.repo, branch: p.branch }).select("branch");

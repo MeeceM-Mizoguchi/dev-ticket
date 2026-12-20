@@ -23,9 +23,12 @@ import { AlertTriangle, ChevronDown, ChevronUp, RotateCcw } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { StepProgressPanel, type ProgressStep, type StepState } from "@/app/components/shared/StepProgress";
+import { SqlAfterMerge, useMergeSql } from "@/app/components/branches/MergeSql";
+import { PrimaryBtn } from "@/app/components/branches/parts";
+import type { SqlPlan } from "@/app/lib/githubFlow";
 import {
   MERGE_METHOD_LABELS, loadMergeMethod, saveMergeMethod, mergeBlockReason, GithubApiError,
-  newRunId, fetchRunProgress,
+  newRunId, fetchRunProgress, type MergeSqlOpts,
 } from "@/app/lib/github";
 import { PermissionBlockNotice } from "@/app/components/github/PermissionBlockNotice";
 import { MergePrecheckNotice } from "@/app/components/github/MergePrecheckNotice";
@@ -76,7 +79,8 @@ function inCreatedOrder(list: GithubPull[]): GithubPull[] {
   });
 }
 
-export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, onMerge, onDone }: {
+export function BulkMergeDialog({ projectId, pulls, repo, actorName, onClose, onPrecheck, onMerge, onDone }: {
+  projectId: string;
   pulls: GithubPull[];
   repo: string;
   actorName: string;
@@ -87,13 +91,19 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
    * reason は「失敗チェックのまま続ける理由」（層A）。監査ログに残る。
    * runId は実行の記録の主キー。実行中の途中経過をこの画面から引くために先に作って渡す
    */
-  onMerge: (numbers: number[], method: GithubMergeMethod, reason: string, runId: string) => Promise<GithubBulkMergeResult>;
+  onMerge: (numbers: number[], method: GithubMergeMethod, reason: string, runId: string, sql?: MergeSqlOpts) => Promise<GithubBulkMergeResult>;
   /** 実行後に一覧を取り直すためのコールバック */
   onDone: () => void | Promise<void>;
 }) {
   const [method, setMethod] = useState<GithubMergeMethod>(loadMergeMethod());
-  /** idle … 確認中／checking … コンフリクト確認中／merging … 実行中／refreshing … 一覧を取り直している最中 */
-  const [phase, setPhase] = useState<"idle" | "checking" | "merging" | "refreshing">("idle");
+  /**
+   * idle … 確認中／checking … コンフリクト確認中／merging … 実行中／refreshing … 一覧を取り直している最中
+   * sqlFirst … マージの前に SQL を流している／sqlAfter … マージのあとに SQL を流している
+   */
+  const [phase, setPhase] = useState<"idle" | "checking" | "merging" | "refreshing" | "sqlFirst" | "sqlAfter">("idle");
+  const busyRef = useRef(false);
+  /** マージと一緒に流す SQL の予定（マージ先ごと）。実行を始めたときに決まる */
+  const [sqlPlans, setSqlPlans] = useState<SqlPlan[]>([]);
   const merging = phase !== "idle";
   const [result, setResult] = useState<GithubBulkMergeResult | null>(null);
   const [error, setError] = useState("");
@@ -181,6 +191,12 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectionKey]);
 
+  // マージ先ごとに、入れる PR の SQL をまとめる
+  const sql = useMergeSql({
+    projectId, repo, locked: merging || !!result,
+    items: Array.from(new Set(pulls.map(p => p.base))).sort().map(base => ({ base, numbers: pulls.filter(p => p.base === base).map(p => p.number).sort((a, b) => a - b) })),
+  });
+
   const isCreatedOrder = useMemo(
     () => order.map(p => p.number).join(",") === inCreatedOrder(pulls).map(p => p.number).join(","),
     [order, pulls],
@@ -194,7 +210,19 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
     setOrder(next);
   };
 
+  /** マージのあとの SQL。1つのマージ先で止まっても、ほかのマージ先（別の DB）は続ける */
+  const runRest = async (plans: SqlPlan[]) => {
+    let ok = true;
+    for (const p of plans) if (sql.stages[p.base]?.state !== "done") ok = await sql.runAfterMerge(p) && ok;
+    return ok;
+  };
+
   const handleRun = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    try { await runAll(); } finally { busyRef.current = false; }
+  };
+  const runAll = async () => {
     const numbers = order.map(p => p.number);
     setError("");
     setBlocked(null);
@@ -230,10 +258,38 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
       return;
     }
 
-    setPhase("merging");
+    // SQL も流すとき。実行先と中身を読み直し、開いたときと違えば、何もせずに止める
+    const plans: SqlPlan[] = [];
+    try {
+      for (const base of new Set(order.map(p => p.base))) {
+        if (!sql.planFor(base)) sql.drop(base);
+        else plans.push(await sql.recheck({ base, numbers: order.filter(p => p.base === base).map(p => p.number) }));
+      }
+    } catch (e) {
+      setError((e as Error)?.message ?? "実行する SQL を確かめられませんでした。");
+      setPhase("idle");
+      return;
+    }
+    setSqlPlans(plans);
+    const heads = plans.length ? Object.assign({}, ...plans.map(p => p.heads)) as Record<string, string> : undefined;
+    const firstPlans = plans.filter(p => p.sqlFirst);
+
+    let ran = false;
     let r: GithubBulkMergeResult;
     try {
-      r = await onMerge(numbers, method, reason.trim(), runIdRef.current);
+      if (firstPlans.length) {
+        // 本番の DB。全件マージできること（試しマージまで）を先に確かめ、SQL が全部成功してからマージする
+        await onMerge(numbers, method, reason.trim(), runIdRef.current, { heads, checkOnly: true });
+        setPhase("sqlFirst");
+        for (const p of firstPlans) {
+          if (await sql.run(p, { numbers: order.filter(x => x.base === p.base).map(x => x.number), reason: reason.trim() })) { ran = true; continue; }
+          setError("SQL が途中で止まったので、1件もマージしていません。成功した SQL は、次は流しません。");
+          setPhase("idle");
+          return;
+        }
+      }
+      setPhase("merging");
+      r = await onMerge(numbers, method, reason.trim(), runIdRef.current, heads && { heads });
     } catch (e) {
       // 実行前に権限で弾かれた場合。1件もマージされていないので、直し先だけを出す
       if (e instanceof GithubApiError && e.permission) setBlocked(e.permission);
@@ -243,7 +299,7 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
         setPrecheck(e.precheck);
         setNeedsReason(!!e.precheck.needsReason);
       }
-      setError((e as Error)?.message ?? "マージに失敗しました。");
+      setError(`${ran ? "SQL は実行済みです。マージは、まだです（もう一度マージしても、同じ SQL は流しません）。" : ""}${(e as Error)?.message ?? "マージに失敗しました。"}`);
       setPhase("idle");
       return;
     }
@@ -258,11 +314,18 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
     } catch {
       setRefreshFailed(true);
     }
+    // マージできた分の SQL だけを流す。入らなかった PR の SQL は、マージ先にまだ無い
+    const entered = new Set(r.results.filter(x => x.ok).map(x => heads?.[x.number]));
+    const after = plans.filter(p => !p.sqlFirst && order.some(x => x.base === p.base && r.results.some(y => y.ok && y.number === x.number)))
+      .map(p => ({ ...p, files: p.files.filter(f => !f.incoming || entered.has(f.sha)) })).filter(p => p.files.length);
+    if (after.length) setPhase("sqlAfter");
+    setSqlPlans([...firstPlans, ...after]);
+    const sqlOk = await runRest(after);
     setBlocked(r.permission ?? null);
     setResult(r);
     setPhase("idle");
     // 全件が通ったときだけ祝う。1件でも失敗・未実行があるなら、読ませるべきは結果の内訳
-    if (r.merged > 0 && r.failed === 0) {
+    if (r.merged > 0 && r.failed === 0 && sqlOk) {
       celebrateMerge({
         title: `${r.merged}件のプルリクエストをマージしました`,
         sub: pullNumbersLine(r.results.filter(x => x.ok).map(x => x.number)),
@@ -276,6 +339,8 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
   const at = progress?.step ?? "precheck";
   const stepState = (key: typeof RUN_STEPS[number]): StepState => {
     if (phase === "checking") return key === "precheck" ? "running" : "pending";
+    // 先に SQL を流したときは、マージ可否の確認はもう済んでいる
+    if (phase === "sqlFirst" || (key === "precheck" && sqlPlans.some(p => p.sqlFirst))) return key === "precheck" ? "done" : "pending";
     if (phase !== "merging") return "done";
     const d = RUN_STEPS.indexOf(key) - RUN_STEPS.indexOf(at);
     if (d < 0) return "done";
@@ -291,6 +356,7 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
   const sMerge = stepState("merge");
   /** 実際に捨てブランチへ積んだ件数。省かれた場合は 0 */
   const stacked = trialInfo?.total ?? 0;
+  const sqlSteps = (sqlFirst: boolean) => sqlPlans.filter(p => p.sqlFirst === sqlFirst).map(p => sql.stepOf(p.base)).filter((s): s is ProgressStep => !!s);
 
   const steps: ProgressStep[] = [
     {
@@ -301,6 +367,7 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
         : `${order.length}件のマージ可否を確認しました`,
       hint: sPrecheck === "running" ? "1件でもマージできなければ、1件もマージしません" : undefined,
     },
+    ...sqlSteps(true),
     {
       key: "trial",
       state: sTrial,
@@ -327,18 +394,28 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
     },
     {
       key: "refresh",
-      state: phase === "refreshing" ? "running" : "pending",
-      text: phase === "refreshing" ? "一覧を最新の状態にしています" : "一覧の更新を待っています",
+      state: phase === "refreshing" ? "running" : phase === "sqlAfter" ? "done" : "pending",
+      text: phase === "refreshing" ? "一覧を最新の状態にしています" : phase === "sqlAfter" ? "一覧を最新の状態にしました" : "一覧の更新を待っています",
     },
+    ...sqlSteps(false),
   ];
 
   // 実行後は結果表示だけにする（同じ内容を二度実行させない）
-  if (result) {
+  if (result && phase !== "sqlAfter") {
+    const rest = sqlPlans.filter(p => !p.sqlFirst);
     const skippedCount = result.results.filter(r => r.skipped).length;
     const failedCount = result.failed - skippedCount;
     return (
       <DialogShell title="まとめてマージの結果" size="lg" onClose={onClose}
-        footer={<BtnSecondary onClick={onClose}>閉じる</BtnSecondary>}>
+        footer={<>
+          <BtnSecondary onClick={onClose}>閉じる</BtnSecondary>
+          {sql.failed && <PrimaryBtn onClick={() => {
+            if (busyRef.current) return;
+            busyRef.current = true;
+            setPhase("sqlAfter");
+            void runRest(rest).finally(() => { busyRef.current = false; setPhase("idle"); });
+          }}>残りを実行</PrimaryBtn>}
+        </>}>
         <div style={{ display: "flex", flexDirection: "column" as const, gap: 14 }}>
           <p style={{ fontSize: 13, color: "#1A1714" }}>
             {result.merged > 0
@@ -385,6 +462,7 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
               上の理由が全件で同じ場合は、管理者に、プロジェクトの「設定」の「GitHub」の確認を依頼してください。
             </p>
           )}
+          {sql.result && <SqlAfterMerge sql={sql} />}
           {refreshFailed && (
             <p style={{ fontSize: 11, color: "#B45309", lineHeight: 1.7 }}>
               マージの実行は終わっていますが、一覧の取り直しに失敗しました。
@@ -405,7 +483,7 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
           title={hardBlocked ? "失敗しているチェックがあるためマージできません" : reasonMissing ? "続ける理由を入力してください" : undefined}
           style={{ padding: "9px 20px", background: (merging || blocked || hardBlocked || reasonMissing) ? "#9CA3AF" : BLACK, color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: (merging || blocked || hardBlocked || reasonMissing) ? "not-allowed" : "pointer" }}>
           {/* 一度止めたあとは「もう一度確認してから」だと分かる文言にする */}
-          {needsReason ? "理由を添えてマージする" : precheck ? "もう一度確認してマージする" : `${pulls.length}件をマージする`}{(phase === "checking" || phase === "merging" || phase === "refreshing") && <BtnSpinner />}
+          {needsReason ? "理由を添えてマージする" : precheck ? "もう一度確認してマージする" : `${pulls.length}件をマージする`}{merging && <BtnSpinner />}
         </button>
       </>}>
       <div style={{ display: "flex", flexDirection: "column" as const, gap: 16 }}>
@@ -486,6 +564,9 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
             </label>
           ))}
         </div>
+
+        {sql.section}
+        {sql.failed && sql.result}
 
         <div style={{ display: "flex", gap: 9, padding: "11px 13px", background: "#FEF2F2", border: "1px solid rgba(220,38,38,0.2)", borderRadius: 9 }}>
           <AlertTriangle style={{ width: 14, height: 14, color: "#DC2626", flexShrink: 0, marginTop: 1 }} />

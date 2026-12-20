@@ -58,7 +58,7 @@ export function hostError(host: string): string | null {
 }
 
 /** つなぐ IP。1つでも社内のアドレスが混ざっていたら、つながない */
-async function publicAddress(host: string): Promise<string> {
+export async function publicAddress(host: string): Promise<string> {
   const bad = hostError(host);
   if (bad) throw new ConnError("address", bad);
   if (net.isIP(host)) return host;

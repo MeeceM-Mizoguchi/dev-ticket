@@ -14,11 +14,12 @@ import { celebrateMerge } from "@/app/components/github/MergeCelebration";
 import { GithubApiError } from "@/app/lib/github";
 import {
   buildConflictPrompt, createFlowBundle, mergeFlowPull, prepareFlowFix, prepareFlowPull, reachesProd,
-  type FlowState,
+  type FlowState, type SqlPlan, type SqlPlanItem,
 } from "@/app/lib/githubFlow";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { copyText } from "@/lib/clipboard";
 import type { GithubMergePrecheckResult } from "@/app/types";
+import { SqlAfterMerge, useMergeSql } from "./MergeSql";
 import { C, MONO, Notice, PrimaryBtn, radioLabel } from "./parts";
 
 /** 1段のマージ。number … 止まっていた PR をもう一度マージするとき */
@@ -41,8 +42,16 @@ export interface FlowMergeRequest {
 }
 
 type Mode = "newBundle" | "bundle" | "direct";
-type Phase = "confirm" | "running" | "conflict" | "reason" | "error" | "done";
-interface LinkState { pr: StepState; merge: StepState; number?: number; url?: string; note?: string }
+/** sql … SQL が途中で止まった */
+type Phase = "confirm" | "running" | "conflict" | "reason" | "error" | "sql" | "done";
+/** sqlAfter … マージは済んでいて、まだ流し終わっていない SQL */
+interface LinkState { pr: StepState; merge: StepState; number?: number; url?: string; note?: string; sql?: boolean; sqlFirst?: boolean; sqlAfter?: SqlPlan }
+
+/** それぞれのマージで、これから入るもの。前の段で入るブランチの分も数える */
+function sqlItemsOf(links: FlowLink[], parents: string[]): SqlPlanItem[] {
+  const sources = (i: number): string[] => [links[i].from, ...links.flatMap((l, j) => (j < i && l.into === links[i].from ? sources(j) : []))];
+  return links.map((l, i) => (l.number ? { base: l.into, numbers: [l.number] } : { base: l.into, sources: sources(i) })).filter(x => parents.includes(x.base));
+}
 
 const code = (t: string) => <code style={{ fontFamily: MONO }}>{t}</code>;
 
@@ -105,6 +114,13 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
   const wbs = envs.length ? request.wbs.filter(w => baseLink || envs.some(e => picked.includes(e.name) && e.wbs.includes(w)))
     : request.allUnfinished || finish ? request.wbs : request.wbs.filter(w => !request.unfinished?.includes(w));
 
+  // マージと一緒に流す SQL。新しく作るまとめのブランチは、まだ GitHub に無いので、入れる開発ブランチだけを見る
+  const todo: FlowLink[] = via ? [{ from: first.from, into: via }, { from: via, into: finalInto }] : links;
+  const sql = useMergeSql({
+    projectId, repo, locked: phase === "running" || phase === "done",
+    items: noEnv ? [] : mode === "newBundle" && request.choose ? sqlItemsOf([{ from: first.from, into: finalInto }], flow.parents) : sqlItemsOf(todo, flow.parents),
+  });
+
   const draw = () => {
     const r = run.current;
     if (!r) return;
@@ -144,6 +160,10 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
       }
       for (let i = 0; i < r.links.length; i++) {
         const l = r.links[i], s = r.states[i];
+        if (s.sqlAfter) {
+          if (!await sql.runAfterMerge(s.sqlAfter)) { setPhase("sql"); return; }
+          s.sqlAfter = undefined;
+        }
         if (s.merge === "done" || s.pr === "none") continue;
         current = i;
         s.note = undefined;
@@ -158,20 +178,45 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
             draw(); setPhase("conflict"); return;
           }
         }
-        s.pr = "done"; s.merge = "running"; draw();
-        const m = await mergeFlowPull({ projectId, repo, number: s.number!, reason: withReason || undefined });
+        s.pr = "done"; s.merge = "running"; s.sql = false; draw();
+        const at = { projectId, repo, number: s.number!, reason: withReason || undefined };
+        // SQL も流すとき。実行先と中身を読み直し、開いたときと違えば、何もせずに止める
+        const plan = sql.planFor(l.into) ? await sql.recheck({ base: l.into, numbers: [s.number!] }) : null;
+        if (!plan) sql.drop(l.into);
+        const heads = plan?.heads;
+        let m: Awaited<ReturnType<typeof mergeFlowPull>> | null = null;
+        if (plan) { s.sql = true; s.sqlFirst = plan.sqlFirst; }
+        if (plan?.sqlFirst) {
+          // 本番の DB。マージできることを先に確かめ、SQL が全部成功してからマージする
+          const c = await mergeFlowPull({ ...at, heads, checkOnly: true });
+          if (!c.ok || c.already) m = c;
+          else {
+            s.merge = "pending"; draw();
+            if (!await sql.run(plan, { numbers: [s.number!], reason: withReason })) { setPhase("sql"); return; }
+            s.merge = "running"; draw();
+          }
+        }
+        m ??= await mergeFlowPull({ ...at, heads });
         if (!m.ok) {
-          s.number = m.number; s.url = m.url; s.merge = "failed"; s.note = m.message;
+          s.number = m.number; s.url = m.url; s.merge = "failed"; s.note = m.message; s.sql = false;
           draw(); setPhase("conflict"); return;
         }
         // 理由は、書いたときに止まっていた PR だけに使う
         withReason = "";
         s.merge = "done"; draw();
         setMerged((m.tickets ?? []).map(t => t.wbs));
+        // already … 人が先にマージしていた。SQL を先に流せなかったので、ここで流す
+        if (plan && (!plan.sqlFirst || m.already)) {
+          s.sqlFirst = false; s.sqlAfter = plan;
+          if (!await sql.runAfterMerge(plan)) { setPhase("sql"); return; }
+          s.sqlAfter = undefined;
+        }
       }
       // 全部「もう入っている」だったときは、お祝いを出さない
       if (toProd && r.states.some(s => s.merge === "done")) {
-        onClose();
+        // SQL も流したときは、閉じずに、流した SQL の結果を見せる
+        if (r.states.some(s => s.sql)) setPhase("done");
+        else onClose();
         celebrateMerge({ title: `${r.links[0].from} を ${finalInto} にマージ`, sub: `${finalInto} ← ${r.links[r.links.length - 1].from}` });
         return;
       }
@@ -191,7 +236,6 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
 
   const start = () => {
     if (busyRef.current || chooseError || noEnv) return;
-    const todo: FlowLink[] = via ? [{ from: first.from, into: via }, { from: via, into: finalInto }] : links;
     run.current = {
       links: todo, create: request.choose && mode === "newBundle" ? newName : null, created: false,
       states: todo.map(l => ({ pr: "pending", merge: "pending", number: l.number })),
@@ -237,11 +281,21 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
   );
   const stoppedAt = run.current?.states.find(s => s.merge === "failed" && s.number);
   const reasonShort = reason.trim().length < REASON_MIN;
-  const title = phase === "done" ? "マージが終わりました" : phase === "conflict" || phase === "reason" || phase === "error" ? "マージが止まりました"
+  /** マージは済んでいて、SQL だけが止まっている */
+  const onlySql = phase === "sql" && !!run.current?.states.some(s => s.sqlAfter);
+  // SQL の行を、マージの行の前（本番の DB）か後ろに入れる
+  const shownSteps = steps.flatMap(x => {
+    const i = /^merge(\d+)$/.exec(x.key)?.[1];
+    const s = i ? run.current?.states[Number(i)] : undefined;
+    const step = s?.sql ? sql.stepOf(run.current!.links[Number(i)].into) : null;
+    return step ? (s!.sqlFirst ? [step, x] : [x, step]) : [x];
+  });
+  const title = phase === "done" ? "マージが終わりました" : onlySql ? "マージは済み・SQL が止まりました" : phase === "conflict" || phase === "reason" || phase === "error" || phase === "sql" ? "マージが止まりました"
     : pullDown ? "下の親に取り込む" : "マージの確認";
   const lead = phase === "done" ? "マージが終わりました。" : running ? "マージを実行しています。"
     : phase === "conflict" ? "コンフリクトで、マージが止まりました。"
       : phase === "reason" ? "失敗しているチェックがあるため、マージを止めました。"
+        : phase === "sql" ? (onlySql ? "SQL が途中で止まりました。止まった環境へのマージは済んでいます。" : "SQL が途中で止まったので、マージしていません。成功した SQL は、次は流しません。")
         : phase === "error" ? "マージが途中で止まりました。"
           : envs.length ? "直接入れた直しを、選んだ環境に取り込みます。"
             : pullDown ? "直接入れた直しを、下の親のブランチへマージします。" : "以下のブランチをマージします。";
@@ -259,6 +313,9 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
         </> : phase === "error" ? <>
           <BtnSecondary onClick={onClose}>閉じる</BtnSecondary>
           <PrimaryBtn onClick={() => void proceed()}>もう一度試す</PrimaryBtn>
+        </> : phase === "sql" ? <>
+          <BtnSecondary onClick={onClose}>閉じる</BtnSecondary>
+          <PrimaryBtn onClick={() => void proceed(reason.trim())}>{onlySql ? "残りを実行" : "残りを実行してマージする"}</PrimaryBtn>
         </> : <>
           <BtnSecondary onClick={onClose} disabled={running}>キャンセル</BtnSecondary>
           <PrimaryBtn onClick={start} disabled={!!chooseError || noEnv} loading={running}>マージする</PrimaryBtn>
@@ -346,10 +403,13 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
           </p>
         )}
 
+        {phase !== "running" && phase !== "done" && !onlySql && sql.section}
+
         {phase === "done" && <DoneMark links={run.current?.links ?? []} states={run.current?.states ?? []} wbs={wbs} advanced={merged} pullDown={pullDown} />}
+        {onlySql ? <SqlAfterMerge sql={sql} /> : (phase === "done" || phase === "sql" || phase === "error") && sql.result}
 
         {phase !== "confirm" && phase !== "done" && (
-          <StepProgressPanel steps={steps} note={running ? "終わるまでこの画面は閉じないでください。"
+          <StepProgressPanel steps={shownSteps} note={running ? "終わるまでこの画面は閉じないでください。"
             : phase === "conflict" ? "PR は開いたままです。「AI で直す」を押すと、AI に渡す手順書をコピーします。AI が直して push したあと、［もう一度マージ］を押してください。" : undefined} />
         )}
         {phase === "conflict" && stoppedAt?.url && (

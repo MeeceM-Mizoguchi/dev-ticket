@@ -1,0 +1,218 @@
+// ============================================================
+// マージ先の環境が今見ている DB と、そこにまだ流していない SQL を調べる（KAIZEN202612-054）。
+//
+// ・実行先は、呼ばれるたびに環境の設定から読み直す。本番のブランチは、Dev Ticket が DB を決めないので「SQLを流す本番DB」を使う
+// ・流すものは、マージ先に今あるファイルと、これから入るファイルのうち、その DB にまだ流していないもの全部
+// ============================================================
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { loadEnvPlaces, placeOf } from "./envPlaces.js";
+import { flowReady, prodBranchFor, readTopo, type FlowGh, type FlowTopo } from "./githubFlow.js";
+import { loadLink, type VercelLink } from "./vercel.js";
+import { findTarget, loadEnvDbs, refreshEnvDb, sqlReady, type EnvDb } from "./vercelDb.js";
+import { addedInfo, inAddedOrder, listSqlFiles, readSqlTexts, type AddedInfo, type Gql, type SqlTree } from "./sqlFiles.js";
+import { isDone, loadRuns, type SqlRun } from "./sqlRuns.js";
+import { scanSql } from "./sqlScan.js";
+
+/** keep … Vercel の設定のまま／switching … 切り替えている途中・失敗・値が古い／noProd … 本番DBを選んでいない／noUrl … 接続文字列が無い／unconfirmed … 実行済みを確かめていない */
+export type SqlNoTarget = "keep" | "switching" | "noProd" | "noUrl" | "unconfirmed";
+
+export interface SqlEnv {
+  base: string; isProd: boolean;
+  /** SQL を先に流し、全部成功したらマージする（本番の環境・本番の DB を見ている環境） */
+  sqlFirst: boolean;
+  /** 接続先の行。接続文字列（暗号化したもの）を含むので、応答に入れないこと */
+  target: any | null;
+  reason: { code: SqlNoTarget; text: string } | null;
+}
+
+/** リポジトリごとの、共通の準備 */
+export interface SqlRepo {
+  sb: SupabaseClient; f: FlowGh; gql: Gql; repo: string; link: VercelLink; topo: FlowTopo;
+  prod: { branch: string | null; live: string | null };
+  dbs: Record<string, EnvDb>;
+  /** Vercel で動いている環境か */
+  onVercel: (branch: string) => boolean;
+}
+
+/** SQL を流す準備ができているリポジトリか。できていなければ（Vercel につないでいない・DB の更新がまだ など）null */
+export async function loadSqlRepo(
+  sb: SupabaseClient, p: { f: FlowGh; gql: Gql; projectId: string; organizationId: string | null; repo: string; defaultBranch: () => Promise<string> },
+): Promise<SqlRepo | null> {
+  if (!await sqlReady(sb) || !await flowReady(sb)) return null;
+  const link = await loadLink(sb, p.organizationId, p.repo);
+  if (!link || link.sqlFolder === undefined) return null;
+  const defaultBranch = await p.defaultBranch();
+  const [topo, dbs, places] = await Promise.all([
+    readTopo(sb, p.f, p.projectId, p.repo, defaultBranch), loadEnvDbs(sb, link), loadEnvPlaces(sb, p.projectId, p.repo),
+  ]);
+  const prod = await prodBranchFor(sb, p.f, p.projectId, p.repo, defaultBranch, { parents: topo.heads });
+  return {
+    sb, f: p.f, gql: p.gql, repo: p.repo, link, topo, prod: { branch: prod.branch ?? (topo.parents.includes(defaultBranch) ? defaultBranch : null), live: prod.live },
+    dbs: dbs ?? {}, onVercel: b => !places || placeOf(places, link, b).place === "vercel",
+  };
+}
+
+/** マージ先の環境が今見ている DB。環境ではないブランチ・Vercel ではない環境なら null */
+export async function sqlEnvOf(r: SqlRepo, base: string): Promise<SqlEnv | null> {
+  if (!r.topo.parents.includes(base) || !r.onVercel(base)) return null;
+  const isProd = base === r.prod.branch || base === r.prod.live;
+  const no = (code: SqlNoTarget, text: string, target: any = null): SqlEnv => ({ base, isProd, sqlFirst: isProd || !!target?.is_production, target, reason: { code, text } });
+  let id: string | null;
+  if (isProd) {
+    id = r.link.sqlProdTargetId ?? null;
+    if (!id) return no("noProd", "「SQLを流す本番DB」を選んでいないので、流す先が決まりません。プロジェクトの「設定」の「インフラ」の、本番の環境で選べます。");
+  } else {
+    let db: EnvDb | null = r.dbs[base] ?? null;
+    if (db?.state === "deploying") db = await refreshEnvDb(r.sb, r.link, base).catch(() => db);
+    if (!db?.targetId && (!db || db.state === "ready")) {
+      return no("keep", `${base} がつなぐ DB は「Vercel の設定のまま」なので、どの DB を見ているかが Dev Ticket では分かりません。プロジェクトの「設定」の「インフラ」の「DB を選ぶ」で接続先を選ぶと、使えます。`);
+    }
+    if (db.state === "applying" || db.state === "deploying") return no("switching", `${base} がつなぐ DB を、切り替えている途中です。終わってから使えます。`);
+    if (db.state === "failed") return no("switching", `${base} がつなぐ DB の切り替えに失敗したままなので、どの DB を見ているかが決まりません。「DB を選ぶ」で、切り替え直してください。`);
+    if (db.stale) return no("switching", `「${db.name}」の登録した値が、切り替えたあとに変わりました。${base} が今どの DB を見ているかが決まらないので、「DB を選ぶ」で、切り替え直してください。`);
+    id = db.targetId!;
+  }
+  const t = await findTarget(r.sb, r.link, id);
+  if (!t.sql_cipher) return no("noUrl", `「${t.name}」に、SQLを流すための接続文字列がありません。プロジェクトの「設定」の「インフラ」で、接続先を編集して登録すると、使えます。`, t);
+  if (!t.sql_checked_at) return no("unconfirmed", `「${t.name}」は、どの SQL まで実行済みかを、まだ確かめていません。プロジェクトの「設定」の「インフラ」の、接続先の「確かめる」から確かめると、使えます。`, t);
+  return { base, isProd, sqlFirst: isProd || !!t.is_production, target: t, reason: null };
+}
+
+/** これから入るもの。sha … PR（ブランチ）の先頭 */
+export interface SqlHead { sha: string; number?: number; name: string }
+
+export interface SqlPlanFile {
+  path: string; hash: string;
+  /** 中身を読むコミット */
+  sha: string;
+  /** まだマージ先に無い（これから入る） */
+  incoming: boolean;
+  /** 最初に追加した PR */
+  pull: number | null;
+  /** データや列を消す・書き換える文 */
+  danger: string[];
+  /** 自動では流せない理由。この手前で止まる */
+  stop: string | null;
+  /** 前に失敗したときの理由 */
+  failed: string | null;
+}
+export interface SqlPlanBody {
+  files: SqlPlanFile[];
+  /** 流したあとに、中身が変わっているもの（もう一度は流さない） */
+  changed: string[];
+  /** もう流し終わっているもの */
+  done: string[];
+}
+
+/** つなぐ DB を変えるときの、変える前の DB には入っていて、変えた先には入っていない SQL */
+export interface SqlDiff {
+  /** 変える前の接続先。「Vercel の設定のまま」などで分からなければ null */
+  before: any | null;
+  after: any | null;
+  /** 差を確かめられない理由 */
+  reason: string | null;
+  /** 環境のブランチにあり、流せるもの。流す順 */
+  files: SqlPlanFile[];
+  /** 変える前の DB には入っているが、環境のブランチに無いもの。流さない */
+  outside: { path: string; pull: number | null }[];
+  /** 変えた先に、もう入っているもの */
+  done: string[];
+}
+
+const unready = (t: any): string | null => (!t.sql_cipher ? `「${t.name}」に、SQLを流すための接続文字列が登録されていません。`
+  : !t.sql_checked_at ? `「${t.name}」は、どの SQL まで実行済みかを、まだ確かめていません。` : null);
+
+/**
+ * 環境 base がつなぐ DB を targetId（空なら Vercel の設定のまま）に変えるときの差。同じ DB のままなら null。
+ * 変える前の DB が分からないときは、環境のブランチにあるファイルのうち、変えた先に入っていないもの。
+ * 比べるのは Dev Ticket の記録で、DB の中身ではない
+ */
+export async function sqlDiffOf(r: SqlRepo, base: string, targetId: string): Promise<SqlDiff | null> {
+  if (!r.topo.parents.includes(base) || !r.onVercel(base) || base === r.prod.branch || base === r.prod.live) return null;
+  const db = r.dbs[base] ?? null;
+  // 切り替えに失敗したまま・登録した値が変わったままの環境は、今どの DB を見ているかが決まらない（sqlEnvOf と同じ）
+  const beforeId = db?.state === "failed" || db?.stale ? null : db?.targetId ?? null;
+  if (beforeId === (targetId || null)) return null;
+  const [before, after] = await Promise.all([beforeId, targetId || null].map(id => (id ? findTarget(r.sb, r.link, id) : null)));
+  const out: SqlDiff = { before, after, reason: null, files: [], outside: [], done: [] };
+  out.reason = !after ? "「Vercel の設定のまま」では、どの DB につながるかが Dev Ticket では分かりません。" : unready(after) ?? (before && unready(before));
+  if (out.reason) return out;
+  const [plan, had] = await Promise.all([
+    sqlPlanOf(r, { base, isProd: false, sqlFirst: !!after.is_production, target: after, reason: null }, []),
+    before ? loadRuns(r.sb, before) : Promise.resolve(null),
+  ]);
+  out.done = plan.done;
+  out.files = had ? plan.files.filter(f => isDone(had.get(f.path))) : plan.files;
+  if (!had) return out;
+  const here = new Set([...plan.files.map(f => f.path), ...plan.done]);
+  const now = await loadRuns(r.sb, after);
+  const gone = Array.from(had.values()).filter(x => isDone(x) && !here.has(x.path) && !isDone(now.get(x.path))).sort((a, b) => (a.path < b.path ? -1 : 1));
+  if (!gone.length) return out;
+  // ほかの環境のブランチにあれば、追加した PR が分かる
+  const trees = await listSqlFiles(r.gql, r.repo, r.link.sqlFolder!, Array.from(r.topo.heads.values()));
+  const pulls = new Map<string, number | null>();
+  for (const [sha, tree] of trees) {
+    const mine = gone.map(x => x.path).filter(p => !pulls.has(p) && tree.has(p));
+    for (const p of mine) pulls.set(p, null);
+    for (const [p, i] of await addedInfo(r.gql, r.repo, sha, mine)) pulls.set(p, i.pr);
+  }
+  out.outside = gone.map(x => ({ path: x.path, pull: pulls.get(x.path) ?? x.pulls[0] ?? null }));
+  return out;
+}
+
+const MIXED = "このファイルは、マージ先と、入れるブランチの両方で変わっているので、マージしたあとの中身が決まりません。自動では流せません。";
+const HAND = "手で実行して、「実行済み」の印を付けてください。";
+
+/** マージしたあとに、SQL のフォルダに並ぶファイル */
+async function mergedFiles(r: SqlRepo, base: string, heads: SqlHead[]): Promise<Map<string, { hash: string; sha: string; incoming: boolean; mixed: boolean }>> {
+  const baseSha = r.topo.heads.get(base)!;
+  const folder = r.link.sqlFolder!;
+  const froms = await Promise.all(heads.map(async h => String((await r.f(`/compare/${baseSha}...${h.sha}?per_page=1`))?.merge_base_commit?.sha ?? "")));
+  const trees = await listSqlFiles(r.gql, r.repo, folder, [baseSha, ...heads.map(h => h.sha), ...froms]);
+  const empty: SqlTree = new Map();
+  const tree = (sha: string) => trees.get(sha) ?? empty;
+  const out = new Map(Array.from(tree(baseSha)).map(([p, hash]) => [p, { hash, sha: baseSha, incoming: false, mixed: false }]));
+  heads.forEach((h, i) => {
+    const was = tree(froms[i]), now = tree(h.sha);
+    for (const p of new Set([...was.keys(), ...now.keys()])) {
+      const before = was.get(p), after = now.get(p), here = out.get(p);
+      if (before === after || here?.hash === after) continue;
+      if (!after) { if (here?.hash === before) out.delete(p); continue; }
+      out.set(p, { hash: after, sha: h.sha, incoming: !here || here.incoming, mixed: !!here && here.hash !== before });
+    }
+  });
+  return out;
+}
+
+/** まだ流していない SQL。流す順に並べる（マージ先にあるものが先、これから入るものがあと。それぞれ、追加された順） */
+export async function sqlPlanOf(r: SqlRepo, env: SqlEnv, heads: SqlHead[]): Promise<SqlPlanBody> {
+  const [all, runs] = await Promise.all([mergedFiles(r, env.base, heads), loadRuns(r.sb, env.target)]);
+  const todo = Array.from(all).filter(([p]) => !isDone(runs.get(p)));
+  const info = new Map<string, AddedInfo>();
+  await Promise.all(Array.from(new Set(todo.map(([, x]) => x.sha))).map(async sha => {
+    const mine = todo.filter(([, x]) => x.sha === sha).map(([p]) => p);
+    for (const [p, i] of await addedInfo(r.gql, r.repo, sha, mine, sha === r.topo.heads.get(env.base))) info.set(p, i);
+  }));
+  const texts = await readSqlTexts(r.gql, r.f, r.repo, todo.map(([, x]) => x.hash));
+  const order = [false, true].flatMap(incoming => inAddedOrder(todo.filter(([, x]) => x.incoming === incoming).map(([p]) => p), info));
+  return {
+    done: Array.from(all.keys()).filter(p => isDone(runs.get(p))),
+    changed: Array.from(all).filter(([p, x]) => isDone(runs.get(p)) && runs.get(p)!.hash !== x.hash).map(([p]) => p).sort(),
+    files: order.map(path => {
+      const x = all.get(path)!, text = texts.get(x.hash) ?? null, run = runs.get(path);
+      const scan = text === null ? null : scanSql(text);
+      return {
+        path, hash: x.hash, sha: x.sha, incoming: x.incoming, pull: info.get(path)?.pr ?? null,
+        danger: Array.from(new Set(scan?.marks.map(m => m.word) ?? [])),
+        stop: stopOf(run, x.mixed, scan ? scan.stop : "ファイルを読めないか、大きすぎる（1MB まで）ので、自動では流せません。"),
+        failed: run?.state === "failed" ? run.error : null,
+      };
+    }),
+  };
+}
+
+function stopOf(run: SqlRun | undefined, mixed: boolean, scan: string | null): string | null {
+  if (run?.state === "running") return "今、ほかの人が流しています。終わってから、画面を読み直してください。";
+  if (run?.state === "unknown") return `前に流したときの結果が分かりません。${run.error ?? ""}`;
+  return mixed ? `${MIXED}${HAND}` : scan ? `${scan}${HAND}` : null;
+}
