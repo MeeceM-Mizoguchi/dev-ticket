@@ -1,6 +1,7 @@
 // dev・stg・main・production のブランチの流れ（ENHA2-061）のフロント側クライアント。
 // 計算はすべてサーバー（api/_lib/githubFlow.ts）で行い、ここは型と呼び出しだけを持つ。
 import { callGithub } from "@/app/lib/github";
+import type { VercelState } from "@/app/lib/vercel";
 
 export type FlowKind = "dev" | "bundle" | "hotfix";
 
@@ -69,6 +70,8 @@ export interface FlowState {
   urls: Record<string, string>;
   /** 登録したURLだけ。無ければ（null）DB の準備がまだなので、登録の入口を出さない */
   envUrls?: Record<string, string> | null;
+  /** Vercel 連携（ENHA2-063）。このリポジトリを Vercel のプロジェクトに結びつけていなければ null */
+  vercel?: { state: VercelState } | null;
   layerB: boolean;
   /** キーはチケットの id */
   tickets: Record<string, FlowTicketState>;

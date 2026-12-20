@@ -19,19 +19,18 @@
 //   環境変数側から導出するので、DBのバックアップやダンプだけが漏れてもキーは復元できない。
 //   ブラウザには暗号鍵を渡せないため、発行と復号はサーバーでしか行えない。
 //
-// ★ このファイルも自己完結させている ★
-//   Vercel のサーバー関数は src/ を同梱しないため（api/ml/recommend.ts と同じ事情）。
+// ★ src/ のコードは読み込まない ★
+//   Vercel のサーバー関数は src/ を同梱しないため（api/ml/recommend.ts と同じ事情）。共用するものは api/_lib/ に置く。
 //
 // ⚠️ 暗号鍵の導出元を変えると、既存のキーが復号できなくなる（＝再発行が必要になる）。
 // ============================================================
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import crypto from "crypto";
+import { decryptSecret, encryptSecret } from "../_lib/secretBox.js";
 
 const KEY_PREFIX = "dvt_live_";
 /** 一覧表示用に見せる、接頭辞のあとの文字数 */
 const VISIBLE_CHARS = 8;
-/** 暗号文の形式バージョン。将来アルゴリズムを変える余地を残す */
-const CIPHER_VERSION = "v1";
 /**
  * キーごとの権限（supabase/add_api_key_scopes.sql）。
  *   write … 登録のみ（従来のキーと同じ）／ read … 読み取りのみ ／ full … すべて
@@ -52,45 +51,12 @@ function admin(): SupabaseClient {
 }
 
 // ── 暗号化 ────────────────────────────────────────────────────
-/**
- * 暗号鍵。専用の環境変数があればそれを、無ければ service_role キーから導出する。
- * 後者にしているのは、Vercel 側に新しい環境変数を追加させないため
- * （api/project-files/[action].ts の DAV_TOKEN_SECRET と同じ考え方）。
- */
-function encryptionKey(): Buffer {
-  const secret = process.env.API_KEY_ENC_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || "";
-  if (!secret) throw new Error("暗号鍵を導出できません");
-  return crypto.createHash("sha256").update(`dev-ticket:api-key-cipher:${secret}`).digest();
-}
-
+// 処理は Vercel 連携と共用する（api/_lib/secretBox.ts）。
 // export しているのは検証用（scripts から往復を確認できるようにするため）。
 // ルーティングには影響しない（Vercel が見るのは default export のみ）。
-export function encryptKey(plain: string): string {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv("aes-256-gcm", encryptionKey(), iv);
-  const body = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return [CIPHER_VERSION, iv.toString("base64url"), tag.toString("base64url"), body.toString("base64url")].join(".");
-}
-
+export const encryptKey = (plain: string): string => encryptSecret(plain, "api-key");
 /** 復号できなければ null（暗号鍵を変えた／この機能の導入前に発行されたキー） */
-export function decryptKey(payload: string | null): string | null {
-  if (!payload) return null;
-  const parts = payload.split(".");
-  if (parts.length !== 4 || parts[0] !== CIPHER_VERSION) return null;
-  try {
-    const decipher = crypto.createDecipheriv(
-      "aes-256-gcm",
-      encryptionKey(),
-      Buffer.from(parts[1], "base64url"),
-    );
-    decipher.setAuthTag(Buffer.from(parts[2], "base64url"));
-    const plain = Buffer.concat([decipher.update(Buffer.from(parts[3], "base64url")), decipher.final()]);
-    return plain.toString("utf8");
-  } catch {
-    return null;
-  }
-}
+export const decryptKey = (payload: string | null): string | null => decryptSecret(payload, "api-key");
 
 // ── 認証（ログイン中の管理者であること） ──────────────────────
 interface Caller {

@@ -5,6 +5,7 @@
 // 済／未と木の形は GitHub の実際の状態から読む（計算はサーバー）。マージの実行は FlowMergeDialog。
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as RDragEvent, type ReactNode } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
+import { VERCEL_STATE_TEXT } from "@/app/lib/vercel";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { DialogShell } from "@/app/components/shared/DialogShell";
@@ -92,7 +93,8 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const canCreateBranch = perms?.branch === "write";
   // 環境を追加・編集できるのは、オーナー・管理者だけ（サーバーでも確かめる）。DB の準備がまだなら入口を出さない
   const { userRole } = useAuth();
-  const canEditEnvs = (userRole === "owner" || userRole === "admin") && !!flow?.envSettings;
+  const isAdmin = userRole === "owner" || userRole === "admin";
+  const canEditEnvs = isAdmin && !!flow?.envSettings;
 
   const [left, setLeft] = useState("");
   const [right, setRight] = useState("");
@@ -453,6 +455,14 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
           <Notice tone="amber">
             本番に出しているブランチが、GitHub のデプロイの記録から分かりませんでした。既定ブランチ（{flow.releaseBranch}）を本番として扱います。{" "}
             <LinkBtn onClick={() => setProdHelp(true)}>{prodHelpLabel(flow.prod.help)}</LinkBtn>
+          </Notice>
+        )}
+        {flow.vercel && flow.vercel.state !== "ok" && (
+          <Notice tone="amber">
+            {VERCEL_STATE_TEXT[flow.vercel.state]}
+            {isAdmin
+              ? <a href="/admin-settings?tab=vercel" target="_blank" rel="noreferrer" style={{ color: C.blue, textDecoration: "underline" }}>外部連携の「Vercel連携」で、つなぎ直してください</a>
+              : "オーナーか管理者に、外部連携の「Vercel連携」でつなぎ直すよう依頼してください。"}
           </Notice>
         )}
         {perms && !canMerge && <Notice tone="amber">ブランチをマージするには、GitHub の「プルリクエストの作成」と「マージ」の権限が必要です。今は見るだけです。</Notice>}

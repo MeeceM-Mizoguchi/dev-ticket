@@ -10,6 +10,9 @@
     "api/github/[resource].ts": {
       "maxDuration": 60
     },
+    "api/vercel/[action].ts": {
+      "maxDuration": 60
+    },
     "api/google/[action].ts": {
       "maxDuration": 300
     },

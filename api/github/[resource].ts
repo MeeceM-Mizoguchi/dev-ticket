@@ -51,6 +51,7 @@ import {
   markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
   saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
 } from "../_lib/githubFlow.js";
+import { loadLink } from "../_lib/vercel.js";
 
 const GITHUB_API = "https://api.github.com";
 const UA = "dev-ticket";
@@ -5294,6 +5295,7 @@ async function prodBranchOf(
  * envUrls … 登録した URL だけ。null なら DB の準備がまだなので、画面は登録の入口を出さない
  * envs・next・entry・base … 親のうちの環境・親ごとの「次に進む先」・最初に入れられる親・環境の先の親（main）。マージできる組み合わせは next で決まる
  * envSettings … 環境の設定（ENHA2-062）。null なら DB の準備がまだなので、画面は環境を追加・編集する入口を出さない
+ * vercel  … Vercel 連携（ENHA2-063）。結びつけていなければ null。state が ok 以外なら、画面に「つなぎ直してください」を出す
  * prod.branch が null … デプロイの記録からは分からない。判定には既定ブランチを使い（releaseBranch）、
  *                       画面は prod.help から直し方か理由を出す
  */
@@ -5301,9 +5303,10 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
   const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
   if (!await flowReady(sb)) return res.status(200).json({ ready: false });
   // 読んでいる間に知らせが来ても見落とさないよう、目印は GitHub を読む前の値を返す
-  const [{ data: mark }, envUrls] = await Promise.all([
+  const [{ data: mark }, envUrls, vercel] = await Promise.all([
     sb.from("github_flow_repos").select("changed_at").eq("project_id", ctx.id).eq("repo", ctx.repo).maybeSingle(),
     loadEnvUrls(sb, ctx.id, ctx.repo),
+    loadLink(sb, ctx.organizationId, ctx.repo),
   ]);
 
   const token = await installationToken(ctx.installationId);
@@ -5319,6 +5322,7 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
     prod: { branch: prod.branch, help: prod.help }, releaseBranch: prod.branch ?? defaultBranch,
     urls: { ...prod.urls, ...envUrls }, envUrls,
     envSettings: topo.ready ? topo.settings : null,
+    vercel: vercel && { state: vercel.conn.state },
     // 本番のブランチに入ったあと、反映を確かめてからクローズにするか（層B）
     layerB: ctx.deployCheckMode === "gate",
     ...flow.view, stopped: flow.stopped, partial: flow.partial,
