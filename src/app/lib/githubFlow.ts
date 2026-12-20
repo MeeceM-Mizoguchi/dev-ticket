@@ -1,6 +1,7 @@
 // dev・stg・main・production のブランチの流れ（ENHA2-061）のフロント側クライアント。
 // 計算はすべてサーバー（api/_lib/githubFlow.ts）で行い、ここは型と呼び出しだけを持つ。
 import { callGithub } from "@/app/lib/github";
+import type { Place } from "@/app/lib/infra";
 import type { VercelState } from "@/app/lib/vercel";
 
 export type FlowKind = "dev" | "bundle" | "hotfix";
@@ -81,6 +82,8 @@ export interface FlowState {
     /** 環境（親のブランチ）ごとに選んだ DB の接続先。無ければ（null）DB の準備がまだなので、入口を出さない */
     dbs?: Record<string, FlowEnvDb> | null;
   } | null;
+  /** 環境（親のブランチ）ごとに動いている場所。未設定は null。places そのものが null なら DB の準備がまだ（KAIZEN202612-050） */
+  places?: Record<string, Place | null> | null;
   layerB: boolean;
   /** キーはチケットの id */
   tickets: Record<string, FlowTicketState>;
@@ -105,6 +108,9 @@ export function reachesProd(flow: Pick<FlowState, "next" | "releaseBranch">, bra
   }
   return false;
 }
+
+/** 動いている場所が Vercel の環境か。場所を保存できるようになる前は、どの環境も今までどおり Vercel として扱う */
+export const isOnVercel = (flow: Pick<FlowState, "places">, branch: string) => !flow.places || flow.places[branch] === "vercel";
 
 /** 次に進む先が branch の親 */
 export const prevParents = (flow: Pick<FlowState, "parents" | "next">, branch: string) => flow.parents.filter(p => flow.next[p] === branch);

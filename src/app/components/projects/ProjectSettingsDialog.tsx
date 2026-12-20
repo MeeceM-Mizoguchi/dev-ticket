@@ -14,10 +14,10 @@ import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BasicSetting } from "@/app/components/settings/BasicSetting";
 import { GithubIntegrationSetting } from "@/app/components/settings/GithubIntegrationSetting";
 import { GoogleDriveSetting } from "@/app/components/settings/GoogleDriveSetting";
+import { InfraSetting } from "@/app/components/settings/InfraSetting";
 import { MemberSlackDialog } from "@/app/components/settings/MemberSlackDialog";
 import { OrgWideNote, PanelHead } from "@/app/components/settings/parts";
 import { SlackNotificationSetting } from "@/app/components/settings/SlackNotificationSetting";
-import { VercelSetting } from "@/app/components/settings/VercelSetting";
 import { useIsMobile } from "@/app/components/ui/use-mobile";
 import { projectSettingsPath, type ProjectSettingsItem, type SettingsNotice } from "@/app/lib/projectSettingsLink";
 
@@ -63,6 +63,8 @@ export function ProjectSettingsDialog({ project, initialItem = "basic", notice: 
   const [slug, setSlug] = useState(project.slug);
   const changedRef = useRef(false);
   const [memberSlack, setMemberSlack] = useState(false);
+  /** 「GitHub」の項目で保存した回数。「インフラ」がリポジトリを読み直す */
+  const [githubSaves, setGithubSaves] = useState(0);
 
   // ── 保存していない変更 ────────────────────────────────────
   const [dirty, setDirty] = useState<Partial<Record<ProjectSettingsItem, boolean>>>({});
@@ -98,14 +100,11 @@ export function ProjectSettingsDialog({ project, initialItem = "basic", notice: 
       case "github": return <>
         <PanelHead title="GitHub" save={`②と③は、それぞれの［保存する］を押すと保存します${canEdit ? "。①の接続・切断は、その場で反映します" : ""}`} />
         <GithubIntegrationSetting projectId={project.id} projectSlug={slug} orgId={orgId} isAdmin={canEdit} justConnected={justConnectedGithub}
-          onDirtyChange={v => markDirty("github", v)} onSaved={() => { changedRef.current = true; }} onNavigate={path => requestLeave(path)} />
+          onDirtyChange={v => markDirty("github", v)} onSaved={() => { changedRef.current = true; setGithubSaves(n => n + 1); }} onNavigate={path => requestLeave(path)} />
       </>;
-      case "infra": return <>
-        <PanelHead title="インフラ" desc="Vercel で公開しているプロジェクトを、ブランチ管理とつなぎます"
-          save="接続は［接続を確かめる］を押すと、結びつけは選ぶと、その場で保存します" />
-        <OrgWideNote what="Vercel のキー" />
-        <VercelSetting orgId={orgId} onDirtyChange={v => markDirty("infra", v)} />
-      </>;
+      case "infra": return (
+        <InfraSetting projectId={project.id} orgId={orgId} reposVersion={githubSaves} onDirtyChange={v => markDirty("infra", v)} onOpenGithub={() => setPicked("github")} />
+      );
       case "notify": return <>
         <PanelHead title="通知" desc="このプロジェクトの通知を送る Slack のワークスペースとチャンネルを設定します"
           save={canEdit ? "チャンネルとオンオフは、［保存する］を押すと保存します。接続・切断は、その場で反映します" : undefined} />

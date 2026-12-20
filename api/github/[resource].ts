@@ -49,8 +49,9 @@ import { authenticateApiKey, SCOPE_LABEL, type ApiKeyRow } from "../_lib/apiKeyA
 import {
   addFlowTickets, commitsOf, edgesOf, enterError, envListError, loadFlowEnvs, FIX_BRANCH_RE, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, isParentName, knownInside, loadEnvUrls, loadFlowRows, lowerParents,
   markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
-  saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
+  saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, vercelProdOf, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
 } from "../_lib/githubFlow.js";
+import { guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
 import { applyEnvDb, DbError, deleteTarget, listTargets, loadEnvDbs, refreshEnvDb, releaseEnvDb, saveTarget } from "../_lib/vercelDb.js";
 import { PROJECTS_PATH, projectSettingsPath, withResult } from "../_lib/projectSettingsUrl.js";
 import { changeProdBranch, loadLink, prodPending, reconnectMessage, vercelProd, VercelError, vercelUrls, type VercelLink } from "../_lib/vercel.js";
@@ -2207,6 +2208,8 @@ export default async function handler(req: any, res: any) {
       case "branches": return await handleBranches(sb, caller, req, res);
       case "flow-state": return await handleFlowState(sb, caller, req, res);
       case "flow-url":   return await handleFlowUrl(sb, caller, req, res);
+      case "flow-places": return await handleFlowPlaces(sb, caller, req, res);
+      case "flow-place":  return await handleFlowPlace(sb, caller, req, res);
       case "flow-envs":  return await handleFlowEnvs(sb, caller, req, res);
       case "flow-prod-preview": return await handleFlowProdPreview(sb, caller, req, res);
       case "flow-prod":  return await handleFlowProd(sb, caller, req, res);
@@ -5323,6 +5326,7 @@ async function prodBranchOf(
  * envSettings … 環境の設定（ENHA2-062）。null なら DB の準備がまだなので、画面は環境を追加・編集する入口を出さない
  * vercel.dbs … 環境ごとに選んだ DB の接続先（名前と進み具合だけ。値は入れない）。null なら DB の準備がまだ
  * vercel  … Vercel 連携（ENHA2-063）。結びつけていなければ null。state が ok 以外なら、画面に「つなぎ直してください」を出す
+ * places  … 環境ごとの場所（KAIZEN202612-050）。未設定の環境は null。places そのものが null なら DB の準備がまだ（今までどおりに出す）
  * prod.pending … 本番のブランチを変えたあとで、まだ公開されていない（公開しているのは prod.live）
  * prod.branch が null … デプロイの記録からは分からない。判定には既定ブランチを使い（releaseBranch）、
  *                       画面は prod.help から直し方か理由を出す
@@ -5331,10 +5335,11 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
   const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
   if (!await flowReady(sb)) return res.status(200).json({ ready: false });
   // 読んでいる間に知らせが来ても見落とさないよう、目印は GitHub を読む前の値を返す
-  const [{ data: mark }, envUrls, vercel] = await Promise.all([
+  const [{ data: mark }, envUrls, vercel, places] = await Promise.all([
     sb.from("github_flow_repos").select("changed_at").eq("project_id", ctx.id).eq("repo", ctx.repo).maybeSingle(),
     loadEnvUrls(sb, ctx.id, ctx.repo),
     loadLink(sb, ctx.organizationId, ctx.repo),
+    loadEnvPlaces(sb, ctx.id, ctx.repo),
   ]);
 
   const token = await installationToken(ctx.installationId);
@@ -5343,9 +5348,10 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
   const flow = await readFlow(sb, f, ctx.id, ctx.repo, defaultBranch, { light: req.query?.light === "1" });
   const { topo } = flow;
   const prod = await prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { fresh: req.query?.reload === "1", parents: topo.heads });
-  const [autoUrls, dbs] = vercel ? await Promise.all([
+  const [readUrls, dbs] = vercel ? await Promise.all([
     vercelUrls(sb, vercel, topo.parents, { fresh: req.query?.reload === "1" }), loadEnvDbs(sb, vercel),
   ]) : [{}, null];
+  const autoUrls = withoutElsewhere(readUrls, places);
   return res.status(200).json({
     ready: true, repo: ctx.repo, parents: topo.parents, defaultBranch,
     envs: topo.envs, next: topo.next, entry: topo.entry, base: topo.base, configured: topo.configured,
@@ -5354,6 +5360,7 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
     urls: { ...prod.urls, ...autoUrls, ...envUrls }, envUrls,
     envSettings: topo.ready ? topo.settings : null,
     vercel: vercel && { state: vercel.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel, dbs },
+    places: places && Object.fromEntries(topo.parents.map(b => [b, placeOf(places, vercel, b).place])),
     // 本番のブランチに入ったあと、反映を確かめてからクローズにするか（層B）
     layerB: ctx.deployCheckMode === "gate",
     ...flow.view, stopped: flow.stopped, partial: flow.partial,
@@ -5382,13 +5389,103 @@ async function handleFlowUrl(sb: SupabaseClient, caller: Caller, req: any, res: 
   const topo = await readTopo(sb, repoGh(token, ctx.repo), ctx.id, ctx.repo, await defaultBranchOf(token, ctx.repo, ctx.defaultBranch));
   if (!topo.parents.includes(branch)) throw new HttpError(400, `「${branch}」は、このリポジトリの親のブランチではありません。`);
 
-  const [saved, link] = await Promise.all([
-    saveEnvUrl(sb, ctx.id, ctx.repo, current, branch, parsed.url), loadLink(sb, ctx.organizationId, ctx.repo),
+  const [saved, link, places] = await Promise.all([
+    saveEnvUrl(sb, ctx.id, ctx.repo, current, branch, parsed.url), loadLink(sb, ctx.organizationId, ctx.repo), loadEnvPlaces(sb, ctx.id, ctx.repo),
   ]);
-  const autoUrls = link ? await vercelUrls(sb, link, topo.parents) : {};
+  const autoUrls = withoutElsewhere(link ? await vercelUrls(sb, link, topo.parents) : {}, places);
   return res.status(200).json({
     ok: true, envUrls: saved.envUrls, urls: { ...saved.recordUrls, ...autoUrls, ...saved.envUrls }, changedAt: saved.changedAt,
   });
+}
+
+/**
+ * GET /api/github/flow-places?projectId=&repo=
+ *
+ * プロジェクトの設定の「インフラ」に出す、環境ごとの場所・メモ・URL と、GitHub から読み取った候補（KAIZEN202612-050）。
+ * SQL（add_infra_places_KAIZEN202612-050.sql）を当てる前は { ready: false }。画面は今までの Vercel 連携の設定を出す。
+ * inherited  … まだ1度も選んでおらず、前からある Vercel の結びつけから「Vercel」としている
+ * hints      … まだ選んでいない環境の候補と根拠。保存はしない
+ * sharedWith … 同じリポジトリを使うほかのプロジェクト（オーナー・管理者にだけ返す）
+ */
+async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { installation: false, repo: req.query?.repo });
+  const places = await flowReady(sb) ? await loadEnvPlaces(sb, ctx.id, ctx.repo) : null;
+  if (!places) return res.status(200).json({ ready: false });
+  const token = await installationToken(await getInstallationId(sb, ctx.organizationId, ctx.repo));
+  const f = repoGh(token, ctx.repo);
+  const defaultBranch = await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
+  const [topo, envUrls, link] = await Promise.all([
+    readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), loadEnvUrls(sb, ctx.id, ctx.repo), loadLink(sb, ctx.organizationId, ctx.repo),
+  ]);
+  const current = Object.fromEntries(topo.parents.map(b => [b, placeOf(places, link, b)])) as EnvPlaces;
+  const isOrgAdmin = caller.role === "owner" || caller.role === "admin";
+  const [prod, readUrls, dbs, guess, sharedWith] = await Promise.all([
+    prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { parents: topo.heads }),
+    link ? vercelUrls(sb, link, topo.parents) : {}, link ? loadEnvDbs(sb, link) : null,
+    guessPlaces(f, topo.heads, topo.parents.filter(b => !current[b].place)),
+    isOrgAdmin ? otherProjectsOf(sb, ctx) : [],
+  ]);
+  const autoUrls = withoutElsewhere(readUrls, places);
+  return res.status(200).json({
+    ready: true, repo: ctx.repo, parents: topo.parents, places: current, inherited: !places.saved && !!link?.beforePlaces,
+    hints: guess.hints, hintsDenied: guess.denied,
+    prod: { branch: prod.branch, help: null, live: prod.live, pending: prod.pending },
+    urls: { ...prod.urls, ...autoUrls, ...envUrls }, envUrls,
+    vercel: link && {
+      state: link.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel, dbs,
+      projectId: link.projectId, projectName: link.projectName, connectionId: link.conn.id, connectionName: link.conn.name,
+    },
+    sharedWith,
+  });
+}
+
+/** 同じ組織で、同じリポジトリを登録しているほかのプロジェクトの名前 */
+async function otherProjectsOf(sb: SupabaseClient, ctx: ProjectCtx): Promise<string[]> {
+  const { data } = await sb.from("projects").select("id, name, github_repo_full_name").eq("organization_id", ctx.organizationId)
+    .is("archived_at", null).neq("id", ctx.id).order("name", { ascending: true }).order("id", { ascending: true });
+  const list = (data ?? []) as any[];
+  if (!list.length) return [];
+  const { data: rows } = await sb.from("project_github_repos").select("project_id").eq("repo_full_name", ctx.repo)
+    .in("project_id", list.map(p => p.id)).order("project_id", { ascending: true });
+  const ids = new Set(((rows ?? []) as any[]).map(r => String(r.project_id)));
+  return list.filter(p => ids.has(String(p.id)) || p.github_repo_full_name === ctx.repo).map(p => String(p.name));
+}
+
+/**
+ * POST /api/github/flow-place { projectId, repo?, branch, place, memo, before: { place, memo } }
+ *
+ * 環境の場所（空なら未設定に戻す）とメモを保存する。オーナー・管理者だけ。
+ * before … 画面で見ていた値。今の値と違えば、ほかの人の変更を消さないように止める。
+ * 場所を変えても、前の設定（Vercel の結びつけ・つなぐ DB・URL・メモ）は消さない
+ */
+async function handleFlowPlace(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  if (caller.role !== "owner" && caller.role !== "admin") throw new HttpError(403, "インフラの設定を変えられるのは、オーナーと管理者だけです。");
+  const { body, ctx, f, defaultBranch } = await flowContext(sb, caller, req, "view");
+  const branch = String(body.branch ?? "").trim();
+  const place = body.place ? body.place : null;
+  if (place !== null && !isPlace(place)) throw new HttpError(400, "動いている場所の指定が不正です。");
+  const memo = String(body.memo ?? "").replace(/\r\n/g, "\n").trim();
+  if (memo.length > MEMO_MAX) throw new HttpError(400, `メモは ${MEMO_MAX} 文字までです（今は ${memo.length} 文字）。`);
+
+  const [topo, link] = await Promise.all([readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), loadLink(sb, ctx.organizationId, ctx.repo)]);
+  if (!topo.parents.includes(branch)) throw new HttpError(400, notParent(branch));
+  // 書く直前に読む
+  const places = await loadEnvPlaces(sb, ctx.id, ctx.repo);
+  if (!places) throw new HttpError(409, "動いている場所を保存する準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。");
+  const now = placeOf(places, link, branch);
+  if ((body.before?.place || null) !== now.place || String(body.before?.memo ?? "") !== now.memo) {
+    throw new HttpError(409, "ほかの人がこの環境の設定を変えました。画面を読み直してから、もう一度お試しください。");
+  }
+  // 1度も設定していなければ、今の見え方（前からある Vercel の結びつけ）をほかの環境の分も一緒に書く
+  const base = places.saved ?? Object.fromEntries(topo.parents.map(b => [b, placeOf(places, link, b)]).filter(([, v]) => (v as EnvPlaces[string]).place));
+  const next: EnvPlaces = { ...base, [branch]: { place, memo } };
+  const { error } = await sb.from("github_flow_repos").upsert(
+    { project_id: ctx.id, repo: ctx.repo, env_places: next, changed_at: new Date().toISOString() }, { onConflict: "project_id,repo" });
+  if (error) throw new Error(error.message);
+  const label = (p: typeof now.place) => (p ? PLACE_LABEL[p] : "未設定");
+  await writeLog(sb, ctx, caller, "update_env_place", 0, "ok", now.place === place ? `${branch} のメモ` : `${branch}：${label(now.place)} → ${label(place)}`);
+  const saved: SavedPlaces = { saved: next };
+  return res.status(200).json({ ok: true, places: Object.fromEntries(topo.parents.map(b => [b, placeOf(saved, link, b)])) });
 }
 
 const NOT_LINKED = "このリポジトリは、Vercel のプロジェクトに結びつけていません。プロジェクトの「設定」の「インフラ」で結びつけてください。";
@@ -5408,6 +5505,9 @@ async function flowProdContext(sb: SupabaseClient, caller: Caller, req: any) {
   const [topo, link] = await Promise.all([readTopo(sb, c.f, c.ctx.id, c.ctx.repo, c.defaultBranch), requireLink(sb, c.ctx)]);
   const branch = String(c.body.branch ?? "").trim();
   if (!topo.parents.includes(branch)) throw new HttpError(400, notParent(branch));
+  if (isElsewhere(await loadEnvPlaces(sb, c.ctx.id, c.ctx.repo), branch)) {
+    throw new HttpError(400, `「${branch}」は、Vercel ではない場所で動いている環境です。プロジェクトの「設定」の「インフラ」を確かめてください。`);
+  }
   return { ...c, link, branch };
 }
 
@@ -5461,20 +5561,24 @@ async function handleFlowDbs(sb: SupabaseClient, caller: Caller, req: any, res: 
 async function handleFlowEnvDb(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   assertVercelAdmin(caller, "つなぐ DB ");
   const { body, ctx, f, defaultBranch } = await flowContext(sb, caller, req, "view");
-  const [topo, link] = await Promise.all([readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), requireLink(sb, ctx)]);
+  const [topo, link, places] = await Promise.all([
+    readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), requireLink(sb, ctx), loadEnvPlaces(sb, ctx.id, ctx.repo),
+  ]);
   const branch = String(body.branch ?? "").trim();
   const parent = topo.parents.includes(branch);
+  const onVercel = !places || placeOf(places, link, branch).place === "vercel";
   try {
     if (body.release === true) {
       const prod = await vercelProd(sb, link, { fresh: true });
       if (!prod?.branch) throw new HttpError(409, "Vercel から、本番のブランチを読めませんでした。時間をおいて、もう一度お試しください。");
-      if (parent && branch !== prod.branch && branch !== prod.live) throw new HttpError(400, `${branch} は今も使っている環境です。「DB を選ぶ」から「Vercel の設定のまま」に戻してください。`);
+      if (parent && onVercel && branch !== prod.branch && branch !== prod.live) throw new HttpError(400, `${branch} は今も使っている環境です。「DB を選ぶ」から「Vercel の設定のまま」に戻してください。`);
       await releaseEnvDb(sb, link, branch);
       await writeLog(sb, ctx, caller, "change_env_db", 0, "ok", `${branch} の設定を外した`);
       await touchFlow(sb, ctx.id, ctx.repo);
       return res.status(200).json({ db: null });
     }
     if (!parent) throw new HttpError(400, notParent(branch));
+    if (!onVercel) throw new HttpError(400, `「${branch}」は、動いている場所が Vercel ではないので、つなぐ DB を選べません。プロジェクトの「設定」の「インフラ」で確かめてください。`);
     const db = await applyEnvDb(sb, link, caller.name, {
       branch, targetId: String(body.targetId ?? ""), confirmProduction: body.confirmProduction === true, overwrite: body.overwrite === true,
     });
@@ -5968,8 +6072,7 @@ async function unfinishedElsewhere(
     const rows = await loadFlowRows(sb, project.id, other);
     const { data: saved } = await sb.from("github_flow_repos").select("prod_branch")
       .eq("project_id", project.id).eq("repo", other).maybeSingle();
-    const link = await loadLink(sb, project.organizationId, other);
-    const set = link && await vercelProd(sb, link, { strict: true });
+    const set = await vercelProdOf(sb, project.id, other, { strict: true });
     const release = String(set?.branch || (saved as any)?.prod_branch || entry.defaultBranch || "main");
     // 変えたばかりでまだ公開されていないときは、今公開しているブランチにも入っているかを見る
     const needs = prodPending(set) ? [release, set!.live!] : [release];

@@ -10,7 +10,7 @@ import { DialogShell } from "@/app/components/shared/DialogShell";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { StepProgressPanel, type StepState } from "@/app/components/shared/StepProgress";
 import {
-  changeFlowEnvDb, deleteDbTarget, fetchDbTargets, saveDbTarget, type FlowDbTarget, type FlowEnvDb, type FlowState,
+  changeFlowEnvDb, deleteDbTarget, fetchDbTargets, isOnVercel, saveDbTarget, type FlowDbTarget, type FlowEnvDb, type FlowState,
 } from "@/app/lib/githubFlow";
 import { inputCls } from "@/app/lib/helpers";
 import { C, Chip, Code, MONO, Notice, PrimaryBtn, SmallBtn } from "./parts";
@@ -22,10 +22,28 @@ const messageOf = (e: unknown) => (e as Error)?.message || "処理に失敗し�
 /** 名前だけでは本番の DB と分からないものに、印を付ける */
 export const needsProdMark = (t: { name: string | null; isProduction: boolean }) => t.isProduction && !t.name?.includes("本番");
 
+/** 環境につないでいる DB の接続先と、切り替えの進み具合 */
+export function EnvDbLine({ branch, db, onChange }: { branch: string; db?: FlowEnvDb; onChange?: () => void }) {
+  const busy = db?.state === "applying" || db?.state === "deploying";
+  return (
+    <div data-env-db={branch} style={{ marginBottom: 6, fontSize: 11.5, color: C.sub }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <span>DB：<span style={{ color: db?.name ? C.text : C.sub, fontWeight: db?.name ? 600 : 400, wordBreak: "break-word" }}>{db?.name ?? "Vercel の設定のまま"}</span></span>
+        {db && needsProdMark(db) && <Chip tone="amber">本番の DB</Chip>}
+        {busy && <Chip tone="blue">デプロイし直しています</Chip>}
+        {db?.state === "failed" && <Chip tone="amber">切り替えに失敗</Chip>}
+        {db?.stale && db.state === "ready" && <Chip tone="amber">登録した値が変わりました</Chip>}
+        {onChange && <SmallBtn onClick={onChange} title={`${branch} がつなぐ DB を選びます`}>DB を選ぶ</SmallBtn>}
+      </div>
+      {db?.state === "failed" && db.message && <p style={{ color: C.amber, lineHeight: 1.6, marginTop: 4, wordBreak: "break-word" }}>{db.message}</p>}
+    </div>
+  );
+}
+
 interface VarRow { key: number; name: string; value: string; saved: boolean }
 
 export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged, onTargetsChanged }: {
-  projectId: string; repo: string; flow: FlowState; branch: string;
+  projectId: string; repo: string; flow: Pick<FlowState, "parents" | "prod" | "vercel" | "places">; branch: string;
   onClose: () => void;
   onChanged: (branch: string, db: FlowEnvDb | null) => void;
   /** 接続先の名前・値が変わった（ほかの環境の表示も読み直す） */
@@ -84,13 +102,13 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
     setTargets((await deleteDbTarget({ projectId, repo, id: t.id })).targets);
     if (choice === t.id) select(KEEP);
   });
-  /** 一覧から外した環境・本番になったブランチに残っている設定を外す */
+  /** 一覧から外した環境・本番になったブランチ・Vercel ではなくなった環境に残っている設定を外す */
   const release = (b: string) => run(async () => {
     await changeFlowEnvDb({ projectId, repo, branch: b, release: true });
     onChanged(b, null);
     setTargets((await fetchDbTargets({ projectId, repo })).targets);
   });
-  const isLeft = (b: string) => !flow.parents.includes(b) || b === flow.prod.branch || b === flow.prod.live;
+  const isLeft = (b: string) => !flow.parents.includes(b) || !isOnVercel(flow, b) || b === flow.prod.branch || b === flow.prod.live;
 
   if (form) {
     return (
@@ -172,7 +190,7 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
                       <div style={{ fontSize: 11, color: C.sub, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                         <span>使っている環境：{t.usedBy.join("・")}</span>
                         {t.usedBy.filter(isLeft).map(b => (
-                          <SmallBtn key={b} onClick={() => void release(b)} disabled={busy} title={`${b} は、環境の一覧に無いか、今は本番です。Vercel に残っている設定を消します（デプロイはしません）`}>{b} に残っている設定を外す</SmallBtn>
+                          <SmallBtn key={b} onClick={() => void release(b)} disabled={busy} title={`${b} は、環境の一覧に無いか、今は本番か、Vercel ではない場所で動いています。Vercel に残っている設定を消します（デプロイはしません）`}>{b} に残っている設定を外す</SmallBtn>
                         ))}
                       </div>
                     )}

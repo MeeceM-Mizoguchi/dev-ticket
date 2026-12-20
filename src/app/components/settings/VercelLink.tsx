@@ -1,0 +1,183 @@
+// インフラで「Vercel」を選んだ環境の、つなぎ先（接続と Vercel のプロジェクト）。リポジトリごとに1つ（KAIZEN202612-050）。
+import { useEffect, useRef, useState } from "react";
+import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
+import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
+import { CustomSelect } from "@/app/components/shared/CustomSelect";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
+import { SmallBtn } from "@/app/components/branches/parts";
+import { useToast } from "@/app/contexts/ToastContext";
+import type { InfraState } from "@/app/lib/infra";
+import { fetchVercelProjects, linkVercel, VERCEL_STATE_TEXT, type VercelConnection, type VercelProject } from "@/app/lib/vercel";
+import { Box, day, message } from "./VercelConnectForm";
+import { connectionLabel, expiresSoon, VercelConnectDialog, VercelConnectionsDialog } from "./VercelConnections";
+
+const NEW = "__new";
+const NONE = "__none";
+const label = { fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 6 } as const;
+
+export function VercelLink({ orgId, infra, connections, connectionsError, envs, onBeforeUnlink, onReload }: {
+  orgId?: string | null; infra: InfraState;
+  /** まだ読めていなければ null。オーナー・管理者でなければ undefined（変えられない） */
+  connections: VercelConnection[] | null | undefined; connectionsError: string;
+  /** Vercel で動いている環境 */
+  envs: string[];
+  /** 結びつけを外す直前にしておくこと */
+  onBeforeUnlink: () => Promise<void>;
+  /** 接続・結びつけが変わった */
+  onReload: () => Promise<void>;
+}) {
+  const { toast } = useToast();
+  const { repo, vercel } = infra;
+  const [picked, setPicked] = useState<string | null>(null);
+  const [projects, setProjects] = useState<{ id: string; list: VercelProject[] } | null>(null);
+  const [projectsError, setProjectsError] = useState("");
+  const [linkError, setLinkError] = useState("");
+  const [linking, setLinking] = useState(false);
+  const linkingRef = useRef(false); // BUG-05
+  const [dialog, setDialog] = useState<"new" | "manage" | "replace" | null>(null);
+  const [asking, setAsking] = useState<{ id: string; name: string } | null>(null);
+
+  const list = connections ?? [];
+  // 選んでいなければ、今の結びつけの接続。まだ無ければ、1つだけのときはそれ
+  const currentId = (picked && list.some(c => c.id === picked) ? picked : null) ?? vercel?.connectionId ?? (list.length === 1 ? list[0].id : "");
+  const conn = list.find(c => c.id === currentId) ?? null;
+  const usable = conn?.state === "ok";
+  const stamp = conn ? `${conn.id} ${conn.connectedAt} ${conn.state}` : "";
+
+  useEffect(() => {
+    if (!usable) { setProjects(null); return; }
+    let alive = true;
+    setProjectsError("");
+    fetchVercelProjects(orgId, currentId)
+      .then(r => { if (alive) setProjects({ id: currentId, list: r }); })
+      .catch(e => {
+        if (!alive) return;
+        setProjects(null);
+        setProjectsError(message(e));
+        // キーが使えなくなっていれば、その状態に表示を変える
+        void onReload();
+      });
+    return () => { alive = false; };
+  }, [orgId, stamp]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const shared = infra.sharedWith.length > 0 ? `同じリポジトリを使う「${infra.sharedWith.join("」「")}」にも効きます。` : "";
+
+  if (connections === undefined) {
+    return (
+      <div data-vercel-link={repo} style={{ fontSize: 12, color: "#374151", lineHeight: 1.8 }}>
+        <p style={{ ...label, marginBottom: 2 }}>Vercel のつなぎ先</p>
+        {vercel ? <p>Vercel のプロジェクト：{vercel.projectName}</p> : <p style={{ color: "#6B6458" }}>まだ結びつけていません。</p>}
+        {vercel && vercel.state !== "ok" && <p style={{ color: "#B91C1C" }}>{VERCEL_STATE_TEXT[vercel.state]}つなぎ直しは、オーナーか管理者に依頼してください。</p>}
+      </div>
+    );
+  }
+
+  const link = async (projectId: string) => {
+    if (linkingRef.current) return;
+    linkingRef.current = true;
+    setLinking(true);
+    setLinkError("");
+    try {
+      if (!projectId) await onBeforeUnlink();
+      const r = await linkVercel(orgId, { repo, vercelProjectId: projectId, connectionId: projectId ? currentId : undefined });
+      toast(r.vercelProjectId ? `${repo} を Vercel の「${r.vercelProjectName}」に結びつけました` : `${repo} の結びつけを外しました`);
+      await onReload();
+      // 外したあとも、同じ接続のまま選び直せるようにしておく
+      setPicked(projectId ? null : currentId);
+    } catch (e) {
+      setLinkError(message(e));
+      await onReload();
+    } finally {
+      linkingRef.current = false;
+      setLinking(false);
+    }
+  };
+
+  const linkedHere = !!vercel && vercel.connectionId === currentId;
+  const ready = projects?.id === currentId ? projects.list : null;
+  const found = (ready ?? []).filter(p => p.repo?.toLowerCase() === repo.toLowerCase());
+  const gone = linkedHere && !!ready && !found.some(p => p.id === vercel!.projectId);
+  const value = linkedHere ? vercel!.projectId : NONE;
+  const projectOptions = [
+    { value: NONE, label: linkedHere ? "結びつけを外す" : "使うプロジェクトを選んでください", disabled: !linkedHere },
+    ...(gone || (linkedHere && !ready) ? [{ value: vercel!.projectId, label: `${vercel!.projectName}${gone ? "（Vercel で見つかりません）" : ""}` }] : []),
+    ...found.map(p => ({ value: p.id, label: p.name })),
+  ];
+  const choose = (v: string) => {
+    if (v === value) return;
+    const next = { id: v === NONE ? "" : v, name: found.find(p => p.id === v)?.name ?? "" };
+    if (vercel) setAsking(next); else void link(next.id);
+  };
+  const hasDb = Object.values(vercel?.dbs ?? {}).some(d => d.targetId);
+  const askText = asking ? [
+    asking.id
+      ? `${repo} の結びつけを、「${vercel?.projectName}」から${conn && !linkedHere ? `「${connectionLabel(conn)}」の` : ""}「${asking.name}」に変えます。`
+      : `${repo} と、Vercel の「${vercel?.projectName}」の結びつけを外します。本番のブランチと URL は、GitHub のデプロイの記録から出すようになります。`,
+    shared,
+    hasDb && asking.id && asking.id !== vercel?.projectId ? `環境ごとに選んだ「つなぐ DB」は、選び直しになります（「${vercel?.projectName}」に設定した環境変数は、Vercel に残ります）。` : "",
+    "Vercel の設定は変わりません。",
+  ].filter(Boolean).join("\n") : "";
+
+  return (
+    <div data-vercel-link={repo} style={{ fontSize: 12, color: "#374151", lineHeight: 1.8 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+        <p style={{ flex: "1 1 200px", fontSize: 13, fontWeight: 700, color: "#1A1714" }}>
+          Vercel のつなぎ先{envs.length > 1 && <span style={{ fontSize: 11.5, fontWeight: 400, color: "#6B6458" }}>（{envs.join("・")} で共通）</span>}
+        </p>
+        {list.length > 0 && <SmallBtn onClick={() => setDialog("manage")} disabled={linking}>接続を管理</SmallBtn>}
+      </div>
+      <p style={{ color: "#6B6458", marginBottom: 8 }}>結びつけは、リポジトリごとに1つです。{shared}プロジェクトを選ぶと、すぐに保存します。</p>
+
+      {!connections ? (connectionsError ? <Box tone="red" title="Vercel の接続を読めませんでした">{connectionsError}</Box> : <InlineLoading />)
+        : connectionsError && !list.length ? <Box tone="amber">{connectionsError}</Box>
+          : !list.length ? (
+            <div>
+              <p style={{ marginBottom: 8 }}>登録した Vercel の接続がありません。Vercel のキーを貼って、接続してください。</p>
+              <BtnPrimary onClick={() => setDialog("new")}>Vercel に接続する</BtnPrimary>
+            </div>
+          ) : (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))", gap: 14, pointerEvents: linking ? "none" : undefined, opacity: linking ? 0.5 : 1 }}>
+              <div data-vercel-pick="connection" style={{ minWidth: 0 }}>
+                <p style={label}>接続</p>
+                <CustomSelect value={currentId} placeholder="使う接続を選んでください"
+                  onChange={v => { if (v === NEW) setDialog("new"); else { setPicked(v); setLinkError(""); } }}
+                  options={[...list.map(c => ({ value: c.id, label: `${connectionLabel(c)}${c.state !== "ok" ? "（つなぎ直しが必要）" : ""}` })), { value: NEW, label: "＋ 新しく接続する" }]} />
+              </div>
+              <div data-vercel-pick="project" style={{ minWidth: 0 }}>
+                <p style={label}>Vercel のプロジェクト</p>
+                {!conn ? <p style={{ color: "#6B6458" }}>先に、接続を選んでください。</p>
+                  : usable && !ready && !projectsError ? <InlineLoading />
+                    : found.length || linkedHere ? <CustomSelect value={value} options={projectOptions} onChange={choose} />
+                      : usable && !projectsError && <p style={{ color: "#92400E" }}>この接続には、{repo} につながる Vercel のプロジェクトがありません。別の接続を選ぶか、キーの範囲に入っているかを確かめてください。</p>}
+              </div>
+            </div>
+          )}
+      {conn && conn.state !== "ok" && (
+        <div style={{ marginTop: 10 }}><Box tone="red" title="つなぎ直してください">
+          {VERCEL_STATE_TEXT[conn.state]}結びつけは残っています。<div style={{ marginTop: 6 }}><SmallBtn onClick={() => setDialog("replace")}>新しいキーを貼る</SmallBtn></div>
+        </Box></div>
+      )}
+      {conn && expiresSoon(conn) && (
+        <div style={{ marginTop: 10 }}><Box tone="amber" title="キーの期限が近づいています">
+          {day(conn.expiresAt!)} に切れます。<div style={{ marginTop: 6 }}><SmallBtn onClick={() => setDialog("replace")}>キーを入れ替える</SmallBtn></div>
+        </Box></div>
+      )}
+      {usable && projectsError && <div style={{ marginTop: 10 }}><Box tone="red" title="Vercel のプロジェクトを読めませんでした">{projectsError}</Box></div>}
+      {linkError && <div style={{ marginTop: 10 }}><Box tone="red" title="結びつけを変えられませんでした">{linkError}</Box></div>}
+
+      {(dialog === "new" || dialog === "replace") && (
+        <VercelConnectDialog orgId={orgId} connection={dialog === "replace" && conn ? conn : undefined} onClose={() => setDialog(null)}
+          onConnected={async r => {
+            toast(`Vercel につながりました（読めるプロジェクトは ${r.projects}件）`);
+            await onReload();
+            if (dialog === "new" && r.connectionId) setPicked(r.connectionId);
+          }} />
+      )}
+      {dialog === "manage" && <VercelConnectionsDialog orgId={orgId} connections={list} onClose={() => setDialog(null)} onChanged={onReload} />}
+      {asking && (
+        <ConfirmDialog title={asking.id ? "Vercel の結びつけを変える" : "Vercel の結びつけを外す"} confirmLabel={asking.id ? "変える" : "外す"} hasWarningText={false} zIndex={320}
+          message={askText} onConfirm={() => link(asking.id)} onClose={() => setAsking(null)} />
+      )}
+    </div>
+  );
+}

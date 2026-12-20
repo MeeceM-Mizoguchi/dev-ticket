@@ -1,0 +1,168 @@
+// プロジェクトの設定の「インフラ」の、1つの環境の行（KAIZEN202612-050）。動いている場所と、それに合う設定を出す。
+import { useEffect, useRef, useState } from "react";
+import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
+import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
+import { CustomSelect } from "@/app/components/shared/CustomSelect";
+import { EnvDbLine } from "@/app/components/branches/EnvDbDialog";
+import { Chip, MONO, SmallBtn } from "@/app/components/branches/parts";
+import { useToast } from "@/app/contexts/ToastContext";
+import { envUrlError, saveFlowUrl, type FlowUrls } from "@/app/lib/githubFlow";
+import { inputCls } from "@/app/lib/helpers";
+import { MEMO_MAX, PLACE_LABEL, PLACES, saveEnvPlace, type EnvPlaces, type InfraState, type Place } from "@/app/lib/infra";
+import { submitOnEnter } from "@/app/lib/submitKey";
+import { ErrorNote } from "./parts";
+import { message } from "./VercelConnectForm";
+
+const UNSET = "unset";
+const fieldLabel = { display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 6 } as const;
+
+export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces, onReload, onUrls, onChooseDb, onDirtyChange }: {
+  projectId: string; infra: InfraState; branch: string; canEdit: boolean; first: boolean;
+  onPlaces: (p: EnvPlaces) => void; onReload: () => Promise<void>; onUrls: (n: FlowUrls) => void;
+  onChooseDb: () => void; onDirtyChange: (dirty: boolean) => void;
+}) {
+  const { toast } = useToast();
+  const { repo } = infra;
+  const now = infra.places[branch];
+  const place = now.place;
+  const hint = place ? undefined : infra.hints[branch];
+  const savedUrl = infra.envUrls?.[branch] ?? "";
+  const [url, setUrl] = useState(savedUrl);
+  const [memo, setMemo] = useState(now.memo);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false); // BUG-05
+  /** 変える先（null は未設定に戻す）。undefined なら確認を出していない */
+  const [asking, setAsking] = useState<Place | null | undefined>(undefined);
+
+  // 読み直して保存済みの値が変わったら、手を付けていない欄だけ合わせる
+  const seen = useRef({ url: savedUrl, memo: now.memo });
+  useEffect(() => {
+    const prev = seen.current;
+    seen.current = { url: savedUrl, memo: now.memo };
+    setUrl(v => (v === prev.url ? savedUrl : v));
+    setMemo(v => (v === prev.memo ? now.memo : v));
+  }, [savedUrl, now.memo]);
+
+  const hasMemo = !!place && place !== "vercel";
+  const urlChanged = !!place && !!infra.envUrls && url.trim() !== savedUrl;
+  const memoChanged = hasMemo && memo.trim() !== now.memo;
+  const changed = canEdit && (urlChanged || memoChanged);
+  useEffect(() => { onDirtyChange(changed); }, [changed]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const run = async (fn: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError("");
+    try { await fn(); } catch (e) { setError(message(e)); } finally { busyRef.current = false; setBusy(false); }
+  };
+  const changePlace = (next: Place | null) => run(async () => {
+    onPlaces(await saveEnvPlace({ projectId, repo, branch, place: next, memo: now.memo, before: now }));
+    toast(next ? `${branch} の動いている場所を「${PLACE_LABEL[next]}」にしました` : `${branch} の動いている場所を、未設定に戻しました`);
+    // 本番のブランチ・URL・候補は、場所によって変わる
+    await onReload();
+  });
+  const pick = (v: string) => {
+    const next = v === UNSET ? null : v as Place;
+    if (next === place) return;
+    if (place) setAsking(next); else void changePlace(next);
+  };
+  const save = () => run(async () => {
+    const bad = urlChanged ? envUrlError(url) : null;
+    if (bad) throw new Error(bad);
+    if (memoChanged) {
+      const text = memo.trim();
+      const places = await saveEnvPlace({ projectId, repo, branch, place, memo: text, before: now });
+      setMemo(places[branch]?.memo ?? text);
+      onPlaces(places);
+    }
+    if (urlChanged) {
+      const r = await saveFlowUrl({ projectId, repo, branch, url: url.trim() });
+      setUrl(r.envUrls[branch] ?? "");
+      onUrls(r);
+    }
+    toast(`${branch} の設定を保存しました`);
+  });
+
+  const isProd = branch === infra.prod.branch;
+  const shownUrl = infra.urls[branch] ?? "";
+  const auto = infra.vercel?.urls[branch];
+  const id = `infra-${repo}-${branch}`.replace(/[^\w-]/g, "_");
+  const askText = asking !== undefined && place ? [
+    `${branch} の動いている場所を、「${PLACE_LABEL[place]}」から「${asking ? PLACE_LABEL[asking] : "未設定"}」に変えます。`,
+    place === "vercel"
+      ? `Vercel の結びつけと、選んだ「つなぐ DB」は消さずに残し、${branch} では使わなくなります。Vercel の設定（環境変数・公開の設定）は変わりません。「Vercel」に戻すと、また使えます。`
+      : "登録した URL とメモは、消さずに残します。戻すと、また使えます。",
+    place === "vercel" && asking && isProd && infra.vercel?.canChangeProd ? "本番のブランチは、Vercel の設定ではなく、GitHub のデプロイの記録から決めるようになります。" : "",
+  ].filter(Boolean).join("\n") : "";
+
+  return (
+    <div data-infra-env={branch} style={{ borderTop: first ? undefined : "1px solid rgba(26,23,20,0.10)", padding: "12px 0" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <div style={{ flex: "1 1 160px", minWidth: 0, display: "flex", alignItems: "center", gap: 8 }}>
+          <span style={{ fontSize: 13.5, fontWeight: 700, fontFamily: MONO, color: "#1A1714", wordBreak: "break-all" }}>{branch}</span>
+          {isProd && <Chip tone="prod">本番</Chip>}
+        </div>
+        <div data-infra-place={branch} style={{ flex: "0 1 240px", minWidth: 180, pointerEvents: busy ? "none" : undefined, opacity: busy ? 0.5 : 1 }}>
+          {canEdit
+            ? <CustomSelect value={place ?? UNSET} onChange={pick} options={[{ value: UNSET, label: "未設定" }, ...PLACES.map(p => ({ value: p, label: PLACE_LABEL[p] }))]} />
+            : <p style={{ fontSize: 13, color: place ? "#1A1714" : "#6B6458" }}>{place ? PLACE_LABEL[place] : "未設定"}</p>}
+        </div>
+      </div>
+
+      {!place && (
+        <div data-infra-hint={branch} style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 8, fontSize: 12, color: "#374151", lineHeight: 1.7 }}>
+          {hint ? <>
+            <span><b>{PLACE_LABEL[hint.place]}</b> のようです（{hint.reason}）。{canEdit && "合っていれば、選んでください。"}</span>
+            {canEdit && <SmallBtn onClick={() => void changePlace(hint.place)} disabled={busy}>「{PLACE_LABEL[hint.place]}」にする</SmallBtn>}
+          </> : <span style={{ color: "#6B6458" }}>{canEdit ? "動いている場所を選ぶと、合う設定が出ます。" : "動いている場所は、まだ選ばれていません。"}</span>}
+        </div>
+      )}
+
+      {place && (
+        <div data-infra-fields={branch} style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 10 }}>
+          {!canEdit ? (
+            <div style={{ fontSize: 12, color: "#374151", lineHeight: 1.8, wordBreak: "break-word" }}>
+              <p>URL：{shownUrl ? <a href={shownUrl} target="_blank" rel="noreferrer" style={{ color: "#2563EB", wordBreak: "break-all" }}>{shownUrl}</a> : "登録されていません"}</p>
+              {hasMemo && <p style={{ whiteSpace: "pre-wrap" }}>メモ：{now.memo || "ありません"}</p>}
+            </div>
+          ) : <>
+            {infra.envUrls && (
+              <div>
+                <label htmlFor={`${id}-url`} style={fieldLabel}>環境の URL</label>
+                <input id={`${id}-url`} className={inputCls} value={url} placeholder="https://example.com" autoComplete="off" spellCheck={false} disabled={busy}
+                  onChange={e => { setUrl(e.target.value); setError(""); }} onKeyDown={submitOnEnter(() => void save(), { enabled: changed })} />
+                {!savedUrl && shownUrl && (
+                  <p style={{ fontSize: 11, color: "#8A837B", marginTop: 4, lineHeight: 1.6, wordBreak: "break-all" }}>
+                    今は、{auto ? "Vercel から読み取った URL" : "GitHub のデプロイの記録の URL"}（{shownUrl}）を出しています。登録すると、登録した URL を優先します。
+                  </p>
+                )}
+              </div>
+            )}
+            {hasMemo && (
+              <div>
+                <label htmlFor={`${id}-memo`} style={fieldLabel}>メモ</label>
+                <textarea id={`${id}-memo`} className={inputCls} value={memo} rows={3} maxLength={MEMO_MAX} disabled={busy} style={{ resize: "vertical" }}
+                  placeholder="例：サーバーの契約先、リリースの手順、担当者など。パスワードは書かないでください"
+                  onChange={e => { setMemo(e.target.value); setError(""); }} />
+                <p style={{ fontSize: 11, color: "#8A837B", textAlign: "right" }}>{memo.length} / {MEMO_MAX}文字</p>
+              </div>
+            )}
+            {(infra.envUrls || hasMemo) && <div><BtnPrimary onClick={() => void save()} disabled={!changed} loading={busy && changed}>保存する</BtnPrimary></div>}
+          </>}
+          {place === "vercel" && infra.vercel?.dbs && (branch === infra.prod.branch || branch === infra.prod.live
+            ? <p style={{ fontSize: 11.5, color: "#6B6458" }}>つなぐ DB は、本番では Vercel の設定のものを使います（Dev Ticket からは変えられません）。</p>
+            : <EnvDbLine branch={branch} db={infra.vercel.dbs[branch]} onChange={canEdit && infra.vercel.state === "ok" ? onChooseDb : undefined} />)}
+          {place === "vercel" && !infra.vercel && <p style={{ fontSize: 11.5, color: "#6B6458" }}>つなぐ DB は、下の「Vercel のつなぎ先」で結びつけると選べます。</p>}
+        </div>
+      )}
+      {error && <ErrorNote>{error}</ErrorNote>}
+
+      {asking !== undefined && askText && (
+        <ConfirmDialog title="動いている場所を変える" confirmLabel="変える" hasWarningText={false} zIndex={320} message={askText}
+          onConfirm={() => changePlace(asking)} onClose={() => setAsking(undefined)} />
+      )}
+    </div>
+  );
+}
