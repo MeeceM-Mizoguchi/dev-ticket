@@ -109,6 +109,11 @@ function RepoBranches({ projectId, repo, ticketId, fromParent }: { projectId: st
           ) : <span key={b} data-in={inside ? b : undefined} title={state} style={look}>{label}</span>;
         })}
       </div>
+      {flow.prod.pending && flow.prod.branch && t.in.includes(flow.prod.branch) && !t.in.includes(flow.prod.live ?? "") && (
+        <p style={{ fontSize: 11.5, color: C.amber, marginTop: 4 }}>
+          まだ本番に反映されていません。次に {flow.prod.branch} へ変更が入ったときに、本番へ反映されます。
+        </p>
+      )}
       {stopped.map(s => (
         <p key={s.number} style={{ color: C.red, marginTop: 4 }}>
           {s.target} へ入れようとして、コンフリクトで止まっています（<a href={s.url} target="_blank" rel="noreferrer" style={{ color: C.blue }}>PR #{s.number}</a>。「ブランチ管理」の「AI で直す」で直せます）。

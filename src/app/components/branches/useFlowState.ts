@@ -4,11 +4,13 @@
 // 読み直すのは、画面を開いたとき・［読み直す］・マージの直後・GitHub から PR の知らせが届いたとき。
 // PR の知らせは github_flow_repos.changed_at が進むことで分かる（GitHub は呼ばずに、その1行だけを見る）。
 import { useCallback, useEffect, useRef, useState } from "react";
-import { fetchFlowState, type FlowState, type FlowUrls } from "@/app/lib/githubFlow";
+import { fetchFlowEnvDb, fetchFlowState, type FlowEnvDb, type FlowState, type FlowUrls } from "@/app/lib/githubFlow";
 import { supabase } from "@/lib/supabase";
 
 /** PR の知らせが届いたかを見る間隔 */
 const WATCH_MS = 10_000;
+/** DB を切り替えたあとの、デプロイの進み具合を見る間隔 */
+const DB_WATCH_MS = 6_000;
 /** 件数が多くて1回で読み切れないときに、続けて読む回数の上限 */
 const MORE_MAX = 10;
 
@@ -22,6 +24,8 @@ export interface FlowStateHook {
   load: (opts?: { fresh?: boolean }) => Promise<void>;
   /** 環境の URL を保存したあと、GitHub を読み直さずにその場で差し替える */
   applyUrls: (next: FlowUrls) => void;
+  /** 環境につなぐ DB を変えたあと、その場で差し替える */
+  applyDb: (branch: string, db: FlowEnvDb | null) => void;
 }
 
 export function useFlowState(projectId: string, repo: string | null): FlowStateHook {
@@ -58,6 +62,33 @@ export function useFlowState(projectId: string, repo: string | null): FlowStateH
     setFlow(prev => prev && { ...prev, urls: next.urls, envUrls: next.envUrls, changedAt: next.changedAt ?? prev.changedAt });
   }, []);
 
+  const applyDb = useCallback((branch: string, db: FlowEnvDb | null) => {
+    setFlow(prev => {
+      if (!prev?.vercel?.dbs) return prev;
+      const { [branch]: _, ...dbs } = prev.vercel.dbs;
+      return { ...prev, vercel: { ...prev.vercel, dbs: db ? { ...dbs, [branch]: db } : dbs } };
+    });
+  }, []);
+
+  // デプロイし直している環境があれば、終わるまで進み具合を読む
+  const deploying = Object.entries(flow?.vercel?.dbs ?? {}).filter(([, d]) => d.state === "deploying").map(([b]) => b).join("\n");
+  useEffect(() => {
+    if (!deploying || !repo) return;
+    let alive = true, busy = false;
+    const id = window.setInterval(async () => {
+      if (document.hidden || busy) return;
+      busy = true;
+      for (const branch of deploying.split("\n")) {
+        try {
+          const { db } = await fetchFlowEnvDb({ projectId, repo, branch });
+          if (alive && db && db.state !== "deploying") applyDb(branch, db);
+        } catch { /* 次の回でもう一度読む */ }
+      }
+      busy = false;
+    }, DB_WATCH_MS);
+    return () => { alive = false; window.clearInterval(id); };
+  }, [deploying, projectId, repo, applyDb]);
+
   // リポジトリを切り替えたら、前のリポジトリの木を残さない
   useEffect(() => {
     setFlow(null); setStatus("loading"); setError(null);
@@ -80,5 +111,5 @@ export function useFlowState(projectId: string, repo: string | null): FlowStateH
     return () => { alive = false; window.clearInterval(id); };
   }, [ready, seen, projectId, repo, load]);
 
-  return { flow, status, error, reloading, load, applyUrls };
+  return { flow, status, error, reloading, load, applyUrls, applyDb };
 }

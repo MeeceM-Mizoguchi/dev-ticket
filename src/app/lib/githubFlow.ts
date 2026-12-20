@@ -1,6 +1,7 @@
 // dev・stg・main・production のブランチの流れ（ENHA2-061）のフロント側クライアント。
 // 計算はすべてサーバー（api/_lib/githubFlow.ts）で行い、ここは型と呼び出しだけを持つ。
 import { callGithub } from "@/app/lib/github";
+import type { VercelState } from "@/app/lib/vercel";
 
 export type FlowKind = "dev" | "bundle" | "hotfix";
 
@@ -62,13 +63,24 @@ export interface FlowState {
   defaultBranch: string;
   /** 親が1本だけ（main だけ など）。今までと同じ流れで扱う */
   simple: boolean;
-  prod: { branch: string | null; help: FlowProdHelp | null };
+  /** live … 今公開しているブランチ（Vercel 連携のときだけ）。pending … branch に変えたあと、まだ公開されていない */
+  prod: { branch: string | null; help: FlowProdHelp | null; live?: string | null; pending?: boolean };
   /** リリースの判定に使うブランチ（本番のブランチ。分からなければ既定ブランチ） */
   releaseBranch: string;
-  /** 親のブランチ → 環境のURL。登録したものを優先し、無ければ GitHub のデプロイの記録のもの */
+  /** 親のブランチ → 環境のURL。登録したもの・Vercel から読み取ったもの・GitHub のデプロイの記録のもの、の順に優先する */
   urls: Record<string, string>;
   /** 登録したURLだけ。無ければ（null）DB の準備がまだなので、登録の入口を出さない */
   envUrls?: Record<string, string> | null;
+  /** Vercel 連携（ENHA2-063）。このリポジトリを Vercel のプロジェクトに結びつけていなければ null */
+  vercel?: {
+    state: VercelState;
+    /** Vercel から読み取った URL（親のブランチ → URL） */
+    urls: Record<string, string>;
+    /** Vercel の設定を読めていて、本番のブランチを変えられる */
+    canChangeProd: boolean;
+    /** 環境（親のブランチ）ごとに選んだ DB の接続先。無ければ（null）DB の準備がまだなので、入口を出さない */
+    dbs?: Record<string, FlowEnvDb> | null;
+  } | null;
   layerB: boolean;
   /** キーはチケットの id */
   tickets: Record<string, FlowTicketState>;
@@ -137,6 +149,56 @@ export type FlowUrls = { urls: Record<string, string>; envUrls: Record<string, s
  */
 export function addFlowEnv(p: FlowAt & { name: string; from: string; next: string; adopt?: boolean }) {
   return callGithub<{ ok: true; exists?: boolean; name?: string; created?: boolean }>("flow-env-add", { body: p });
+}
+
+/** 本番のブランチを変える前に出す、今の設定と中身の差。ahead … 新しく入るコミット／behind … 無くなるコミット */
+export interface FlowProdPreview {
+  current: string; live: string | null; pending: boolean; projectName: string;
+  ahead: number | null; behind: number | null;
+  last: { by: string; detail: string; at: string } | null;
+}
+export function previewFlowProd(p: FlowAt & { branch: string }) {
+  return callGithub<FlowProdPreview>("flow-prod-preview", { body: p });
+}
+/** 本番のブランチを変える（オーナー・管理者だけ）。before … 画面で見ていた値。Vercel の今の設定と違えば止まる */
+export function changeFlowProd(p: FlowAt & { branch: string; before: string }) {
+  return callGithub<{ ok: true; branch: string; live: string | null; pending: boolean }>("flow-prod", { body: p });
+}
+
+/** 環境ごとに選んだ DB の接続先（ENHA2-063-5）。値は画面に返らない */
+export interface FlowEnvDb {
+  /** null は Vercel の設定のまま */
+  targetId: string | null; name: string | null; isProduction: boolean;
+  /** applying … 環境変数を設定している／deploying … デプロイし直している */
+  state: "applying" | "deploying" | "ready" | "failed";
+  message: string | null;
+  /** 切り替えたあとに、登録した値が変わった（切り替え直すまで反映されない） */
+  stale: boolean;
+  by: string | null; at: string;
+}
+export interface FlowDbTarget {
+  id: string; name: string; isProduction: boolean; varNames: string[]; updatedBy: string | null; updatedAt: string; usedBy: string[];
+}
+/** 登録した接続先の一覧・登録と編集・削除（オーナー・管理者だけ）。編集で value が空の変数は、登録してある値のまま */
+export function fetchDbTargets(p: FlowAt) {
+  return callGithub<{ targets: FlowDbTarget[] }>("flow-dbs", { body: p });
+}
+export function saveDbTarget(p: FlowAt & { id?: string; name: string; isProduction: boolean; vars: { name: string; value: string }[] }) {
+  return callGithub<{ id: string; targets: FlowDbTarget[] }>("flow-db-save", { body: p });
+}
+export function deleteDbTarget(p: FlowAt & { id: string }) {
+  return callGithub<{ targets: FlowDbTarget[] }>("flow-db-delete", { body: p });
+}
+/**
+ * 環境のつなぎ先を変える（オーナー・管理者だけ）。targetId が空なら Vercel の設定のままに戻す。デプロイの終わりは待たない。
+ * overwrite が返ったら、まだ何も変わっていない（Vercel の画面で設定した変数がある。上書きしてよければ overwrite: true で送り直す）。
+ * release … 一覧から外した環境・本番になったブランチに残っている設定を外す
+ */
+export function changeFlowEnvDb(p: FlowAt & { branch: string; targetId?: string; confirmProduction?: boolean; overwrite?: boolean; release?: boolean }) {
+  return callGithub<{ db: FlowEnvDb | null; overwrite?: string[] }>("flow-env-db", { body: p });
+}
+export function fetchFlowEnvDb(p: FlowAt & { branch: string }) {
+  return callGithub<{ db: FlowEnvDb | null }>("flow-env-db-status", { body: p });
 }
 
 /** 環境の設定をまとめて書き換える（オーナー・管理者だけ）。before … 画面で見ていた設定（ほかの人の変更を消さないため） */

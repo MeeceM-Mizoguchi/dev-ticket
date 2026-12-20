@@ -13,6 +13,7 @@
 // 呼び出し側は今までどおりの動き（番号での紐づけ・既定ブランチへの squash）に落とす。
 // ============================================================
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { loadLink, prodPending, vercelProd, vercelReady, type VercelProd } from "./vercel.js";
 
 /** 環境の設定が無いリポジトリの、親のブランチ（進む順）。開発ブランチ・まとめのブランチの名前には使わせない */
 export const FLOW_PARENTS = ["dev", "stg", "main", "production"] as const;
@@ -600,18 +601,54 @@ const PROD_TTL_MS = 10 * 60_000;
 const prodMemory = new Map<string, { at: number; value: ProdResult }>();
 
 /**
- * 本番のブランチ（控えがあればそれ）。
+ * fromVercel … Vercel の設定から決めたか／live … 今公開しているブランチ（Vercel から読めたときだけ）
+ * pending … branch の内容が、まだ公開されていない
+ */
+export type ProdState = ProdResult & { fromVercel: boolean; live: string | null; pending: boolean };
+
+/**
+ * 本番のブランチ。Vercel のプロジェクトに結びつけていれば Vercel の設定から、無ければ GitHub のデプロイの記録から決める。
  * branch が null のときは、呼び出し側が GitHub の既定ブランチを本番として扱う（今までと同じ動き）。
+ * strict … チケットを進める判定のとき（vercelProd を参照）
  */
 export async function prodBranchFor(
+  sb: SupabaseClient, gh: FlowGh, projectId: string, repo: string, defaultBranch: string,
+  opts?: { fresh?: boolean; strict?: boolean; parents?: Map<string, string> },
+): Promise<ProdState> {
+  const set = await vercelProdOf(sb, projectId, repo, opts);
+  if (!set?.branch) return { ...await recordedProd(sb, gh, projectId, repo, defaultBranch, opts), fromVercel: false, live: null, pending: false };
+  // URL の③（デプロイの記録）のために読む。本番のブランチは分かっているので、読めなくても止めない
+  const rec = await recordedProd(sb, gh, projectId, repo, defaultBranch, opts).catch(() => null);
+  if (rec?.branch !== set.branch && await flowReady(sb)) {
+    // 控えだけを見る所（本番反映の一覧など）でも、同じブランチになるようにする
+    const { error } = await sb.from("github_flow_repos").upsert(
+      { project_id: projectId, repo, prod_branch: set.branch }, { onConflict: "project_id,repo" });
+    if (error) console.error("[github flow] prod save", error.message);
+  }
+  return { branch: set.branch, help: null, urls: rec?.urls ?? {}, fromVercel: true, live: set.live, pending: prodPending(set) };
+}
+
+/** 結びつけた Vercel のプロジェクトの、本番のブランチ。結びつけていない・読めないときは null */
+export async function vercelProdOf(
+  sb: SupabaseClient, projectId: string, repo: string, opts?: { fresh?: boolean; strict?: boolean },
+): Promise<VercelProd | null> {
+  if (!await vercelReady(sb)) return null;
+  const { data } = await sb.from("projects").select("organization_id").eq("id", projectId).maybeSingle();
+  const link = await loadLink(sb, (data as any)?.organization_id ? String((data as any).organization_id) : null, repo);
+  return link && vercelProd(sb, link, opts);
+}
+
+/** GitHub のデプロイの記録から決めた、本番のブランチ（控えがあればそれ） */
+async function recordedProd(
   sb: SupabaseClient, gh: FlowGh, projectId: string, repo: string, defaultBranch: string,
   opts?: { fresh?: boolean; parents?: Map<string, string> },
 ): Promise<ProdResult> {
   const key = `${projectId}#${repo.toLowerCase()}`;
   const mem = prodMemory.get(key);
-  if (!opts?.fresh && mem && Date.now() - mem.at < PROD_TTL_MS) return mem.value;
-
   const ready = await flowReady(sb);
+  // DB に控えがあるときは、そちらを見る。Vercel の結びつけを変えたことが、ほかのサーバーにも伝わるようにするため
+  if (!ready && !opts?.fresh && mem && Date.now() - mem.at < PROD_TTL_MS) return mem.value;
+
   let prev: ProdResult | null = null;
   if (ready) {
     const { data } = await sb.from("github_flow_repos").select("prod_branch, prod_help, prod_checked_at")

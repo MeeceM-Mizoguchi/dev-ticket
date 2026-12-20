@@ -5,6 +5,7 @@
 // 済／未と木の形は GitHub の実際の状態から読む（計算はサーバー）。マージの実行は FlowMergeDialog。
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as RDragEvent, type ReactNode } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
+import { VERCEL_STATE_TEXT } from "@/app/lib/vercel";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { DialogShell } from "@/app/components/shared/DialogShell";
@@ -13,13 +14,15 @@ import { useToast } from "@/app/contexts/ToastContext";
 import { useGithubAccess } from "@/app/hooks/useGithubAccess";
 import { fetchProjectRepos, mainRepoOf, repoLabel } from "@/app/lib/githubRepos";
 import { getTicketStatusMeta } from "@/app/lib/helpers";
-import { flowLines, prevParents, type FlowBranchNode, type FlowKind, type FlowNode, type FlowStopped } from "@/app/lib/githubFlow";
+import { flowLines, prevParents, type FlowBranchNode, type FlowEnvDb, type FlowKind, type FlowNode, type FlowStopped } from "@/app/lib/githubFlow";
 import type { ProjectGithubRepo, SprintTicket } from "@/app/types";
 import { FlowMergeDialog, type FlowMergeRequest } from "./FlowMergeDialog";
 import { C, Chip, LinkBtn, MONO, Notice, PrimaryBtn, SmallBtn, radioLabel } from "./parts";
 import { ProdUnknownDialog, prodHelpLabel } from "./ProdUnknownDialog";
 import { EnvAddDialog, EnvEditDialog } from "./EnvDialogs";
+import { EnvDbDialog, needsProdMark } from "./EnvDbDialog";
 import { EnvUrlDialog } from "./EnvUrlDialog";
+import { ProdChangeDialog } from "./ProdChangeDialog";
 import { useFlowState } from "./useFlowState";
 
 /** 左の「まだ dev・stg に入っていない」（名前は、最初に入れられる環境で変わる） */
@@ -86,13 +89,14 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   repo: string; repos: ProjectGithubRepo[]; onRepo: (repo: string) => void;
 }) {
   const { toast } = useToast();
-  const { flow, status, error, reloading, load, applyUrls } = useFlowState(projectId, repo);
+  const { flow, status, error, reloading, load, applyUrls, applyDb } = useFlowState(projectId, repo);
   const perms = useGithubAccess(projectSlug).perms;
   const canMerge = perms?.merge === "write" && perms?.pull === "write";
   const canCreateBranch = perms?.branch === "write";
   // 環境を追加・編集できるのは、オーナー・管理者だけ（サーバーでも確かめる）。DB の準備がまだなら入口を出さない
   const { userRole } = useAuth();
-  const canEditEnvs = (userRole === "owner" || userRole === "admin") && !!flow?.envSettings;
+  const isAdmin = userRole === "owner" || userRole === "admin";
+  const canEditEnvs = isAdmin && !!flow?.envSettings;
 
   const [left, setLeft] = useState("");
   const [right, setRight] = useState("");
@@ -107,6 +111,9 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const [peek, setPeek] = useState(false);
   /** 環境の URL を登録・編集しているブランチ */
   const [urlOf, setUrlOf] = useState<string | null>(null);
+  /** つなぐ DB を選んでいる環境 */
+  const [dbOf, setDbOf] = useState<string | null>(null);
+  const [prodChange, setProdChange] = useState(false);
   const [envDialog, setEnvDialog] = useState<"add" | "edit" | null>(null);
   const boardRef = useRef<HTMLDivElement>(null);
 
@@ -161,6 +168,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
             ? <code style={{ fontFamily: MONO, color: C.prod }}>{flow.prod.branch}</code>
             : <span style={{ color: C.red }}>分かりません</span>}
           <span style={{ fontSize: 11, color: C.sub }}>（{flow.layerB ? "反映の確認あり" : "反映の確認なし"}）</span>
+          {isAdmin && flow.vercel?.canChangeProd && <span style={{ marginLeft: 4 }}><SmallBtn onClick={() => setProdChange(true)} title="本番に出すブランチを選びます（Vercel の設定を変えます）">変更する</SmallBtn></span>}
         </span>
       )}
     </div>
@@ -442,7 +450,11 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   };
 
   const parentOptions = parents.map(b => ({ value: b, label: b === flow.prod.branch ? `${b}（本番）` : b }));
-  const trunk = (b: string, children: ReactNode) => <Trunk name={b} prod={b === flow.prod.branch} url={flow.urls[b]} onEditUrl={flow.envUrls ? () => setUrlOf(b) : undefined}>{children}</Trunk>;
+  // つなぐ DB は、本番では変えられない。反映待ちの間は、今公開しているブランチも本番として扱う
+  const dbs = flow.vercel?.dbs;
+  const dbLine = (b: string) => (dbs && b !== flow.prod.branch && b !== flow.prod.live
+    ? <EnvDbLine branch={b} db={dbs[b]} onChange={isAdmin && flow.vercel?.state === "ok" ? () => setDbOf(b) : undefined} /> : undefined);
+  const trunk = (b: string, children: ReactNode) => <Trunk name={b} prod={b === flow.prod.branch} url={flow.urls[b]} db={dbLine(b)} onEditUrl={flow.envUrls ? () => setUrlOf(b) : undefined}>{children}</Trunk>;
 
   return (
     <div style={{ paddingBottom: 40 }} data-branch-board="">
@@ -453,6 +465,20 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
           <Notice tone="amber">
             本番に出しているブランチが、GitHub のデプロイの記録から分かりませんでした。既定ブランチ（{flow.releaseBranch}）を本番として扱います。{" "}
             <LinkBtn onClick={() => setProdHelp(true)}>{prodHelpLabel(flow.prod.help)}</LinkBtn>
+          </Notice>
+        )}
+        {flow.prod.pending && (
+          <Notice tone="amber">
+            本番のブランチは <code style={{ fontFamily: MONO }}>{flow.prod.branch}</code> ですが、まだ反映されていません。今公開されているのは <code style={{ fontFamily: MONO }}>{flow.prod.live}</code> の内容です。
+            次に <code style={{ fontFamily: MONO }}>{flow.prod.branch}</code> へ変更が入ったときに、本番へ反映されます。
+          </Notice>
+        )}
+        {flow.vercel && flow.vercel.state !== "ok" && (
+          <Notice tone="amber">
+            {VERCEL_STATE_TEXT[flow.vercel.state]}
+            {isAdmin
+              ? <a href="/admin-settings?tab=vercel" target="_blank" rel="noreferrer" style={{ color: C.blue, textDecoration: "underline" }}>外部連携の「Vercel連携」で、つなぎ直してください</a>
+              : "オーナーか管理者に、外部連携の「Vercel連携」でつなぎ直すよう依頼してください。"}
           </Notice>
         )}
         {perms && !canMerge && <Notice tone="amber">ブランチをマージするには、GitHub の「プルリクエストの作成」と「マージ」の権限が必要です。今は見るだけです。</Notice>}
@@ -543,9 +569,16 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
           </div>
         </DialogShell>
       )}
+      {prodChange && (
+        <ProdChangeDialog projectId={projectId} repo={repo} flow={flow} wbsOf={wbsOf} onClose={() => setProdChange(false)}
+          onChanged={m => { toast(m); void load({ fresh: true }); }} />
+      )}
       {urlOf && flow.envUrls && (
-        <EnvUrlDialog projectId={projectId} repo={repo} branch={urlOf} saved={flow.envUrls[urlOf] ?? ""} shown={flow.urls[urlOf] ?? ""}
+        <EnvUrlDialog projectId={projectId} repo={repo} branch={urlOf} saved={flow.envUrls[urlOf] ?? ""} shown={flow.urls[urlOf] ?? ""} auto={flow.vercel?.urls[urlOf] ?? ""}
           onClose={() => setUrlOf(null)} onSaved={applyUrls} />
+      )}
+      {dbOf && dbs && (
+        <EnvDbDialog projectId={projectId} repo={repo} flow={flow} branch={dbOf} onClose={() => setDbOf(null)} onChanged={applyDb} onTargetsChanged={() => void load()} />
       )}
       {envDialog && canEditEnvs && (() => {
         const Dialog = envDialog === "add" ? EnvAddDialog : EnvEditDialog;
@@ -580,9 +613,27 @@ function Pane({ title, select, highlight, children, onDragOver, onDragLeave, onD
   );
 }
 
-/** 親のブランチの幹：上にブランチ名と環境の URL、縦の線に沿って入っているもの */
-function Trunk({ name, prod, url, onEditUrl, children }: {
-  name: string; prod: boolean; url?: string; children: ReactNode;
+/** 環境につないでいる DB の接続先と、切り替えの進み具合（ENHA2-063-5） */
+function EnvDbLine({ branch, db, onChange }: { branch: string; db?: FlowEnvDb; onChange?: () => void }) {
+  const busy = db?.state === "applying" || db?.state === "deploying";
+  return (
+    <div data-env-db={branch} style={{ marginBottom: 6, fontSize: 11.5, color: C.sub }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <span>DB：<span style={{ color: db?.name ? C.text : C.sub, fontWeight: db?.name ? 600 : 400, wordBreak: "break-word" }}>{db?.name ?? "Vercel の設定のまま"}</span></span>
+        {db && needsProdMark(db) && <Chip tone="amber">本番の DB</Chip>}
+        {busy && <Chip tone="blue">デプロイし直しています</Chip>}
+        {db?.state === "failed" && <Chip tone="amber">切り替えに失敗</Chip>}
+        {db?.stale && db.state === "ready" && <Chip tone="amber">登録した値が変わりました</Chip>}
+        {onChange && <SmallBtn onClick={onChange} title={`${branch} がつなぐ DB を選びます`}>DB を選ぶ</SmallBtn>}
+      </div>
+      {db?.state === "failed" && db.message && <p style={{ color: C.amber, lineHeight: 1.6, marginTop: 4, wordBreak: "break-word" }}>{db.message}</p>}
+    </div>
+  );
+}
+
+/** 親のブランチの幹：上にブランチ名と環境の URL・つないでいる DB、縦の線に沿って入っているもの */
+function Trunk({ name, prod, url, db, onEditUrl, children }: {
+  name: string; prod: boolean; url?: string; db?: ReactNode; children: ReactNode;
   /** 環境の URL の登録・編集。渡さなければ入口を出さない（DB の準備がまだ） */
   onEditUrl?: () => void;
 }) {
@@ -601,6 +652,7 @@ function Trunk({ name, prod, url, onEditUrl, children }: {
           </span>
         )}
       </div>
+      {db}
       <div style={{ marginLeft: 6, borderLeft: `2px solid ${prod ? "#D8C8F8" : "#CFCAC3"}`, paddingTop: 4 }}>{children}</div>
     </div>
   );

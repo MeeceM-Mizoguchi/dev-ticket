@@ -9,6 +9,7 @@ import { NotFoundView } from "@/app/components/shared/NotFoundView";
 import { SlackNotificationSetting } from "@/app/components/settings/SlackNotificationSetting";
 import { MemberSlackSetting } from "@/app/components/settings/MemberSlackSetting";
 import { GithubIntegrationSetting } from "@/app/components/settings/GithubIntegrationSetting";
+import { VercelSetting } from "@/app/components/settings/VercelSetting";
 import { GoogleDriveSetting } from "@/app/components/settings/GoogleDriveSetting";
 
 export function AdminSettingsPage() {
@@ -37,7 +38,7 @@ export function AdminSettingsPage() {
   // サーバー側が未設定なら、タブの中身が「まだ有効化されていません」を出す。
   const tabs = [
     ...(plan.featureNotifications ? [{ id: "slack", label: "Slack通知" }, { id: "members", label: "メンバー設定" }] : []),
-    ...(plan.featureGithub ? [{ id: "github", label: "GitHub連携" }] : []),
+    ...(plan.featureGithub ? [{ id: "github", label: "GitHub連携" }, { id: "vercel", label: "Vercel連携" }] : []),
     { id: "google", label: "Googleドライブ" },
   ];
 
@@ -86,7 +87,7 @@ export function AdminSettingsPage() {
           </div>
           <div>
             <h1 style={{ fontSize: 18, fontWeight: 700, color: "#111827", letterSpacing: "-0.01em" }}>外部連携</h1>
-            <p style={{ fontSize: 12, color: "#9CA3AF", marginTop: 1 }}>Slack通知・GitHub連携・Googleドライブ連携の設定を管理します</p>
+            <p style={{ fontSize: 12, color: "#9CA3AF", marginTop: 1 }}>Slack通知・GitHub連携・Vercel連携・Googleドライブ連携の設定を管理します</p>
           </div>
         </div>
         <OrgSelector />
@@ -160,6 +161,18 @@ export function AdminSettingsPage() {
           orgId={effectiveOrgId}
           justConnected={justConnectedGithub}
         />
+      )}
+
+      {tab === "vercel" && (
+        <div style={{ background: "#FFF", border: "1px solid #E5E7EB", borderRadius: 12, padding: "20px 24px" }}>
+          <div style={{ marginBottom: 20 }}>
+            <p style={{ fontSize: 14, fontWeight: 600, color: "#111827" }}>Vercel連携</p>
+            <p style={{ fontSize: 12, color: "#9CA3AF", marginTop: 2 }}>
+              Vercel で公開しているプロジェクトを、ブランチ管理とつなぎます。接続は組織につき1回です
+            </p>
+          </div>
+          <VercelSetting orgId={effectiveOrgId} />
+        </div>
       )}
 
       {tab === "members" && (
