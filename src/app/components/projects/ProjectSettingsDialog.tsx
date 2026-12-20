@@ -66,7 +66,11 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
   const [ghInstalled, setGhInstalled] = useState<boolean | null>(null);
   const [ghRepos, setGhRepos] = useState<GithubRepo[]>([]);
   const [ghRepo, setGhRepo] = useState(project.githubRepoFullName ?? "");
-  const [ghBranch, setGhBranch] = useState(project.githubDefaultBranch ?? "");
+  // リポジトリの既定ブランチ（GitHub の値の控え）。入力欄は無く、GitHub の一覧から自動で入れる。
+  // 一覧を読めていないときだけ、前に控えた値を使う（ENHA2-061-2）
+  const ghBranch = !ghRepo ? ""
+    : ghRepos.find(r => r.fullName === ghRepo)?.defaultBranch
+      ?? (ghRepo === project.githubRepoFullName ? (project.githubDefaultBranch ?? "") : "");
 
   // ── 本番反映の確認（docs/deploy-verification-design.md） ──
   // 「マージした」と「本番に届いた」を別の事実として扱うための設定。
@@ -123,12 +127,6 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
     })();
     return () => { alive = false; };
   }, [plan.featureGithub]);
-
-  const handleGhRepoChange = (v: string) => {
-    setGhRepo(v);
-    // リポジトリを選んだら既定ブランチを GitHub から拾って入れる
-    setGhBranch(v ? (v === project.githubRepoFullName ? (project.githubDefaultBranch ?? "") : (ghRepos.find(r => r.fullName === v)?.defaultBranch ?? "")) : "");
-  };
 
   const handleSave = async () => {
     if (savingRef.current) return;
@@ -316,18 +314,8 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
                       <CustomSelect
                         value={ghRepo}
                         options={[{ value: "", label: "未設定" }, ...ghRepos.map(r => ({ value: r.fullName, label: r.fullName }))]}
-                        onChange={handleGhRepoChange}
+                        onChange={setGhRepo}
                         placeholder="未設定"
-                      />
-                    </div>
-                    <div style={{ flex: "0 0 150px" }}>
-                      <label className={labelCls}>既定ブランチ</label>
-                      <input
-                        className={inputCls}
-                        placeholder={ghRepo ? "main" : "—"}
-                        value={ghBranch}
-                        disabled={!ghRepo}
-                        onChange={e => setGhBranch(e.target.value)}
                       />
                     </div>
                   </div>
@@ -343,7 +331,7 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
                     <div style={{ marginTop: 14, paddingTop: 13, borderTop: "1px solid rgba(26,23,20,0.07)" }}>
                       <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 4 }}>本番反映の確認</p>
                       <p style={{ fontSize: 11, color: "#9CA3AF", lineHeight: 1.75, marginBottom: 10 }}>
-                        本番が公開しているバージョン情報を読み、いま動いているコミットと {ghBranch || "main"} を突き合わせます。
+                        本番が公開しているバージョン情報を読み、いま動いているコミットと、本番のブランチの先頭を突き合わせます（本番のブランチは、GitHub のデプロイの記録から自動で決まります）。
                         マージは成功しているのにデプロイが止まっている状態を、そのまま「リリース済み」にしないための設定です。
                         {multiRepo && <><br />リポジトリごとに設定します。チケットは、紐付いたマージ済みのPRのリポジトリすべてで反映を確認できてから「リリース済み」になります（「確認しない」のリポジトリは確かめません）。</>}
                       </p>
@@ -439,7 +427,7 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
                               </div>
                             </div>
                             <p style={{ fontSize: 11, color: "#9CA3AF", marginTop: 3, lineHeight: 1.7 }}>
-                              既定ブランチ {r.defaultBranch || "（GitHub の既定ブランチ）"} と突き合わせます。
+                              このリポジトリの本番のブランチ（GitHub のデプロイの記録から自動で決まります）と突き合わせます。
                               {d.mode === "gate" && (
                                 <><br />
                                   <span style={{ color: "#B45309" }}>

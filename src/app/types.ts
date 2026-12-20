@@ -77,7 +77,7 @@ export interface AppNotification {
   createdAt: string;
 }
 export type SprintStatus = "planning" | "active" | "completed" | "delayed";
-export type SprintView = "list" | "board" | "gantt";
+export type SprintView = "list" | "board" | "gantt" | "branches";
 export type SortCol = "wbs" | "title" | "description" | "status" | "priority" | "assignee" | "startDate" | "dueDate" | "estimatedHours" | "progress" | "category";
 
 export interface TicketCategory {
@@ -1117,6 +1117,8 @@ export interface GithubMergePrecheckResult {
    * 単独のチェックは全件通っていて、順番に積んだときだけ失敗した状態を指す。
    */
   trial?: boolean;
+  /** 選んだ方式にかかわらず、この方式で入れる（dev・stg のあるリポジトリのブランチどうし。ENHA2-061-5） */
+  forcedMethod?: GithubMergeMethod;
   results: GithubMergePrecheckRow[];
 }
 
@@ -1127,7 +1129,7 @@ export type GithubDeployCheckMode = "off" | "warn" | "gate";
 
 /**
  * not-configured … 確認先URLが未設定。確認していないので「問題なし」ではない
- * in-sync        … 本番に既定ブランチの先頭まで入っている
+ * in-sync        … 本番に、本番のブランチの先頭まで入っている
  * behind         … 本番が遅れている（＝マージだけ済んで届いていない状態）
  * unreachable    … 確認先URLに届かなかった
  * unknown        … 値は取れたがコミットとして突き合わせられなかった

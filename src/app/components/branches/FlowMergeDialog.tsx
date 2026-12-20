@@ -1,0 +1,371 @@
+// ブランチどうしのマージの確認と実行（ENHA2-061-4・5）。
+//
+// 1つの操作で、まとめのブランチを作る → PR を作る → マージ、を順に行う（段ごとに PR は1つ）。
+// コンフリクトで止まったら「AI で直す」で手順書をコピーし、直ったあと［もう一度マージ］で同じ段から続ける。
+import { useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { DialogShell } from "@/app/components/shared/DialogShell";
+import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
+import { CustomSelect } from "@/app/components/shared/CustomSelect";
+import { StepProgressPanel, type ProgressStep, type StepState } from "@/app/components/shared/StepProgress";
+import { CheckGateNotice, REASON_MIN } from "@/app/components/github/CheckGateNotice";
+import { branchNameError } from "@/app/components/github/CreateBranchDialog";
+import { celebrateMerge } from "@/app/components/github/MergeCelebration";
+import { GithubApiError } from "@/app/lib/github";
+import {
+  buildConflictPrompt, createFlowBundle, mergeFlowPull, prepareFlowFix, prepareFlowPull, reachesProd,
+  type FlowState,
+} from "@/app/lib/githubFlow";
+import { submitOnEnter } from "@/app/lib/submitKey";
+import { copyText } from "@/lib/clipboard";
+import type { GithubMergePrecheckResult } from "@/app/types";
+import { C, MONO, Notice, PrimaryBtn, radioLabel } from "./parts";
+
+/** 1段のマージ。number … 止まっていた PR をもう一度マージするとき */
+export interface FlowLink { from: string; into: string; pullDown?: boolean; number?: number }
+
+export interface FlowMergeRequest {
+  links: FlowLink[];
+  /** 入るチケットの番号 */
+  wbs: string[];
+  /** stg へ開発ブランチを入れるとき。入れ方（まとめるか）を選ぶ */
+  choose?: boolean;
+  /** このブランチで、まだ PR の無いチケットの番号 */
+  unfinished?: string[];
+  /** 全部のチケットに PR が無い（マージすると、実装し終えたものとして進む） */
+  allUnfinished?: boolean;
+  /** 前にコンフリクトで止まったもの。止まった状態から開く（「AI で直す」を押せる） */
+  stopped?: { url: string; message: string | null };
+}
+
+type Mode = "newBundle" | "bundle" | "direct";
+type Phase = "confirm" | "running" | "conflict" | "reason" | "error" | "done";
+interface LinkState { pr: StepState; merge: StepState; number?: number; url?: string; note?: string }
+
+const code = (t: string) => <code style={{ fontFamily: MONO }}>{t}</code>;
+
+export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranch, onClose, onChanged }: {
+  projectId: string;
+  repo: string;
+  flow: FlowState;
+  request: FlowMergeRequest;
+  canCreateBranch: boolean;
+  onClose: () => void;
+  /** GitHub の状態が変わったとき（画面とチケットを読み直す） */
+  onChanged: () => void;
+}) {
+  const bundles = flow.bundles;
+  const first = request.links[0];
+  const finalInto = request.links[request.links.length - 1].into;
+  const pullDown = !!first.pullDown;
+
+  const [mode, setMode] = useState<Mode>(!request.choose ? "direct" : bundles.length ? "bundle" : canCreateBranch ? "newBundle" : "direct");
+  const [bundleSel, setBundleSel] = useState(bundles[0]?.name ?? "");
+  const [newBundle, setNewBundle] = useState("");
+  const [finish, setFinish] = useState(false);
+  const [phase, setPhase] = useState<Phase>(request.stopped ? "conflict" : "confirm");
+  const [steps, setSteps] = useState<ProgressStep[]>(() => (request.stopped
+    ? [{ key: "merge0", state: "failed", text: `${first.into} にマージできませんでした`, hint: request.stopped.message ?? undefined }] : []));
+  const [error, setError] = useState<string | null>(null);
+  const [gate, setGate] = useState<GithubMergePrecheckResult | null>(null);
+  const [reason, setReason] = useState("");
+  const [merged, setMerged] = useState<string[]>([]);
+  // 「AI で直す」
+  const [fixing, setFixing] = useState(false);
+  const [fixNote, setFixNote] = useState<{ tone: "ok" | "red"; text: string } | null>(null);
+  const [manualPrompt, setManualPrompt] = useState<string | null>(null);
+
+  const busyRef = useRef(false);
+  /** 実行中の段。止まったところから続けるため、描画とは別に持つ */
+  const run = useRef<{ links: FlowLink[]; states: LinkState[]; create: string | null; created: boolean } | null>(request.stopped ? {
+    links: request.links, create: null, created: false,
+    states: request.links.map(l => ({ pr: "done", merge: "failed", number: l.number, url: request.stopped!.url, note: request.stopped!.message ?? undefined })),
+  } : null);
+
+  const newName = newBundle.trim().replace(/^refs\/heads\//, "");
+  const nameTaken = !!newName && (flow.parents.includes(newName) || bundles.some(b => b.name === newName) || flow.live.some(b => b.name === newName));
+  const chooseError = !request.choose ? null
+    : mode === "newBundle"
+      ? !newName ? "まとめのブランチの名前を入れてください。"
+        : nameTaken ? "この名前のブランチは既にあります。別の名前にするか、「既にあるまとめのブランチに入れる」を選んでください。"
+          : branchNameError(newName)
+      : mode === "bundle" && !bundles.some(b => b.name === bundleSel) ? "まとめのブランチを選んでください。" : null;
+  const via = !request.choose || mode === "direct" ? "" : mode === "newBundle" ? newName : bundleSel;
+  const toProd = reachesProd(flow, finalInto) && !pullDown;
+
+  // まだ PR の無いチケットは、一緒に進めると選んだときだけ数える
+  const wbs = request.allUnfinished || finish ? request.wbs : request.wbs.filter(w => !request.unfinished?.includes(w));
+
+  const draw = () => {
+    const r = run.current;
+    if (!r) return;
+    const out: ProgressStep[] = [];
+    if (r.create) {
+      const running = !r.created;
+      out.push({ key: "create", state: running ? "running" : "done",
+        text: running ? `${r.create} を ${flow.defaultBranch} から作っています...` : `${r.create} を ${flow.defaultBranch} から作りました` });
+    }
+    r.links.forEach((l, i) => {
+      const s = r.states[i];
+      const pair = `PR（${l.from} → ${l.into}）`;
+      out.push({ key: `pr${i}`, state: s.pr, text: s.pr === "pending" ? `${pair}の作成を待っています`
+        : s.pr === "running" ? `${pair}を用意しています...`
+          : s.pr === "none" ? `${l.from} の変更は、もう ${l.into} に入っています`
+            : s.pr === "failed" ? `${pair}を用意できませんでした`
+              : l.number ? `PR #${s.number} を使います` : `${pair}を用意しました（#${s.number}）` });
+      if (s.pr === "none") return;
+      out.push({ key: `merge${i}`, state: s.merge, hint: s.note, text: s.merge === "pending" ? `${l.into} へのマージを待っています`
+        : s.merge === "running" ? `${l.from} を ${l.into} にマージしています...`
+          : s.merge === "failed" ? `${l.into} にマージできませんでした` : `${l.from} を ${l.into} にマージしました` });
+    });
+    setSteps(out);
+  };
+
+  const proceed = async (withReason = "") => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    const r = run.current!;
+    setPhase("running"); setError(null); setGate(null); setFixNote(null); setManualPrompt(null);
+    let current = -1;
+    try {
+      draw();
+      if (r.create && !r.created) {
+        await createFlowBundle({ projectId, repo, name: r.create, target: finalInto });
+        r.created = true;
+      }
+      for (let i = 0; i < r.links.length; i++) {
+        const l = r.links[i], s = r.states[i];
+        if (s.merge === "done" || s.pr === "none") continue;
+        current = i;
+        s.note = undefined;
+        // 用意できている PR（止まっていたもの・理由を書き足したもの）は作り直さない
+        if (!s.number) {
+          s.pr = "running"; draw();
+          const p = await prepareFlowPull({ projectId, repo, source: l.from, target: l.into, pullDown: l.pullDown, finish: i === 0 && finish });
+          if (p.none) { s.pr = "none"; draw(); continue; }
+          s.number = p.number; s.url = p.url;
+          if (p.conflict) {
+            s.pr = "done"; s.merge = "failed"; s.note = p.message;
+            draw(); setPhase("conflict"); return;
+          }
+        }
+        s.pr = "done"; s.merge = "running"; draw();
+        const m = await mergeFlowPull({ projectId, repo, number: s.number!, reason: withReason || undefined });
+        if (!m.ok) {
+          s.number = m.number; s.url = m.url; s.merge = "failed"; s.note = m.message;
+          draw(); setPhase("conflict"); return;
+        }
+        // 理由は、書いたときに止まっていた PR だけに使う
+        withReason = "";
+        s.merge = "done"; draw();
+        setMerged((m.tickets ?? []).map(t => t.wbs));
+      }
+      // 全部「もう入っている」だったときは、お祝いを出さない
+      if (toProd && r.states.some(s => s.merge === "done")) {
+        onClose();
+        celebrateMerge({ title: `${r.links[0].from} を ${finalInto} にマージ`, sub: `${finalInto} ← ${r.links[r.links.length - 1].from}` });
+        return;
+      }
+      setPhase("done");
+    } catch (e) {
+      const s = r.states[current];
+      if (s) { if (s.pr === "running") s.pr = "failed"; else s.merge = "failed"; }
+      draw();
+      setError((e as Error)?.message ?? "マージできませんでした。");
+      if (e instanceof GithubApiError && e.precheck?.needsReason) { setGate(e.precheck); setPhase("reason"); }
+      else setPhase("error");
+    } finally {
+      busyRef.current = false;
+      onChanged();
+    }
+  };
+
+  const start = () => {
+    if (busyRef.current || chooseError) return;
+    const links = via ? [{ from: first.from, into: via }, { from: via, into: finalInto }] : request.links;
+    run.current = {
+      links, create: request.choose && mode === "newBundle" ? newName : null, created: false,
+      states: links.map(l => ({ pr: "pending", merge: "pending", number: l.number })),
+    };
+    void proceed();
+  };
+
+  const fixWithAi = async () => {
+    const s = run.current?.states.find(x => x.merge === "failed");
+    if (busyRef.current || !s?.number) return;
+    busyRef.current = true;
+    setFixing(true); setFixNote(null); setManualPrompt(null);
+    try {
+      const r = await prepareFlowFix({ projectId, repo, number: s.number });
+      if (!r.conflict) { setFixNote({ tone: "ok", text: "コンフリクトは、もう直っています。［もう一度マージ］を押してください。" }); return; }
+      s.number = r.number; s.url = r.url;
+      const text = buildConflictPrompt(repo, r);
+      if (await copyText(text)) setFixNote({ tone: "ok", text: "手順をコピーしました。AI に貼り付けてください。AI が直し終えたら、［もう一度マージ］を押します。" });
+      else { setManualPrompt(text); setFixNote({ tone: "red", text: "自動でコピーできませんでした。下の文を手でコピーして、AI に貼り付けてください。" }); }
+    } catch (e) {
+      setFixNote({ tone: "red", text: (e as Error)?.message ?? "準備できませんでした。" });
+    } finally {
+      busyRef.current = false;
+      setFixing(false);
+    }
+  };
+
+  const running = phase === "running";
+  const row = (label: string, value: ReactNode) => (
+    <div style={{ display: "flex", gap: 12, fontSize: 12.5 }}>
+      <span style={{ width: 84, flexShrink: 0, color: "#6B6458" }}>{label}</span>
+      <span style={{ color: C.text, minWidth: 0, wordBreak: "break-word" }}>{value}</span>
+    </div>
+  );
+  const radio = (m: Mode, label: ReactNode, body?: ReactNode, disabled = false) => (
+    <div>
+      <label style={{ ...radioLabel, display: "flex", width: "fit-content", alignItems: "flex-start", fontSize: 12.5, opacity: disabled ? 0.5 : 1, cursor: disabled ? "not-allowed" : "pointer" }}>
+        <input type="radio" checked={mode === m} disabled={disabled} onChange={() => setMode(m)} style={{ marginTop: 3, accentColor: C.green }} />
+        <span>{label}</span>
+      </label>
+      {mode === m && body && <div style={{ margin: "6px 0 2px 22px" }}>{body}</div>}
+    </div>
+  );
+  const stoppedAt = run.current?.states.find(s => s.merge === "failed" && s.number);
+  const reasonShort = reason.trim().length < REASON_MIN;
+  const title = phase === "done" ? "マージが終わりました" : phase === "conflict" || phase === "reason" || phase === "error" ? "マージが止まりました"
+    : pullDown ? "下の親に取り込む" : "マージの確認";
+  const lead = phase === "done" ? "マージが終わりました。" : running ? "マージを実行しています。"
+    : phase === "conflict" ? "コンフリクトで、マージが止まりました。"
+      : phase === "reason" ? "失敗しているチェックがあるため、マージを止めました。"
+        : phase === "error" ? "マージが途中で止まりました。"
+          : pullDown ? "直接入れた直しを、下の親のブランチへ順にマージします。" : "以下のブランチをマージします。";
+
+  return createPortal(
+    <DialogShell title={title} onClose={onClose} busy={running || fixing} confirmClose={phase !== "done"} minHeight={0}
+      footer={phase === "done" ? <BtnSecondary onClick={onClose}>閉じる</BtnSecondary>
+        : phase === "conflict" ? <>
+          <BtnSecondary onClick={onClose} disabled={fixing}>閉じる</BtnSecondary>
+          <BtnSecondary onClick={() => void proceed()} disabled={fixing}>もう一度マージ</BtnSecondary>
+          <PrimaryBtn onClick={() => void fixWithAi()} disabled={fixing}>{fixing ? "準備しています..." : "AI で直す"}</PrimaryBtn>
+        </> : phase === "reason" ? <>
+          <BtnSecondary onClick={onClose}>閉じる</BtnSecondary>
+          <PrimaryBtn onClick={() => void proceed(reason.trim())} disabled={reasonShort}>理由を残してマージする</PrimaryBtn>
+        </> : phase === "error" ? <>
+          <BtnSecondary onClick={onClose}>閉じる</BtnSecondary>
+          <PrimaryBtn onClick={() => void proceed()}>もう一度試す</PrimaryBtn>
+        </> : <>
+          <BtnSecondary onClick={onClose} disabled={running}>キャンセル</BtnSecondary>
+          <PrimaryBtn onClick={start} disabled={running || !!chooseError}>{running ? "マージ中..." : "マージする"}</PrimaryBtn>
+        </>}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        <p style={{ fontSize: 13, color: C.text }}>{lead}</p>
+
+        {phase !== "done" && (
+          <div style={{ background: "#F9FAFB", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10, padding: "12px 14px", display: "flex", flexDirection: "column", gap: 7 }}>
+            {row("リポジトリ", repo)}
+            {pullDown && request.links.length > 1
+              ? row("マージの順番", request.links.map((l, i) => <div key={i}>{i + 1}. {code(l.from)} → {code(l.into)}</div>))
+              : <>
+                {row("マージ元", <>{code(first.from)}{flow.parents.includes(first.from) ? "（丸ごと）" : ""}</>)}
+                {via && row("経由", <>{code(via)}（まとめのブランチ）</>)}
+                {row("マージ先", <>{code(finalInto)}{finalInto === flow.prod.branch ? "（本番）" : ""}</>)}
+              </>}
+            {row(pullDown ? "チケット" : "入るチケット", wbs.join("・") || "—")}
+          </div>
+        )}
+
+        {phase === "confirm" && request.choose && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <p style={{ fontSize: 12.5, fontWeight: 700, color: C.text }}>{finalInto} への入れ方</p>
+            {radio("newBundle", <>新しいまとめのブランチを作って、そこに入れる{!canCreateBranch && "（ブランチを作る権限がありません）"}</>, (
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <input value={newBundle} onChange={e => setNewBundle(e.target.value)} placeholder="例：release/2027-01" aria-label="まとめのブランチの名前"
+                  onKeyDown={submitOnEnter<HTMLInputElement>(() => (document.activeElement as HTMLElement | null)?.blur())}
+                  style={{ width: 220, fontSize: 13, fontFamily: MONO, padding: "7px 10px", borderRadius: 8, border: "1px solid rgba(26,23,20,0.15)", background: "#FFF", color: C.text }} />
+                <span style={{ fontSize: 11, color: C.sub }}>（{flow.defaultBranch} の最新から作ります）</span>
+              </div>
+            ), !canCreateBranch)}
+            {radio("bundle", "既にあるまとめのブランチに入れる", bundles.length ? (
+              <div style={{ maxWidth: 340 }}>
+                <CustomSelect value={bundleSel} onChange={setBundleSel}
+                  options={bundles.map(b => ({ value: b.name, label: `${b.name}（${b.ticketIds.length}件）` }))} />
+              </div>
+            ) : <span style={{ fontSize: 11.5, color: C.sub }}>まとめのブランチはまだありません</span>)}
+            {radio("direct", <>まとめずに、この開発ブランチだけを {finalInto} に入れる</>)}
+            <p style={{ fontSize: 11.5, color: C.sub, lineHeight: 1.7 }}>
+              {mode === "direct"
+                ? `${first.from} を ${finalInto} にマージします（PR は1つ）。次の親へも、この開発ブランチを1本で入れます。`
+                : `${first.from} をまとめのブランチ${via ? `（${via}）` : ""}にマージし、そのまとめのブランチを ${finalInto} にマージします（PR は2つ）。次の親へは、まとめのブランチを1本で入れます。`}
+            </p>
+            {chooseError && <p role="alert" style={{ fontSize: 11.5, color: C.red }}>{chooseError}</p>}
+          </div>
+        )}
+
+        {phase === "confirm" && !!request.unfinished?.length && (
+          <Notice tone="amber">
+            {request.unfinished.join("・")} は、まだ PR を作っていません（実装中かもしれません）。ブランチに push 済みの変更は、一緒に入ります。
+            {request.allUnfinished
+              ? " マージすると、実装し終えたものとして進みます。"
+              : (
+                <label style={{ ...radioLabel, display: "flex", width: "fit-content", marginTop: 6 }}>
+                  <input type="checkbox" checked={finish} onChange={e => setFinish(e.target.checked)} style={{ accentColor: C.green }} />
+                  実装し終えているので、このチケットも一緒に進める
+                </label>
+              )}
+          </Notice>
+        )}
+
+        {phase === "confirm" && (
+          <p style={{ fontSize: 12, color: "#6B6458", lineHeight: 1.7 }}>
+            {first.number ? `止まっていた PR #${first.number} をマージします。` : pullDown ? "1段ごとに PR を1つ作ってマージします。もう入っている親は飛ばします。" : request.choose ? "" : "PR を1つ作ってマージします。"}
+            マージは取り消せません。
+            {toProd ? (flow.layerB ? "本番に入ったチケットはリリース待ちになり、反映を確認できたらクローズに進みます。" : "本番に入ったチケットは、クローズに進みます。") : ""}
+          </p>
+        )}
+
+        {phase === "done" && <DoneMark links={run.current?.links ?? []} states={run.current?.states ?? []} wbs={wbs} advanced={merged} pullDown={pullDown} />}
+
+        {phase !== "confirm" && phase !== "done" && (
+          <StepProgressPanel steps={steps} note={running ? "終わるまでこの画面は閉じないでください。"
+            : phase === "conflict" ? "PR は開いたままです。「AI で直す」を押すと、AI に渡す手順書をコピーします。AI が直して push したあと、［もう一度マージ］を押してください。" : undefined} />
+        )}
+        {phase === "conflict" && stoppedAt?.url && (
+          <p style={{ fontSize: 12 }}><a href={stoppedAt.url} target="_blank" rel="noreferrer" style={{ color: C.blue, textDecoration: "underline" }}>止まっている PR #{stoppedAt.number} を GitHub で見る</a></p>
+        )}
+        {fixNote && (
+          <p role="status" style={{ fontSize: 12, lineHeight: 1.7, color: fixNote.tone === "ok" ? C.green : C.red, background: fixNote.tone === "ok" ? C.greenBg : C.redBg, borderRadius: 8, padding: "8px 10px" }}>{fixNote.text}</p>
+        )}
+        {manualPrompt && (
+          <textarea readOnly value={manualPrompt} onFocus={e => e.currentTarget.select()} rows={8} aria-label="AI に渡す手順書"
+            style={{ width: "100%", boxSizing: "border-box", fontSize: 11, fontFamily: MONO, padding: 10, borderRadius: 8, border: "1px solid rgba(26,23,20,0.15)", color: C.text, background: "#FFF" }} />
+        )}
+        {phase === "reason" && gate && (
+          <CheckGateNotice rows={gate.results} repo={repo} needsReason reason={reason} onReasonChange={setReason} />
+        )}
+        {error && phase === "error" && <Notice tone="red">{error}</Notice>}
+      </div>
+    </DialogShell>,
+    document.body,
+  );
+}
+
+/** 本番以外へのマージの完了。チケットの完了（CompletionOverlay）と同じ丸とチェックを、モーダルの中で小さく出す */
+function DoneMark({ links, states, wbs, advanced, pullDown }: { links: FlowLink[]; states: LinkState[]; wbs: string[]; advanced: string[]; pullDown: boolean }) {
+  const done = links.filter((_, i) => states[i]?.merge === "done");
+  if (!done.length) return <p style={{ fontSize: 12.5, color: C.text }}>変更は、もうすべて入っていました（マージは行っていません）。</p>;
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 14, padding: "14px 16px", background: "#ECFDF5", border: "1px solid #A7F3D0", borderRadius: 10 }}>
+      <style>{"@keyframes fmd-circle{from{stroke-dashoffset:283}to{stroke-dashoffset:0}}@keyframes fmd-check{from{stroke-dashoffset:80}to{stroke-dashoffset:0}}@keyframes fmd-in{0%{opacity:0;transform:scale(.6)}65%{transform:scale(1.06)}100%{opacity:1;transform:scale(1)}}@keyframes fmd-rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}"}</style>
+      <svg viewBox="0 0 100 100" style={{ width: 56, height: 56, flexShrink: 0, animation: "fmd-in 0.5s ease both" }} aria-hidden="true">
+        <circle cx="50" cy="50" r="45" fill="rgba(5,150,105,0.08)" />
+        <circle cx="50" cy="50" r="45" fill="none" stroke="#059669" strokeWidth="5" strokeLinecap="round"
+          strokeDasharray="283" strokeDashoffset="283" style={{ animation: "fmd-circle 0.9s 0.15s cubic-bezier(0.4,0,0.2,1) forwards" }} />
+        <path d="M26 52 L42 68 L74 32" fill="none" stroke="#059669" strokeWidth="7" strokeLinecap="round" strokeLinejoin="round"
+          strokeDasharray="80" strokeDashoffset="80" style={{ animation: "fmd-check 0.45s 1.0s ease forwards" }} />
+      </svg>
+      <div style={{ minWidth: 0, animation: "fmd-rise 0.4s ease-out 0.3s both" }}>
+        {done.map((l, i) => (
+          <p key={i} style={{ fontSize: 13.5, fontWeight: 700, color: "#065F46", wordBreak: "break-word", lineHeight: 1.6 }}>{code(l.from)} を {code(l.into)} にマージしました</p>
+        ))}
+        <p style={{ fontSize: 12, color: "#047857", marginTop: 4 }}>{pullDown ? "取り込んだ直し" : "入ったチケット"}：{wbs.join("・") || "—"}</p>
+        {advanced.length > 0 && <p style={{ fontSize: 12, color: "#047857", marginTop: 2 }}>ステータスが進んだチケット：{advanced.join("・")}</p>}
+      </div>
+    </div>
+  );
+}

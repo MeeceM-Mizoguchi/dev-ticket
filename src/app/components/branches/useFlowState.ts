@@ -1,0 +1,77 @@
+// ブランチの流れの今の状態を読む（ENHA2-061-4）。
+// 一度読めたら、読み直している間も前の内容を出したままにする（BUG-02／03）。
+//
+// 読み直すのは、画面を開いたとき・［読み直す］・マージの直後・GitHub から PR の知らせが届いたとき。
+// PR の知らせは github_flow_repos.changed_at が進むことで分かる（GitHub は呼ばずに、その1行だけを見る）。
+import { useCallback, useEffect, useRef, useState } from "react";
+import { fetchFlowState, type FlowState } from "@/app/lib/githubFlow";
+import { supabase } from "@/lib/supabase";
+
+/** PR の知らせが届いたかを見る間隔 */
+const WATCH_MS = 10_000;
+/** 件数が多くて1回で読み切れないときに、続けて読む回数の上限 */
+const MORE_MAX = 10;
+
+export interface FlowStateHook {
+  flow: FlowState | null;
+  /** loading … まだ1度も読めていない／unavailable … DB の準備がまだ */
+  status: "loading" | "ready" | "unavailable" | "error";
+  error: string | null;
+  reloading: boolean;
+  /** fresh … 本番のブランチも GitHub のデプロイの記録から決め直す */
+  load: (opts?: { fresh?: boolean }) => Promise<void>;
+}
+
+export function useFlowState(projectId: string, repo: string | null): FlowStateHook {
+  const [flow, setFlow] = useState<FlowState | null>(null);
+  const [status, setStatus] = useState<FlowStateHook["status"]>("loading");
+  const [error, setError] = useState<string | null>(null);
+  const [reloading, setReloading] = useState(false);
+  const turn = useRef(0);
+
+  const load = useCallback(async (opts?: { fresh?: boolean }) => {
+    if (!projectId || !repo) return;
+    const mine = ++turn.current;
+    setReloading(true);
+    try {
+      for (let i = 0; i < MORE_MAX; i++) {
+        const next = await fetchFlowState(projectId, repo, { reload: i === 0 && opts?.fresh });
+        if (mine !== turn.current) return;
+        setFlow(next);
+        setStatus(next ? "ready" : "unavailable");
+        setError(null);
+        if (!next?.partial) break;
+      }
+    } catch (e) {
+      if (mine !== turn.current) return;
+      setError((e as Error)?.message ?? "読み込めませんでした");
+      setStatus(prev => (prev === "ready" ? prev : "error"));
+    } finally {
+      if (mine === turn.current) setReloading(false);
+    }
+  }, [projectId, repo]);
+
+  // リポジトリを切り替えたら、前のリポジトリの木を残さない
+  useEffect(() => {
+    setFlow(null); setStatus("loading"); setError(null);
+    void load();
+    return () => { turn.current++; };
+  }, [load]);
+
+  const seen = flow?.changedAt ?? null;
+  const ready = !!flow;
+  useEffect(() => {
+    if (!ready || !supabase || !repo) return;
+    let alive = true;
+    const id = window.setInterval(async () => {
+      if (document.hidden) return;
+      const { data } = await supabase!.from("github_flow_repos").select("changed_at")
+        .eq("project_id", projectId).eq("repo", repo).maybeSingle();
+      const at = (data as { changed_at?: string } | null)?.changed_at ?? null;
+      if (alive && at && at !== seen) void load();
+    }, WATCH_MS);
+    return () => { alive = false; window.clearInterval(id); };
+  }, [ready, seen, projectId, repo, load]);
+
+  return { flow, status, error, reloading, load };
+}

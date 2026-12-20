@@ -21,6 +21,7 @@
 //   POST /api/github/unlink    { projectId, id }
 //   POST /api/github/ticket-pull-create { wbs, head, title, body?, base?, repo? } … APIキーで bot 名義のPRを作り、チケットへ紐づける
 //   POST /api/github/ticket-merge       { wbs, number, repo? }                   … APIキーで、チケットに紐づいたPRを bot 名義で Squash マージする
+//                                                                                  （dev・stg のあるリポジトリのブランチどうしはマージコミット。ENHA2-061-5）
 //     repo（"owner/name"）を省略したらメインのリポジトリ。登録していないリポジトリは 400（KAIZEN202612-013）
 //
 // 認証は「ログイン中ユーザーの Supabase アクセストークン」。
@@ -45,6 +46,11 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import crypto from "crypto";
 import dns from "dns";
 import { authenticateApiKey, SCOPE_LABEL, type ApiKeyRow } from "../_lib/apiKeyAuth.js";
+import {
+  addFlowTickets, edgesOf, FIX_BRANCH_RE, FLOW_PARENTS, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, loadFlowRows, lowerParents,
+  markImplemented, needsFixBranch, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readParents, releaseFlowTickets, saveFlowBranch,
+  saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, walkEntries, type FlowBranchRow, type FlowGh, type FlowMergeRow,
+} from "../_lib/githubFlow.js";
 
 const GITHUB_API = "https://api.github.com";
 const UA = "dev-ticket";
@@ -1056,6 +1062,11 @@ async function getInstallationId(sb: SupabaseClient, orgId: string | null, repo?
   throw new HttpError(409, `${repo} を扱えるGitHubアカウント（${owner}）が接続されていません。外部連携の設定から ${owner} を追加してください。`);
 }
 
+/** 1つのリポジトリに向けた GitHub の呼び出し（api/_lib/githubFlow.ts に渡す形） */
+function repoGh(token: string, repo: string): FlowGh {
+  return (path, init) => gh(token, `/repos/${repo}${path}`, init);
+}
+
 // ── 変換 ─────────────────────────────────────────────────────
 // WBS番号の接頭辞はプロジェクトが決めるもので、小文字（demo-071）のこともある。
 // 突き合わせは大文字に正規化して行うが、大文字小文字の食い違いを見つけるために
@@ -1164,7 +1175,7 @@ function summarizeReviews(reviews: any[]): { state: "approved" | "changes_reques
 // ============================================================
 // 本番反映の確認（docs/deploy-verification-design.md）
 //
-// これまでは「PRが既定ブランチへマージされた＝リリース済み」としていた。
+// これまでは「PRが本番のブランチへマージされた＝リリース済み」としていた。
 // マージは成功しているのにデプロイが止まっている（Vercel の blocked 等）と、
 // 本番に何も届いていないのに Dev Ticket 上は全件「リリース済み」になり、
 // 気づく手立てが無くなる。実際に11コミットが滞留した事故が起きている。
@@ -1174,7 +1185,7 @@ function summarizeReviews(reviews: any[]): { state: "approved" | "changes_reques
 //   層B … 本番に反映されたことを確認してから「リリース済み」にする（deploy_check_mode=gate）
 //   層C … 反映の遅れを定期的に観測して知らせる（runDeployCheck → Slack）
 //
-// 判定の中心は「本番が公開しているバージョン情報」と「既定ブランチの先頭」の
+// 判定の中心は「本番が公開しているバージョン情報」と「本番のブランチの先頭」の
 // 突き合わせにしている。デプロイ先（Vercel / Netlify / 自前）に依存せず、
 // ブロックでもビルド失敗でもキャッシュでも、原因を問わず「届いていない」事実を掴めるため。
 // ============================================================
@@ -1588,7 +1599,7 @@ interface DeployEval {
   configured: boolean;
   /**
    * not-configured … 確認先URLが未設定（＝確認していない。成功扱いにはしない）
-   * in-sync        … 本番に既定ブランチの先頭まで入っている
+   * in-sync        … 本番に、本番のブランチの先頭まで入っている
    * behind         … 本番が遅れている（＝今回の事故の状態）
    * unreachable    … 確認先URLに届かなかった
    * unknown        … 値は取れたがコミットとして突き合わせられなかった
@@ -1597,6 +1608,8 @@ interface DeployEval {
   state: "not-configured" | "in-sync" | "behind" | "unreachable" | "unknown" | "error";
   ok: boolean;
   mode: DeployCheckMode;
+  /** 突き合わせた本番のブランチ（prodBranchOf） */
+  branch: string | null;
   deployedRef: string | null;
   deployedSha: string | null;
   headSha: string | null;
@@ -1616,7 +1629,7 @@ interface DeployEval {
 
 function notConfigured(mode: DeployCheckMode): DeployEval {
   return {
-    configured: false, state: "not-configured", ok: false, mode,
+    configured: false, state: "not-configured", ok: false, mode, branch: null,
     deployedRef: null, deployedSha: null, headSha: null, headMessage: null, headCommittedAt: null,
     behindBy: 0, behindSince: null, pendingShas: [], pendingPulls: [], pendingTickets: [],
     check: null,
@@ -1666,18 +1679,24 @@ async function evaluateDeploy(sb: SupabaseClient, project: any): Promise<DeployE
     gh(token, `/repos/${repo}`).catch(() => null),
   ]);
 
-  const branch = repoInfo?.default_branch || project.github_default_branch || "main";
+  let branch: string;
+  try {
+    branch = await prodBranchOf(sb, token, project.id, repo, repoInfo?.default_branch || project.github_default_branch || "main");
+  } catch (e) {
+    return { ...base, state: "error", message: "本番のブランチを確認できませんでした。", error: String((e as Error)?.message ?? e).slice(0, 200) };
+  }
+  base.branch = branch;
   const headCommit = await gh(token, `/repos/${repo}/commits/${encodeURIComponent(branch)}`).catch(() => null);
   const headSha = String(headCommit?.sha ?? "");
   const headMessage = String(headCommit?.commit?.message ?? "").split("\n")[0] || null;
   const headCommittedAt = headCommit?.commit?.committer?.date ?? headCommit?.commit?.author?.date ?? null;
 
-  // 既定ブランチ先頭のチェックは、遅れている理由（blocked など）を出すために必ず取る
+  // 本番のブランチの先頭のチェックは、遅れている理由（blocked など）を出すために必ず取る
   const check = headSha ? await summarizeSha(token, repo, headSha, { deployments: true }) : null;
   const common = { ...base, headSha: headSha || null, headMessage, headCommittedAt, check };
 
   if (!headSha) {
-    return { ...common, state: "error", message: `既定ブランチ（${branch}）の先頭を取得できませんでした。`, error: null };
+    return { ...common, state: "error", message: `本番のブランチ（${branch}）の先頭を取得できませんでした。`, error: null };
   }
   if (probe.error || !probe.ref) {
     return {
@@ -1708,7 +1727,7 @@ async function evaluateDeploy(sb: SupabaseClient, project: any): Promise<DeployE
         error: null,
       };
     }
-    return { ...common, state: "error", deployedRef: ref, message: "本番と既定ブランチの比較に失敗しました。", error: String((e as Error)?.message ?? e).slice(0, 200) };
+    return { ...common, state: "error", deployedRef: ref, message: `本番と ${branch} の比較に失敗しました。`, error: String((e as Error)?.message ?? e).slice(0, 200) };
   }
 
   const status = String(cmp?.status ?? "");
@@ -1816,10 +1835,10 @@ function slackAlertText(project: any, ev: DeployEval, level: "slack" | "critical
   const lines = [
     head,
     `${ev.message}`,
-    ev.deployedSha ? `本番: \`${ev.deployedSha.slice(0, 7)}\` / main: \`${(ev.headSha ?? "").slice(0, 7)}\`` : "",
+    ev.deployedSha ? `本番: \`${ev.deployedSha.slice(0, 7)}\` / ${ev.branch ?? "main"}: \`${(ev.headSha ?? "").slice(0, 7)}\`` : "",
     ev.pendingPulls.length ? `未反映のPR: ${ev.pendingPulls.map(p => `#${p.number}`).join(" ")}` : "",
     ev.pendingTickets.length ? `未反映のチケット: ${ev.pendingTickets.map(t => t.wbs).filter(Boolean).join(" / ")}` : "",
-    ev.check?.state === "failure" ? `main のチェック: ${ev.check.summary}｜${ev.check.checks.filter(c => c.state === "failure").map(c => `${c.name}: ${c.description}`).join(" / ")}` : "",
+    ev.check?.state === "failure" ? `${ev.branch ?? "main"} のチェック: ${ev.check.summary}｜${ev.check.checks.filter(c => c.state === "failure").map(c => `${c.name}: ${c.description}`).join(" / ")}` : "",
     `<https://github.com/${project.github_repo_full_name}/commits|GitHubで確認する>`,
   ];
   return lines.filter(Boolean).join("\n");
@@ -1925,7 +1944,8 @@ function mapDeployRow(row: any, project: any): Record<string, unknown> {
     message: row?.message ?? null,
     error: row?.error ?? null,
     repo: project?.github_repo_full_name ?? null,
-    defaultBranch: project?.github_default_branch ?? null,
+    // 画面の見出しに出す「突き合わせる相手」。本番のブランチが分かっていればそれ（ENHA2-061-2）
+    defaultBranch: project?.__prodBranch ?? project?.github_default_branch ?? null,
     // どのリポジトリの結果か（KAIZEN202612-013-4）
     repoLabel: project?.__label ?? null,
     isMain: isMainDeployView(project),
@@ -1957,6 +1977,20 @@ const DEPLOY_PROJECT_COLUMNS =
   "id, name, organization_id, github_repo_full_name, github_default_branch, "
   + "deploy_check_url, deploy_check_key, deploy_check_mode, require_checks_mode";
 
+/** 控えてある本番のブランチ（"プロジェクト|リポジトリ" → 名前）。GitHub は呼ばない */
+async function savedProdBranches(sb: SupabaseClient, projectIds: string[]): Promise<Map<string, string>> {
+  if (!projectIds.length || !await flowReady(sb)) return new Map();
+  const { data } = await sb.from("github_flow_repos").select("project_id, repo, prod_branch").in("project_id", projectIds);
+  return new Map(((data ?? []) as any[]).filter(r => r.prod_branch)
+    .map(r => [`${r.project_id}|${String(r.repo).toLowerCase()}`, String(r.prod_branch)]));
+}
+
+/** 画面に返す前に、控えてある本番のブランチの名前を view へ添える */
+async function withProdBranch(sb: SupabaseClient, view: any): Promise<any> {
+  const saved = await savedProdBranches(sb, [String(view.id)]).catch(() => new Map<string, string>());
+  return { ...view, __prodBranch: saved.get(`${view.id}|${String(view.github_repo_full_name ?? "").toLowerCase()}`) };
+}
+
 async function handleDeployStatus(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { installation: false, repo: req.query?.repo });
   const { data: projectRow } = await sb.from("projects").select(DEPLOY_PROJECT_COLUMNS).eq("id", ctx.id).maybeSingle();
@@ -1977,10 +2011,10 @@ async function handleDeployStatus(sb: SupabaseClient, caller: Caller, req: any, 
       console.error("[github deploy-status]", ctx.id, (e as Error)?.message);
     });
     const { row: fresh, stored } = await readDeployStatus(sb, project);
-    return res.status(200).json({ deploy: mapDeployRow(stored ? fresh : evalToRow(evaluated), project), level: ctx.level });
+    return res.status(200).json({ deploy: mapDeployRow(stored ? fresh : evalToRow(evaluated), await withProdBranch(sb, project)), level: ctx.level });
   }
 
-  return res.status(200).json({ deploy: mapDeployRow(row, project), level: ctx.level });
+  return res.status(200).json({ deploy: mapDeployRow(row, await withProdBranch(sb, project)), level: ctx.level });
 }
 
 /** 画面の「今すぐ確認する」。観測だけを強制的にやり直す */
@@ -1998,7 +2032,7 @@ async function handleDeployCheck(sb: SupabaseClient, caller: Caller, req: any, r
   }
   const ev = await runDeployCheck(sb, project, { notify: false });
   const { row, stored } = await readDeployStatus(sb, project);
-  return res.status(200).json({ deploy: mapDeployRow(stored ? row : evalToRow(ev), project), level: ctx.level });
+  return res.status(200).json({ deploy: mapDeployRow(stored ? row : evalToRow(ev), await withProdBranch(sb, project)), level: ctx.level });
 }
 
 /**
@@ -2050,17 +2084,23 @@ async function handleDeployOverview(sb: SupabaseClient, caller: Caller, req: any
   const tokenFor = (repo: string) => tokenByOwner.get(repoOwner(repo)) ?? soleToken;
 
   const targets = pairs.slice(0, DEPLOY_OVERVIEW_MAX);
+  // 見るのは本番のブランチ。まだ分かっていないリポジトリは既定ブランチ（ENHA2-061-2）
+  const prodBranches = await savedProdBranches(sb, Array.from(new Set(targets.map(t => String(t.p.id)))))
+    .catch(() => new Map<string, string>());
   const rows: any[] = [];
   // 全件を一度に投げると GitHub 側の連続アクセス制限に当たる。少しずつ進める
   for (let i = 0; i < targets.length; i += DEPLOY_OVERVIEW_CHUNK) {
     const chunk = await Promise.all(targets.slice(i, i + DEPLOY_OVERVIEW_CHUNK).map(async ({ p, entry, view }) => {
       const repo = String(view.github_repo_full_name ?? "");
       let branchProtected: boolean | null = null;
-      let defaultBranch: string = view.github_default_branch ?? "";
+      const prod = prodBranches.get(`${p.id}|${repo.toLowerCase()}`);
+      let defaultBranch: string = prod ?? view.github_default_branch ?? "";
       const token = tokenFor(repo);
       if (token) {
-        const info = await gh(token, `/repos/${repo}`).catch(() => null);
-        defaultBranch = info?.default_branch || defaultBranch || "main";
+        if (!prod) {
+          const info = await gh(token, `/repos/${repo}`).catch(() => null);
+          defaultBranch = info?.default_branch || defaultBranch || "main";
+        }
         const branch = await gh(token, `/repos/${repo}/branches/${encodeURIComponent(defaultBranch)}`).catch(() => null);
         if (branch) branchProtected = !!branch.protected;
       }
@@ -2075,7 +2115,7 @@ async function handleDeployOverview(sb: SupabaseClient, caller: Caller, req: any
         isMain: entry.isMain,
         defaultBranch: defaultBranch || null,
         branchProtected,
-        deploy: mapDeployRow(status, view),
+        deploy: mapDeployRow(status, { ...view, __prodBranch: prod }),
       };
     }));
     rows.push(...chunk);
@@ -2156,6 +2196,12 @@ export default async function handler(req: any, res: any) {
       case "issues":   return await handleIssues(sb, caller, req, res);
       case "commits":  return await handleCommits(sb, caller, req, res);
       case "branches": return await handleBranches(sb, caller, req, res);
+      case "flow-state": return await handleFlowState(sb, caller, req, res);
+      case "flow-reserve": return await handleFlowReserve(sb, caller, req, res);
+      case "flow-bundle": return await handleFlowBundle(sb, caller, req, res);
+      case "flow-pull":  return await handleFlowPull(sb, caller, req, res);
+      case "flow-merge": return await handleFlowMerge(sb, caller, req, res);
+      case "flow-fix":   return await handleFlowFix(sb, caller, req, res);
       case "pending-branches": return await handlePendingBranches(sb, caller, req, res);
       // ブランチ作成は数百ミリ秒で終わり、失敗しても作り直せる。
       // 「実行中」を残す3つ（create-pull / merge / merge-bulk）には入れない
@@ -2196,7 +2242,7 @@ function sendError(resource: string, e: unknown, res: any) {
 
 // ── リリースノートへの自動反映 ───────────────────────────────
 //
-// 「リリース待ち」のチケットのうち、PRが既定ブランチへマージ済みのものを
+// 「リリース待ち」のチケットのうち、PRが本番のブランチへマージ済みのものを
 // 「リリース済み」にする。見ているのは GitHub 上のPRの状態だけなので、
 // そのプロジェクトのデプロイ先（Vercel / AWS / オンプレ）に依存しない。
 //
@@ -2498,7 +2544,7 @@ async function deployGateFor(
 interface RepoReleaseVerdict {
   /** リリース済みにしてはいけない（開いているPR・状態を確認できないPR・本番へ未反映のマージ） */
   block: boolean;
-  /** 既定ブランチへマージ済みのPR */
+  /** 本番のブランチへマージ済みのPR */
   merged: PrState[];
   /** 走査で見つけた、まだ紐付いていないマージ済みのPR。リリース済みにしたときだけ紐付けとして残す */
   newLinks: Record<string, unknown>[];
@@ -2537,7 +2583,7 @@ async function evaluateRepoReleases(
   let repoInfo: any = null;
 
   for (let page = 1; page <= depth.pages; page++) {
-    // 既定ブランチの確認（1ページ目のときだけ）は走査と同時に投げて往復を増やさない
+    // リポジトリの情報の確認（1ページ目のときだけ）は走査と同時に投げて往復を増やさない
     const [info, chunk] = await Promise.all([
       page === 1 ? gh(token, `/repos/${repo}`).catch(() => null) : Promise.resolve(repoInfo),
       gh(token, `/repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`)
@@ -2559,10 +2605,11 @@ async function evaluateRepoReleases(
     if (!unmatched.size) break;
   }
 
-  // 既定ブランチはリポジトリ側を正とする（接続時に保存した値が古いことがある）。
-  // メインは今までどおり projects の値、2本目以降は登録した行の値を控えに使う
-  const defaultBranch = repoInfo?.default_branch
-    || (entry.isMain ? project.github_default_branch : entry.defaultBranch) || "main";
+  // 「マージ済み」と数えるのは、本番のブランチに入ったものだけ（ENHA2-061-2）。
+  // GitHub のデプロイの記録から決め、分からないリポジトリは今までどおり既定ブランチ。
+  // 確かめられなかったときは例外になり、この回はこのプロジェクトのチケットを進めない
+  const releaseBranch = await prodBranchOf(sb, token, project.id, repo, repoInfo?.default_branch
+    || (entry.isMain ? project.github_default_branch : entry.defaultBranch) || "main");
 
   // ② 明示的に紐付いているのに走査範囲の外だったPRは、番号を指定して引き直す。
   //    存在しない番号（手で紐付けを間違えた等）は判定から外す。ここで「状態不明」の
@@ -2600,8 +2647,8 @@ async function evaluateRepoReleases(
     if (states.some(s => s!.open)) { out.set(t.id, blocked); continue; }
 
     // マージされずに閉じただけのPR（取り下げ・作り直し）は判定から外す。
-    // 1件でも既定ブランチへ入っていればリリース済みとして良い
-    const merged = (states as PrState[]).filter(s => s.merged && s.base === defaultBranch);
+    // 1件でも本番のブランチへ入っていればリリース済みとして良い
+    const merged = (states as PrState[]).filter(s => s.merged && s.base === releaseBranch);
     if (!merged.length) continue;
 
     // マージ済みでも、そのマージコミットがまだ本番に入っていなければ進めない（層B）。
@@ -2849,7 +2896,7 @@ async function githubWebhook(sb: SupabaseClient, req: any, res: any) {
 
   for (const { project: p, repo: registered } of projects) {
     try {
-      await applyPullRequestEvent(sb, p, registered, number);
+      await applyPullRequestEvent(sb, p, registered, number, action);
     } catch (e) {
       // 1プロジェクトの失敗で他を止めない。GitHub には受領を返す
       console.error("[github webhook]", p.id, (e as Error)?.message);
@@ -2882,7 +2929,7 @@ async function projectsForRepo(sb: SupabaseClient, repo: string): Promise<{ proj
 }
 
 /** 通知されたPRを GitHub から引き直し、紐付けとリリース反映を行う */
-async function applyPullRequestEvent(sb: SupabaseClient, project: any, repo: string, number: number) {
+async function applyPullRequestEvent(sb: SupabaseClient, project: any, repo: string, number: number, action: string) {
   const installationId = await getInstallationId(sb, project.organization_id, repo);
   const token = await installationToken(installationId);
   // payload を信用せず必ず引き直す。ここが偽の通知に対する歯止めになっている
@@ -2890,6 +2937,14 @@ async function applyPullRequestEvent(sb: SupabaseClient, project: any, repo: str
   if (!pr?.number) return;
 
   await autoLink(sb, project.id, repo, [mapPull(pr)]);
+  // 開いているブランチ管理の画面に、読み直すよう知らせる（ENHA2-061-7）
+  if (await flowReady(sb)) await touchFlow(sb, project.id, repo);
+  // マージされた知らせのときだけ進める。前にマージしたPRの題名を直しただけで、戻したチケットがまた進むのを防ぐ
+  if (action === "closed" && pr.merged_at) {
+    await afterFlowMerges(sb, token, {
+      id: project.id, organizationId: project.organization_id ?? null, defaultBranch: project.github_default_branch ?? "",
+    }, repo, [number], { actor: "システム" });
+  }
   await syncProjectReleases(sb, project, {
     projectId: project.id, projectName: project.name ?? "", released: [],
   }, SYNC_INTERACTIVE);
@@ -3507,7 +3562,7 @@ async function handleIssues(sb: SupabaseClient, caller: Caller, req: any, res: a
 async function handleCommits(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
   const token = await installationToken(ctx.installationId);
-  const branch = String(req.query?.branch ?? "") || ctx.defaultBranch;
+  const branch = String(req.query?.branch ?? "") || await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
   const q = branch ? `&sha=${encodeURIComponent(branch)}` : "";
   const list = await gh(token, `/repos/${ctx.repo}/commits?per_page=30${q}`);
   const commits = (list ?? []).map((c: any) => ({
@@ -3829,16 +3884,47 @@ async function branchTicketMap(
 async function linkByBranch(sb: SupabaseClient, projectId: string, repo: string, pulls: any[]) {
   const byBranch = await branchTicketMap(sb, projectId, repo, pulls.map(p => String(p.head ?? "")));
   if (!byBranch.size) return;
+  await linkPairs(sb, projectId, repo, pulls.flatMap(p => {
+    const ticketId = byBranch.get(String(p.head ?? ""));
+    return ticketId ? [{ pull: p, ticketId, reason: `ブランチ ${p.head}（Dev Ticketで作成）` }] : [];
+  }));
+}
 
+/**
+ * ブランチの流れの記録（supabase/add_github_branch_flow.sql）で、PRを中のチケット全部へ紐付ける（ENHA2-061-1）。
+ *
+ *   開発ブランチ・hotfix のPR … そのブランチに入っているチケット全部
+ *   まとめのブランチのPR     … 中の開発ブランチのチケット全部
+ *   親から親へのPR           … PRを作ったときに記録したチケット（main を丸ごと production に入れる など）
+ * 直接入れた直しを下の親へ取り込むPRは紐付けない。開いたまま残っていると、
+ * 「開いているPRがあるチケットはリリース済みにしない」の決まりで、クローズが止まってしまうため
+ */
+async function linkByFlow(sb: SupabaseClient, projectId: string, repo: string, pulls: any[]) {
+  if (!pulls.length || !await flowReady(sb)) return;
+  const rows = await loadFlowRows(sb, projectId, repo);
+  if (!rows.branches.length && !rows.merges.length) return;
+  const recs = new Map(rows.merges.map(m => [Number(m.pr_number), m]));
+  await linkPairs(sb, projectId, repo, pulls.flatMap(p => {
+    const rec = recs.get(Number(p.number));
+    if (rec?.pull_down) return [];
+    const source = rec?.source_branch ?? String(p.head ?? "");
+    const ids = Array.from(new Set([...(rec?.ticket_ids ?? []), ...ticketIdsOf(rows, source)]));
+    return ids.map(ticketId => ({ pull: p, ticketId, reason: `ブランチ ${source} に入っているチケット` }));
+  }));
+}
+
+/** PRとチケットの組を、自動の紐付けとして書く。人が手で付けた・外したもの（auto_linked=false）は変えない */
+async function linkPairs(
+  sb: SupabaseClient, projectId: string, repo: string, pairs: { pull: any; ticketId: string; reason: string }[],
+) {
+  if (!pairs.length) return;
   // 別のリポジトリの同じ番号のPRを区別する（KAIZEN202612-013）
   const hasRepo = await hasLinkRepoColumn(sb);
   const existing = await allPullLinks(sb, projectId, hasRepo);
   const before = new Map(existing.map(e => [linkKey(hasRepo, e.ticket_id, e.repo, e.number), e]));
 
   const toUpsert: Record<string, unknown>[] = [];
-  for (const p of pulls) {
-    const ticketId = byBranch.get(String(p.head ?? ""));
-    if (!ticketId) continue;
+  for (const { pull: p, ticketId, reason } of pairs) {
     const row = withLinkRepo(hasRepo, {
       project_id: projectId,
       ticket_id: ticketId,
@@ -3848,7 +3934,7 @@ async function linkByBranch(sb: SupabaseClient, projectId: string, repo: string,
       state: p.merged ? "merged" : p.state,
       url: p.url,
       auto_linked: true,
-      auto_reason: `ブランチ ${p.head}（Dev Ticketで作成）`,
+      auto_reason: reason,
     } as Record<string, unknown>, repo);
     const prev = before.get(linkKey(hasRepo, ticketId, repo, p.number));
     const next = prev?.auto_linked === false ? { ...row, auto_linked: false, auto_reason: null } : row;
@@ -3880,6 +3966,8 @@ async function autoLink(sb: SupabaseClient, projectId: string, repo: string, pul
   // ブランチ経由の紐付けを先に済ませる。WBS が1件も拾えないPR（＝命名を外したブランチ）でも
   // ここまでは必ず通す必要があるため、下の早期 return より前に置く
   await linkByBranch(sb, projectId, repo, pulls).catch(() => {});
+  // 1本のブランチに複数のチケットが入っているもの・まとめのブランチも、同じくここで済ませる（ENHA2-061-1）
+  await linkByFlow(sb, projectId, repo, pulls).catch(e => console.error("[github flow link]", (e as Error)?.message));
 
   const wbsList = Array.from(new Set(pulls.flatMap(p => p.detectedWbs as string[])));
   if (!wbsList.length) return;
@@ -4578,17 +4666,17 @@ async function createPull(
   sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, body: Record<string, any>,
 ): Promise<{ status: number; body: Record<string, any>; pr?: any }> {
   const head = String(body.head ?? "").trim();
-  const base = String(body.base ?? "").trim() || ctx.defaultBranch || "main";
   const title = String(body.title ?? "").trim();
   const draft = body.draft === true;
 
   if (!head) throw new HttpError(400, "比較するブランチを選択してください。");
   if (!title) throw new HttpError(400, "タイトルを入力してください。");
-  if (head === base) throw new HttpError(400, "比較するブランチとマージ先が同じです。");
 
   await assertPermitted(ctx.installationId, "create-pull");
 
   const token = await installationToken(ctx.installationId);
+  const base = String(body.base ?? "").trim() || await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
+  if (head === base) throw new HttpError(400, "比較するブランチとマージ先が同じです。");
   const text = String(body.body ?? "").trim();
 
   try {
@@ -4698,6 +4786,8 @@ interface PrecheckRow {
   headSha?: string;
   /** マージ先ブランチ。マージ先ごとに試しマージを分けるために持つ */
   base?: string;
+  /** PRのブランチ。マージの方式を決めるために持つ（ENHA2-061-5） */
+  head?: string;
 }
 
 /**
@@ -4750,6 +4840,7 @@ async function precheckPull(
       conflict: !!blocked?.conflict,
       headSha: String(p?.head?.sha ?? ""),
       base: String(p?.base?.ref ?? ""),
+      head: String(p?.head?.ref ?? ""),
       ...(blocked ? { reason: blocked.message } : {}),
       ...(gate ? { checkGate: gate, ...(gate.level === "block" ? { reason: checkGateMessage(gate, number) } : {}) } : {}),
       ...(unavailable.length ? { checkUnavailable: unavailable } : {}),
@@ -4784,10 +4875,17 @@ async function handleMergePrecheck(sb: SupabaseClient, caller: Caller, req: any,
   const numbers = parseMergeNumbers(body.numbers);
 
   const token = await installationToken(ctx.installationId);
-  const results = await Promise.all(numbers.map(n => precheckPull(token, ctx.repo, n, ctx.requireChecksMode)));
+  const [results, methods] = await Promise.all([
+    Promise.all(numbers.map(n => precheckPull(token, ctx.repo, n, ctx.requireChecksMode))),
+    flowMethods(sb, token, ctx.id, ctx.repo),
+  ]);
+  const forced = results.filter(r => r.base && methods.forced(r.head ?? "", r.base));
+  if (!methods.allowed) for (const r of forced) if (r.ok) Object.assign(r, { ok: false, reason: mergeCommitRefused(ctx.repo) });
 
   return res.status(200).json({
     ok: results.every(r => r.ok),
+    // 全件が、選んだ方式にかかわらずマージコミットで入る。画面は方式の表示をこれに合わせる
+    ...(forced.length && forced.length === results.length ? { forcedMethod: "merge" } : {}),
     conflicts: results.filter(r => r.conflict).length,
     blocked: results.filter(r => !r.ok && !r.conflict).length,
     // 失敗チェックがあり、理由を書けば通せる状態（層A）。画面はここを見て入力欄を出す
@@ -4877,6 +4975,27 @@ async function markLinksMerged(sb: SupabaseClient, projectId: string, repo: stri
   } catch { /* 表示用。落ちてもマージの結果には影響させない */ }
 }
 
+/**
+ * main・production へ直接入れるために作った一時的なブランチ（hotfix）を、マージのあとに消す（ENHA2-061-3）。
+ * 消すのは、AIで実装で用意したもの（分岐元を記録してあるもの）だけ。人が作った hotfix/… は消さない。
+ * マージのあとに新しいコミットが積まれていたら残す。消せなくてもマージの結果は変えない。PRは残る。
+ */
+async function dropHotfixBranch(sb: SupabaseClient, token: string, projectId: string, repo: string, pr: any) {
+  try {
+    const name = String(pr?.head?.ref ?? "");
+    if (!name || !(pr?.merged_at || pr?.merged) || !await flowReady(sb)) return;
+    if (String(pr.head?.repo?.full_name ?? repo).toLowerCase() !== repo.toLowerCase()) return;
+    const b = await findFlowBranch(sb, projectId, repo, name);
+    if (!b || b.kind !== "hotfix" || !b.base_sha || b.deleted_at) return;
+    const head = await readHead(repoGh(token, repo), name);
+    if (head && head !== pr.head?.sha) return;
+    if (head) await gh(token, `/repos/${repo}/git/refs/heads/${name.split("/").map(encodeURIComponent).join("/")}`, { method: "DELETE" });
+    await patchFlowBranch(sb, b.id, { head_sha: pr.head?.sha ?? b.head_sha, deleted_at: new Date().toISOString() });
+  } catch (e) {
+    console.error("[github flow] hotfix", (e as Error)?.message);
+  }
+}
+
 async function handleMerge(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
@@ -4895,7 +5014,7 @@ async function handleMerge(sb: SupabaseClient, caller: Caller, req: any, res: an
  */
 async function mergePull(
   sb: SupabaseClient, ctx: ProjectCtx, caller: Caller,
-  number: number, method: "merge" | "squash" | "rebase", reason: string,
+  number: number, requested: "merge" | "squash" | "rebase", reason: string, opts?: { closeInSimple?: boolean },
 ): Promise<{ status: number; body: Record<string, any> }> {
   // GitHub を叩く前に権限で止める。実行して初めて分かる状態にしない。
   // 止めた事実もログに残す。残さないと「誰も直さないまま何度も起きている」ことに気付けない
@@ -4912,6 +5031,7 @@ async function mergePull(
   const preBlock = mergeBlockReasonOf(p);
   if (preBlock) {
     await writeLog(sb, ctx, caller, "merge", number, "blocked", `precheck / ${preBlock.message}`);
+    if (preBlock.conflict) await recordConflict(sb, ctx.id, ctx.repo, p, preBlock.message);
     // 形は merge-precheck と揃える。画面側が同じ表示を使い回せるように
     throw new HttpError(409, preBlock.message, {
       precheck: {
@@ -4921,6 +5041,15 @@ async function mergePull(
         results: [{ number, title: p?.title ?? `#${number}`, ok: false, conflict: preBlock.conflict, reason: preBlock.message }],
       },
     });
+  }
+
+  // dev・stg のあるリポジトリのブランチどうしは、選ばれた方式にかかわらずマージコミットで入れる（ENHA2-061-5）
+  const methods = await flowMethods(sb, token, ctx.id, ctx.repo);
+  const forced = methods.forced(String(p?.head?.ref ?? ""), String(p?.base?.ref ?? ""));
+  const method = forced ? "merge" : requested;
+  if (method !== requested && !methods.allowed) {
+    await writeLog(sb, ctx, caller, "merge", number, "blocked", "merge commit not allowed");
+    throw new HttpError(409, mergeCommitRefused(ctx.repo));
   }
 
   // 層A。ここを通さないと、失敗したままのPRが黙って本番ブランチへ入る
@@ -4943,13 +5072,17 @@ async function mergePull(
       }));
     await writeLog(sb, ctx, caller, "merge", number, "ok", `${method} / ${result?.sha ?? ""}`);
     await markLinksMerged(sb, ctx.id, ctx.repo, [number]);
+    const tickets = await afterFlowMerges(sb, token, ctx, ctx.repo, [number], { actor: caller.name, closeInSimple: opts?.closeInSimple });
     // マージした直後に「リリース待ち → リリース済み」を反映する
     await syncReleasesNow(sb, ctx.id);
-    return { status: 200, body: { ok: true, sha: result?.sha ?? null } };
+    return { status: 200, body: { ok: true, sha: result?.sha ?? null, ...(tickets.length ? { tickets } : {}) } };
   } catch (e) {
     const block = await explainForbidden(ctx.installationId, "merge", e);
     const m = jaMessage(e);
     await writeLog(sb, ctx, caller, "merge", number, "error", (e as Error)?.message ?? "");
+    if (forced && e instanceof GithubError && MERGE_COMMIT_REFUSED_RE.test(e.message)) {
+      return { status: 409, body: { error: mergeCommitRefused(ctx.repo) } };
+    }
     return {
       status: block ? 403 : m.status,
       body: block ? { error: block.message, permission: block } : { error: m.message },
@@ -4980,6 +5113,15 @@ async function ticketForApiKey(sb: SupabaseClient, projectId: string, wbs: strin
   return { id: String(hit[0].id), wbs: String(hit[0].wbs) };
 }
 
+/** 同じPRで実装したチケット（wbsList）。指定した wbs 自身も含めて、重なりを除いた id を返す */
+async function ticketsForPull(sb: SupabaseClient, projectId: string, ticket: { id: string }, raw: unknown): Promise<string[]> {
+  const list = Array.from(new Set((Array.isArray(raw) ? raw : []).map(w => String(w ?? "").trim()).filter(Boolean)));
+  if (list.length > 100) throw new HttpError(400, "wbsList に入れられるのは100件までです。");
+  const ids = [ticket.id];
+  for (const w of list) ids.push((await ticketForApiKey(sb, projectId, w)).id);
+  return Array.from(new Set(ids));
+}
+
 /** ブランチ名にチケット番号が入っているか。T-012 が T-0123 に当たらないよう、前後が番号の続きでないことも見る */
 function branchHasWbs(head: string, wbs: string): boolean {
   return new RegExp(`(^|[^A-Za-z0-9])${wbs}(?![0-9])`, "i").test(head);
@@ -5005,12 +5147,14 @@ async function handleApiKeyAction(sb: SupabaseClient, resource: string, req: any
 }
 
 /**
- * POST /api/github/ticket-pull-create { wbs, head, title, body?, base?, repo? }
+ * POST /api/github/ticket-pull-create { wbs, head, title, body?, base?, repo?, wbsList? }
  *
+ * wbsList … 1本の開発ブランチでまとめて実装したチケット（ENHA2-061-3）。全部をこのPRに紐づける。
  * repo … PRを作るリポジトリ。省略したらメイン。登録していなければ 400（KAIZEN202612-013）。
  * bot 名義でPRを作り、そのままチケットへ紐づける。
- * ブランチ名にチケット番号が無いものは作らない。番号が無いと Webhook・リリース反映の
- * 自動紐づけから外れ、どのチケットのPRかを後から辿れなくなるため。
+ * 作るのは、ブランチの記録（ENHA2-061-1）にあるブランチか、名前にチケット番号が入ったブランチだけ。
+ * どちらでもないと、どのチケットのPRかを後から辿れなくなるため 400 にする。
+ * 記録にあるブランチは、base を省略したら記録の入れ先に向ける。
  */
 async function handleTicketPullCreate(
   sb: SupabaseClient, caller: Caller, key: ApiKeyRow, ticket: { id: string; wbs: string },
@@ -5018,15 +5162,28 @@ async function handleTicketPullCreate(
 ) {
   const head = String(body.head ?? "").trim();
   if (!head) throw new HttpError(400, "head（push したブランチ名）は必須です。");
-  if (!branchHasWbs(head, ticket.wbs)) {
+  const ctx = await projectContext(sb, caller, key.project_id, "create-pull", { repo: body.repo });
+  const ready = await flowReady(sb);
+  const rec = ready ? await findFlowBranch(sb, ctx.id, ctx.repo, head) : null;
+  if (!rec && !branchHasWbs(head, ticket.wbs)) {
     throw new HttpError(400, `ブランチ名「${head}」にチケット番号「${ticket.wbs}」が入っていないため、PRを作成しません。ブランチ名に ${ticket.wbs} を含めてください。`);
   }
+  const base = String(body.base ?? "").trim() || rec?.parent_branch || undefined;
+  const ticketIds = await ticketsForPull(sb, key.project_id, ticket, body.wbsList);
+  // PRを作った時点の自動の紐付けに間に合うよう、先にブランチへ入れておく
+  if (rec) await addFlowTickets(sb, ctx.id, rec.id, ticketIds);
 
-  const ctx = await projectContext(sb, caller, key.project_id, "create-pull", { repo: body.repo });
-  const r = await createPull(sb, ctx, caller, {
-    head, title: body.title, body: body.body, base: body.base,
-  });
+  // 同じ開発ブランチに2件目を入れたときは、前のPRが開いたまま残っていることがある。GitHub は同じ組のPRを
+  // 2つ作れないので、そのPRを使う（push した変更はもう入っている）
+  const open = rec && base ? await openPullOf(ctx, head, base) : null;
+  const r = open
+    ? { status: 200, pr: open, body: { ok: true, number: open.number, url: open.html_url ?? null, title: open.title ?? "", reused: true } as Record<string, any> }
+    : await createPull(sb, ctx, caller, { head, title: body.title, body: body.body, base });
   if (r.status !== 200 || !r.pr?.number) return res.status(r.status).json(r.body);
+  if (ready) {
+    await recordTicketPull(sb, ctx, caller, rec, ticketIds, r.pr, !!open)
+      .catch(e => console.error("[github flow record]", (e as Error)?.message));
+  }
 
   // 指定されたチケットへ紐づける。createPull の autoLink はWBSの綴りが割れていると候補止まりになるため、
   // ここで確実に付ける。人が手で付けた紐づけ（auto_linked=false）は上書きしない
@@ -5035,17 +5192,16 @@ async function handleTicketPullCreate(
   let linkError: string | null = null;
   try {
     const hasRepo = await hasLinkRepoColumn(sb);
-    let prevQ = sb
-      .from("ticket_github_links").select("auto_linked")
-      .eq("project_id", ctx.id).eq("ticket_id", ticket.id).eq("kind", "pull").eq("number", pr.number);
-    if (hasRepo) prevQ = prevQ.eq("repo", ctx.repo);
-    const { data: prev } = await prevQ.maybeSingle();
-    if (prev?.auto_linked === false) {
-      linked = true;
-    } else {
+    for (const ticketId of ticketIds) {
+      let prevQ = sb
+        .from("ticket_github_links").select("auto_linked")
+        .eq("project_id", ctx.id).eq("ticket_id", ticketId).eq("kind", "pull").eq("number", pr.number);
+      if (hasRepo) prevQ = prevQ.eq("repo", ctx.repo);
+      const { data: prev } = await prevQ.maybeSingle();
+      if (prev?.auto_linked === false) continue;
       const { error } = await sb.from("ticket_github_links").upsert(withLinkRepo(hasRepo, {
         project_id: ctx.id,
-        ticket_id: ticket.id,
+        ticket_id: ticketId,
         kind: "pull",
         number: pr.number,
         title: pr.title ?? "",
@@ -5054,9 +5210,9 @@ async function handleTicketPullCreate(
         auto_linked: true,
         auto_reason: "AIで実装（APIからPR作成）",
       } as Record<string, unknown>, ctx.repo), { onConflict: linkConflict(hasRepo) });
-      linked = !error;
       if (error) linkError = error.message;
     }
+    linked = !linkError;
   } catch (e) {
     linkError = (e as Error)?.message ?? String(e);
   }
@@ -5069,11 +5225,653 @@ async function handleTicketPullCreate(
   });
 }
 
+/** そのブランチからマージ先へ向けて、もう開いているPR。無ければ null */
+async function openPullOf(ctx: ProjectCtx, head: string, base: string): Promise<any | null> {
+  const token = await installationToken(ctx.installationId);
+  const owner = ctx.repo.split("/")[0];
+  const list = await gh(token,
+    `/repos/${ctx.repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${head}`)}&base=${encodeURIComponent(base)}&per_page=10`);
+  return (Array.isArray(list) ? list : []).find(p => p?.head?.ref === head && p?.base?.ref === base) ?? null;
+}
+
+/**
+ * AI が作ったPRを、ブランチの流れの記録に残す（ENHA2-061-1）。
+ * 記録に無いブランチ（今までどおりの feature/〈番号〉）も、チケット1件が入った開発ブランチとして足す。
+ * チケットの「実装し終えた」時刻は GitHub の時計に合わせる（マージの時刻と前後を比べるため）
+ */
+async function recordTicketPull(
+  sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, rec: FlowBranchRow | null, ticketIds: string[], pr: any, reused: boolean,
+) {
+  const head = String(pr.head?.ref ?? "");
+  const base = String(pr.base?.ref ?? "");
+  const sha = pr.head?.sha ?? null;
+  const kind = rec?.kind ?? (head.startsWith("hotfix/") ? "hotfix" : "dev");
+  const id = await saveFlowBranch(sb, ctx.id, ctx.repo, {
+    name: head, kind, headSha: sha, ...(rec ? {} : { parent: base, by: { id: caller.id, name: caller.name } }),
+  });
+  await addFlowTickets(sb, ctx.id, id, ticketIds);
+  await markImplemented(sb, id, ticketIds, String((reused ? pr.updated_at : pr.created_at) ?? new Date().toISOString()), sha);
+  const rows = await loadFlowRows(sb, ctx.id, ctx.repo);
+  await saveFlowMerge(sb, ctx.id, ctx.repo, Number(pr.number), {
+    source_branch: head, target_branch: base, head_branch: head, head_sha: sha, state: "open",
+    direct: kind === "hotfix", ticket_ids: ticketIdsOf(rows, head), message: null,
+    ...(pr.created_at ? { created_at: pr.created_at } : {}), actor_name: `${caller.name}${viaLabel(caller)}`,
+  });
+  await linkByFlow(sb, ctx.id, ctx.repo, [mapPull(pr)]);
+  await touchFlow(sb, ctx.id, ctx.repo);
+}
+
+// ── ブランチの流れ（ENHA2-061） ───────────────────────────────
+
+/** リポジトリの既定ブランチ。GitHub の今の値を優先し、読めなければ控えの値 */
+async function defaultBranchOf(token: string, repo: string, saved: string): Promise<string> {
+  const info = await gh(token, `/repos/${repo}`).catch(() => null);
+  return String(info?.default_branch || saved || "main");
+}
+
+/**
+ * 本番のブランチ（ENHA2-061-2）。GitHub のデプロイの記録から決め、分からなければ既定ブランチ。
+ * GitHub を読めず、前に分かった値も無いときは例外を投げる（本番を取り違えたまま先へ進めない）
+ */
+async function prodBranchOf(
+  sb: SupabaseClient, token: string, projectId: string, repo: string, defaultBranch: string,
+): Promise<string> {
+  return (await prodBranchFor(sb, repoGh(token, repo), projectId, repo, defaultBranch)).branch ?? defaultBranch;
+}
+
+/**
+ * GET /api/github/flow-state?projectId=&repo=&light=1&reload=1
+ *
+ * どのチケットがどのブランチ・どの親まで入っているかを、GitHub の今の状態から読んで返す。
+ * 切り替える前からある feature/〈番号〉 のブランチと開いているPRも、ここで記録に取り込む。
+ * SQL（supabase/add_github_branch_flow.sql）を当てる前は { ready: false } だけを返す。
+ * light  … PRの記録だけで求め、コミットの比較をしない（AIで実装のモーダル用）
+ * reload … 本番のブランチも決め直す（画面の「読み直す」）
+ * prod.branch が null … デプロイの記録からは分からない。判定には既定ブランチを使い（releaseBranch）、
+ *                       画面は prod.help から直し方か理由を出す
+ */
+async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
+  if (!await flowReady(sb)) return res.status(200).json({ ready: false });
+  // 読んでいる間に知らせが来ても見落とさないよう、目印は GitHub を読む前の値を返す
+  const { data: mark } = await sb.from("github_flow_repos").select("changed_at")
+    .eq("project_id", ctx.id).eq("repo", ctx.repo).maybeSingle();
+
+  const token = await installationToken(ctx.installationId);
+  const defaultBranch = await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
+  const f = repoGh(token, ctx.repo);
+  const flow = await readFlow(sb, f, ctx.id, ctx.repo, defaultBranch, { light: req.query?.light === "1" });
+  const parents = Array.from(flow.parents.keys());
+  const prod = await prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { fresh: req.query?.reload === "1", parents: flow.parents });
+  return res.status(200).json({
+    ready: true, repo: ctx.repo, parents, defaultBranch,
+    simple: parents.length === 1,
+    prod: { branch: prod.branch, help: prod.help }, releaseBranch: prod.branch ?? defaultBranch, urls: prod.urls,
+    // 本番のブランチに入ったあと、反映を確かめてからクローズにするか（層B）
+    layerB: ctx.deployCheckMode === "gate",
+    ...flow.view, stopped: flow.stopped, partial: flow.partial,
+    changedAt: (mark as any)?.changed_at ?? null,
+  });
+}
+
+/**
+ * POST /api/github/flow-reserve { projectId, repo?, target, mode, name?, wbs: [] }
+ *
+ * AIで実装の「手順をコピー」で、どのチケットをどのブランチで実装するかを先に記録する（ENHA2-061-3）。
+ * ブランチそのものは AI が手元の git で作って push する。ここでは GitHub には何も作らない。
+ *   mode=new      … 新しい開発ブランチ（name）。既定ブランチから作る
+ *   mode=existing … 既にある開発ブランチ（name）に入れる
+ *   mode=hotfix   … main・production に直接入れる一時的なブランチ hotfix/〈番号〉（チケットごとに1本）
+ */
+async function handleFlowReserve(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { repo: body.repo });
+  if (!await flowReady(sb)) return res.status(200).json({ ready: false });
+
+  const mode = String(body.mode ?? "");
+  if (!["new", "existing", "hotfix"].includes(mode)) throw new HttpError(400, "ブランチの選び方が不正です。");
+  const list = Array.from(new Set((Array.isArray(body.wbs) ? body.wbs : []).map((w: unknown) => String(w ?? "").trim()).filter(Boolean))) as string[];
+  if (!list.length || list.length > 100) throw new HttpError(400, "実装するチケットは1〜100件で指定してください。");
+  const bad = list.find(w => !API_WBS_RE.test(w));
+  if (bad) throw new HttpError(400, `チケット番号の形式が正しくありません: ${bad}`);
+  const { data: sprints } = await sb.from("sprints").select("id").eq("project_id", ctx.id);
+  const hits = await ticketsByWbs(sb, (sprints ?? []).map(s => (s as any).id), list, "id, wbs");
+  const tickets = list.map(w => {
+    const hit = hits.find(h => h.wbs === w) ?? hits.find(h => String(h.wbs).toUpperCase() === w.toUpperCase());
+    if (!hit) throw new HttpError(404, `チケット「${w}」がこのプロジェクトに見つかりません。`);
+    return { id: String(hit.id), wbs: String(hit.wbs) };
+  });
+
+  const token = await installationToken(ctx.installationId);
+  const f = repoGh(token, ctx.repo);
+  const defaultBranch = await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
+  const parents = await readParents(f, defaultBranch);
+  const target = String(body.target ?? "").trim();
+  if (!parents.has(target)) throw new HttpError(400, `入れ先のブランチ「${target}」がリポジトリにありません。画面を開き直してください。`);
+  // main・production には開発ブランチを作らない。dev・stg には hotfix を使わない
+  if ((mode === "hotfix") === (target === "dev" || target === "stg")) throw new HttpError(400, `「${target}」には、この入れ方はできません。`);
+
+  const by = { id: caller.id, name: caller.name };
+  const rows = await loadFlowRows(sb, ctx.id, ctx.repo);
+  const recOf = (name: string) => rows.branches.find(b => b.name === name) ?? null;
+  const plan: { name: string; ids: string[] }[] = mode === "hotfix"
+    ? tickets.map(t => ({ name: `hotfix/${t.wbs}`, ids: [t.id] }))
+    : [{ name: String(body.name ?? "").trim().replace(/^refs\/heads\//, ""), ids: tickets.map(t => t.id) }];
+
+  for (const { name } of plan) {
+    const err = branchNameError(name);
+    if (err) throw new HttpError(400, err);
+    const rec = recOf(name);
+    const live = await readHead(f, name);
+    if (mode === "existing") {
+      if (!rec || rec.kind !== "dev" || !live) throw new HttpError(409, `開発ブランチ「${name}」が見つかりません。画面を開き直して選び直してください。`);
+    } else if (mode === "new") {
+      if (live || parents.has(name) || (FLOW_PARENTS as readonly string[]).includes(name) || rec?.kind === "bundle" || rec?.deleted_at) {
+        throw new HttpError(409, `ブランチ「${name}」は既にあります（前に使った名前も使えません）。別の名前にするか、既にある開発ブランチから選んでください。`);
+      }
+    } else if (live) {
+      throw new HttpError(409, `一時的なブランチ「${name}」が GitHub に残っています。作業中でなければ、GitHub でそのブランチを消してからもう一度お試しください。`);
+    }
+  }
+
+  const baseName = mode === "hotfix" ? target : defaultBranch;
+  const baseSha = mode === "existing" ? null : (parents.get(baseName) ?? await readHead(f, baseName));
+  for (const { name, ids } of plan) {
+    const id = await saveFlowBranch(sb, ctx.id, ctx.repo, mode === "existing"
+      ? { name, kind: "dev" }
+      : { name, kind: mode === "hotfix" ? "hotfix" : "dev", parent: target, baseSha, by });
+    await addFlowTickets(sb, ctx.id, id, ids);
+    // 前に別のブランチを選んでいたチケットは、まだ実装していなければそちらから外す
+    await releaseFlowTickets(sb, rows, id, ids);
+  }
+  await touchFlow(sb, ctx.id, ctx.repo);
+  return res.status(200).json({ ready: true, target, branches: plan.map(p => p.name) });
+}
+
+// ── ブランチどうしのマージ（ENHA2-061-5） ─────────────────────
+
+const MERGE_COMMIT_REFUSED_RE = /merge commits? (is|are) not allowed/i;
+
+/** マージコミットが許可されていないリポジトリで止めるときの文 */
+function mergeCommitRefused(repo: string): string {
+  return `リポジトリ ${repo} は、GitHub の設定でマージコミットが許可されていないため、マージしていません。`
+    + "dev・stg のあるリポジトリのブランチどうしは、どのブランチが入ったかを履歴に残すためにマージコミットで入れます。"
+    + "GitHub のリポジトリの Settings → General → Pull Requests で「Allow merge commits」にチェックを入れてから、もう一度お試しください。";
+}
+
+interface FlowMethods {
+  /** 選ばれた方式にかかわらず、ふつうのマージ（マージコミット）で入れるか */
+  forced: (head: string, base: string) => boolean;
+  /** リポジトリでマージコミットが許可されているか */
+  allowed: boolean;
+}
+
+/** ブランチの流れから決まるマージの方式。SQL を当てる前・親が main だけのリポジトリでは、今までどおり選ばれた方式 */
+async function flowMethods(sb: SupabaseClient, token: string, projectId: string, repo: string): Promise<FlowMethods> {
+  if (!await flowReady(sb)) return { forced: () => false, allowed: true };
+  const info = await gh(token, `/repos/${repo}`);
+  const [parentMap, { data: bundles }] = await Promise.all([
+    readParents(repoGh(token, repo), String(info?.default_branch || "main")),
+    sb.from("github_flow_branches").select("name").eq("project_id", projectId).eq("repo", repo).eq("kind", "bundle"),
+  ]);
+  const parents = Array.from(parentMap.keys());
+  const inFlow = new Set([...parents, ...((bundles ?? []) as any[]).map(b => String(b.name))]);
+  return {
+    forced: (head, base) => inFlow.has(base) && flowMergeMethod(parents, head) === "merge",
+    allowed: info?.allow_merge_commit !== false,
+  };
+}
+
+/** コンフリクトで止まったPRを覚えておく（ブランチ管理の画面に「AI で直す」を出すため） */
+async function recordConflict(sb: SupabaseClient, projectId: string, repo: string, pr: any, message: string) {
+  try {
+    if (!await flowReady(sb)) return;
+    const rec = await findFlowMerge(sb, projectId, repo, Number(pr.number));
+    if (!rec || rec.state === "merged") return;
+    await saveFlowMerge(sb, projectId, repo, Number(pr.number), {
+      source_branch: rec.source_branch, target_branch: rec.target_branch, head_branch: rec.head_branch,
+      state: "conflict", head_sha: pr.head?.sha ?? null, message,
+    });
+    await touchFlow(sb, projectId, repo);
+  } catch (e) {
+    console.error("[github flow] conflict", (e as Error)?.message);
+  }
+}
+
+const delBranch = (token: string, repo: string, name: string) =>
+  gh(token, `/repos/${repo}/git/refs/heads/${name.split("/").map(encodeURIComponent).join("/")}`, { method: "DELETE" });
+
+/** ブランチの流れでチケットを進めた結果 */
+interface FlowAdvanced { id: string; wbs: string; title: string; status: "released" | "waiting-release" | "closed" }
+
+/**
+ * PRがマージされたあとの後始末（ENHA2-061-5）。Dev Ticket からのマージ・Webhook の両方から呼ぶ。
+ *   ・一時的なブランチ（hotfix・コンフリクトを直すためのもの）を消す
+ *   ・マージの記録を「マージ済み」にし、開いている画面に知らせる
+ *   ・このPRではじめて本番のブランチに入ったチケットを、クローズ（層B があればリリース待ち）に進める
+ *
+ * 親が main だけのリポジトリは今までどおり、AI の手順・人の操作で進める。
+ * closeInSimple … ブランチ管理の画面からのマージのときは、そのリポジトリでも進める
+ * 失敗してもマージの結果は変えない
+ */
+async function afterFlowMerges(
+  sb: SupabaseClient, token: string,
+  project: { id: string; organizationId: string | null; defaultBranch: string },
+  repo: string, numbers: number[], opts: { actor: string; closeInSimple?: boolean },
+): Promise<FlowAdvanced[]> {
+  try {
+    if (!numbers.length || !await flowReady(sb)) return [];
+    const prs = (await Promise.all(numbers.map(n => gh(token, `/repos/${repo}/pulls/${n}`)))).filter(p => p?.merged_at);
+    if (!prs.length) return [];
+    const recs = new Map<number, FlowMergeRow | null>();
+    for (const pr of prs) {
+      const number = Number(pr.number);
+      await dropHotfixBranch(sb, token, project.id, repo, pr);
+      const rec = await findFlowMerge(sb, project.id, repo, number);
+      recs.set(number, rec);
+      if (!rec) continue;
+      if (rec.state !== "merged") {
+        await saveFlowMerge(sb, project.id, repo, number, {
+          source_branch: rec.source_branch, target_branch: String(pr.base?.ref ?? rec.target_branch), head_branch: rec.head_branch,
+          state: "merged", head_sha: pr.head?.sha ?? rec.head_sha, merge_sha: pr.merge_commit_sha ?? null, merged_at: pr.merged_at, message: null,
+        });
+      }
+      // コンフリクトを直すための一時的なブランチ。もう消えていれば何もしない
+      if (rec.head_branch !== rec.source_branch) await delBranch(token, repo, rec.head_branch).catch(() => null);
+    }
+    await touchFlow(sb, project.id, repo);
+
+    const f = repoGh(token, repo);
+    const defaultBranch = await defaultBranchOf(token, repo, project.defaultBranch);
+    const parentMap = await readParents(f, defaultBranch);
+    const parents = Array.from(parentMap.keys());
+    if (parents.length === 1 && !opts.closeInSimple) return [];
+    const release = (await prodBranchFor(sb, f, project.id, repo, defaultBranch, { parents: parentMap })).branch ?? defaultBranch;
+    const landed = prs.filter(p => !recs.get(Number(p.number))?.pull_down && reachesProd(parents, release, String(p.base?.ref ?? "")));
+    if (!landed.length) return [];
+
+    const flow = await readFlow(sb, f, project.id, repo, defaultBranch, { light: true });
+    const edges = edgesOf(flow.rows, repo);
+    const out: FlowAdvanced[] = [];
+    for (const pr of landed) {
+      const number = Number(pr.number);
+      const target = String(pr.base.ref);
+      const ids = ticketsEnteredBy(flow.rows, flow.view, edges, number, target);
+      if (!ids.length) continue;
+      const row = flow.rows.merges.find(m => m.pr_number === number);
+      if (row && ids.some(id => !row.ticket_ids?.includes(id))) {
+        await saveFlowMerge(sb, project.id, repo, number, {
+          source_branch: row.source_branch, target_branch: row.target_branch, head_branch: row.head_branch, ticket_ids: ids,
+        });
+      }
+      // リリース待ち → クローズ（syncProjectReleases）は、本番に入れたPRの紐付けを見て進める
+      await linkPairs(sb, project.id, repo, ids.map(ticketId => ({ pull: mapPull(pr), ticketId, reason: `${target} に入れたPR` })));
+      out.push(...await advanceToRelease(sb, token, project, repo, number, target, ids, opts.actor));
+    }
+    return out;
+  } catch (e) {
+    console.error("[github flow] after merge", repo, (e as Error)?.message);
+    return [];
+  }
+}
+
+/** 本番反映の確認（層B）が gate のリポジトリが、プロジェクトに1つでもあるか（api/v1 の hasDeployGate と同じ） */
+async function anyDeployGate(sb: SupabaseClient, projectId: string): Promise<boolean> {
+  const { data: p, error } = await sb.from("projects").select("deploy_check_mode").eq("id", projectId).maybeSingle();
+  if (error) throw new Error(error.message);
+  if ((p as any)?.deploy_check_mode === "gate") return true;
+  const { data } = await sb.from("project_github_repos").select("id")
+    .eq("project_id", projectId).eq("is_main", false).eq("deploy_check_mode", "gate").limit(1);
+  return (data?.length ?? 0) > 0;
+}
+
+/** 終わっているチケット・止めてあるチケット。本番に入っても自動では動かさない */
+const ADVANCE_SKIP = new Set(["released", "waiting-release", "closed", "done", "withdrawn", "on-hold"]);
+
+/**
+ * 本番のブランチに入ったチケットを、クローズ（層B があればリリース待ち）に進める。
+ * 書く内容は、AI がステータスを変えたとき（api/v1 の ticket-status）と同じ。
+ * ほかに開いているPRがある・別のリポジトリの分がまだ本番に入っていない・子チケットが終わっていないものは進めない。
+ */
+async function advanceToRelease(
+  sb: SupabaseClient, token: string, project: { id: string; organizationId: string | null }, repo: string,
+  number: number, target: string, ids: string[], actor: string,
+): Promise<FlowAdvanced[]> {
+  const { data, error } = await sb.from("sprint_tickets")
+    .select(`id, wbs, title, status, parent_id, release_date, ${WAIVED_MILESTONE_COLUMNS.join(", ")}`)
+    .in("id", ids).order("created_at", { ascending: true }).order("id", { ascending: true });
+  if (error) throw new Error(error.message);
+  const rows = ((data ?? []) as any[]).filter(t => !ADVANCE_SKIP.has(String(t.status)));
+  if (!rows.length) return [];
+  const busy = await unfinishedElsewhere(sb, token, project, repo, number, rows.map(t => String(t.id)));
+  const gate = await anyDeployGate(sb, project.id);
+
+  const out: FlowAdvanced[] = [];
+  const comments: Record<string, unknown>[] = [];
+  // 子チケットを先に進める（親は、子が終わっていないと進めないため）
+  for (const t of [...rows.filter(x => x.parent_id), ...rows.filter(x => !x.parent_id)]) {
+    if (busy.has(String(t.id))) continue;
+    const now = new Date().toISOString();
+    const status = t.parent_id ? "closed" : gate ? "waiting-release" : "released";
+    const patch: Record<string, unknown> = { status, progress: 100 };
+    let dated = "";
+    if (t.parent_id) {
+      patch.released_at = now;
+    } else {
+      const { data: children, error: childError } = await sb.from("sprint_tickets").select("status").eq("parent_id", t.id);
+      if (childError) throw new Error(childError.message);
+      if (((children ?? []) as any[]).some(c => !["closed", "done", "released", "waiting-release", "withdrawn"].includes(String(c.status)))) continue;
+      for (const c of WAIVED_MILESTONE_COLUMNS) if (!t[c]) patch[c] = now;
+      if (!t.release_date) {
+        const today = todayJst();
+        Object.assign(patch, { release_date: today, is_release_date_undecided: false });
+        dated = `、リリース日を ${today.slice(5).replace("-", "/")} にしました`;
+      }
+    }
+    // 条件に元のステータスを残す。人が同時に動かしていたら上書きしない（知らせが2回届いても履歴は1行）
+    const { data: updated, error: updateError } = await sb.from("sprint_tickets")
+      .update(patch).eq("id", t.id).eq("status", t.status).select("id");
+    if (updateError) { console.error("[github flow] advance", t.wbs, updateError.message); continue; }
+    if (!updated?.length) continue;
+    const label = status === "closed" ? "対応完了" : status === "released" ? "クローズ" : "リリース待ち";
+    out.push({ id: t.id, wbs: t.wbs ?? "", title: t.title ?? "", status });
+    comments.push({
+      id: `CMT-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      ticket_id: t.id, user_name: actor,
+      content: `<p>PR #${number} で ${target} に入ったため、ステータスを「${label}」に変更しました${dated}</p>`,
+      ticket_status: status, comment_type: "status_change", images: [],
+    });
+  }
+  if (comments.length) {
+    const { error: commentError } = await sb.from("ticket_comments").insert(comments);
+    if (commentError) console.error("[github flow] advance history", commentError.message);
+  }
+  return out;
+}
+
+/** ほかに開いているPRがあるか、別のリポジトリの分がまだ本番に入っていないチケット */
+async function unfinishedElsewhere(
+  sb: SupabaseClient, token: string, project: { id: string; organizationId: string | null }, repo: string, number: number, ids: string[],
+): Promise<Set<string>> {
+  const busy = new Set<string>();
+  const hasRepo = await hasLinkRepoColumn(sb);
+  const { data: links, error } = await sb.from("ticket_github_links")
+    .select(hasRepo ? "ticket_id, number, repo" : "ticket_id, number")
+    .eq("project_id", project.id).eq("kind", "pull").eq("state", "open").in("ticket_id", ids)
+    .order("number", { ascending: true }).order("id", { ascending: true });
+  if (error) throw new Error(error.message);
+  const tokens = new Map<string, Promise<string>>([[repo, Promise.resolve(token)]]);
+  for (const l of (links ?? []) as any[]) {
+    const r = String(l.repo || repo);
+    if (r === repo && Number(l.number) === number) continue;
+    // 紐付けの控えが古いことがあるので、いまも開いているかを GitHub で確かめる
+    if (!tokens.has(r)) tokens.set(r, getInstallationId(sb, project.organizationId, r).then(installationToken));
+    try {
+      const pr = await gh(await tokens.get(r)!, `/repos/${r}/pulls/${l.number}`);
+      if (pr?.state === "open") busy.add(String(l.ticket_id));
+    } catch (e) {
+      if (!(e instanceof GithubError && e.status === 404)) busy.add(String(l.ticket_id));
+    }
+  }
+
+  // 別のリポジトリのブランチにも入っているチケット。記録だけで判定する
+  const { data: spots } = await sb.from("github_flow_branch_tickets").select("ticket_id, branch_id")
+    .eq("project_id", project.id).in("ticket_id", ids).order("branch_id", { ascending: true }).order("ticket_id", { ascending: true });
+  const branchIds = Array.from(new Set(((spots ?? []) as any[]).map(s => Number(s.branch_id))));
+  if (!branchIds.length) return busy;
+  const { data: branches } = await sb.from("github_flow_branches").select("id, repo").in("id", branchIds).neq("repo", repo);
+  const { data: row } = await sb.from("projects").select(DEPLOY_PROJECT_COLUMNS).eq("id", project.id).maybeSingle();
+  const entries = row ? await loadProjectRepos(sb, row) : [];
+  for (const other of new Set(((branches ?? []) as any[]).map(b => String(b.repo)))) {
+    const entry = entries.find(e => e.repo === other);
+    if (!entry) continue;
+    const rows = await loadFlowRows(sb, project.id, other);
+    const { data: saved } = await sb.from("github_flow_repos").select("prod_branch")
+      .eq("project_id", project.id).eq("repo", other).maybeSingle();
+    const release = String((saved as any)?.prod_branch || entry.defaultBranch || "main");
+    const edges = edgesOf(rows, other);
+    for (const id of ids) {
+      const mine = rows.tickets.filter(t => t.ticket_id === id);
+      const done = mine.some(t => {
+        const b = rows.branches.find(x => x.id === t.branch_id);
+        if (!b || !t.implemented_at) return false;
+        const sha = t.implemented_sha ?? b.head_sha ?? "";
+        return walkEntries(b.name, t.implemented_at, edges).has(release) || b.contained?.[sha]?.[release] === "yes";
+      });
+      if (mine.length && !done) busy.add(id);
+    }
+  }
+  return busy;
+}
+
+/** ブランチ管理の操作で共通の準備。SQL を当てる前は null */
+async function flowContext(sb: SupabaseClient, caller: Caller, req: any, need: GithubNeed) {
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), need, { repo: body.repo });
+  if (!await flowReady(sb)) {
+    throw new HttpError(409, "ブランチ管理の準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。");
+  }
+  const token = await installationToken(ctx.installationId);
+  const f = repoGh(token, ctx.repo);
+  const defaultBranch = await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
+  return { body, ctx, token, f, defaultBranch };
+}
+
+/**
+ * POST /api/github/flow-bundle { projectId, repo?, name, target? }
+ * まとめのブランチ（いくつかの開発ブランチを1本にまとめ、target へ入れるもの）を、既定ブランチから作る。
+ */
+async function handleFlowBundle(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const { body, ctx, token, f, defaultBranch } = await flowContext(sb, caller, req, "branch");
+  const name = String(body.name ?? "").trim().replace(/^refs\/heads\//, "");
+  const bad = branchNameError(name);
+  if (bad) throw new HttpError(400, bad);
+  const rec = await findFlowBranch(sb, ctx.id, ctx.repo, name);
+  if (rec || (FLOW_PARENTS as readonly string[]).includes(name) || FIX_BRANCH_RE.test(name) || await readHead(f, name)) {
+    throw new HttpError(409, `ブランチ「${name}」は既にあります（前に使った名前も使えません）。別の名前にしてください。`);
+  }
+  await assertPermitted(ctx.installationId, "create-branch");
+  const baseSha = await readHead(f, defaultBranch);
+  if (!baseSha) throw new HttpError(409, `既定ブランチ「${defaultBranch}」が見つかりません。`);
+  try {
+    await gh(token, `/repos/${ctx.repo}/git/refs`, { method: "POST", body: { ref: `refs/heads/${name}`, sha: baseSha } });
+  } catch (e) {
+    await writeLog(sb, ctx, caller, "create_branch", 0, "error", `${name} / ${(e as Error)?.message ?? ""}`);
+    throw e;
+  }
+  await writeLog(sb, ctx, caller, "create_branch", 0, "ok", `${defaultBranch} → ${name}（まとめのブランチ）`);
+  await saveFlowBranch(sb, ctx.id, ctx.repo, {
+    name, kind: "bundle", parent: String(body.target ?? ""), baseSha, headSha: baseSha, by: { id: caller.id, name: caller.name },
+  });
+  await touchFlow(sb, ctx.id, ctx.repo);
+  return res.status(200).json({ ok: true, name });
+}
+
+/**
+ * POST /api/github/flow-pull { projectId, repo?, source, target, pullDown?, finish? }
+ *
+ * source を target へ入れるPRを1つ用意する（bot の名義）。開いたままのPRがあればそれを使い、
+ * 入れるものが無ければ { none: true } を返す。マージは flow-merge で行う。
+ * 入れられるのは、開発ブランチ・まとめのブランチ → 親、開発ブランチ → まとめのブランチ、main → production（丸ごと）、
+ * 直接入れた直しの取り込み（pullDown。production → main など）。
+ * finish … まだPRの無いチケットも、実装し終えたものとして一緒に進める
+ */
+async function handleFlowPull(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const { body, ctx, token, f, defaultBranch } = await flowContext(sb, caller, req, "create-pull");
+  const source = String(body.source ?? "").trim();
+  const target = String(body.target ?? "").trim();
+  const pullDown = body.pullDown === true;
+  const [parentMap, rows] = await Promise.all([readParents(f, defaultBranch), loadFlowRows(sb, ctx.id, ctx.repo)]);
+  const parents = Array.from(parentMap.keys());
+  const src = rows.branches.find(b => b.name === source) ?? null;
+  const tgt = rows.branches.find(b => b.name === target) ?? null;
+  const allowed = pullDown ? parents.includes(source) && lowerParents(parents, source).includes(target)
+    : parents.includes(source) ? source === "main" && target === "production" && parents.includes(target)
+      : !!src && src.kind !== "hotfix" && (parents.includes(target) || (tgt?.kind === "bundle" && src.kind === "dev"));
+  if (!allowed) throw new HttpError(400, `「${source}」から「${target}」へは入れられません。`);
+
+  const sourceSha = await readHead(f, source);
+  if (!sourceSha || !await readHead(f, target)) {
+    throw new HttpError(409, `ブランチ「${sourceSha ? target : source}」が GitHub にありません。画面を読み直してください。`);
+  }
+
+  // 前に止まったPR・人が開いたPRがあれば、それを使う（同じ組のPRを2つ作らない）
+  let pr: any = null;
+  for (const m of rows.merges.filter(x => (x.state === "open" || x.state === "conflict") && x.source_branch === source && x.target_branch === target).reverse()) {
+    const p = await gh(token, `/repos/${ctx.repo}/pulls/${m.pr_number}`).catch(() => null);
+    if (p?.state === "open") { pr = p; break; }
+  }
+  pr ??= await openPullOf(ctx, source, target);
+  const reused = !!pr;
+
+  if (!pr) {
+    if (await isInside(f, target, source)) return res.status(200).json({ ok: true, none: true });
+    const what = pullDown ? `${source} に直接入れた直しを ${target} に取り込む` : `${source} を ${target} に入れる`;
+    const r = await createPull(sb, ctx, caller, { head: source, base: target, title: what, body: "Dev Ticket のブランチ管理から作成しました。" });
+    if (r.status !== 200 || !r.pr?.number) return res.status(r.status).json(r.body);
+    pr = r.pr;
+  } else if (String(pr.head?.ref) !== source) {
+    // コンフリクトを直すためのブランチで開いているPR。そのあと source に積まれた変更も入れる
+    try {
+      await gh(token, `/repos/${ctx.repo}/merges`, { method: "POST", body: { base: pr.head.ref, head: source, commit_message: `${source} の新しい変更を取り込む` } });
+      pr = await gh(token, `/repos/${ctx.repo}/pulls/${pr.number}`);
+    } catch (e) {
+      if (!(e instanceof GithubError && e.status === 409)) throw e;
+      const message = `${source} に新しく入った変更と、直している途中の変更がコンフリクトしています。`;
+      await recordConflict(sb, ctx.id, ctx.repo, pr, message);
+      return res.status(200).json({ ok: true, number: Number(pr.number), url: pr.html_url ?? "", conflict: true, message });
+    }
+  }
+
+  const number = Number(pr.number);
+  if (src?.kind === "dev") {
+    const inside = rows.tickets.filter(t => t.branch_id === src.id);
+    const rest = inside.filter(t => !t.implemented_at).map(t => t.ticket_id);
+    if (rest.length && (body.finish === true || rest.length === inside.length)) {
+      await markImplemented(sb, src.id, rest, String((reused ? pr.updated_at : pr.created_at) ?? new Date().toISOString()), sourceSha);
+    }
+  }
+  const prev = rows.merges.find(m => m.pr_number === number);
+  await saveFlowMerge(sb, ctx.id, ctx.repo, number, {
+    source_branch: source, target_branch: target, head_branch: String(pr.head?.ref ?? source), head_sha: pr.head?.sha ?? null,
+    state: "open", direct: false, pull_down: pullDown, message: null,
+    ticket_ids: pullDown ? [] : ticketIdsOf(rows, source),
+    ...(prev ? {} : { created_at: pr.created_at, actor_name: caller.name }),
+  });
+  if (!pullDown) await linkByFlow(sb, ctx.id, ctx.repo, [mapPull(pr)]);
+  await touchFlow(sb, ctx.id, ctx.repo);
+  return res.status(200).json({ ok: true, number, url: pr.html_url ?? "", reused });
+}
+
+/**
+ * POST /api/github/flow-merge { projectId, repo?, number, reason? }
+ *
+ * flow-pull で用意したPR・前に止まったPRをマージする。確認（権限・CI・層A）は、ほかのマージと同じ mergePull を通す。
+ * コンフリクトで止まったら { ok: false, conflict: true } を返し、直すためのPRを記録する。
+ * 直したあとは、その番号をもう一度渡す。
+ */
+async function handleFlowMerge(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const { body, ctx, token, f, defaultBranch } = await flowContext(sb, caller, req, "merge");
+  const number = Number(body.number ?? 0);
+  const rec = Number.isInteger(number) && number > 0 ? await findFlowMerge(sb, ctx.id, ctx.repo, number) : null;
+  if (!rec) throw new HttpError(404, "マージするプルリクエストの記録が見つかりません。画面を読み直してください。");
+  const before = await gh(token, `/repos/${ctx.repo}/pulls/${number}`);
+  if (before?.merged_at) {
+    // 人が GitHub で先にマージしていた
+    const tickets = await afterFlowMerges(sb, token, ctx, ctx.repo, [number], { actor: caller.name, closeInSimple: true });
+    return res.status(200).json({ ok: true, number, already: true, tickets });
+  }
+  if (before?.state !== "open") {
+    throw new HttpError(409, `PR #${number} は GitHub で閉じられています。画面を読み直して、もう一度入れ直してください。`);
+  }
+  try {
+    const r = await mergePull(sb, ctx, caller, number, "squash", overrideReason(body), { closeInSimple: true });
+    return res.status(r.status).json({ ...r.body, number });
+  } catch (e) {
+    if (!(e instanceof HttpError) || !Number((e.payload as any)?.precheck?.conflicts)) throw e;
+    const fix = await prepareFix(sb, ctx, caller, token, Array.from((await readParents(f, defaultBranch)).keys()), rec, before);
+    return res.status(200).json({ ok: false, conflict: true, ...fix });
+  }
+}
+
+/**
+ * POST /api/github/flow-fix { projectId, repo?, number }
+ * 止まっているPRを「AI で直す」ための準備。直すブランチとマージ先を返す。もう直っていれば { conflict: false }
+ */
+async function handleFlowFix(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const { body, ctx, token, f, defaultBranch } = await flowContext(sb, caller, req, "create-pull");
+  const number = Number(body.number ?? 0);
+  const rec = Number.isInteger(number) && number > 0 ? await findFlowMerge(sb, ctx.id, ctx.repo, number) : null;
+  if (!rec) throw new HttpError(404, "プルリクエストの記録が見つかりません。画面を読み直してください。");
+  const pr = await fetchPullForMerge(token, ctx.repo, number);
+  if (pr?.state !== "open") throw new HttpError(409, `PR #${number} はもう開いていません。画面を読み直してください。`);
+  const behind = rec.head_branch !== rec.source_branch && !await isInside(f, rec.head_branch, rec.source_branch);
+  if (!behind && !mergeBlockReasonOf(pr)?.conflict) return res.status(200).json({ ok: true, conflict: false, number });
+  const fix = await prepareFix(sb, ctx, caller, token, Array.from((await readParents(f, defaultBranch)).keys()), rec, pr);
+  return res.status(200).json({ ok: true, conflict: true, ...fix });
+}
+
+/**
+ * コンフリクトを直せる形にする。
+ * 開発ブランチに dev・stg を取り込むと、ほかの作りかけまで一緒に次の親へ進んでしまうため、
+ * そのときは source の先頭から一時的なブランチを作り、PRをそちらに作り直す（元のPRは閉じる）。
+ * 以後は、このPRを直して、同じ番号をもう一度マージする。
+ */
+async function prepareFix(
+  sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, token: string, parents: string[], rec: FlowMergeRow, pr: any,
+): Promise<{ number: number; url: string; head: string; source: string; target: string; message: string }> {
+  const { source_branch: source, target_branch: target } = rec;
+  const message = `${source} と ${target} の変更がコンフリクトしています。`;
+  const done = (p: any, head: string) => ({ number: Number(p.number), url: p.html_url ?? "", head, source, target, message });
+  if (rec.head_branch !== source || !needsFixBranch(parents, source, target)) {
+    await recordConflict(sb, ctx.id, ctx.repo, pr, message);
+    return done(pr, rec.head_branch);
+  }
+
+  const f = repoGh(token, ctx.repo);
+  const sha = await readHead(f, source);
+  if (!sha) throw new HttpError(409, `ブランチ「${source}」が GitHub にありません。画面を読み直してください。`);
+  let name = `merge/${source}-to-${target}`;
+  for (let i = 2; await readHead(f, name); i++) {
+    if (i > 20) throw new HttpError(409, `一時的なブランチ「merge/${source}-to-${target}」が GitHub にたくさん残っています。使っていないものを消してください。`);
+    name = `merge/${source}-to-${target}-${i}`;
+  }
+  await gh(token, `/repos/${ctx.repo}/git/refs`, { method: "POST", body: { ref: `refs/heads/${name}`, sha } });
+  let next: any;
+  try {
+    const r = await createPull(sb, ctx, caller, {
+      head: name, base: target, title: String(pr.title ?? `${source} を ${target} に入れる`),
+      body: `#${pr.number} のコンフリクトを直すために作り直したものです。\n${source} に ${target} の変更を混ぜないよう、一時的なブランチ ${name} で直します。マージしたあと、このブランチは消えます。`,
+    });
+    if (r.status !== 200 || !r.pr?.number) throw new HttpError(r.status, String(r.body.error ?? "プルリクエストを作成できませんでした。"));
+    next = r.pr;
+  } catch (e) {
+    await delBranch(token, ctx.repo, name).catch(() => null);
+    throw e;
+  }
+  await saveFlowMerge(sb, ctx.id, ctx.repo, Number(next.number), {
+    source_branch: source, target_branch: target, head_branch: name, head_sha: next.head?.sha ?? sha, state: "conflict",
+    direct: rec.direct, pull_down: rec.pull_down, ticket_ids: rec.ticket_ids ?? [], message,
+    created_at: next.created_at, actor_name: caller.name,
+  });
+  const closed = await gh(token, `/repos/${ctx.repo}/pulls/${pr.number}`, { method: "PATCH", body: { state: "closed" } });
+  await saveFlowMerge(sb, ctx.id, ctx.repo, Number(pr.number), {
+    source_branch: source, target_branch: target, head_branch: rec.head_branch, state: "closed",
+    message: `コンフリクトを直すため #${next.number} に作り直した`,
+  });
+  if (!rec.pull_down) await linkByFlow(sb, ctx.id, ctx.repo, [mapPull(closed), mapPull(next)]);
+  await touchFlow(sb, ctx.id, ctx.repo);
+  return done(next, name);
+}
+
 /**
  * POST /api/github/ticket-merge { wbs, number, repo? }
  *
  * repo … PRのリポジトリ。省略したらメイン。登録していなければ 400（KAIZEN202612-013）。
- * そのチケットに紐づいたPRだけを、bot 名義で Squash マージする。
+ * そのチケットに紐づいたPRだけを、bot 名義で Squash マージする
+ * （dev・stg のあるリポジトリのブランチどうしは、mergePull がマージコミットに切り替える。ENHA2-061-5）。
  * 確認（権限・衝突・CI・層A）は画面からのマージと同じ mergePull を通す。
  * 層Aが reason のときは、押し切る理由を書くのは人なので、APIではマージせずに止める。
  */
@@ -5326,7 +6124,15 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
 
   // 全件チェック。画面側でも事前に同じことを確かめているが、
   // 確認してから押すまでの間に状態が変わることがあるのでサーバー側でもやり直す
-  const checks = await Promise.all(numbers.map(n => precheckPull(token, ctx.repo, n, ctx.requireChecksMode)));
+  const [checks, methods] = await Promise.all([
+    Promise.all(numbers.map(n => precheckPull(token, ctx.repo, n, ctx.requireChecksMode))),
+    flowMethods(sb, token, ctx.id, ctx.repo),
+  ]);
+  // dev・stg のあるリポジトリのブランチどうしは、選ばれた方式にかかわらずマージコミットで入れる（ENHA2-061-5）
+  const methodOf = (c: { head?: string; base?: string } | undefined) => (c?.base && methods.forced(c.head ?? "", c.base) ? "merge" : method);
+  if (!methods.allowed) {
+    for (const c of checks) if (c.ok && method !== "merge" && methodOf(c) === "merge") Object.assign(c, { ok: false, reason: mergeCommitRefused(ctx.repo) });
+  }
   const bad = checks.filter(c => !c.ok);
   if (bad.length) {
     const label = bad.map(b => `#${b.number}`).join("、");
@@ -5400,7 +6206,8 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
   for (const { base, rows } of plan) {
     let trial: { baseSha: string; failure: TrialFailure | null };
     try {
-      trial = await trialMerge(token, ctx.repo, base, rows, method, deadline, async n => {
+      const way = rows.some(r => methodOf(checks.find(c => c.number === r.number)) === "merge") ? "merge" : method;
+      trial = await trialMerge(token, ctx.repo, base, rows, way, deadline, async n => {
         stacked += 1;
         await reportProgress(sb, runId, { step: "trial", done: stacked, total: trialTotal, current: n });
       });
@@ -5485,19 +6292,20 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
       // 実行直前にもう一度チェックを見る。前のマージで走り直したCIが落ちていることがある
       await enforceCheckGate(sb, ctx, caller, token, p, number, reason);
 
+      const way = methodOf(checked);
       const result = await runWithFreshToken(ctx.installationId, retry, t =>
         gh(t, `/repos/${ctx.repo}/pulls/${number}/merge`, {
           method: "PUT",
           body: {
-            merge_method: method,
-            ...(method === "rebase" ? {} : {
+            merge_method: way,
+            ...(way === "rebase" ? {} : {
               commit_title: `${p.title} (#${number})`,
               commit_message: `Merged via Dev Ticket by ${caller.name}`,
             }),
             sha: p.head?.sha,
           },
         }));
-      await writeLog(sb, ctx, caller, "merge", number, "ok", `bulk / ${method} / ${result?.sha ?? ""}`);
+      await writeLog(sb, ctx, caller, "merge", number, "ok", `bulk / ${way} / ${result?.sha ?? ""}`);
       results.push({ number, ok: true, title, sha: result?.sha ?? null });
       await reportProgress(sb, runId, {
         step: "merge", done: results.filter(r => r.ok).length, total, current: number,
@@ -5516,6 +6324,7 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
 
   // 途中で打ち切った場合も、入った分は「マージ済み」にしておく
   await markLinksMerged(sb, ctx.id, ctx.repo, results.filter(r => r.ok).map(r => r.number));
+  await afterFlowMerges(sb, token, ctx, ctx.repo, results.filter(r => r.ok).map(r => r.number), { actor: caller.name });
 
   // まとめてマージしたぶんも、最後に1回だけ反映する
   if (results.some(r => r.ok)) await syncReleasesNow(sb, ctx.id);

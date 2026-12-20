@@ -1,6 +1,6 @@
 import { useEffect, useState, useMemo, useRef, type ElementType } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
-import { Plus, Layers, LayoutDashboard, BarChart2, Settings2 } from "lucide-react";
+import { Plus, Layers, LayoutDashboard, BarChart2, GitBranch, Settings2 } from "lucide-react";
 import { useToast } from "@/app/contexts/ToastContext";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { usePlan } from "@/app/contexts/PlanContext";
@@ -12,6 +12,8 @@ import { SprintListView } from "@/app/components/sprints/SprintListView";
 import { usePrLinkedTickets } from "@/app/lib/prLinkAlert";
 import SprintBoardView from "@/app/components/sprints/SprintBoardView";
 import { SprintGanttView } from "@/app/components/sprints/SprintGanttView";
+import { BranchBoard } from "@/app/components/branches/BranchBoard";
+import { AiImplementDialog } from "@/app/components/tickets/AiImplementDialog";
 import { NewSprintDialog } from "@/app/components/sprints/NewSprintDialog";
 import { SprintPlacementDialog } from "@/app/components/sprints/SprintPlacementDialog";
 import { PlanTooltip } from "@/app/components/shared/PlanTooltip";
@@ -87,8 +89,10 @@ export function SprintPage() {
   const [sprints, setSprints] = useState<Sprint[]>([]);
   const [viewMode, setViewMode] = useState<SprintView>(() => {
     const v = searchParams.get("view");
-    return (v === "gantt" || v === "board" || v === "list") ? v : "list";
+    return (v === "gantt" || v === "board" || v === "list" || v === "branches") ? v : "list";
   });
+  // ブランチ管理で、まだ実装していないチケットを右へドラッグしたとき（ENHA2-061-4）
+  const [aiTarget, setAiTarget] = useState<{ ticket: SprintTicket; repo: string; target: string } | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   // KAIZEN202612-011: 「新規スプリント」は、追加する場所を選ぶモーダル → 作成フォームの順に開く。
   // placing … モーダルを出しているか。placeAfterId … 選んだ行（null は「いちばん上に追加」）。フォームから戻っても残す
@@ -315,6 +319,8 @@ export function SprintPage() {
   // 🌟 BRU10-068: 保存された並び順を適用した一覧。未設定ならこれまで通り開始日順のまま。
   const orderedSprints = useMemo(() => applySprintOrder(sprints, sprintOrder), [sprints, sprintOrder]);
 
+  const allTickets = useMemo(() => orderedSprints.flatMap(s => s.tickets), [orderedSprints]);
+
   // KAIZEN202612-011: 「新規スプリント」。初めは最後のスプリントを選んでおく（何も変えなければ今と同じくいちばん下に入る）
   const openNewSprint = () => {
     if (orderedSprints.length === 0) { setShowCreate(true); return; }
@@ -392,6 +398,7 @@ export function SprintPage() {
     { mode: "list", label: "リスト", Icon: Layers },
     { mode: "board", label: "ボード", Icon: LayoutDashboard },
     { mode: "gantt", label: "ガントチャート", Icon: BarChart2 },
+    { mode: "branches", label: "ブランチ管理", Icon: GitBranch },
   ];
 
   // 環境メモはモーダルで追加・編集するので、名前だけの行も含めて全件を出す
@@ -467,6 +474,21 @@ export function SprintPage() {
         {viewMode === "list" && <SprintListView sprints={orderedSprints} loading={loading} onDeleteSprint={canEditDeleteSprint ? s => setDeleteTarget(s) : undefined} onEditSprint={canEditDeleteSprint ? s => setEditTarget(s) : undefined} onSelectTicket={handleSelectTicket} onCreateTicket={canCreateTicket ? setCreateForSprintId : undefined} onBulkCreate={canCreateTicket ? openBulkCreate : undefined} onApiIntegration={canCreateTicket ? setApiIntegrationSprintId : undefined} targetTicketWbs={selectedTicketWbs ?? closedHighlightWbs ?? createdHighlightWbs ?? highlightWbs} targetSprintId={createdHighlightSprintId} highlightWbsList={highlightWbsList} onMoved={handleTicketsMoved} onOpenMyFilter={setMyFilterSprintId} stickyTop={headerH} onUpdated={refreshSprints} projectMembers={project?.members} projectSlug={projectSlug} projectName={project?.name} prLinkedTicketIds={linkedTicketIds} canAiImplement={canAiImplement} />}
         {viewMode === "board" && <SprintBoardView sprints={orderedSprints} loading={loading} canEdit={canEditDeleteSprint} onSelectTicket={handleSelectTicket} onUpdated={refreshSprints} onCreateTicket={canCreateTicket ? setCreateForSprintId : undefined} onBulkCreate={canCreateTicket ? openBulkCreate : undefined} onApiIntegration={canCreateTicket ? setApiIntegrationSprintId : undefined} highlightWbsList={highlightWbsList} stickyTop={headerH} />}
         {viewMode === "gantt" && <SprintGanttView sprints={orderedSprints} onSelectTicket={handleSelectTicket} onCreateTicket={canCreateTicket ? setCreateForSprintId : undefined} onBulkCreate={canCreateTicket ? openBulkCreate : undefined} onApiIntegration={canCreateTicket ? setApiIntegrationSprintId : undefined} highlightWbsList={highlightWbsList} stickyTop={headerH} />}
+
+        {viewMode === "branches" && projectId && (
+          <BranchBoard projectId={projectId} projectSlug={projectSlug ?? ""} tickets={allTickets} onOpenTicket={handleSelectTicket} onUpdated={refreshSprints}
+            onAiImplement={canAiImplement ? (ticket, at) => setAiTarget({ ticket, ...at }) : undefined} />
+        )}
+
+        {aiTarget && projectId && (
+          <AiImplementDialog
+            ticket={{ wbs: aiTarget.ticket.wbs, title: aiTarget.ticket.title, parentId: aiTarget.ticket.parentId }}
+            childCount={allTickets.filter(t => t.parentId === aiTarget.ticket.id).length}
+            projectId={projectId} projectName={project?.name ?? ""}
+            initialTarget={{ repo: aiTarget.repo, target: aiTarget.target }}
+            onClose={() => setAiTarget(null)}
+          />
+        )}
 
         {placing && (
           <SprintPlacementDialog

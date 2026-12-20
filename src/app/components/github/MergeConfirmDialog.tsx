@@ -68,6 +68,8 @@ export function MergeConfirmDialog({ pull, repo, actorName, onClose, onPrecheck,
   /** 失敗チェックのまま続ける理由（層A）。サーバーが要求したときだけ必須になる */
   const [reason, setReason] = useState("");
   const [needsReason, setNeedsReason] = useState(false);
+  /** 選んだ方式にかかわらず、この方式で入る（サーバーの確認で分かる） */
+  const [forced, setForced] = useState<GithubMergeMethod | null>(null);
   const merging = phase !== "idle";
 
   // サーバーが返した結果があればそれを、まだ押していなければ手元の CI 状態を使う
@@ -83,6 +85,7 @@ export function MergeConfirmDialog({ pull, repo, actorName, onClose, onPrecheck,
     setPhase("checking");
     try {
       const checked = await onPrecheck(pull.number);
+      setForced(checked.forcedMethod ?? null);
       // 失敗チェックがあり、理由がまだ書かれていない（層A）。
       // ここで止めて入力欄を出す。マージはしていない
       if (checked.needsReason && reason.trim().length < REASON_MIN) {
@@ -183,7 +186,7 @@ export function MergeConfirmDialog({ pull, repo, actorName, onClose, onPrecheck,
 
         {/* 実行が始まったら方式は変えられないので、選択肢と警告は進捗に差し替える */}
         {merging ? (
-          <StepProgressPanel steps={steps} note={`方式: ${MERGE_METHOD_LABELS[method]}／終わるまでこの画面は閉じないでください。`} />
+          <StepProgressPanel steps={steps} note={`方式: ${MERGE_METHOD_LABELS[forced ?? method]}${forced && forced !== method ? "（dev・stg などのブランチどうしのため）" : ""}／終わるまでこの画面は閉じないでください。`} />
         ) : (<>
         <div>
           <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 8, letterSpacing: "0.04em" }}>マージ方式</p>
