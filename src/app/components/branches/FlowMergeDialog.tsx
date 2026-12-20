@@ -2,7 +2,8 @@
 //
 // 1つの操作で、まとめのブランチを作る → PR を作る → マージ、を順に行う（段ごとに PR は1つ）。
 // コンフリクトで止まったら「AI で直す」で手順書をコピーし、直ったあと［もう一度マージ］で同じ段から続ける。
-import { useRef, useState, type ReactNode } from "react";
+// 選んだ複数のブランチをまとめて入れるとき（request.many）の実行は、flowMergeMany.ts で行う（KAIZEN202612-055）。
+import { useReducer, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
@@ -19,6 +20,8 @@ import {
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { copyText } from "@/lib/clipboard";
 import type { GithubMergePrecheckResult } from "@/app/types";
+import { afterDrop, dropStopped, droppable, isIn, manyLinks, manySteps, newManyRun, runMany, type ManyLink, type ManyPart, type ManyRun } from "./flowMergeMany";
+import { ManyOrder, ManyStatus, ManyUnfinished } from "./FlowMergeManyParts";
 import { SqlAfterMerge, useMergeSql } from "./MergeSql";
 import { C, MONO, Notice, PrimaryBtn, radioLabel } from "./parts";
 
@@ -39,6 +42,8 @@ export interface FlowMergeRequest {
   envs?: { name: string; wbs: string[] }[];
   /** 前にコンフリクトで止まったもの。止まった状態から開く（「AI で直す」を押せる） */
   stopped?: { url: string; message: string | null };
+  /** 選んだ複数のブランチを、この順番でまとめて入れるとき。links には、それぞれをマージ先へ入れる段が入る */
+  many?: ManyPart[];
 }
 
 type Mode = "newBundle" | "bundle" | "direct";
@@ -98,6 +103,17 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
     states: request.links.map(l => ({ pr: "done", merge: "failed", number: l.number, url: request.stopped!.url, note: request.stopped!.message ?? undefined })),
   } : null);
 
+  // まとめてマージ。外したブランチ・ブランチごとの「一緒に進める」
+  const { many } = request;
+  const manyRun = useRef<ManyRun | null>(null);
+  /** SQL をマージの前に流すか（進み具合の行の並べ方） */
+  const sqlFirst = useRef(false);
+  const [, redraw] = useReducer((n: number) => n + 1, 0);
+  const [dropped, setDropped] = useState<string[]>([]);
+  const [finishOf, setFinishOf] = useState<string[]>([]);
+  const parts = (many ?? []).filter(p => !dropped.includes(p.name));
+  const partWbs = (p: ManyPart) => (p.allUnfinished || finishOf.includes(p.name) ? p.wbs : p.wbs.filter(w => !p.unfinished.includes(w)));
+
   const newName = newBundle.trim().replace(/^refs\/heads\//, "");
   const nameTaken = !!newName && (flow.parents.includes(newName) || bundles.some(b => b.name === newName) || flow.live.some(b => b.name === newName));
   const chooseError = !request.choose ? null
@@ -111,14 +127,16 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
   const toProd = reachesProd(flow, finalInto) && !pullDown;
 
   // まだ PR の無いチケットは、一緒に進めると選んだときだけ数える
-  const wbs = envs.length ? request.wbs.filter(w => baseLink || envs.some(e => picked.includes(e.name) && e.wbs.includes(w)))
+  const wbs = many ? Array.from(new Set(parts.flatMap(partWbs))) : envs.length ? request.wbs.filter(w => baseLink || envs.some(e => picked.includes(e.name) && e.wbs.includes(w)))
     : request.allUnfinished || finish ? request.wbs : request.wbs.filter(w => !request.unfinished?.includes(w));
 
   // マージと一緒に流す SQL。新しく作るまとめのブランチは、まだ GitHub に無いので、入れる開発ブランチだけを見る
   const todo: FlowLink[] = via ? [{ from: first.from, into: via }, { from: via, into: finalInto }] : links;
   const sql = useMergeSql({
-    projectId, repo, locked: phase === "running" || phase === "done",
-    items: noEnv ? [] : mode === "newBundle" && request.choose ? sqlItemsOf([{ from: first.from, into: finalInto }], flow.parents) : sqlItemsOf(todo, flow.parents),
+    projectId, repo, locked: phase === "running" || phase === "done", keep: !!many && phase !== "confirm",
+    // まとめて入れるときは、同じマージ先の予定が1つになるように、全部のブランチを1つにして渡す
+    items: many ? (flow.parents.includes(finalInto) ? [{ base: finalInto, sources: Array.from(new Set([...(via && mode === "bundle" && parts.some(p => p.kind === "dev") ? [via] : []), ...parts.map(p => p.name)])) }] : [])
+      : noEnv ? [] : mode === "newBundle" && request.choose ? sqlItemsOf([{ from: first.from, into: finalInto }], flow.parents) : sqlItemsOf(todo, flow.parents),
   });
 
   const draw = () => {
@@ -234,8 +252,44 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
     }
   };
 
+  const goMany = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    const r = manyRun.current!;
+    setPhase("running"); setError(null); setGate(null); setFixNote(null); setManualPrompt(null);
+    try {
+      const out = await runMany(r, { projectId, repo, finish: finishOf, sql, draw: redraw });
+      setMerged(r.advanced);
+      if (out.phase === "error") setError(out.error);
+      if (out.phase === "reason") { setGate(out.gate); setReason(""); }
+      setPhase(out.phase);
+      const inNow = r.links.filter(l => l.into === finalInto && l.state === "merged");
+      if (out.phase === "done" && toProd && inNow.length) {
+        celebrateMerge({ title: inNow.length > 1 ? `${inNow.length}本のブランチを ${finalInto} にマージ` : `${inNow[0].from} を ${finalInto} にマージ`, sub: `${finalInto} ← ${inNow.map(l => l.from).join("・")}` });
+      }
+    } finally {
+      busyRef.current = false;
+      onChanged();
+    }
+  };
+  const goManyWithReason = () => {
+    for (const x of gate?.results ?? []) manyRun.current!.reasons.set(x.number, reason.trim());
+    void goMany();
+  };
+  const dropAndGo = () => {
+    if (busyRef.current) return;
+    const names = dropStopped(manyRun.current!);
+    setDropped(v => [...v, ...names]);
+    void goMany();
+  };
+
   const start = () => {
     if (busyRef.current || chooseError || noEnv) return;
+    if (many) {
+      manyRun.current = newManyRun(manyLinks(parts, finalInto, via), finalInto, mode === "newBundle" && via ? via : null);
+      void goMany();
+      return;
+    }
     run.current = {
       links: todo, create: request.choose && mode === "newBundle" ? newName : null, created: false,
       states: todo.map(l => ({ pr: "pending", merge: "pending", number: l.number })),
@@ -243,8 +297,8 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
     void proceed();
   };
 
-  const fixWithAi = async () => {
-    const s = run.current?.states.find(x => x.merge === "failed");
+  const fixWithAi = async (link?: ManyLink) => {
+    const s = link ?? run.current?.states.find(x => x.merge === "failed");
     if (busyRef.current || !s?.number) return;
     busyRef.current = true;
     setFixing(true); setFixNote(null); setManualPrompt(null);
@@ -282,9 +336,21 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
   const stoppedAt = run.current?.states.find(s => s.merge === "failed" && s.number);
   const reasonShort = reason.trim().length < REASON_MIN;
   /** マージは済んでいて、SQL だけが止まっている */
-  const onlySql = phase === "sql" && !!run.current?.states.some(s => s.sqlAfter);
+  const onlySql = phase === "sql" && (!!run.current?.states.some(s => s.sqlAfter) || !!manyRun.current?.sqlAfter);
+  const manyIn = manyRun.current?.links.filter(isIn) ?? [];
+  const outs = manyRun.current ? droppable(manyRun.current) : [];
+  const manySql = many ? sql.planFor(finalInto) : null;
+  if (manySql) sqlFirst.current = manySql.sqlFirst;
+  // 外したあとに何も残らないときは、出さない（先に入った分の SQL が残っていれば、それだけを流せる）
+  const restOf = manyRun.current ? afterDrop(manyRun.current).filter(l => !isIn(l)) : [];
+  const restSql = !restOf.length && manyIn.some(l => l.into === finalInto) && !!manySql;
+  const dropBtn = outs.length > 0 && (restOf.length > 0 || restSql) && (
+    <BtnSecondary onClick={dropAndGo} disabled={fixing}>{outs.length === 1 ? `${outs[0].from} を` : `止まった ${outs.length}本を`}外して、{restOf.length ? "残りをマージする" : "SQL を流す"}</BtnSecondary>
+  );
+  // ブランチの名前が長いと1段に入らないので、入らない分は段を分ける（ボタンの中で折り返さない）
+  const footRow = { display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 } as const;
   // SQL の行を、マージの行の前（本番の DB）か後ろに入れる
-  const shownSteps = steps.flatMap(x => {
+  const shownSteps = manyRun.current ? manySteps(manyRun.current, sql.stepOf(finalInto), sqlFirst.current) : steps.flatMap(x => {
     const i = /^merge(\d+)$/.exec(x.key)?.[1];
     const s = i ? run.current?.states[Number(i)] : undefined;
     const step = s?.sql ? sql.stepOf(run.current!.links[Number(i)].into) : null;
@@ -293,17 +359,28 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
   const title = phase === "done" ? "マージが終わりました" : onlySql ? "マージは済み・SQL が止まりました" : phase === "conflict" || phase === "reason" || phase === "error" || phase === "sql" ? "マージが止まりました"
     : pullDown ? "下の親に取り込む" : "マージの確認";
   const lead = phase === "done" ? "マージが終わりました。" : running ? "マージを実行しています。"
+    : many && phase !== "confirm" && !onlySql
+      ? `${phase === "reason" ? "失敗しているチェックがあるため、" : phase === "sql" ? "SQL が途中で止まったので（成功した SQL は、次は流しません）、" : outs.length ? "入れられないブランチがあるので、" : ""}${manyIn.some(l => l.state === "merged") ? "途中で止めました。残りはマージしていません。" : "1本もマージしていません。"}${manyRun.current?.sqlDone ? "SQL は実行済みです（もう一度は流しません）。" : ""}`
     : phase === "conflict" ? "コンフリクトで、マージが止まりました。"
       : phase === "reason" ? "失敗しているチェックがあるため、マージを止めました。"
         : phase === "sql" ? (onlySql ? "SQL が途中で止まりました。止まった環境へのマージは済んでいます。" : "SQL が途中で止まったので、マージしていません。成功した SQL は、次は流しません。")
         : phase === "error" ? "マージが途中で止まりました。"
           : envs.length ? "直接入れた直しを、選んだ環境に取り込みます。"
+            : many ? `選んだ ${parts.length}本のブランチを、上から順に ${finalInto} へマージします。1本でも入れられなければ、1本もマージしません。`
             : pullDown ? "直接入れた直しを、下の親のブランチへマージします。" : "以下のブランチをマージします。";
 
   return createPortal(
     <DialogShell title={title} onClose={onClose} busy={running || fixing} confirmClose={phase !== "done"} minHeight={0}
       footer={phase === "done" ? <BtnSecondary onClick={onClose}>閉じる</BtnSecondary>
-        : phase === "conflict" ? <>
+        : many && (phase === "conflict" || phase === "error") ? <div style={footRow}>
+          {dropBtn}
+          <BtnSecondary onClick={onClose} disabled={fixing}>閉じる</BtnSecondary>
+          <PrimaryBtn onClick={() => void goMany()} disabled={fixing}>{phase === "conflict" ? "もう一度マージ" : "もう一度試す"}</PrimaryBtn>
+        </div> : many && phase === "reason" ? <div style={footRow}>
+          {dropBtn}
+          <BtnSecondary onClick={onClose}>閉じる</BtnSecondary>
+          <PrimaryBtn onClick={goManyWithReason} disabled={reasonShort}>理由を残してマージする</PrimaryBtn>
+        </div> : phase === "conflict" ? <>
           <BtnSecondary onClick={onClose} disabled={fixing}>閉じる</BtnSecondary>
           <BtnSecondary onClick={() => void proceed()} disabled={fixing}>もう一度マージ</BtnSecondary>
           <PrimaryBtn onClick={() => void fixWithAi()} loading={fixing}>AI で直す</PrimaryBtn>
@@ -315,7 +392,7 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
           <PrimaryBtn onClick={() => void proceed()}>もう一度試す</PrimaryBtn>
         </> : phase === "sql" ? <>
           <BtnSecondary onClick={onClose}>閉じる</BtnSecondary>
-          <PrimaryBtn onClick={() => void proceed(reason.trim())}>{onlySql ? "残りを実行" : "残りを実行してマージする"}</PrimaryBtn>
+          <PrimaryBtn onClick={() => void (many ? goMany() : proceed(reason.trim()))}>{onlySql ? "残りを実行" : "残りを実行してマージする"}</PrimaryBtn>
         </> : <>
           <BtnSecondary onClick={onClose} disabled={running}>キャンセル</BtnSecondary>
           <PrimaryBtn onClick={start} disabled={!!chooseError || noEnv} loading={running}>マージする</PrimaryBtn>
@@ -326,14 +403,25 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
         {phase !== "done" && (
           <div style={{ background: "#F9FAFB", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10, padding: "12px 14px", display: "flex", flexDirection: "column", gap: 7 }}>
             {row("リポジトリ", repo)}
-            {noEnv ? null : pullDown && links.length > 1
+            {many ? <>
+              {via && parts.some(p => p.kind === "dev") && row("経由", <>{code(via)}（まとめのブランチ）</>)}
+              {row("マージ先", <>{code(finalInto)}{finalInto === flow.prod.branch ? "（本番）" : ""}</>)}
+            </> : noEnv ? null : pullDown && links.length > 1
               ? row("マージの順番", links.map((l, i) => <div key={i}>{i + 1}. {code(l.from)} → {code(l.into)}</div>))
               : <>
                 {row("マージ元", <>{code(first.from)}{flow.parents.includes(first.from) ? "（丸ごと）" : ""}</>)}
                 {via && row("経由", <>{code(via)}（まとめのブランチ）</>)}
                 {row("マージ先", <>{code(finalInto)}{finalInto === flow.prod.branch ? "（本番）" : ""}</>)}
               </>}
-            {!noEnv && row(pullDown ? "チケット" : "入るチケット", wbs.join("・") || "—")}
+            {!many && !noEnv && row(pullDown ? "チケット" : "入るチケット", wbs.join("・") || "—")}
+          </div>
+        )}
+
+        {phase === "confirm" && many && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <p style={{ fontSize: 12.5, fontWeight: 700, color: C.text }}>入れる順番</p>
+            <ManyOrder links={manyLinks(parts, finalInto, via)} via={via} wbsOf={b => { const p = parts.find(x => x.name === b); return p ? partWbs(p) : []; }}
+              viaMore={mode === "bundle" && !!bundles.find(b => b.name === via)?.ticketIds.length} />
           </div>
         )}
 
@@ -371,14 +459,22 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
                   options={bundles.map(b => ({ value: b.name, label: `${b.name}（${b.ticketIds.length}件）` }))} />
               </div>
             ) : <span style={{ fontSize: 11.5, color: C.sub }}>まとめのブランチはまだありません</span>)}
-            {radio("direct", <>まとめずに、この開発ブランチだけを {finalInto} に入れる</>)}
+            {radio("direct", many ? <>まとめずに、1本ずつ {finalInto} に入れる</> : <>まとめずに、この開発ブランチだけを {finalInto} に入れる</>)}
             <p style={{ fontSize: 11.5, color: C.sub, lineHeight: 1.7 }}>
-              {mode === "direct"
+              {many
+                ? mode === "direct"
+                  ? `選んだブランチを1本ずつ ${finalInto} にマージします（PR とマージは ${parts.length}本分）。次の親へも、それぞれのブランチで入れます。`
+                  : `選んだ開発ブランチ ${parts.filter(p => p.kind === "dev").length}本を全部まとめのブランチ${via ? `（${via}）` : ""}にマージし、そのまとめのブランチを ${finalInto} に1回でマージします。次の親へは、まとめのブランチを1本で入れます。${parts.some(p => p.kind !== "dev") ? "選んだ中のまとめのブランチは、そのまま入れます。" : ""}`
+                : mode === "direct"
                 ? `${first.from} を ${finalInto} にマージします（PR は1つ）。次の親へも、この開発ブランチを1本で入れます。`
                 : `${first.from} をまとめのブランチ${via ? `（${via}）` : ""}にマージし、そのまとめのブランチを ${finalInto} にマージします（PR は2つ）。次の親へは、まとめのブランチを1本で入れます。`}
             </p>
             {chooseError && <p role="alert" style={{ fontSize: 11.5, color: C.red }}>{chooseError}</p>}
           </div>
+        )}
+
+        {phase === "confirm" && many && (
+          <ManyUnfinished parts={parts} finish={finishOf} onFinish={(b, on) => setFinishOf(v => (on ? [...v, b] : v.filter(x => x !== b)))} />
         )}
 
         {phase === "confirm" && !!request.unfinished?.length && (
@@ -397,7 +493,7 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
 
         {phase === "confirm" && (
           <p style={{ fontSize: 12, color: "#6B6458", lineHeight: 1.7 }}>
-            {first.number ? `止まっていた PR #${first.number} をマージします。` : pullDown ? "1段ごとに PR を1つ作ってマージします。もう入っている親は飛ばします。" : request.choose ? "" : "PR を1つ作ってマージします。"}
+            {first.number ? `止まっていた PR #${first.number} をマージします。` : pullDown ? "1段ごとに PR を1つ作ってマージします。もう入っている親は飛ばします。" : many ? "全部の PR を用意し、全部を入れられることを確かめてからマージします。" : request.choose ? "" : "PR を1つ作ってマージします。"}
             マージは取り消せません。
             {toProd ? (flow.layerB ? "本番に入ったチケットはリリース待ちになり、反映を確認できたらクローズに進みます。" : "本番に入ったチケットは、クローズに進みます。") : ""}
           </p>
@@ -405,12 +501,27 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
 
         {phase !== "running" && phase !== "done" && !onlySql && sql.section}
 
-        {phase === "done" && <DoneMark links={run.current?.links ?? []} states={run.current?.states ?? []} wbs={wbs} advanced={merged} pullDown={pullDown} />}
-        {onlySql ? <SqlAfterMerge sql={sql} /> : (phase === "done" || phase === "sql" || phase === "error") && sql.result}
+        {phase === "done" && (many
+          ? <DoneMark links={manyIn} states={manyIn.map(l => ({ pr: "done", merge: l.state === "merged" ? "done" : "none" }))} wbs={wbs} advanced={merged} pullDown={false}
+              wbsOf={b => { const p = parts.find(x => x.name === b); return p ? partWbs(p) : null; }} />
+          : <DoneMark links={run.current?.links ?? []} states={run.current?.states ?? []} wbs={wbs} advanced={merged} pullDown={pullDown} />)}
+        {many && phase === "done" && manyIn.some(l => l.state === "inside") && (
+          <p style={{ fontSize: 12, color: C.sub, wordBreak: "break-word" }}>もう入っていたので、飛ばしたブランチ：{manyIn.filter(l => l.state === "inside").map(l => l.from).join("・")}</p>
+        )}
+        {many && phase === "done" && dropped.length > 0 && (
+          <p style={{ fontSize: 12, color: C.sub, wordBreak: "break-word" }}>外したので、マージしていないブランチ：{dropped.join("・")}</p>
+        )}
+        {manyRun.current && phase !== "confirm" && phase !== "running" && phase !== "done" && !onlySql && (
+          <ManyStatus links={manyRun.current.links} via={manyRun.current.links.some(l => l.into !== finalInto)} busy={fixing} onFix={l => void fixWithAi(l)} />
+        )}
+        {manyIn.some(l => l.state === "merged" && l.into === finalInto) && (phase === "conflict" || phase === "error" || phase === "reason") && manySql && !manySql.sqlFirst && !manyRun.current?.sqlDone && (
+          <Notice tone="amber">マージ済みのブランチの SQL は、まだ流していません。残りを全部マージしたあとに、まとめて流します。</Notice>
+        )}
+        {onlySql ? <SqlAfterMerge sql={sql} /> : (phase === "done" || phase === "sql" || phase === "error" || (many && phase !== "confirm" && phase !== "running")) && sql.result}
 
         {phase !== "confirm" && phase !== "done" && (
           <StepProgressPanel steps={shownSteps} note={running ? "終わるまでこの画面は閉じないでください。"
-            : phase === "conflict" ? "PR は開いたままです。「AI で直す」を押すと、AI に渡す手順書をコピーします。AI が直して push したあと、［もう一度マージ］を押してください。" : undefined} />
+            : phase === "conflict" && !many ? "PR は開いたままです。「AI で直す」を押すと、AI に渡す手順書をコピーします。AI が直して push したあと、［もう一度マージ］を押してください。" : undefined} />
         )}
         {phase === "conflict" && stoppedAt?.url && (
           <p style={{ fontSize: 12 }}><a href={stoppedAt.url} target="_blank" rel="noreferrer" style={{ color: C.blue, textDecoration: "underline" }}>止まっている PR #{stoppedAt.number} を GitHub で見る</a></p>
@@ -433,7 +544,9 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
 }
 
 /** 本番以外へのマージの完了。チケットの完了（CompletionOverlay）と同じ丸とチェックを、モーダルの中で小さく出す */
-function DoneMark({ links, states, wbs, advanced, pullDown }: { links: FlowLink[]; states: LinkState[]; wbs: string[]; advanced: string[]; pullDown: boolean }) {
+function DoneMark({ links, states, wbs, advanced, pullDown, wbsOf }: { links: FlowLink[]; states: LinkState[]; wbs: string[]; advanced: string[]; pullDown: boolean;
+  /** 渡すと、入ったチケットをブランチごとに出す（まとめてマージ） */
+  wbsOf?: (branch: string) => string[] | null }) {
   const done = links.filter((_, i) => states[i]?.merge === "done");
   if (!done.length) return <p style={{ fontSize: 12.5, color: C.text }}>変更は、もうすべて入っていました（マージは行っていません）。</p>;
   return (
@@ -448,9 +561,11 @@ function DoneMark({ links, states, wbs, advanced, pullDown }: { links: FlowLink[
       </svg>
       <div style={{ minWidth: 0, animation: "fmd-rise 0.4s ease-out 0.3s both" }}>
         {done.map((l, i) => (
-          <p key={i} style={{ fontSize: 13.5, fontWeight: 700, color: "#065F46", wordBreak: "break-word", lineHeight: 1.6 }}>{code(l.from)} を {code(l.into)} にマージしました</p>
+          <p key={i} style={{ fontSize: 13.5, fontWeight: 700, color: "#065F46", wordBreak: "break-word", lineHeight: 1.6 }}>{code(l.from)} を {code(l.into)} にマージしました
+            {wbsOf?.(l.from) && <span style={{ display: "block", fontSize: 12, fontWeight: 400, color: "#047857" }}>入ったチケット：{wbsOf(l.from)!.join("・") || "—"}</span>}
+          </p>
         ))}
-        <p style={{ fontSize: 12, color: "#047857", marginTop: 4 }}>{pullDown ? "取り込んだ直し" : "入ったチケット"}：{wbs.join("・") || "—"}</p>
+        {!wbsOf && <p style={{ fontSize: 12, color: "#047857", marginTop: 4 }}>{pullDown ? "取り込んだ直し" : "入ったチケット"}：{wbs.join("・") || "—"}</p>}
         {advanced.length > 0 && <p style={{ fontSize: 12, color: "#047857", marginTop: 2 }}>ステータスが進んだチケット：{advanced.join("・")}</p>}
       </div>
     </div>

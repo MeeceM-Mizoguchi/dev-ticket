@@ -5103,6 +5103,8 @@ async function mergePull(
         ok: false,
         conflicts: preBlock.conflict ? 1 : 0,
         blocked: preBlock.conflict ? 0 : 1,
+        // GitHub がまだ計算している。少し待てば通るかもしれない（KAIZEN202612-055）
+        ...(preBlock.pending ? { pending: true } : {}),
         results: [{ number, title: p?.title ?? `#${number}`, ok: false, conflict: preBlock.conflict, reason: preBlock.message }],
       },
     });
@@ -5843,7 +5845,8 @@ async function handleFlowSqlPlan(sb: SupabaseClient, caller: Caller, req: any, r
   const items = (Array.isArray(body.items) ? body.items : []).slice(0, 12).map((x: any) => ({
     base: String(x?.base ?? ""),
     numbers: (Array.isArray(x?.numbers) ? x.numbers : []).map(Number).filter((n: number) => Number.isInteger(n) && n > 0).slice(0, MAX_BULK_MERGE) as number[],
-    sources: (Array.isArray(x?.sources) ? x.sources : []).map(String).slice(0, 5) as string[],
+    // まとめてマージで選べる本数に、まとめのブランチの1本を足した数まで（KAIZEN202612-055）
+    sources: (Array.isArray(x?.sources) ? x.sources : []).map(String).slice(0, MAX_BULK_MERGE + 1) as string[],
   }));
   try {
     const token = await installationToken(ctx.installationId);

@@ -1117,6 +1117,8 @@ export interface GithubMergePrecheckResult {
    * 単独のチェックは全件通っていて、順番に積んだときだけ失敗した状態を指す。
    */
   trial?: boolean;
+  /** GitHub がまだマージ可否を計算している。少し待てば通るかもしれない（1件のマージのときだけ。KAIZEN202612-055） */
+  pending?: boolean;
   /** 選んだ方式にかかわらず、この方式で入れる（dev・stg のあるリポジトリのブランチどうし。ENHA2-061-5） */
   forcedMethod?: GithubMergeMethod;
   results: GithubMergePrecheckRow[];
