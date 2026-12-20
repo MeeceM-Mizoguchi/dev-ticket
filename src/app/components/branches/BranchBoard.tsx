@@ -17,6 +17,7 @@ import type { ProjectGithubRepo, SprintTicket } from "@/app/types";
 import { FlowMergeDialog, type FlowMergeRequest } from "./FlowMergeDialog";
 import { C, Chip, LinkBtn, MONO, Notice, PrimaryBtn, SmallBtn, radioLabel } from "./parts";
 import { ProdUnknownDialog, prodHelpLabel } from "./ProdUnknownDialog";
+import { EnvUrlDialog } from "./EnvUrlDialog";
 import { useFlowState } from "./useFlowState";
 
 /** 左の「まだ dev・stg に入っていない」 */
@@ -83,7 +84,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   repo: string; repos: ProjectGithubRepo[]; onRepo: (repo: string) => void;
 }) {
   const { toast } = useToast();
-  const { flow, status, error, reloading, load } = useFlowState(projectId, repo);
+  const { flow, status, error, reloading, load, applyUrls } = useFlowState(projectId, repo);
   const perms = useGithubAccess(projectSlug).perms;
   const canMerge = perms?.merge === "write" && perms?.pull === "write";
   const canCreateBranch = perms?.branch === "write";
@@ -99,6 +100,8 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const [prodHelp, setProdHelp] = useState(false);
   /** main → production の「内容を確認」 */
   const [peek, setPeek] = useState(false);
+  /** 環境の URL を登録・編集しているブランチ */
+  const [urlOf, setUrlOf] = useState<string | null>(null);
   const boardRef = useRef<HTMLDivElement>(null);
 
   // 左右の同じブランチの行を曲線でつなぐ（スクロール・大きさの変更で引き直す）
@@ -426,7 +429,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   };
 
   const parentOptions = parents.map(b => ({ value: b, label: b === flow.prod.branch ? `${b}（本番）` : b }));
-  const trunk = (b: string, children: ReactNode) => <Trunk name={b} prod={b === flow.prod.branch} url={flow.urls[b]}>{children}</Trunk>;
+  const trunk = (b: string, children: ReactNode) => <Trunk name={b} prod={b === flow.prod.branch} url={flow.urls[b]} onEditUrl={flow.envUrls ? () => setUrlOf(b) : undefined}>{children}</Trunk>;
 
   return (
     <div style={{ paddingBottom: 40 }} data-branch-board="">
@@ -527,6 +530,10 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
           </div>
         </DialogShell>
       )}
+      {urlOf && flow.envUrls && (
+        <EnvUrlDialog projectId={projectId} repo={repo} branch={urlOf} saved={flow.envUrls[urlOf] ?? ""} shown={flow.urls[urlOf] ?? ""}
+          onClose={() => setUrlOf(null)} onSaved={applyUrls} />
+      )}
       {prodHelp && flow.prod.help && (
         <ProdUnknownDialog repo={repo} help={flow.prod.help} releaseBranch={flow.releaseBranch} reloading={reloading}
           onReload={() => void load({ fresh: true })} onClose={() => setProdHelp(false)} />
@@ -556,16 +563,25 @@ function Pane({ title, select, highlight, children, onDragOver, onDragLeave, onD
   );
 }
 
-/** 親のブランチの幹：上にブランチ名、縦の線に沿って入っているもの */
-function Trunk({ name, prod, url, children }: { name: string; prod: boolean; url?: string; children: ReactNode }) {
+/** 親のブランチの幹：上にブランチ名と環境の URL、縦の線に沿って入っているもの */
+function Trunk({ name, prod, url, onEditUrl, children }: {
+  name: string; prod: boolean; url?: string; children: ReactNode;
+  /** 環境の URL の登録・編集。渡さなければ入口を出さない（DB の準備がまだ） */
+  onEditUrl?: () => void;
+}) {
   return (
     <div>
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6, minWidth: 0 }}>
-        <span style={{ fontSize: 14, fontWeight: 700, fontFamily: MONO, color: prod ? C.prod : C.text }}>{prod ? "🚀 " : ""}{name}</span>
+        <span style={{ fontSize: 14, fontWeight: 700, fontFamily: MONO, color: prod ? C.prod : C.text, flexShrink: 0 }}>{prod ? "🚀 " : ""}{name}</span>
         {prod && <Chip tone="prod">本番</Chip>}
         {url && (
           <a href={url} target="_blank" rel="noreferrer" title={url}
-            style={{ fontSize: 10.5, color: C.blue, fontFamily: MONO, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{url}</a>
+            style={{ fontSize: 10.5, color: C.blue, fontFamily: MONO, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{url}</a>
+        )}
+        {onEditUrl && (
+          <span style={{ flexShrink: 0, display: "inline-flex" }}>
+            <SmallBtn onClick={onEditUrl} title={`${name} の環境の URL を${url ? "編集" : "登録"}します`}>{url ? "編集" : "＋ URL を登録"}</SmallBtn>
+          </span>
         )}
       </div>
       <div style={{ marginLeft: 6, borderLeft: `2px solid ${prod ? "#D8C8F8" : "#CFCAC3"}`, paddingTop: 4 }}>{children}</div>

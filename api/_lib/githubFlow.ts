@@ -213,6 +213,50 @@ export async function touchFlow(sb: SupabaseClient, projectId: string, repo: str
   if (error) console.error("[github flow] changed_at", error.message);
 }
 
+// ── 環境の URL（KAIZEN202612-045）─────────────────────────────
+
+const ENV_URL_MAX = 2000;
+
+/**
+ * 登録する URL の形を確かめる。空なら登録を消す（url が空）。
+ * 画面でも同じことを確かめる（src/app/lib/githubFlow.ts の envUrlError）
+ */
+export function parseEnvUrl(raw: unknown): { url: string } | { error: string } {
+  const url = String(raw ?? "").trim();
+  if (!url) return { url: "" };
+  const bad = { error: "URL は http:// か https:// で始まる形で入力してください。" };
+  if (!/^https?:\/\//i.test(url) || /\s/.test(url)) return bad;
+  if (url.length > ENV_URL_MAX) return { error: `URL は ${ENV_URL_MAX} 文字までです。` };
+  try { return new URL(url).hostname ? { url } : bad; } catch { return bad; }
+}
+
+/**
+ * 登録した環境の URL（親のブランチ名 → URL）。
+ * 列がまだ無い（add_github_flow_env_urls_KAIZEN202612-045.sql の実行前）ときは null
+ */
+export async function loadEnvUrls(sb: SupabaseClient, projectId: string, repo: string): Promise<Record<string, string> | null> {
+  const { data, error } = await sb.from("github_flow_repos").select("env_urls")
+    .eq("project_id", projectId).eq("repo", repo).maybeSingle();
+  if (error) {
+    if (error.code !== "42703") console.error("[github flow] env_urls", error.message);
+    return null;
+  }
+  return Object.fromEntries(Object.entries((data as any)?.env_urls ?? {}).filter(([, u]) => typeof u === "string" && u)) as Record<string, string>;
+}
+
+/** 環境の URL を1つ書き換える。url が空なら登録を消す。目印も進めて、開いているほかの画面に知らせる */
+export async function saveEnvUrl(
+  sb: SupabaseClient, projectId: string, repo: string, current: Record<string, string>, branch: string, url: string,
+): Promise<{ envUrls: Record<string, string>; recordUrls: Record<string, string>; changedAt: string | null }> {
+  const envUrls = { ...current };
+  if (url) envUrls[branch] = url; else delete envUrls[branch];
+  const { data, error } = await sb.from("github_flow_repos").upsert(
+    { project_id: projectId, repo, env_urls: envUrls, changed_at: new Date().toISOString() }, { onConflict: "project_id,repo" })
+    .select("prod_help, changed_at").single();
+  if (error) throw new Error(error.message);
+  return { envUrls, recordUrls: (data as any)?.prod_help?.urls ?? {}, changedAt: (data as any)?.changed_at ?? null };
+}
+
 /** ブランチの中のチケット。まとめのブランチは、中の開発ブランチのチケット全部 */
 export function ticketIdsOf(rows: FlowRows, name: string): string[] {
   const b = rows.branches.find(x => x.name === name);

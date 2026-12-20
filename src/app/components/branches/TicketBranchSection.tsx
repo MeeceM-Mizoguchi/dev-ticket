@@ -1,7 +1,7 @@
 // チケット詳細の「ブランチ」（ENHA2-061-8）。どの開発ブランチで実装し、どの親のブランチまで入ったかを出す。
 // DB の記録が無いチケットでは GitHub を呼ばない。この欄の読み込みは、ほかの欄（子チケットなど）の表示を待たせない（BUG-04）。
-import { useEffect, useState, type ReactNode } from "react";
-import { GitBranch } from "lucide-react";
+import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { ExternalLink, GitBranch } from "lucide-react";
 import { useGithubAccess } from "@/app/hooks/useGithubAccess";
 import { reachesProd } from "@/app/lib/githubFlow";
 import { supabase } from "@/lib/supabase";
@@ -92,13 +92,21 @@ function RepoBranches({ projectId, repo, ticketId, fromParent }: { projectId: st
         <span style={{ fontSize: 11.5, color: C.sub }}>入っている親のブランチ</span>
         {flow.parents.map(b => {
           const inside = t.in.includes(b), prod = b === flow.prod.branch;
-          return (
-            <span key={b} data-in={inside ? b : undefined} title={inside ? `${b} に入っています` : `${b} には、まだ入っていません`} style={{
-              fontSize: 11.5, lineHeight: 1.6, fontFamily: MONO, padding: "1px 8px", borderRadius: 6,
-              border: `1px solid ${inside ? (prod ? C.prod : C.green) : C.line}`,
-              background: inside ? (prod ? C.prodBg : C.greenBg) : C.bg, color: inside ? C.text : C.sub,
-            }}>{inside ? "✓ " : ""}{prod ? "🚀 " : ""}{b}</span>
-          );
+          const url = flow.urls[b];
+          const state = inside ? `${b} に入っています` : `${b} には、まだ入っていません`;
+          const look: CSSProperties = {
+            fontSize: 11.5, lineHeight: 1.6, fontFamily: MONO, padding: "1px 8px", borderRadius: 6,
+            border: `1px solid ${inside ? (prod ? C.prod : C.green) : C.line}`,
+            background: inside ? (prod ? C.prodBg : C.greenBg) : C.bg, color: inside ? C.text : C.sub,
+          };
+          const label = <>{inside ? "✓ " : ""}{prod ? "🚀 " : ""}{b}</>;
+          // 環境の URL があれば、押すとその環境を開く
+          return url ? (
+            <a key={b} data-in={inside ? b : undefined} href={url} target="_blank" rel="noreferrer" title={`${state}。押すと環境を開きます（${url}）`}
+              style={{ ...look, display: "inline-flex", alignItems: "center", gap: 4, textDecoration: "none" }}>
+              <span>{label}</span><ExternalLink aria-hidden="true" style={{ width: 10, height: 10, color: C.blue, flexShrink: 0 }} />
+            </a>
+          ) : <span key={b} data-in={inside ? b : undefined} title={state} style={look}>{label}</span>;
         })}
       </div>
       {stopped.map(s => (
