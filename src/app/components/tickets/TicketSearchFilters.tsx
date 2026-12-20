@@ -96,7 +96,7 @@ function MultiSelect({
             }}>
             {options.length > 8 && (
               <div style={{ padding: "2px 4px 6px" }}>
-                <input autoFocus type="text" value={search} onChange={e => setSearch(e.target.value)} placeholder="絞り込み..."
+                <input autoFocus type="text" value={search} onChange={e => setSearch(e.target.value)} placeholder="絞り込み"
                   style={{ width: "100%", padding: "5px 8px", borderRadius: 6, border: "1px solid rgba(26,23,20,0.15)", fontSize: 11, outline: "none", boxSizing: "border-box", color: "#1A1714", background: "#FAFAF9" }} />
               </div>
             )}

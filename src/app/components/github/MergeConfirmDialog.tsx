@@ -16,6 +16,7 @@ import { celebrateMerge } from "@/app/components/github/MergeCelebration";
 import type {
   GithubPull, GithubMergeMethod, GithubMergePrecheckResult, GithubMergePrecheckRow,
 } from "@/app/types";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const METHODS: GithubMergeMethod[] = ["merge", "squash", "rebase"];
 
@@ -127,12 +128,12 @@ export function MergeConfirmDialog({ pull, repo, actorName, onClose, onPrecheck,
   };
 
   // コンフリクトの確認・マージそのもの・そのあとの画面の取り直しを分けて出す。
-  // 「マージ中...」だけだと、GitHub 側が終わっているのかどうかが分からない
+  // ボタンのぐるぐるだけだと、GitHub 側が終わっているのかどうかが分からない
   const steps: ProgressStep[] = [
     {
       key: "precheck",
       state: phase === "checking" ? "running" : "done",
-      text: phase === "checking" ? `#${pull.number} のコンフリクトを確認しています...` : `#${pull.number} のコンフリクトを確認しました`,
+      text: phase === "checking" ? `#${pull.number} のコンフリクトを確認しています` : `#${pull.number} のコンフリクトを確認しました`,
       hint: phase === "checking" ? "コンフリクトしている場合はマージしません" : undefined,
     },
     {
@@ -140,12 +141,12 @@ export function MergeConfirmDialog({ pull, repo, actorName, onClose, onPrecheck,
       state: phase === "checking" ? "pending" : phase === "merging" ? "running" : "done",
       text: phase === "checking"
         ? "マージの開始を待っています"
-        : phase === "merging" ? `#${pull.number} を ${pull.base} にマージしています...` : `#${pull.number} をマージしました`,
+        : phase === "merging" ? `#${pull.number} を ${pull.base} にマージしています` : `#${pull.number} をマージしました`,
     },
     {
       key: "refresh",
       state: phase === "refreshing" ? "running" : "pending",
-      text: phase === "refreshing" ? "画面を最新の状態にしています..." : "画面の更新を待っています",
+      text: phase === "refreshing" ? "画面を最新の状態にしています" : "画面の更新を待っています",
     },
   ];
 
@@ -156,12 +157,7 @@ export function MergeConfirmDialog({ pull, repo, actorName, onClose, onPrecheck,
         <button type="button" onClick={handleMerge} disabled={merging || hardBlocked || reasonMissing}
           title={hardBlocked ? "失敗しているチェックがあるためマージできません" : reasonMissing ? "続ける理由を入力してください" : undefined}
           style={{ padding: "9px 20px", background: (merging || hardBlocked || reasonMissing) ? "#9CA3AF" : "#1F2328", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: (merging || hardBlocked || reasonMissing) ? "not-allowed" : "pointer" }}>
-          {phase === "checking" ? "コンフリクト確認中..."
-            : phase === "merging" ? "マージ中..."
-              : phase === "refreshing" ? "画面を更新中..."
-                : needsReason ? "理由を添えてマージする"
-                  : precheck ? "もう一度確認してマージする"
-                    : "マージする"}
+          {needsReason ? "理由を添えてマージする" : precheck ? "もう一度確認してマージする" : "マージする"}{(phase === "checking" || phase === "merging" || phase === "refreshing") && <BtnSpinner />}
         </button>
       </>}>
       <div style={{ display: "flex", flexDirection: "column" as const, gap: 16 }}>

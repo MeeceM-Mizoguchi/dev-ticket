@@ -35,7 +35,7 @@ const RUN_STEPS = ["バックログ項目を作成", "添付ファイルを移�
 // moveTicketsToBacklog から知らされた「終わった段階」→ 次に進む段階の番号
 const NEXT_STEP: Record<MoveToBacklogStep, number> = { items: 1, attachments: 2, detach: 3 };
 
-/** 白い背景で見える緑のスピナー（BtnSpinner はボタン用の白） */
+/** 白い背景で見える緑のスピナー（BtnSpinner は置いた所の文字の色になる） */
 function ProgressSpinner() {
   return (
     <span style={{ display: "inline-block", width: 14, height: 14, flexShrink: 0, boxSizing: "border-box", border: "2px solid rgba(5,150,105,0.25)", borderTopColor: "#059669", borderRadius: "50%", animation: "pageloader-spin 0.75s linear infinite" }}>
@@ -196,7 +196,7 @@ export function MoveToBacklogDialog({
     return (
       <DialogShell title="バックログへ戻す" onClose={onClose} size="sm"
         footer={<BtnSecondary onClick={onClose}>キャンセル</BtnSecondary>}>
-        <ProgressRow state="current" label="移すチケットを確認しています..." />
+        <ProgressRow state="current" label="移すチケットを確認しています" />
       </DialogShell>
     );
   }
@@ -245,7 +245,7 @@ export function MoveToBacklogDialog({
           <BtnSecondary onClick={onClose} disabled={busy}>キャンセル</BtnSecondary>
           <button type="button" onClick={() => void run()} disabled={busy}
             style={{ padding: "9px 20px", background: busy ? "#9CA3AF" : (strongWarn ? "#DC2626" : "#059669"), color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: busy ? "not-allowed" : "pointer", display: "flex", alignItems: "center", gap: 6 }}>
-            {busy && <BtnSpinner />}{busy ? "移動中..." : "バックログへ戻す"}
+            バックログへ戻す{busy && <BtnSpinner inFlex />}
           </button>
         </>}>
         {busy ? (
@@ -303,7 +303,7 @@ export function MoveToBacklogDialog({
                     onBlur={() => { if (!newFolderName.trim()) cancelAddFolder(); }}
                     placeholder="フォルダ名を入力して Enter"
                     style={{ flex: 1, minWidth: 0, fontSize: 12, padding: "4px 0", border: "none", outline: "none", background: "transparent", color: "#1A1714" }} />
-                  {creatingFolder && <BtnSpinner />}
+                  {creatingFolder && <ProgressSpinner />}
                 </div>
               ),
             } : undefined}

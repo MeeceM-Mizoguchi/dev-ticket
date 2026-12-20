@@ -5,6 +5,7 @@ import { GoogleGLogo } from "@/app/components/files/GoogleGLogo";
 import { useToast } from "@/app/contexts/ToastContext";
 import { startGoogleOAuth } from "@/app/lib/googleDrive";
 import { useGoogleAccountLink } from "@/app/hooks/useGoogleAccountLink";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 /**
  * Googleファイルを開く前の確認（BRU17-028）。
@@ -60,7 +61,7 @@ export function useGoogleLinkGate(opts?: { zIndex?: number }) {
         <button type="button" onClick={() => { void handleLink(); }} disabled={starting}
           style={{ padding: "9px 20px", background: starting ? "#9CA3AF" : "#059669", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: starting ? "not-allowed" : "pointer", display: "flex", alignItems: "center", gap: 7 }}>
           <span style={{ display: "flex", background: "#fff", borderRadius: 4, padding: 2 }}><GoogleGLogo size={12} /></span>
-          {starting ? "Googleへ移動しています..." : "紐づける"}
+          紐づける{starting && <BtnSpinner inFlex />}
         </button>
       </>}>
       <p style={{ fontSize: 14, color: "#1A1714", lineHeight: 1.7, margin: 0 }}>

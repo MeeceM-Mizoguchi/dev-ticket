@@ -43,7 +43,7 @@ function PendingRow({ m }: { m: CallMember }) {
       <div style={{ flex: 1, minWidth: 0 }}>
         <div style={{ fontSize: 13, fontWeight: 600, color: "#1A1714", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{m.name}</div>
         <div style={{ fontSize: 10.5, color: "#A09790", display: "flex", alignItems: "center", gap: 4 }}>
-          <Loader2 style={{ width: 10, height: 10, animation: "callSpin 1s linear infinite" }} /> 呼び出し中…
+          <Loader2 style={{ width: 10, height: 10, animation: "callSpin 1s linear infinite" }} /> 呼び出し中
         </div>
       </div>
     </div>
@@ -84,7 +84,7 @@ function ParticipantRow({ p, isSelf }: { p: Participant; isSelf: boolean }) {
           {p.name}{isSelf && <span style={{ color: "#A09790", fontWeight: 500 }}>（あなた）</span>}
         </div>
         <div style={{ fontSize: 10.5, color: connecting ? "#D97706" : "#059669", display: "flex", alignItems: "center", gap: 4 }}>
-          {connecting ? (<><Loader2 style={{ width: 10, height: 10, animation: "callSpin 1s linear infinite" }} /> 接続中…</>)
+          {connecting ? (<><Loader2 style={{ width: 10, height: 10, animation: "callSpin 1s linear infinite" }} /> 接続中</>)
             : isSelf ? "接続済み" : p.speaking ? "発話中" : "接続済み"}
         </div>
       </div>
@@ -172,7 +172,7 @@ export function CallWidget() {
 
   const others = call.participants.filter((p) => p.connState !== "self");
   const self = call.participants.find((p) => p.connState === "self");
-  const title = call.status === "outgoing" ? "呼び出し中…" : "通話中";
+  const title = call.status === "outgoing" ? "呼び出し中" : "通話中";
 
   // 画面共有ボタンの状態
   const iAmSharing = !!screenShare?.isSelf;
@@ -249,7 +249,7 @@ export function CallWidget() {
         {others.map((p) => <ParticipantRow key={p.id} p={p} isSelf={false} />)}
         {call.pending.map((m) => <PendingRow key={m.id} m={m} />)}
         {call.status === "outgoing" && others.length === 0 && (
-          <div style={{ padding: "8px 4px", fontSize: 11.5, color: "#A09790" }}>相手の応答を待っています…</div>
+          <div style={{ padding: "8px 4px", fontSize: 11.5, color: "#A09790" }}>相手の応答を待っています</div>
         )}
       </div>
 

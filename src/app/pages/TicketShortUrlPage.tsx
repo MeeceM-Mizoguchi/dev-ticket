@@ -74,7 +74,7 @@ export function TicketShortUrlPage() {
     <div style={{ display: "flex", alignItems: "center", justifyContent: "center", minHeight: "70vh", padding: 24 }}>
       <div style={{ textAlign: "center", color: "#A09790", fontSize: 13 }}>
         <div style={{ width: 32, height: 32, border: "3px solid #059669", borderTopColor: "transparent", borderRadius: "50%", margin: "0 auto 16px", animation: "spin 0.8s linear infinite" }} />
-        チケットを読み込み中...
+        チケットを読み込み中
         <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
       </div>
     </div>

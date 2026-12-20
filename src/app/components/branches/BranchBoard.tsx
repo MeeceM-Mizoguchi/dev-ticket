@@ -61,7 +61,7 @@ export function BranchBoard(props: BranchBoardProps) {
   }, [projectId]);
 
   if (error) return <Notice tone="red">リポジトリを読み込めませんでした（{error}）。</Notice>;
-  if (!repos) return <Loading text="リポジトリを読み込んでいます…" />;
+  if (!repos) return <Loading text="リポジトリを読み込んでいます" />;
   const repo = (repos.find(r => r.repoFullName === repoSel) ?? mainRepoOf(repos))?.repoFullName ?? null;
   if (!repo) {
     return <Empty>このプロジェクトには、GitHub のリポジトリが登録されていません。登録すると、ブランチの流れをここで見られます。</Empty>;
@@ -164,7 +164,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
         {card(header)}
         {status === "unavailable" ? <Empty>ブランチ管理の準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。</Empty>
           : status === "error" ? <Notice tone="red">ブランチを読み込めませんでした（{error}）。</Notice>
-            : <Loading text="GitHub からブランチを読み込んでいます…" />}
+            : <Loading text="GitHub からブランチを読み込んでいます" />}
       </div>
     );
   }

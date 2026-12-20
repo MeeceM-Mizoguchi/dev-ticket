@@ -135,8 +135,8 @@ export function MemberEditDialog({ member, onClose, onSaved }: { member: Member;
     <DialogShell title="メンバー編集" onClose={onClose}
       footer={<>
         <BtnSecondary onClick={onClose}>キャンセル</BtnSecondary>
-        <BtnPrimary onClick={handleSave} disabled={!canSave}>
-          {saving ? "保存中..." : rolesLoaded ? "保存する" : "読み込み中..."}
+        <BtnPrimary onClick={handleSave} loading={!canSave}>
+          保存する
         </BtnPrimary>
       </>}>
       <FieldInput label="名前" value={name} onChange={setName} required style={{ marginBottom: 16 }} />
@@ -150,7 +150,7 @@ export function MemberEditDialog({ member, onClose, onSaved }: { member: Member;
           value={role}
           options={
             !rolesLoaded
-              ? [{ value: member.role, label: "読み込み中..." }]
+              ? [{ value: member.role, label: "読み込み中" }]
               : visibleRoles.map(r => ({ value: r.name, label: r.label }))
           }
           onChange={v => setRole(v)}

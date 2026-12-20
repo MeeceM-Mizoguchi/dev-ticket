@@ -19,6 +19,7 @@ import { StepProgressPanel, type ProgressStep } from "@/app/components/shared/St
 import { createPull, fetchBranches, GithubApiError } from "@/app/lib/github";
 import { inputCls, labelCls } from "@/app/lib/helpers";
 import type { GithubBranch } from "@/app/types";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const BLACK = "#1F2328";
 /**
@@ -276,18 +277,18 @@ export function CreatePullDialog({ projectId, projectSlug, repo, branches, defau
 
   /**
    * 作成中の進捗。作成そのものと、呼び出し元の一覧の取り直しの2段階を出す。
-   * どちらも数秒かかることがあり、ボタンの「作成中...」だけだと何を待っているのか分からない
+   * どちらも数秒かかることがあり、ボタンのぐるぐるだけだと何を待っているのか分からない
    */
   const steps: ProgressStep[] = [
     {
       key: "create",
       state: phase === "creating" ? "running" : "done",
-      text: phase === "creating" ? "プルリクエストを作成しています..." : "プルリクエストを作成しました",
+      text: phase === "creating" ? "プルリクエストを作成しています" : "プルリクエストを作成しました",
     },
     {
       key: "refresh",
       state: phase === "creating" ? "pending" : "running",
-      text: phase === "creating" ? "画面の更新を待っています" : "画面を最新の状態にしています...",
+      text: phase === "creating" ? "画面の更新を待っています" : "画面を最新の状態にしています",
     },
   ];
 
@@ -322,7 +323,7 @@ export function CreatePullDialog({ projectId, projectSlug, repo, branches, defau
         <BtnSecondary onClick={onClose} disabled={busy}>キャンセル</BtnSecondary>
         <button type="button" onClick={handleCreate} disabled={!canCreate}
           style={{ padding: "9px 20px", background: canCreate ? BLACK : "#E5E7EB", color: canCreate ? "#fff" : "#9CA3AF", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: canCreate ? "pointer" : "not-allowed" }}>
-          {phase === "creating" ? "作成中..." : phase === "refreshing" ? "一覧を更新中..." : draft ? "Draft で作成する" : "作成する"}
+          {draft ? "Draft で作成する" : "作成する"}{(phase === "creating" || phase === "refreshing") && <BtnSpinner />}
         </button>
       </>}>
       <div style={{ display: "flex", flexDirection: "column" as const, gap: 16 }}>
@@ -380,7 +381,7 @@ export function CreatePullDialog({ projectId, projectSlug, repo, branches, defau
             {watchOff
               ? "新しいブランチの自動確認を止めています。更新すると再開します"
               : checking
-                ? "新しいブランチを確認しています..."
+                ? "新しいブランチを確認しています"
                 : `新しいブランチを自動で確認しています（最終確認 ${new Date(checkedAt).toLocaleTimeString("ja-JP")}）`}
           </p>
           <button type="button" onClick={manualRefresh} disabled={checking}

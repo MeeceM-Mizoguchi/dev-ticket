@@ -47,7 +47,7 @@ export function LinkPullDialog({ pulls, wbsKey, repos, isLinked, linking, busy, 
       {!pulls ? (
         <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: "28px 0" }}>
           <Loader2 style={{ width: 16, height: 16, color: "#0284C7", animation: "lpd-spin 1s linear infinite" }} />
-          <span style={{ fontSize: 13, color: "#6B6458" }}>オープンなプルリクエストを読み込んでいます...</span>
+          <span style={{ fontSize: 13, color: "#6B6458" }}>オープンなプルリクエストを読み込んでいます</span>
         </div>
       ) : pulls.length === 0 ? (
         <p style={{ fontSize: 13, color: "#8A837B", padding: "20px 0", textAlign: "center" as const }}>オープンなプルリクエストはありません。</p>
@@ -73,7 +73,7 @@ export function LinkPullDialog({ pulls, wbsKey, repos, isLinked, linking, busy, 
                     <span style={{ fontSize: 11, fontWeight: 700, color: "#8A837B", fontFamily: "var(--font-mono)", flexShrink: 0 }}>#{p.number}</span>
                     <span style={{ flex: 1, minWidth: 0, fontSize: 12, color: "#1A1714", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{p.title}</span>
                     {linkingThis ? (
-                      <span style={{ fontSize: 10, fontWeight: 700, color: "#0284C7", flexShrink: 0 }}>紐付け中...</span>
+                      <span style={{ fontSize: 10, fontWeight: 700, color: "#0284C7", flexShrink: 0 }}>紐付け中</span>
                     ) : (
                       <>
                         {wbsKey && p.detectedWbs.includes(wbsKey) && (

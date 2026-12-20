@@ -13,7 +13,7 @@ import { useToast } from "@/app/contexts/ToastContext";
 import { mapProject } from "@/app/lib/mappers";
 import { ProjectSubNav } from "@/app/components/layout/ProjectSubNav";
 import { NotFoundView, projectAccessView } from "@/app/components/shared/NotFoundView";
-import { PageLoader } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, PageLoader } from "@/app/components/shared/PageLoader";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
 import { PullRequestList, Empty } from "@/app/components/github/PullRequestList";
 import { MergeConfirmDialog } from "@/app/components/github/MergeConfirmDialog";
@@ -545,7 +545,7 @@ export function GithubPage() {
         {/* 🌟 BRU13-047: タブ(ProjectSubNav)は固定幅。幅が足りない時はこの見出し側が先に縮む */}
         <div style={{ minWidth: 0 }}>
           <h1 style={{ fontSize: 20, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.02em", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>GitHub</h1>
-          <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{project?.name ?? "..."}</p>
+          <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{project?.name ?? <BtnSpinner size={11} inFlex />}</p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
           <ProjectSubNav projectSlug={projectSlug ?? project?.slug ?? ""} active="github" marginBottom={0} />
@@ -574,7 +574,7 @@ export function GithubPage() {
   if (loading || !project) return (
     <div style={{ padding: "24px 24px 40px", minWidth: 900 }}>
       {pageHead}
-      <PageLoader label="読み込み中..." />
+      <PageLoader />
     </div>
   );
 
@@ -583,7 +583,7 @@ export function GithubPage() {
       {pageHead}
 
       {access.loading ? (
-        <PageLoader label="読み込み中..." />
+        <PageLoader />
       ) : !access.linked ? (
         isManager ? <UnlinkedAdmin onOpenSettings={() => navigate("/admin-settings?tab=github")} /> : <UnlinkedMember />
       ) : (
@@ -627,7 +627,7 @@ export function GithubPage() {
                 {fetchedAt && <span style={{ fontSize: 11, color: "#B0A9A4" }}>{relativeTime(fetchedAt)}に取得</span>}
                 <button onClick={handleRefresh} disabled={fetching}
                   style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 12px", fontSize: 12, fontWeight: 600, borderRadius: 8, border: "1px solid rgba(26,23,20,0.14)", background: "#FFF", color: "#4B4540", cursor: fetching ? "default" : "pointer", opacity: fetching ? 0.6 : 1 }}>
-                  <RefreshCw style={{ width: 11, height: 11 }} />{fetching ? "更新中..." : "更新"}
+                  <RefreshCw style={{ width: 11, height: 11 }} />更新{fetching && <BtnSpinner inFlex />}
                 </button>
               </div>
             </div>
@@ -651,7 +651,7 @@ export function GithubPage() {
                   title={writeBlock ? writeBlock.message : isAllRepos ? "作るリポジトリを上で選ぶと作成できます" : undefined}
                   style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "7px 16px", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "none", background: preparingCreate || writeBlock || isAllRepos ? "#9CA3AF" : BLACK, color: "#FFF", cursor: preparingCreate || writeBlock || isAllRepos ? "not-allowed" : "pointer", whiteSpace: "nowrap" as const }}>
                   <GitPullRequest style={{ width: 13, height: 13 }} />
-                  {preparingCreate ? "準備中..." : "プルリクエストを作成"}
+                  プルリクエストを作成{preparingCreate && <BtnSpinner inFlex />}
                 </button>
               )}
 
@@ -659,7 +659,7 @@ export function GithubPage() {
                 <button onClick={openCreateBranch} disabled={preparingBranch}
                   style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "7px 16px", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "none", background: preparingBranch ? "#9CA3AF" : BLACK, color: "#FFF", cursor: preparingBranch ? "not-allowed" : "pointer", whiteSpace: "nowrap" as const }}>
                   <GitBranch style={{ width: 13, height: 13 }} />
-                  {preparingBranch ? "準備中..." : "ブランチを作成"}
+                  ブランチを作成{preparingBranch && <BtnSpinner inFlex />}
                 </button>
               )}
             </div>
@@ -672,7 +672,7 @@ export function GithubPage() {
           )}
 
           {fetching && !loadedTabs[tab] ? (
-            <PageLoader label="GitHubから取得中..." />
+            <PageLoader label="GitHubから取得中" />
           ) : tab === "pulls" ? (
             <>
               {/* 権限が足りないと、閲覧はできるのにマージだけが必ず失敗する。

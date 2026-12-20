@@ -180,7 +180,7 @@ export function ProjectTimelineModal({ project, onClose }: { project: Project; o
         {/* チャート */}
         {showSpinner ? (
           <div style={{ flex: 1, minHeight: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
-            <PageLoader label="プロジェクト推移を読み込み中..." />
+            <PageLoader label="プロジェクト推移を読み込み中" />
           </div>
         ) : (
           <ProjectTimelineChart project={project} sprints={sprints} scale={scale} year={year} focusNonce={focusNonce} overallProgress={summary.progress} />

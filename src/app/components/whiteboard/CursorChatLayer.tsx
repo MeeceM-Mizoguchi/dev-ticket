@@ -124,7 +124,7 @@ export function CursorChatLayer({ api, containerRef, remoteChats, setChat, canEd
             onChange={(e) => onInput(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Escape") close(); }}
             onBlur={close}
-            placeholder="メッセージを入力…"
+            placeholder="メッセージを入力"
             rows={1}
             style={{
               width: 220, padding: "6px 12px", fontSize: 13, lineHeight: 1.4, color: "#fff",

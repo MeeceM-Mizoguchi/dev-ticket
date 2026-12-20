@@ -19,6 +19,7 @@ import { Avatar } from "@/app/components/shared/Avatar";
 import { formatPersonDays } from "@/app/lib/helpers";
 import { parseHoursInput } from "@/app/lib/handover";
 import { submitOnEnter, submitOnModEnter } from "@/app/lib/submitKey";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 export interface HandoverResult {
   /** 元担当の実績（時間）。自動按分値のままなら null を入れて自動追随させる */
@@ -95,7 +96,7 @@ export function HandoverDialog({
           <BtnSecondary onClick={onClose} disabled={saving}>キャンセル</BtnSecondary>
           <button type="button" onClick={handleConfirm} disabled={saving || invalid}
             style={{ padding: "9px 20px", background: saving || invalid ? "rgba(5,150,105,0.35)" : "#059669", color: "#FFFFFF", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: saving || invalid ? "not-allowed" : "pointer", boxShadow: saving || invalid ? "none" : "0 4px 14px rgba(5,150,105,0.28)", transition: "all 0.15s" }}>
-            {saving ? "引き継ぎ中..." : "引き継ぐ"}
+            引き継ぐ{saving && <BtnSpinner />}
           </button>
         </>
       }>

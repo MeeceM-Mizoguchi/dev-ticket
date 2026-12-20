@@ -13,6 +13,7 @@ import type { Skill, SkillLayer } from "@/app/types";
 import { SKILL_LAYERS } from "@/app/lib/skills";
 import { fetchSkills, createSkill, deleteSkill, runSkillAnalysis } from "@/app/lib/skillsApi";
 import { useToast } from "@/app/contexts/ToastContext";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 export function SkillMasterDialog({ orgId, onClose, onChanged }: {
   orgId: string;
@@ -99,8 +100,8 @@ export function SkillMasterDialog({ orgId, onClose, onChanged }: {
             <button onClick={reanalyze} disabled={reanalyzing}
               title="次の深夜3時を待たずに、実績からスキルを再分析します"
               style={{ display: "flex", alignItems: "center", gap: 5, padding: "7px 12px", fontSize: 11.5, fontWeight: 600, borderRadius: 8, border: "1px solid rgba(5,150,105,0.3)", background: "#ECFDF5", color: "#059669", cursor: reanalyzing ? "not-allowed" : "pointer" }}>
-              <RefreshCw style={{ width: 12, height: 12, animation: reanalyzing ? "spin 1s linear infinite" : "none" }} />
-              {reanalyzing ? "分析中..." : "今すぐ再分析"}
+              <RefreshCw style={{ width: 12, height: 12 }} />
+              今すぐ再分析{reanalyzing && <BtnSpinner inFlex />}
             </button>
             <button onClick={onClose} style={{ background: "transparent", border: "none", cursor: "pointer", color: "#B0A9A4", padding: 4 }}>
               <X style={{ width: 18, height: 18 }} />
@@ -110,7 +111,7 @@ export function SkillMasterDialog({ orgId, onClose, onChanged }: {
 
         <div style={{ flex: 1, overflowY: "auto", padding: "16px 22px" }}>
           {loading ? (
-            <p style={{ fontSize: 12, color: "#A09790", textAlign: "center", padding: "40px 0" }}>読み込み中...</p>
+            <p style={{ fontSize: 12, color: "#A09790", textAlign: "center", padding: "40px 0" }}><InlineLoading /></p>
           ) : (
             SKILL_LAYERS.map(l => {
               const rows = skills.filter(s => s.layer === l.key);

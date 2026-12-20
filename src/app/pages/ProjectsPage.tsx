@@ -22,7 +22,7 @@ import { ProjectSettingsDialog } from "@/app/components/projects/ProjectSettings
 import { ProjectTimelineModal } from "@/app/components/projects/ProjectTimelineModal";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { PlanTooltip } from "@/app/components/shared/PlanTooltip";
-import { PageLoader } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, PageLoader } from "@/app/components/shared/PageLoader";
 import { rememberProjectArchive } from "@/app/lib/projectArchive";
 
 const CACHE_STATUS_KEY = "projects_page_status_filter";
@@ -326,7 +326,7 @@ export function ProjectsPage() {
       <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 20, flexWrap: "wrap" }}>
         <div style={{ position: "relative" }}>
           <Search style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", width: 13, height: 13, color: "#B0A9A4" }} />
-          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="名前、クライアントで検索..."
+          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="名前、クライアントで検索"
             style={{ background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.10)", borderRadius: 9, padding: "8px 12px 8px 30px", fontSize: 12, color: "#1A1714", outline: "none", width: 240 }} />
         </div>
 
@@ -387,7 +387,7 @@ export function ProjectsPage() {
                 {/* 検索窓領域 */}
                 <div style={{ position: "relative", marginBottom: "4px", padding: "2px" }} onClick={e => e.stopPropagation()}>
                   <Search style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", width: 11, height: 11, color: "#B0A9A4" }} />
-                  <input value={tagSearchQuery} onChange={e => setTagSearchQuery(e.target.value)} placeholder="タグ名で絞り込み..."
+                  <input value={tagSearchQuery} onChange={e => setTagSearchQuery(e.target.value)} placeholder="タグ名で絞り込み"
                     style={{ width: "100%", background: "#F4F5F6", border: "1px solid rgba(26,23,20,0.06)", borderRadius: 6, padding: "5px 8px 5px 24px", fontSize: 11, color: "#1A1714", outline: "none" }} />
                   {tagSearchQuery && <X onClick={() => setTagSearchQuery("")} style={{ position: "absolute", right: 10, top: "50%", transform: "translateY(-50%)", width: 11, height: 11, color: "#B0A9A4", cursor: "pointer" }} />}
                 </div>
@@ -464,7 +464,7 @@ export function ProjectsPage() {
       )}
 
       {loading ? (
-        <PageLoader label="プロジェクトを読み込み中..." />
+        <PageLoader label="プロジェクトを読み込み中" />
       ) : filtered.length === 0 ? (
         <div style={{ textAlign: "center", padding: "80px 0" }}>
           <div style={{ width: 56, height: 56, background: "#F4F5F6", borderRadius: 16, display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 16px" }}>
@@ -720,7 +720,7 @@ function ProjectTagsEditDialog({ project, allTags, onClose, onUpdated }: { proje
           </button>
           <button type="button" onClick={handleSaveTags} disabled={saving}
             style={{ padding: "8px 16px", fontSize: "12px", fontWeight: 600, color: "#FFFFFF", background: saving ? "#9CA3AF" : "#059669", border: "none", borderRadius: "8px", cursor: saving ? "not-allowed" : "pointer", boxShadow: "0 2px 4px rgba(5,150,105,0.2)" }}>
-            {saving ? "保存中..." : "変更を保存"}
+            変更を保存{saving && <BtnSpinner />}
           </button>
         </div>
       </div>

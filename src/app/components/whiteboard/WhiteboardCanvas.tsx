@@ -60,6 +60,7 @@ import { HelpButton } from "./HelpButton";
 import { FullscreenButton } from "./FullscreenButton";
 import { PrivateBadge } from "./PrivateBadge";
 import { useOverlayWheel } from "./useOverlayWheel";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 // Excalidraw標準のハンバーガーメニュー/ヘルプ(?)/コラボボタンを非表示にする
 // （メニューは自前、ヘルプは右上アイコンに一本化、コラボは独自Yjs同期を使うため不要）
@@ -1453,7 +1454,7 @@ export default function WhiteboardCanvas({
           “初回だけ空表示・リロードで表示”になるレースを防ぐ（BRU5-045）。 */}
       {!docLoaded ? (
         <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "100%", color: "#A09790", fontSize: 13 }}>
-          ホワイトボードを読み込み中…
+          <InlineLoading label="ホワイトボードを読み込み中" />
         </div>
       ) : (
       <Excalidraw

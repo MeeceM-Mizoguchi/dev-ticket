@@ -54,8 +54,8 @@ export function FolderNameDialog({
       footer={
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
           <BtnSecondary onClick={onClose} disabled={saving}>キャンセル</BtnSecondary>
-          <BtnPrimary onClick={() => void submit()} disabled={saving || !name.trim()}>
-            {saving ? "保存中..." : mode === "create" ? "作成する" : "変更する"}
+          <BtnPrimary onClick={() => void submit()} disabled={!name.trim()} loading={saving}>
+            {mode === "create" ? "作成する" : "変更する"}
           </BtnPrimary>
         </div>
       }

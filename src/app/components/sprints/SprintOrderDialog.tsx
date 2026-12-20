@@ -130,7 +130,7 @@ export function SprintOrderDialog({ sprints, onClose, onSave }: {
           footer={
             <>
               <BtnSecondary onClick={() => setShowScope(false)} disabled={saving}>戻る</BtnSecondary>
-              <BtnPrimary onClick={handleSave} disabled={!scope || saving}>{saving ? "保存中..." : "保存する"}</BtnPrimary>
+              <BtnPrimary onClick={handleSave} disabled={!scope} loading={saving}>保存する</BtnPrimary>
             </>
           }
         >

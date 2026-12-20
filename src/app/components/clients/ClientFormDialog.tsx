@@ -45,7 +45,7 @@ export function ClientFormDialog({ client, onClose, onSaved }: { client?: Client
 
   return (
     <DialogShell title={isEdit ? "クライアント編集" : "新規クライアント追加"} onClose={onClose}
-      footer={<><BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave}>{saving ? "保存中..." : "保存する"}</BtnPrimary></>}>
+      footer={<><BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave} loading={saving}>保存する</BtnPrimary></>}>
       <FieldInput label="会社名" placeholder="例: 株式会社サンプル" required value={name} onChange={setName} />
       <FieldInput label="業界" placeholder="例: IT・通信" value={industry} onChange={setIndustry} />
       <FieldInput label="メールアドレス" placeholder="例: info@example.com" value={email} onChange={setEmail} />

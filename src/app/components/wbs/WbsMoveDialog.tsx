@@ -85,7 +85,7 @@ export function WbsMoveDialog({ rows, items, checkedIds, onSubmit, onClose }: {
       onClose={saving ? () => {} : onClose} busy={saving}
       footer={<>
         <BtnSecondary onClick={onClose} disabled={saving}>キャンセル</BtnSecondary>
-        <BtnPrimary onClick={handleSubmit} disabled={!canSubmit} loading={saving}>{saving ? "移動中..." : "移動する"}</BtnPrimary>
+        <BtnPrimary onClick={handleSubmit} disabled={!canSubmit} loading={saving}>移動する</BtnPrimary>
       </>}>
       {mixed ? (
         <p style={{ fontSize: 12, color: "#B45309", background: "#FFFBEB", border: "1px solid #FDE68A", borderRadius: 8, padding: "10px 12px", lineHeight: 1.7 }}>

@@ -4,6 +4,7 @@ import { Ticket, AlertTriangle, ArrowRight } from "lucide-react";
 import type { EmailOtpType } from "@supabase/supabase-js";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { FieldInput } from "@/app/components/shared/FieldInput";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 type Phase = "loading" | "verify" | "form" | "error";
 
@@ -97,7 +98,7 @@ export function AcceptInvitePage() {
         <div style={{ width:38, height:38, borderRadius:11, background:"linear-gradient(145deg,#34D399,#059669)", display:"flex", alignItems:"center", justifyContent:"center", margin:"0 auto 12px", boxShadow:"0 4px 12px rgba(5,150,105,0.35)" }}>
           <Ticket style={{ width:17, height:17, color:"#fff" }} />
         </div>
-        <p style={{ fontSize:12, color:"#A09790" }}>招待を確認中...</p>
+        <p style={{ fontSize:12, color:"#A09790" }}><InlineLoading label="招待を確認中" /></p>
       </div>
     </div>
   );
@@ -124,9 +125,7 @@ export function AcceptInvitePage() {
         <p style={{ fontSize:13, color:"#78716C", lineHeight:1.7, margin:"0 0 20px" }}>下のボタンを押して招待を受け、パスワードを設定してください。</p>
         <button type="button" onClick={handleVerify} disabled={verifying}
           className="w-full bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold py-3 px-4 rounded-xl transition-colors text-sm flex items-center justify-center gap-2 shadow-sm shadow-emerald-200">
-          {verifying
-            ? <><div className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />確認中...</>
-            : <>招待を受けて続ける <ArrowRight className="w-4 h-4" /></>}
+          招待を受けて続ける {verifying ? <BtnSpinner size={16} inFlex /> : <ArrowRight className="w-4 h-4" />}
         </button>
       </div>
     </div>
@@ -166,9 +165,7 @@ export function AcceptInvitePage() {
               <FieldInput label="パスワード（確認）" type="password" placeholder="もう一度入力" value={confirm} onChange={setConfirm} />
               <button type="submit" disabled={loading}
                 className="w-full bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold py-3 px-4 rounded-xl transition-colors text-sm flex items-center justify-center gap-2 shadow-sm shadow-emerald-200 mt-1">
-                {loading
-                  ? <><div className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />設定中...</>
-                  : <>パスワードを設定 <ArrowRight className="w-4 h-4" /></>}
+                パスワードを設定 {loading ? <BtnSpinner size={16} inFlex /> : <ArrowRight className="w-4 h-4" />}
               </button>
             </form>
           </div>

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   X, FileText, Upload, Copy, Sparkles, ChevronDown, ChevronRight,
-  AlertTriangle, CornerDownRight, Loader2, Plus, ClipboardPaste,
+  AlertTriangle, CornerDownRight, Plus, ClipboardPaste,
 } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { PROJECTS, MEMBERS } from "@/app/data/mock";
@@ -15,6 +15,7 @@ import { mdTextToTickets, flattenTickets, countTickets } from "@/app/lib/mdTicke
 import { MD_TICKET_TEMPLATE, MD_CHILD_TICKET_TEMPLATE, buildMdTicketPrompt } from "@/app/lib/mdTickets/template";
 import type { ParsedTicket, ParseWarning } from "@/app/lib/mdTickets/types";
 import { insertBulkTickets, type BulkInsertTicket } from "@/app/lib/bulkTicketInsert";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const PRIORITY_STYLES: Record<string, { label: string; color: string; bg: string }> = {
   high:   { label: "高", color: "#DC2626", bg: "#FEF2F2" },
@@ -765,8 +766,7 @@ export function MdBulkCreateDialog({
                   boxShadow: (saving || selectedCount === 0) ? "none" : "0 2px 8px rgba(5,150,105,0.25)",
                 }}
               >
-                {saving && <Loader2 style={{ width: 13, height: 13, animation: "md-bulk-spin 1s linear infinite" }} />}
-                {saving ? "作成中..." : isChildMode ? `子チケットにする (${selectedCount}件)` : `チケット化する (${selectedCount}件)`}
+                {isChildMode ? `子チケットにする (${selectedCount}件)` : `チケット化する (${selectedCount}件)`}{saving && <BtnSpinner inFlex />}
               </button>
             </div>
           </>

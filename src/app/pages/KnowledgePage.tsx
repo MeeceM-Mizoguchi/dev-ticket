@@ -47,6 +47,7 @@ import { outlineFromMarkdown, flattenOutline, resolveSection, type OutlineNode }
 import { submitOnModEnter } from "@/app/lib/submitKey";
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const PHASE_LABEL: Record<KnowledgeImportProgress["phase"], string> = {
   reading: "読み込み中", chunking: "分割中", saving: "保存中",
@@ -807,7 +808,7 @@ export function KnowledgePage() {
         <div style={{ minWidth: 0 }}>
           <h1 style={{ fontSize: 20, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.02em", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>ナレッジノート</h1>
           <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-            {project ? `${project.name} · 資料 ${docs.length} 件 · フォルダ ${folders.length} 件` : "..."}
+            {project ? `${project.name} · 資料 ${docs.length} 件 · フォルダ ${folders.length} 件` : <BtnSpinner size={11} inFlex />}
           </p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
@@ -1059,7 +1060,7 @@ export function KnowledgePage() {
             {loading ? (
               // 「資料がありません」を一瞬見せてから一覧に置き換わる方がちらついて見える
               <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 7, padding: "26px 10px", color: "#C4BDB6", fontSize: 12 }}>
-                <Loader2 style={{ width: 13, height: 13, animation: "spin 1s linear infinite" }} />読み込み中...
+                <Loader2 style={{ width: 13, height: 13, animation: "spin 1s linear infinite" }} />読み込み中
               </div>
             ) : docs.length === 0 && folders.length === 0 ? (
               <div style={{ textAlign: "center", padding: "26px 10px", color: "#A09790" }}>
@@ -1218,7 +1219,7 @@ export function KnowledgePage() {
               disabled={searching || !query.trim()}
               style={{ padding: "9px 16px", background: searching || !query.trim() ? "#D9D5D2" : "#059669", color: "#fff", fontSize: 12.5, fontWeight: 600, borderRadius: 9, border: "none", cursor: searching || !query.trim() ? "default" : "pointer", whiteSpace: "nowrap" }}
             >
-              {searching ? "検索中..." : "検索"}
+              検索{searching && <BtnSpinner />}
             </button>
           </div>
 
@@ -1490,7 +1491,7 @@ export function KnowledgePage() {
       {modelProgress !== null && modelProgress < 100 && !progress && (
         <div style={{ position: "fixed", right: 20, bottom: 20, background: "#fff", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 10, padding: "9px 14px", fontSize: 11.5, color: "#6B6458", display: "flex", alignItems: "center", gap: 7, boxShadow: "0 4px 16px rgba(0,0,0,0.08)", zIndex: 500 }}>
           <Loader2 style={{ width: 12, height: 12, animation: "spin 1s linear infinite" }} />
-          検索の準備中… {Math.round(modelProgress)}%（初回のみ）
+          検索の準備中 {Math.round(modelProgress)}%（初回のみ）
         </div>
       )}
 

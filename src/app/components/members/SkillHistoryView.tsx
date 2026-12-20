@@ -7,6 +7,7 @@ import { Sparkles, User, RotateCcw, Flag, Undo2 } from "lucide-react";
 import type { Skill, SkillUpdateKind, MemberSkillChange } from "@/app/types";
 import type { SkillHistoryEntry } from "@/app/lib/skillsApi";
 import { layerMeta } from "@/app/lib/skills";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 const KIND_META: Record<SkillUpdateKind, { label: string; color: string; bg: string; Icon: typeof Sparkles }> = {
   seed:    { label: "初期",  color: "#6B7280", bg: "#F3F4F6", Icon: Flag },
@@ -77,7 +78,7 @@ export function SkillHistoryView({ entries, skills, memberNameById, loading, onR
   const skillById = new Map(skills.map(s => [s.id, s]));
 
   if (loading) {
-    return <p style={{ fontSize: 12, color: "#A09790", textAlign: "center", padding: "40px 0" }}>読み込み中...</p>;
+    return <p style={{ fontSize: 12, color: "#A09790", textAlign: "center", padding: "40px 0" }}><InlineLoading /></p>;
   }
   if (entries.length === 0) {
     return (

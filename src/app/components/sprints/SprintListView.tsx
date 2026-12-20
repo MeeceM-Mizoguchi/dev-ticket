@@ -682,7 +682,7 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
           <span className="loading-dot" />
           <span className="loading-dot" />
         </div>
-        <span style={{ fontSize: 12, color: "#A09790", fontWeight: 500 }}>スプリントデータを読み込んでいます...</span>
+        <span style={{ fontSize: 12, color: "#A09790", fontWeight: 500 }}>スプリントデータを読み込んでいます</span>
         <div className="loading-bar-track" style={{ flex: 1, height: 5 }}>
           <div className="loading-bar-fill" />
         </div>

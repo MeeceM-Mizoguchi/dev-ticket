@@ -123,8 +123,7 @@ export function InviteDialog({ onClose, onInvited, fixedOrganizationId, fixedOrg
             disabled={sending || !email.trim()}
             style={{ padding: "9px 20px", background: sending || !email.trim() ? "#9CA3AF" : "linear-gradient(135deg,#059669,#047857)", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: sending || !email.trim() ? "not-allowed" : "pointer", boxShadow: sending || !email.trim() ? "none" : "0 2px 10px rgba(5,150,105,0.30)", display: "flex", alignItems: "center" }}
           >
-            {sending && <BtnSpinner />}
-            {sending ? "送信中..." : "招待メールを送信"}
+            招待メールを送信{sending && <BtnSpinner />}
           </button>
         </>
       }

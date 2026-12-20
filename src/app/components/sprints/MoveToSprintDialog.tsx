@@ -40,8 +40,7 @@ export function MoveToSprintDialog({
         <BtnSecondary onClick={onClose} disabled={loading}>キャンセル</BtnSecondary>
         <button type="button" onClick={handleConfirm} disabled={loading || !targetSprintId}
           style={{ padding: "9px 20px", background: loading || !targetSprintId ? "#9CA3AF" : "#059669", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: loading || !targetSprintId ? "not-allowed" : "pointer", boxShadow: loading || !targetSprintId ? "none" : "0 2px 8px rgba(5,150,105,0.30)", display: "flex", alignItems: "center" }}>
-          {loading && <BtnSpinner />}
-          {loading ? "移動中..." : "移動する"}
+          移動する{loading && <BtnSpinner />}
         </button>
       </>}>
       <p style={{ fontSize: 13, color: "#6B6458", lineHeight: 1.6 }}>

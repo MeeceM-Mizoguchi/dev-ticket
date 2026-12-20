@@ -117,7 +117,7 @@ export function EditSprintDialog({ sprint, otherSprints = [], onClose, onUpdated
 
   return (
     <DialogShell title="スプリント編集" onClose={onClose}
-      footer={<><BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave} disabled={!canSave}>{saving ? "保存中..." : "保存する"}</BtnPrimary></>}>
+      footer={<><BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave} disabled={!canSave} loading={saving}>保存する</BtnPrimary></>}>
       <FieldInput label="スプリント名" placeholder="例: Sprint 5: リリース準備" required value={name} onChange={setName} />
       <div>
         <FieldInput label="スプリント識別子" placeholder="例: SP5, S1（URLに使用）" required value={identifier} onChange={v => setIdentifier(v.toUpperCase())} />
@@ -127,7 +127,7 @@ export function EditSprintDialog({ sprint, otherSprints = [], onClose, onUpdated
           </p>
         )}
       </div>
-      <FieldTextarea label="ゴール" placeholder="このスプリントで達成するゴールを入力..." value={goal} onChange={setGoal} onSubmit={() => { if (!saving && canSave) void handleSave(); }} />
+      <FieldTextarea label="ゴール" placeholder="このスプリントで達成するゴールを入力" value={goal} onChange={setGoal} onSubmit={() => { if (!saving && canSave) void handleSave(); }} />
       <div className="grid grid-cols-2 gap-3">
         <DatePicker label="開始日" value={startDate} onChange={handleStartDateChange} placeholder="年/月/日" />
         <DatePicker label="終了日" value={endDate} onChange={handleEndDateChange} placeholder="年/月/日" min={startDate || undefined} />

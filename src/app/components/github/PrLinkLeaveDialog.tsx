@@ -6,6 +6,7 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, GitPullRequest, X } from "lucide-react";
 import { escStack } from "@/app/lib/escStack";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 export function PrLinkLeaveDialog({ wbs, title, onLink, onWaive, onLeave, onCancel }: {
   wbs: string;
@@ -89,7 +90,7 @@ export function PrLinkLeaveDialog({ wbs, title, onLink, onWaive, onLeave, onCanc
           <div style={{ display: "flex", gap: 8 }}>
             <button type="button" onClick={handleWaive} disabled={busy}
               style={{ flex: 1, padding: "9px 14px", background: "#FFF", color: "#4B4540", fontSize: 12, fontWeight: 600, borderRadius: 10, border: "1px solid rgba(26,23,20,0.14)", cursor: busy ? "not-allowed" : "pointer" }}>
-              {busy ? "保存中..." : "PR不要にして閉じる"}
+              PR不要にして閉じる{busy && <BtnSpinner />}
             </button>
             <button type="button" onClick={onLeave} disabled={busy}
               style={{ flex: 1, padding: "9px 14px", background: "#FEF2F2", color: "#B91C1C", fontSize: 12, fontWeight: 700, borderRadius: 10, border: "1px solid rgba(220,38,38,0.28)", cursor: busy ? "not-allowed" : "pointer" }}>

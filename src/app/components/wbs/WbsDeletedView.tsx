@@ -7,6 +7,7 @@
 import { Trash2, RotateCcw } from "lucide-react";
 import type { WbsSheet } from "@/app/types";
 import { WBS_COLORS, wbsToolBtn, wbsToolBtnDisabled } from "./wbsStyles";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 function deletedAtText(iso: string | null): string {
   if (!iso) return "";
@@ -57,7 +58,7 @@ export function WbsDeletedView({ sheets, selectedId, busyId, onUndelete, onPurge
               <button type="button" onClick={() => onUndelete(s)} disabled={!!busyId}
                 title="このWBSを、行・ステータス・チケットの紐づけ・休日・バックアップの履歴ごと元に戻します"
                 style={busyId ? wbsToolBtnDisabled : { ...wbsToolBtn, color: "#059669" }}>
-                <RotateCcw style={{ width: 12, height: 12 }} />{busy ? "処理中..." : "元に戻す"}
+                <RotateCcw style={{ width: 12, height: 12 }} />元に戻す{busy && <BtnSpinner />}
               </button>
               <button type="button" onClick={() => onPurge(s)} disabled={!!busyId}
                 title="このWBSと、保管している中身・バックアップをすべて消します。元に戻せません"

@@ -124,7 +124,7 @@ export function NewSprintDialog({ onClose, projectId, onCreated, currentSprintCo
       // 🌟 修正: disabled 条件に「!canSubmit」を適用し、未入力や重複時はボタンを非活性にする
       footer={<>
         {onBack && <span style={{ marginRight: "auto" }}><BtnSecondary onClick={onBack} disabled={saving}>← 戻る</BtnSecondary></span>}
-        <BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave} disabled={saving || !canSubmit}>{saving ? "作成中..." : "作成する"}</BtnPrimary>
+        <BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave} disabled={!canSubmit} loading={saving}>作成する</BtnPrimary>
       </>}>
       {placementLabel && (
         <div style={{ display: "flex", alignItems: "center", gap: 7, padding: "9px 12px", borderRadius: 10, background: "#ECFDF5", border: "1px solid rgba(5,150,105,0.25)", color: "#065F46", fontSize: 12 }}>
@@ -146,7 +146,7 @@ export function NewSprintDialog({ onClose, projectId, onCreated, currentSprintCo
           attempted && !identifier.trim() && <ErrMsg msg="スプリント識別子を入力してください" />
         )}
       </div>
-      <FieldTextarea label="ゴール" placeholder="このスプリントで達成するゴールを入力..." value={goal} onChange={setGoal} onSubmit={() => { if (!saving && canSubmit) void handleSave(); }} />
+      <FieldTextarea label="ゴール" placeholder="このスプリントで達成するゴールを入力" value={goal} onChange={setGoal} onSubmit={() => { if (!saving && canSubmit) void handleSave(); }} />
       <div className="grid grid-cols-2 gap-3">
         <DatePicker label="開始日 *" value={startDate} onChange={setStartDate} placeholder="年/月/日" />
         <DatePicker label="終了日 *" value={endDate} onChange={setEndDate} placeholder="年/月/日" min={startDate || undefined} />

@@ -147,7 +147,7 @@ export const WordEditor = forwardRef<EditorHandle, Props>(function WordEditor({ 
         {/* エディタ本体（Wordの用紙を再現したページの上で編集する） */}
         <div style={{ flex: 1, overflow: "auto", minHeight: 0, background: "#F4F5F6", padding: 16 }}>
           <style>{PAGE_CSS}{look?.css ?? ""}</style>
-          {loading && <Centered><Loader2 style={{ width: 22, height: 22, animation: "spin 1s linear infinite" }} /> 読み込み中...</Centered>}
+          {loading && <Centered><Loader2 style={{ width: 22, height: 22, animation: "spin 1s linear infinite" }} /> 読み込み中</Centered>}
           <div className="dv-docx" style={{ display: loading ? "none" : "block", margin: "0 auto", background: "#fff", boxShadow: "0 1px 4px rgba(0,0,0,0.06)", minHeight: "100%" }}>
             <EditorContent editor={editor} />
           </div>

@@ -16,7 +16,7 @@ import { RichEditor } from "@/app/components/shared/RichEditor";
 import { ImageAttachments } from "@/app/components/shared/ImageAttachments";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { NotFoundView } from "@/app/components/shared/NotFoundView";
-import { PageLoader } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, PageLoader } from "@/app/components/shared/PageLoader";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
 import { ArticleExportButton } from "@/app/components/shared/ArticleExportButton";
 import { DocTree, FolderMoveModal, buildDocTree, isCyclicMove, type DocTreeNode } from "@/app/components/shared/DocTree";
@@ -519,7 +519,7 @@ export function ClientNotesPage() {
         <div style={{ minWidth: 0 }}>
           <h1 style={{ fontSize: 20, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.02em" }}>打ち合わせメモ</h1>
           <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-            {client ? `${client.name} · ${noteCount} 件` : "..."}
+            {client ? `${client.name} · ${noteCount} 件` : <BtnSpinner size={11} inFlex />}
           </p>
         </div>
         {!canEdit && (
@@ -546,7 +546,7 @@ export function ClientNotesPage() {
           }}>
           <div style={{ position: "relative", marginBottom: 8 }}>
             <Search style={{ position: "absolute", left: 8, top: "50%", transform: "translateY(-50%)", width: 11, height: 11, color: sidebarSearch ? "#059669" : "#C9C4BB", pointerEvents: "none" }} />
-            <input value={sidebarSearch} onChange={e => setSidebarSearch(e.target.value)} placeholder="検索..."
+            <input value={sidebarSearch} onChange={e => setSidebarSearch(e.target.value)} placeholder="検索"
               style={{ width: "100%", boxSizing: "border-box", padding: "6px 26px", fontSize: 11, background: "#F4F5F6", border: `1px solid ${sidebarSearch ? "rgba(5,150,105,0.25)" : "transparent"}`, borderRadius: 7, outline: "none", fontFamily: "inherit" }} />
             {sidebarSearch && (
               <button onClick={() => setSidebarSearch("")}
@@ -828,7 +828,7 @@ export function ClientNotesPage() {
                             onKeyDown={submitOnEnter(addExternalAttendee, {
                               onCancel: () => { setExternalInput(""); setShowExternalInput(false); },
                             })}
-                            placeholder="名前を入力..."
+                            placeholder="名前を入力"
                             style={{ padding: "3px 8px", fontSize: 11, border: "1.5px solid #059669", borderRadius: 20, outline: "none", fontFamily: "inherit", width: 100 }} />
                           <button onClick={addExternalAttendee}
                             style={{ padding: "3px 8px", fontSize: 11, fontWeight: 600, background: "#059669", color: "#fff", border: "none", borderRadius: 20, cursor: "pointer" }}>追加</button>
@@ -848,7 +848,7 @@ export function ClientNotesPage() {
                 <RichEditor value={content} readOnly={!canEdit}
                   onChange={v => { setContent(v); scheduleSave({ title, noteDate, attendees, content: v }); }}
                   onSubmit={() => { if (canEdit) scheduleSave({ title, noteDate, attendees, content }, true); }}
-                  placeholder="打ち合わせの内容を入力..." members={projectMembers} minHeight={220}
+                  placeholder="打ち合わせの内容を入力" members={projectMembers} minHeight={220}
                   style={{ flex: 1, minHeight: 0 }}
                   onImageUpload={canEdit ? async (file) => {
                     if (plan.maxImagesPerItem !== null) {

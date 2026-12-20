@@ -275,7 +275,7 @@ export function WikiImportDialog({
     if (rows === null) {
       return (
         <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 7, height: 300, color: "#C4BDB6", fontSize: 12.5 }}>
-          <Loader2 style={{ width: 14, height: 14, animation: "spin 1s linear infinite" }} />Wiki を読み込み中...
+          <Loader2 style={{ width: 14, height: 14, animation: "spin 1s linear infinite" }} />Wiki を読み込み中
         </div>
       );
     }
@@ -401,8 +401,8 @@ export function WikiImportDialog({
           )}
           <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
             <BtnSecondary onClick={onClose} disabled={busy}>キャンセル</BtnSecondary>
-            <BtnPrimary onClick={() => void submit()} disabled={busy || selectedPages.length === 0}>
-              {busy ? "取り込み中..." : `${selectedPages.length} 件を取り込む`}
+            <BtnPrimary onClick={() => void submit()} disabled={selectedPages.length === 0} loading={busy}>
+              {`${selectedPages.length} 件を取り込む`}
             </BtnPrimary>
           </div>
         </div>

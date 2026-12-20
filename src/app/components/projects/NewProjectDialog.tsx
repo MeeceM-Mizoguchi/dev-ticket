@@ -163,7 +163,7 @@ export function NewProjectDialog({ onClose, clients, onCreated, currentProjectCo
 
   return (
     <DialogShell title="新規プロジェクト作成" onClose={onClose}
-      footer={<><BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave} disabled={saving}>{saving ? "作成中..." : "作成する"}</BtnPrimary></>}>
+      footer={<><BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave} loading={saving}>作成する</BtnPrimary></>}>
       
       <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
         
@@ -261,7 +261,7 @@ export function NewProjectDialog({ onClose, clients, onCreated, currentProjectCo
         </div>
 
         <div>
-          <FieldTextarea label="説明" placeholder="プロジェクトの概要を入力..." value={description} onChange={setDescription} onSubmit={() => { if (!saving) void handleSave(); }} />
+          <FieldTextarea label="説明" placeholder="プロジェクトの概要を入力" value={description} onChange={setDescription} onSubmit={() => { if (!saving) void handleSave(); }} />
         </div>
         
       </div>

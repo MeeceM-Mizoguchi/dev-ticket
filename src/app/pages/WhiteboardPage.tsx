@@ -25,6 +25,7 @@ import { getWbControl } from "@/app/lib/whiteboardControlBus";
 import { COMMENT_LINK_PARAM, ELEMENT_LINK_PARAM, REPLY_LINK_PARAM } from "@/app/lib/whiteboardLink";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
 import type { AccessLevel, Whiteboard, WhiteboardShareMember } from "@/app/types";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 const WhiteboardCanvas = lazy(() => import("@/app/components/whiteboard/WhiteboardCanvas"));
 
@@ -287,7 +288,7 @@ export function WhiteboardPage() {
         {/* 🌟 BRU13-047: タブ(ProjectSubNav)は固定幅。幅が足りない時はこの見出し側が先に縮む */}
         <div style={{ minWidth: 0 }}>
           <h1 style={{ fontSize: 20, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.02em", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>ホワイトボード</h1>
-          <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{projectName ? `${projectName} · ${activeCount} 件` : "..."}</p>
+          <p style={{ fontSize: 12, color: "#A09790", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{projectName ? `${projectName} · ${activeCount} 件` : <BtnSpinner size={11} inFlex />}</p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
           {!loading && currentIsPrivate && currentBoard && (
@@ -333,12 +334,12 @@ export function WhiteboardPage() {
             // プライベートボードは行に入っている private_key がチャンネル名の一部なので、
             // 先にマウントすると一瞬だけ公開チャンネル(wb:{id})へ繋がり、そこへ図形を配信してしまう。
             <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "100%", color: "#A09790", fontSize: 13 }}>
-              {loading ? "ホワイトボードを読み込み中…" : "ボードが見つかりませんでした"}
+              {loading ? <InlineLoading label="ホワイトボードを読み込み中" /> : "ボードが見つかりませんでした"}
             </div>
           ) : (
             // ボード切替時は resetKeys で境界を自動リセットし、前ボードの例外を持ち越さない（BRU7-043）。
             <ErrorBoundary resetKeys={[boardId]}>
-              <Suspense fallback={<div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "100%", color: "#A09790", fontSize: 13 }}>ホワイトボードを読み込み中…</div>}>
+              <Suspense fallback={<div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "100%", color: "#A09790", fontSize: 13 }}><InlineLoading label="ホワイトボードを読み込み中" /></div>}>
                 <WhiteboardCanvas
                   // プライベート切替や共有解除（＝秘密トークンの作り直し）でチャンネル名が変わるので、
                   // キーに含めて丸ごと張り直す（中途半端に生き残ったオーバーレイが古い api を掴むのを避ける）。

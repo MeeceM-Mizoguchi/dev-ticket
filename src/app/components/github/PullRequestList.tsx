@@ -13,6 +13,7 @@ import { useToast } from "@/app/contexts/ToastContext";
 import { fetchPull, mergeBlockReason, isAwaitingChecks, relativeTime, GithubApiError } from "@/app/lib/github";
 import { RepoChip } from "@/app/components/github/RepoSelect";
 import type { GithubPull, GithubAccessLevel, TicketGithubLink, ProjectGithubRepo } from "@/app/types";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 /**
  * 紐付けがこのPRのものか。別のリポジトリの同じ番号を取り違えないよう repo も見る（KAIZEN202612-013）。
@@ -285,7 +286,7 @@ function PullRow({ projectId, projectSlug, repo, repos, pull, level, linked, che
 
       {open && (
         <div style={{ borderTop: "1px solid rgba(26,23,20,0.07)", background: "#FAFAF8", padding: "12px 14px" }}>
-          {loadingDetail && <p style={{ fontSize: 12, color: "#B0A9A4" }}>読み込み中...</p>}
+          {loadingDetail && <p style={{ fontSize: 12, color: "#B0A9A4" }}><InlineLoading /></p>}
           {detailError && <p style={{ fontSize: 12, color: "#DC2626" }}>{detailError}</p>}
           {detail && (
             <div style={{ display: "flex", flexDirection: "column" as const, gap: 10 }}>
@@ -305,7 +306,7 @@ function PullRow({ projectId, projectSlug, repo, repos, pull, level, linked, che
                   <div style={{ display: "flex", flexWrap: "wrap" as const, gap: 5 }}>
                     {detail.checks.map(c => (
                       <span key={c.name} style={{ fontSize: 10, fontWeight: 600, padding: "2px 8px", borderRadius: 10, background: c.state === "success" ? "#ECFDF5" : c.state === "failure" ? "#FEF2F2" : "#FFFBEB", color: c.state === "success" ? "#059669" : c.state === "failure" ? "#DC2626" : "#D97706" }}>
-                        {c.state === "success" ? "✔" : c.state === "failure" ? "✕" : "…"} {c.name}
+                        {c.state === "success" ? "✔" : c.state === "failure" ? "✕" : <BtnSpinner size={9} inFlex />} {c.name}
                       </span>
                     ))}
                   </div>

@@ -9,7 +9,7 @@ import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { copyText } from "@/lib/clipboard";
 import { useToast } from "@/app/contexts/ToastContext";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
-import { PageLoader } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, InlineLoading, PageLoader } from "@/app/components/shared/PageLoader";
 import {
   fetchGithubStatus, fetchGithubReposDetail, startGithubInstall, adoptGithubInstallation, syncReleasedTickets,
   disconnectGithubInstallation, backfillGithubLinks, fetchDeployOverview, runDeployCheck, elapsedSince,
@@ -549,7 +549,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
   // ── 表示 ──────────────────────────────────────────────────
   if (!isAdmin) return <p style={{ fontSize: 12, color: "#A09790" }}>管理者またはプロジェクトマネージャーのみ変更できます。</p>;
   if (!isSupabaseEnabled) return <p style={{ fontSize: 12, color: "#A09790" }}>Supabase未接続のため利用できません。</p>;
-  if (loading) return <PageLoader label="GitHub連携の状態を確認中..." />;
+  if (loading) return <PageLoader label="GitHub連携の状態を確認中" />;
 
   // 8-1-A: サーバー側の設定がまだ
   if (status && !status.appConfigured) {
@@ -722,7 +722,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
                     </div>
                     <button onClick={() => handleAdopt(inst.id)} disabled={adopting}
                       style={{ padding: "8px 18px", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "none", background: adopting ? "#9CA3AF" : GITHUB_BLACK, color: "#FFF", cursor: adopting ? "default" : "pointer", whiteSpace: "nowrap" as const }}>
-                      {adopting ? "取り込み中..." : "この接続を取り込む"}
+                      この接続を取り込む{adopting && <BtnSpinner />}
                     </button>
                   </div>
                 ))}
@@ -780,7 +780,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
                       </div>
                       <button onClick={() => handleAdopt(u.id)} disabled={adopting}
                         style={{ padding: "6px 14px", fontSize: 12, fontWeight: 700, borderRadius: 8, border: "none", background: adopting ? "#9CA3AF" : GITHUB_BLACK, color: "#FFF", cursor: adopting ? "default" : "pointer", whiteSpace: "nowrap" as const }}>
-                        {adopting ? "取り込み中..." : "この接続を取り込む"}
+                        この接続を取り込む{adopting && <BtnSpinner />}
                       </button>
                     </div>
                   ))}
@@ -792,7 +792,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
               <button onClick={handleConnect} disabled={connecting}
                 style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "8px 16px", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "none", background: connecting ? "#9CA3AF" : GITHUB_BLACK, color: "#FFF", cursor: connecting ? "default" : "pointer", whiteSpace: "nowrap" as const }}>
                 <Plus style={{ width: 13, height: 13 }} />
-                {connecting ? "GitHubへ移動中..." : "GitHubアカウントを追加"}
+                GitHubアカウントを追加{connecting && <BtnSpinner inFlex />}
               </button>
               <button onClick={() => { void loadRepos(); void loadStatus(); }}
                 style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "8px 14px", fontSize: 12, fontWeight: 600, borderRadius: 9, border: "1px solid rgba(26,23,20,0.15)", background: "#FFF", color: "#4B4540", cursor: "pointer" }}>
@@ -912,7 +912,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
             <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 12 }}>
               <button onClick={handleSave} disabled={saving || !dirty}
                 style={{ padding: "9px 22px", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: (saving || !dirty) ? "default" : "pointer", background: (saving || !dirty) ? "#E5E7EB" : "linear-gradient(135deg,#059669,#047857)", color: (saving || !dirty) ? "#9CA3AF" : "#fff", letterSpacing: "-0.01em" }}>
-                {saving ? "保存中..." : "保存する"}
+                保存する{saving && <BtnSpinner />}
               </button>
             </div>
 
@@ -943,7 +943,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
                 <p style={{ fontSize: 13, color: "#1A1714" }}>
                   {grantCounts
                     ? <>マージ可 <strong>{grantCounts.merge}名</strong> ・ 閲覧のみ <strong>{grantCounts.view}名</strong> ・ 権限なし <strong>{grantCounts.none}名</strong></>
-                    : "集計中..."}
+                    : <InlineLoading label="集計中" />}
                 </p>
               </div>
               <button onClick={() => navigate("/permissions")}
@@ -1001,7 +1001,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
               </div>
               <button onClick={handleSyncReleased} disabled={syncing}
                 style={{ padding: "8px 16px", fontSize: 12, fontWeight: 600, borderRadius: 9, border: "1px solid rgba(26,23,20,0.15)", background: "#FFF", color: "#1A1714", cursor: syncing ? "default" : "pointer", opacity: syncing ? 0.6 : 1, whiteSpace: "nowrap" as const }}>
-                {syncing ? "反映中..." : "今すぐ反映する"}
+                今すぐ反映する{syncing && <BtnSpinner />}
               </button>
             </div>
 
@@ -1047,7 +1047,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
               <SectionTitle no="⑤" title="本番反映の確認" />
               <button onClick={() => void loadOverview()} disabled={overviewLoading}
                 style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 12px", fontSize: 11, fontWeight: 600, borderRadius: 8, border: "1px solid rgba(26,23,20,0.15)", background: "#FFF", color: "#4B4540", cursor: overviewLoading ? "default" : "pointer", opacity: overviewLoading ? 0.6 : 1 }}>
-                <RefreshCw style={{ width: 10, height: 10 }} />{overviewLoading ? "確認中..." : "診断を更新"}
+                <RefreshCw style={{ width: 10, height: 10 }} />診断を更新{overviewLoading && <BtnSpinner inFlex />}
               </button>
             </div>
             <p style={{ fontSize: 12, color: "#6B6458", marginBottom: 12, lineHeight: 1.8 }}>
@@ -1059,7 +1059,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
             </p>
 
             {overviewLoading && !overview ? (
-              <p style={{ fontSize: 12, color: "#B0A9A4", padding: "12px 0" }}>診断中...</p>
+              <p style={{ fontSize: 12, color: "#B0A9A4", padding: "12px 0" }}><InlineLoading label="診断中" /></p>
             ) : !overview || overview.rows.length === 0 ? (
               <p style={{ fontSize: 12, color: "#B0A9A4", padding: "12px 0" }}>
                 リポジトリを紐付けたプロジェクトがまだありません。
@@ -1175,7 +1175,7 @@ function DeployOverviewRow({ row, last, rechecking, onRecheck }: {
       {d.configured ? (
         <button onClick={onRecheck} disabled={rechecking}
           style={{ padding: "5px 8px", fontSize: 11, fontWeight: 600, borderRadius: 7, border: "1px solid rgba(26,23,20,0.14)", background: "#FFF", color: "#4B4540", cursor: rechecking ? "default" : "pointer", opacity: rechecking ? 0.6 : 1, whiteSpace: "nowrap" as const }}>
-          {rechecking ? "確認中" : "今すぐ確認"}
+          今すぐ確認{rechecking && <BtnSpinner />}
         </button>
       ) : (
         <span style={{ fontSize: 10, color: "#B0A9A4", lineHeight: 1.4 }}>プロジェクト設定で指定</span>
@@ -1248,7 +1248,7 @@ function AccountCard({ inst, fallbackRepoCount, busy, disabled, onManage, onDisc
         </button>
         <button onClick={onDisconnect} disabled={disabled}
           style={{ padding: "5px 12px", fontSize: 12, fontWeight: 500, borderRadius: 7, border: "1px solid rgba(220,38,38,0.25)", background: "#FEF2F2", color: "#DC2626", cursor: disabled ? "default" : "pointer", opacity: disabled ? 0.6 : 1, whiteSpace: "nowrap" as const }}>
-          {busy ? "解除中..." : "切断する"}
+          切断する{busy && <BtnSpinner />}
         </button>
       </div>
     </div>
@@ -1376,7 +1376,7 @@ function ConnectCard({ visibility, connecting, copied, onConnect, onCopyUrl }: {
       <button onClick={onConnect} disabled={connecting}
         style={{ display: "inline-flex", alignItems: "center", gap: 9, padding: "11px 26px", fontSize: 13, fontWeight: 600, borderRadius: 10, border: "none", cursor: connecting ? "default" : "pointer", background: connecting ? "#6B7280" : GITHUB_BLACK, color: "#fff", boxShadow: "0 2px 10px rgba(31,35,40,0.25)", letterSpacing: "-0.01em" }}>
         <span style={{ color: "#fff", display: "flex" }}>{GITHUB_MARK}</span>
-        {connecting ? "GitHubへ移動中..." : "GitHubに接続する"}
+        GitHubに接続する{connecting && <BtnSpinner inFlex />}
       </button>
 
       <p style={{ fontSize: 11, color: "#A09790", marginTop: 14, textAlign: "center" as const, lineHeight: 1.7 }}>
@@ -1399,7 +1399,7 @@ function RevokedCard({ onReconnect, connecting }: { onReconnect: () => void; con
         </p>
         <button onClick={onReconnect} disabled={connecting}
           style={{ marginTop: 10, padding: "8px 18px", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "none", background: connecting ? "#9CA3AF" : GITHUB_BLACK, color: "#FFF", cursor: connecting ? "default" : "pointer" }}>
-          {connecting ? "GitHubへ移動中..." : "再接続する"}
+          再接続する{connecting && <BtnSpinner />}
         </button>
       </div>
     </div>

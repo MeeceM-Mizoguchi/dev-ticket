@@ -13,7 +13,7 @@ import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
-import { PageLoader } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, PageLoader } from "@/app/components/shared/PageLoader";
 import { BULK_ACTION_BAR_CLEARANCE } from "@/app/components/sprints/BulkActionBar";
 import { RequestTable } from "@/app/components/requests/RequestTable";
 import { RequestBulkBar } from "@/app/components/requests/RequestBulkBar";
@@ -201,7 +201,7 @@ export function RequestsPage() {
     setCreating(true);
   };
 
-  if ((loading || !optionsTried) && !initializedRef.current) return <PageLoader label="依頼リストを読み込み中..." />;
+  if ((loading || !optionsTried) && !initializedRef.current) return <PageLoader label="依頼リストを読み込み中" />;
 
   return (
     <div ref={rootRef} data-requests-page="" style={{ padding: "24px 24px 40px" }}>
@@ -279,7 +279,7 @@ export function RequestsPage() {
               style={{ padding: "9px 20px", fontSize: 13, fontWeight: 700, color: "#FFF", border: "none", borderRadius: 10, fontFamily: "inherit",
                 background: bulkBusy || bulkTargets.length === 0 ? "#D1D5DB" : bulk === "delete" ? "#DC2626" : "#059669",
                 cursor: bulkBusy || bulkTargets.length === 0 ? "not-allowed" : "pointer" }}>
-              {bulkBusy ? "処理中..." : bulk === "delete" ? "削除する" : bulk === "hold" ? "保留にする" : "取り下げる"}
+              {bulk === "delete" ? "削除する" : bulk === "hold" ? "保留にする" : "取り下げる"}{bulkBusy && <BtnSpinner />}
             </button>
           </>}>
           <div data-bulk-dialog={bulk} style={{ display: "flex", flexDirection: "column", gap: 8 }}>

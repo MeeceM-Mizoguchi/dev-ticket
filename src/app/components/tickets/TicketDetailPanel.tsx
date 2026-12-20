@@ -460,7 +460,7 @@ export function TicketDetailPanel({
   const [commentImages, setCommentImages] = useState<string[]>([]);
 
   // 投稿／返信の二重送信ガード（BRU12-022）
-  // state はボタンの見た目（非活性・「投稿中...」）用。判定そのものは ref で行う：
+  // state はボタンの見た目（非活性・ぐるぐる）用。判定そのものは ref で行う：
   // state は再レンダー後の値しか読めないため、連打で同じレンダーのハンドラが2回走ると
   // どちらも「送信中ではない」と判断してしまう。ref は同期的に立つのでその隙間が無い。
   const [isPostingComment, setIsPostingComment] = useState(false);
@@ -2829,8 +2829,7 @@ export function TicketDetailPanel({
             <BtnSecondary onClick={() => setShowMoveModal(false)} disabled={isMoveLoading}>キャンセル</BtnSecondary>
             <button type="button" onClick={handleMoveTicket} disabled={isMoveLoading || !moveTargetSprintId}
               style={{ padding: "9px 20px", background: isMoveLoading || !moveTargetSprintId ? "#9CA3AF" : "#059669", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: isMoveLoading || !moveTargetSprintId ? "not-allowed" : "pointer", boxShadow: isMoveLoading || !moveTargetSprintId ? "none" : "0 2px 8px rgba(5,150,105,0.30)", display: "flex", alignItems: "center", gap: 6 }}>
-              {isMoveLoading && <BtnSpinner />}
-              {isMoveLoading ? "移動中..." : "移動する"}
+              移動する{isMoveLoading && <BtnSpinner inFlex />}
             </button>
           </>}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -3935,7 +3934,7 @@ export function TicketDetailPanel({
                 <p style={{ fontSize: 9, fontWeight: 700, color: "#B0A9A4", textTransform: "uppercase", letterSpacing: "0.07em" }}>詳細</p>
               </div>
               <div id="panel-description-section">
-                <RichEditor value={description} readOnly={!canEdit} onChange={v => { if (canEdit) { setDescription(v); saveDescriptionDebounced(v); } }} onSubmit={() => { if (canEdit) saveDescriptionImmediate(description); }} placeholder="チケットの詳細説明、要件、受け入れ条件..." minHeight={300} maxHeight={300} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
+                <RichEditor value={description} readOnly={!canEdit} onChange={v => { if (canEdit) { setDescription(v); saveDescriptionDebounced(v); } }} onSubmit={() => { if (canEdit) saveDescriptionImmediate(description); }} placeholder="チケットの詳細説明、要件、受け入れ条件" minHeight={300} maxHeight={300} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
               </div>
               {canEdit && (
                 <label style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 12px", border: `1.5px dashed ${imageDragOver ? "rgba(5,150,105,0.5)" : "rgba(26,23,20,0.10)"}`, borderRadius: 9, cursor: "pointer", background: imageDragOver ? "rgba(5,150,105,0.04)" : "#FAFAF8", marginTop: 8, transition: "border-color 0.15s, background 0.15s" }}>
@@ -4221,7 +4220,7 @@ export function TicketDetailPanel({
                         <div ref={reviewerDropRef} style={{ position: "relative" }}>
                           <button onClick={() => { if (status !== "in-review") setReviewerOpen(o => !o); }}
                             style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", background: status === "in-review" ? "#F4F5F6" : reviewerOpen ? "#FFF" : "#F7F8F9", border: `1px solid ${reviewerOpen ? "#059669" : "rgba(26,23,20,0.12)"}`, borderRadius: 10, padding: "9px 12px", fontSize: 13, color: reviewerName ? "#1A1714" : "#B0A9A4", cursor: status === "in-review" ? "default" : "pointer", outline: "none", opacity: status === "in-review" ? 0.7 : 1, boxShadow: reviewerOpen ? "0 0 0 3px rgba(5,150,105,0.08)" : "none", transition: "all 0.15s", textAlign: "left" as const }}>
-                            <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{reviewerName || "レビュアーを選択..."}</span>
+                            <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{reviewerName || "レビュアーを選択"}</span>
                             <CaretDown style={{ width: 12, height: 12, color: "#B0A9A4", flexShrink: 0, transform: reviewerOpen ? "rotate(180deg)" : "none", transition: "transform 0.15s" }} />
                           </button>
                           {reviewerOpen && (
@@ -4230,7 +4229,7 @@ export function TicketDetailPanel({
                                 style={{ width: "100%", padding: "8px 12px", textAlign: "left" as const, background: !reviewerName ? "#ECFDF5" : "transparent", border: "none", cursor: "pointer", fontSize: 12, color: "#B0A9A4" }}
                                 onMouseEnter={e => { if (reviewerName) (e.currentTarget as HTMLElement).style.background = "#F4F5F6"; }}
                                 onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = !reviewerName ? "#ECFDF5" : "transparent"; }}>
-                                レビュアーを選択...
+                                レビュアーを選択
                               </button>
                               {[...new Set([
                                 ...(isAssignee && userName ? [userName] : []),
@@ -4252,7 +4251,7 @@ export function TicketDetailPanel({
                       <div style={{ marginBottom: 10 }}>
                         <p style={{ fontSize: 9, color: "#B0A9A4", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.07em", marginBottom: 5 }}>レビュー依頼内容</p>
                         <div style={{ opacity: status === "in-review" ? 0.6 : 1, pointerEvents: status === "in-review" ? "none" : "auto" }}>
-                          <RichEditor value={reviewContent} onChange={setReviewContent} onSubmit={() => { if (canSendReview) void handleReviewRequest(); }} placeholder="レビューしてほしい内容・確認ポイントを入力..." minHeight={80} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
+                          <RichEditor value={reviewContent} onChange={setReviewContent} onSubmit={() => { if (canSendReview) void handleReviewRequest(); }} placeholder="レビューしてほしい内容・確認ポイントを入力" minHeight={80} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
                         </div>
                       </div>
                       {fileDragOver && (
@@ -4318,7 +4317,7 @@ export function TicketDetailPanel({
                         )}
                         <button onClick={handleReviewRequest} disabled={!canSendReview}
                           style={{ flex: 1, padding: "7px 14px", background: canSendReview ? "#7C3AED" : "#F4F5F6", color: canSendReview ? "#FFF" : "#B0A9A4", fontSize: 12, fontWeight: 700, borderRadius: 8, border: "none", cursor: canSendReview ? "pointer" : "not-allowed" }}>
-                          {status === "in-review" ? "レビュー依頼中..." : "レビュー依頼を送信"}
+                          {status === "in-review" ? "レビュー依頼中" : "レビュー依頼を送信"}
                         </button>
                       </div>
                       {status === "in-review" && (
@@ -4620,7 +4619,7 @@ export function TicketDetailPanel({
                           <div id={`reply-form-${c.id}`} onPaste={e => pasteImage(e, setReplyImages, `tickets/${ticket.id}/comments`)} style={{ display: "flex", gap: 8, marginTop: 10, paddingLeft: 12, borderLeft: "2px solid rgba(26,23,20,0.07)" }}>
                             <Avatar name={userName} size="xs" />
                             <div style={{ flex: 1, minWidth: 0 }}>
-                              <RichEditor value={replyText} onChange={setReplyText} onSubmit={() => submitReply(c)} autoFocus placeholder="返信を入力..." minHeight={60} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
+                              <RichEditor value={replyText} onChange={setReplyText} onSubmit={() => submitReply(c)} autoFocus placeholder="返信を入力" minHeight={60} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
                               {replyImages.length > 0 && (
                                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6, margin: "8px 0" }}>
                                   {replyImages.map((img, i) => (
@@ -4649,7 +4648,7 @@ export function TicketDetailPanel({
                                 <div style={{ display: "flex", gap: 6 }}>
                                   <button onClick={() => submitReply(c)} disabled={isBlankRichText(replyText) || isPostingReply}
                                     style={{ padding: "6px 12px", background: (isBlankRichText(replyText) || isPostingReply) ? "#F4F5F6" : "#0284C7", color: (isBlankRichText(replyText) || isPostingReply) ? "#B0A9A4" : "#FFF", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", cursor: (isBlankRichText(replyText) || isPostingReply) ? "not-allowed" : "pointer" }}>
-                                    {isPostingReply ? "返信中..." : "返信"}
+                                    返信{isPostingReply && <BtnSpinner />}
                                   </button>
                                   <button onClick={() => { setReplyingToId(null); setReplyText(""); setReplyImages([]); }} style={{ padding: "6px 12px", background: "#F4F5F6", color: "#6B6458", fontSize: 11, borderRadius: 7, border: "none", cursor: "pointer" }}>キャンセル</button>
                                 </div>
@@ -4660,7 +4659,7 @@ export function TicketDetailPanel({
                         {showReviewForm && (
                           <div onPaste={e => pasteImage(e, setRevisionImages, `tickets/${ticket.id}/comments`)} style={{ padding: "14px 16px", background: "#F9F8F6", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10 }}>
                             <p style={{ fontSize: 10, fontWeight: 700, color: "#6B6458", marginBottom: 8 }}>レビューコメント（任意）</p>
-                            <RichEditor value={revisionInput} onChange={setRevisionInput} placeholder="指摘内容・承認コメントを入力... （Ctrl+V で画像貼り付け可）" minHeight={60} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
+                            <RichEditor value={revisionInput} onChange={setRevisionInput} placeholder="指摘内容・承認コメントを入力（Ctrl+V で画像貼り付け可）" minHeight={60} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
                             {revisionImages.length > 0 && (
                               <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
                                 {revisionImages.map((img, i) => (
@@ -4967,7 +4966,7 @@ export function TicketDetailPanel({
                         <div id={`reply-form-${c.id}`} onPaste={e => pasteImage(e, setReplyImages, `tickets/${ticket.id}/comments`)} style={{ display: "flex", gap: 8, marginTop: 10, paddingLeft: 12, borderLeft: "2px solid rgba(26,23,20,0.07)" }}>
                           <Avatar name={userName} size="xs" />
                           <div style={{ flex: 1, minWidth: 0 }}>
-                            <RichEditor value={replyText} onChange={setReplyText} onSubmit={() => submitReply(c)} autoFocus placeholder="返信を入力..." minHeight={60} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
+                            <RichEditor value={replyText} onChange={setReplyText} onSubmit={() => submitReply(c)} autoFocus placeholder="返信を入力" minHeight={60} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
                             {replyImages.length > 0 && (
                               <div style={{ display: "flex", flexWrap: "wrap", gap: 6, margin: "8px 0" }}>
                                 {replyImages.map((img, i) => (
@@ -4996,7 +4995,7 @@ export function TicketDetailPanel({
                               <div style={{ display: "flex", gap: 6 }}>
                                 <button onClick={() => submitReply(c)} disabled={isBlankRichText(replyText) || isPostingReply}
                                   style={{ padding: "6px 12px", background: (isBlankRichText(replyText) || isPostingReply) ? "#F4F5F6" : "#0284C7", color: (isBlankRichText(replyText) || isPostingReply) ? "#B0A9A4" : "#FFF", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", cursor: (isBlankRichText(replyText) || isPostingReply) ? "not-allowed" : "pointer" }}>
-                                  {isPostingReply ? "返信中..." : "返信"}
+                                  返信{isPostingReply && <BtnSpinner />}
                                 </button>
                                 <button onClick={() => { setReplyingToId(null); setReplyText(""); setReplyImages([]); }} style={{ padding: "6px 12px", background: "#F4F5F6", color: "#6B6458", fontSize: 11, borderRadius: 7, border: "none", cursor: "pointer" }}>キャンセル</button>
                               </div>
@@ -5018,7 +5017,7 @@ export function TicketDetailPanel({
                     <StatusBadge status={status} />
                   </div>
                 </div>
-                <RichEditor value={commentText} onChange={setCommentText} onSubmit={() => void handleAddComment()} placeholder="コメントを入力..." minHeight={72} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
+                <RichEditor value={commentText} onChange={setCommentText} onSubmit={() => void handleAddComment()} placeholder="コメントを入力" minHeight={72} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
                 {commentImages.length > 0 && (
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6, margin: "8px 0" }}>
                     {commentImages.map((img, i) => (
@@ -5047,7 +5046,7 @@ export function TicketDetailPanel({
                   </label>
                   <button onClick={handleAddComment} disabled={isBlankRichText(commentText) || isPostingComment}
                     style={{ display: "flex", alignItems: "center", gap: 5, padding: "7px 14px", background: (isBlankRichText(commentText) || isPostingComment) ? "#F4F5F6" : "#059669", color: (isBlankRichText(commentText) || isPostingComment) ? "#B0A9A4" : "#FFF", fontSize: 12, fontWeight: 700, borderRadius: 8, border: "none", cursor: (isBlankRichText(commentText) || isPostingComment) ? "not-allowed" : "pointer" }}>
-                    {isPostingComment ? "投稿中..." : "投稿"}
+                    投稿{isPostingComment && <BtnSpinner inFlex />}
                   </button>
                 </div>
               </div>

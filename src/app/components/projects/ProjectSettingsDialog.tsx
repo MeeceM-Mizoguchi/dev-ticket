@@ -20,6 +20,7 @@ import {
 import { invalidateGithubAccessCache } from "@/app/hooks/useGithubAccess";
 import { findSlugConflict, SLUG_CONFLICT_MESSAGE } from "@/app/lib/projectResolve";
 import { fetchReposForProjects, saveProjectRepos, repoLabel } from "@/app/lib/githubRepos";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 /** 本番反映の確認の設定（1リポジトリ分）。2本目以降のリポジトリの入力に使う（KAIZEN202612-013-4） */
 interface DeployDraft { url: string; key: string; mode: GithubDeployCheckMode }
@@ -255,7 +256,7 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
 
   return (
     <DialogShell title="設定" onClose={onClose}
-      footer={<><BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave}>{saving ? "保存中..." : "保存する"}</BtnPrimary></>}>
+      footer={<><BtnSecondary onClick={onClose}>キャンセル</BtnSecondary><BtnPrimary onClick={handleSave} loading={saving}>保存する</BtnPrimary></>}>
       <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
         {/* 識別子セクション */}
         <div>
@@ -285,7 +286,7 @@ export function ProjectSettingsDialog({ project, onClose, onUpdated }: {
               </div>
 
               {ghInstalled === null ? (
-                <p style={{ fontSize: 12, color: "#B0A9A4" }}>読み込み中...</p>
+                <p style={{ fontSize: 12, color: "#B0A9A4" }}><InlineLoading /></p>
               ) : ghInstalled ? (
                 <>
                   {multiRepo ? (

@@ -35,6 +35,7 @@ import type {
   GithubPull, GithubMergeMethod, GithubBulkMergeResult, GithubPermissionBlock, GithubMergePrecheckResult,
   GithubMergePrecheckRow, GithubRunProgress,
 } from "@/app/types";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const METHODS: GithubMergeMethod[] = ["merge", "squash", "rebase"];
 const BLACK = "#1F2328";
@@ -296,7 +297,7 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
       key: "precheck",
       state: sPrecheck,
       text: sPrecheck === "running"
-        ? `${order.length}件のマージ可否を確認しています...`
+        ? `${order.length}件のマージ可否を確認しています`
         : `${order.length}件のマージ可否を確認しました`,
       hint: sPrecheck === "running" ? "1件でもマージできなければ、1件もマージしません" : undefined,
     },
@@ -308,7 +309,7 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
         : sTrial === "none"
           ? "試しマージは不要でした（変更ファイルが重なっていません）"
           : sTrial === "running"
-            ? `使い捨てのブランチへ、この順番どおりに積んでいます...（${progress?.done ?? 0}／${progress?.total ?? order.length}件）`
+            ? `使い捨てのブランチへ、この順番どおりに積んでいます（${progress?.done ?? 0}／${progress?.total ?? order.length}件）`
             : `${stacked}件を使い捨てのブランチへ積んで、全件通ることを確認しました`,
       hint: sTrial === "running"
         ? "マージ先にはまだ触れていません。1件でも通らなければ、ここで中止して1件もマージしません"
@@ -320,14 +321,14 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
       text: sMerge === "pending"
         ? "マージの開始を待っています"
         : sMerge === "running"
-          ? `上から順にマージしています...（${progress?.done ?? 0}／${progress?.total ?? order.length}件）`
+          ? `上から順にマージしています（${progress?.done ?? 0}／${progress?.total ?? order.length}件）`
           : `${order.length}件のマージを実行しました`,
       hint: sMerge === "running" ? "全件が通ることは確認済みです" : undefined,
     },
     {
       key: "refresh",
       state: phase === "refreshing" ? "running" : "pending",
-      text: phase === "refreshing" ? "一覧を最新の状態にしています..." : "一覧の更新を待っています",
+      text: phase === "refreshing" ? "一覧を最新の状態にしています" : "一覧の更新を待っています",
     },
   ];
 
@@ -403,13 +404,8 @@ export function BulkMergeDialog({ pulls, repo, actorName, onClose, onPrecheck, o
         <button type="button" onClick={handleRun} disabled={merging || !!blocked || hardBlocked || reasonMissing}
           title={hardBlocked ? "失敗しているチェックがあるためマージできません" : reasonMissing ? "続ける理由を入力してください" : undefined}
           style={{ padding: "9px 20px", background: (merging || blocked || hardBlocked || reasonMissing) ? "#9CA3AF" : BLACK, color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: (merging || blocked || hardBlocked || reasonMissing) ? "not-allowed" : "pointer" }}>
-          {phase === "checking" ? "コンフリクト確認中..."
-            : phase === "merging" ? "マージ中..."
-              : phase === "refreshing" ? "一覧を更新中..."
-                : needsReason ? "理由を添えてマージする"
-                  // 一度止めたあとは「もう一度確認してから」だと分かる文言にする
-                  : precheck ? "もう一度確認してマージする"
-                    : `${pulls.length}件をマージする`}
+          {/* 一度止めたあとは「もう一度確認してから」だと分かる文言にする */}
+          {needsReason ? "理由を添えてマージする" : precheck ? "もう一度確認してマージする" : `${pulls.length}件をマージする`}{(phase === "checking" || phase === "merging" || phase === "refreshing") && <BtnSpinner />}
         </button>
       </>}>
       <div style={{ display: "flex", flexDirection: "column" as const, gap: 16 }}>

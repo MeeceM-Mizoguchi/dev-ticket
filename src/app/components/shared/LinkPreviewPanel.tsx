@@ -11,6 +11,7 @@ import { WhiteboardLinkPreview } from "@/app/components/whiteboard/WhiteboardLin
 // LinkPreviewPanel は TabProvider の外側(App.tsx 直下)に描画されるため、
 // useTabs() ではなくモジュールレベルのブリッジでアクティブタブを操作する。
 import { navigateInActiveTab, getActiveTabPath } from "@/app/contexts/TabContext";
+import { InlineLoading } from "./PageLoader";
 
 interface BacklogPreview {
   id: string; title: string; status: string; priority: string;
@@ -366,7 +367,7 @@ export function LinkPreviewPanel() {
         <div style={{ flex: 1, overflowY: "auto", padding: "20px 24px 32px" }}>
           {loading ? (
             <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: 200, color: "#B0A9A4", fontSize: 13 }}>
-              読み込み中...
+              <InlineLoading />
             </div>
           ) : data ? (
             data.type === "backlog" ? <BacklogContent d={data.data} /> :

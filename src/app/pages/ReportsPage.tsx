@@ -23,6 +23,7 @@ import {
 } from "@/app/lib/handover";
 import type { HoldCommentLike } from "@/app/lib/holdHours";
 import type { SprintTicket, SprintStatus } from "@/app/types";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 // ── 定数 ─────────────────────────────────────────────────────────────────────
 const TERMINAL_STATUSES = ["done", "closed", "waiting-release", "released", "withdrawn"];
@@ -560,7 +561,7 @@ export function ReportsPage() {
         <div style={{ position: "fixed", inset: 0, zIndex: 2147483647, background: "rgba(255,255,255,0.94)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 16 }}>
           <Loader2 className="rep-spin" style={{ width: 40, height: 40, color: "#059669" }} />
           <p style={{ fontSize: 15, fontWeight: 700, color: "#374151" }}>
-            PDFを生成しています{pdfProgress.total ? `（${pdfProgress.current}/${pdfProgress.total}）` : "..."}
+            PDFを生成しています{pdfProgress.total ? `（${pdfProgress.current}/${pdfProgress.total}）` : ""}
           </p>
           <p style={{ fontSize: 12, color: "#9CA3AF" }}>スライドを順番に描画しています。しばらくお待ちください。</p>
         </div>
@@ -618,7 +619,7 @@ export function ReportsPage() {
       </div>
 
       {loading ? (
-        <p style={{ textAlign: "center", padding: 64, color: "#9CA3AF", fontSize: 13 }}>読み込み中...</p>
+        <p style={{ textAlign: "center", padding: 64, color: "#9CA3AF", fontSize: 13 }}><InlineLoading /></p>
       ) : !report ? (
         <EmptyState />
       ) : (
@@ -822,9 +823,7 @@ export function ReportsPage() {
           <div className="no-print" style={{ display: "flex", gap: 10, marginTop: 4 }}>
             <button onClick={handleDownloadPdf} disabled={pdfBusy}
               style={{ display: "flex", alignItems: "center", gap: 7, padding: "10px 20px", background: pdfBusy ? "#9CA3AF" : "#059669", color: "#FFF", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: pdfBusy ? "wait" : "pointer" }}>
-              {pdfBusy
-                ? <><Loader2 className="rep-spin" style={{ width: 15, height: 15 }} /> PDF生成中{pdfProgress.total ? `（${pdfProgress.current}/${pdfProgress.total}）` : "..."}</>
-                : <><Download style={{ width: 15, height: 15 }} /> PDFダウンロード</>}
+              <Download style={{ width: 15, height: 15 }} /> PDFダウンロード{pdfBusy && <BtnSpinner size={15} inFlex />}
             </button>
             <button onClick={handleCopy}
               style={{ display: "flex", alignItems: "center", gap: 7, padding: "10px 20px", background: "#FFF", color: "#374151", fontSize: 13, fontWeight: 600, borderRadius: 10, border: "1px solid #E5E7EB", cursor: "pointer" }}>

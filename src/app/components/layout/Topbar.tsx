@@ -26,6 +26,7 @@ import { startGoogleOAuth, disconnectGoogle } from "@/app/lib/googleDrive";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { GoogleGLogo } from "@/app/components/files/GoogleGLogo";
 import { useToast } from "@/app/contexts/ToastContext";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 function notifTypeToCategory(type: NotificationType): ActionMemoCategory {
   if (type === "assign") return "todo";
@@ -486,8 +487,8 @@ export function Topbar() {
               style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 7, padding: "9px 10px", borderRadius: 9, border: "1px solid rgba(26,23,20,0.10)", background: "#fff", cursor: versionChecking ? "default" : "pointer" }}
               onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#F4F5F6"; }}
               onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "#fff"; }}>
-              <RefreshCw style={{ width: 13, height: 13, color: "#6B6458", animation: versionChecking ? "topbarRefreshSpin 0.8s linear infinite" : undefined }} />
-              <span style={{ fontSize: 12.5, fontWeight: 600, color: "#3D3732" }}>{versionChecking ? "最新版を確認しています…" : "最新版を確認して再読み込み"}</span>
+              <RefreshCw style={{ width: 13, height: 13, color: "#6B6458" }} />
+              <span style={{ fontSize: 12.5, fontWeight: 600, color: "#3D3732" }}>最新版を確認して再読み込み{versionChecking && <BtnSpinner />}</span>
             </button>
             {versionIsLatest && (
               <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 5, marginTop: 7, fontSize: 11.5, fontWeight: 600, color: "#047857" }}>
@@ -502,7 +503,7 @@ export function Topbar() {
             <div style={{ padding: "16px 18px 16px", display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
               <div style={{ fontSize: 11, fontWeight: 700, color: "#A09790", letterSpacing: 0.4, marginBottom: 6, flexShrink: 0 }}>更新履歴</div>
               {historyLoading ? (
-                <div style={{ fontSize: 12, color: "#A09790", padding: "8px 0" }}>読み込み中…</div>
+                <div style={{ fontSize: 12, color: "#A09790", padding: "8px 0" }}><InlineLoading /></div>
               ) : !versionHistory || versionHistory.length === 0 ? (
                 <div style={{ fontSize: 12, color: "#A09790", padding: "8px 0" }}>履歴はまだありません。</div>
               ) : (
@@ -821,7 +822,7 @@ export function Topbar() {
                     onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#F4F5F6"; }}
                     onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}>
                     <Fingerprint style={{ width: 16, height: 16, color: "#059669", flexShrink: 0 }} />
-                    <span style={{ fontSize: 13, fontWeight: 600, color: "#1A1714" }}>{bioBusy ? "処理中…" : "生体認証を登録"}</span>
+                    <span style={{ fontSize: 13, fontWeight: 600, color: "#1A1714" }}>生体認証を登録{bioBusy && <BtnSpinner />}</span>
                   </button>
                 ) : (
                   <button
@@ -831,7 +832,7 @@ export function Topbar() {
                     onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#FEF2F2"; }}
                     onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}>
                     <ShieldOff style={{ width: 16, height: 16, color: "#EF4444", flexShrink: 0 }} />
-                    <span style={{ fontSize: 13, fontWeight: 600, color: "#EF4444" }}>{bioBusy ? "処理中…" : "生体データを削除"}</span>
+                    <span style={{ fontSize: 13, fontWeight: 600, color: "#EF4444" }}>生体データを削除{bioBusy && <BtnSpinner />}</span>
                   </button>
                 )}
 
@@ -863,7 +864,7 @@ export function Topbar() {
                               disabled={googleLinking}
                               style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "4px 9px", borderRadius: 7, border: "1px solid rgba(26,23,20,0.12)", background: "#fff", fontSize: 11, fontWeight: 600, color: "#3D3732", cursor: googleLinking ? "default" : "pointer", opacity: googleLinking ? 0.6 : 1, whiteSpace: "nowrap" }}>
                               <RefreshCw style={{ width: 11, height: 11 }} />
-                              {googleLinking ? "移動しています…" : "別のアカウントに変更"}
+                              別のアカウントに変更{googleLinking && <BtnSpinner inFlex />}
                             </button>
                             <button
                               onClick={() => { setShowUserMenu(false); setConfirmGoogleUnlink(true); }}
@@ -884,7 +885,7 @@ export function Topbar() {
                         onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}>
                         <span style={{ display: "flex", flexShrink: 0 }}><GoogleGLogo size={16} /></span>
                         <span style={{ fontSize: 13, fontWeight: 600, color: "#1A1714", whiteSpace: "nowrap" }}>
-                          {googleLinking ? "Googleへ移動しています…" : "Googleアカウントを紐づける"}
+                          Googleアカウントを紐づける{googleLinking && <BtnSpinner />}
                         </span>
                       </button>
                     )}

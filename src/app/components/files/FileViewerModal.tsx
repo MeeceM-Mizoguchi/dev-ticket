@@ -10,6 +10,7 @@ import { ExcelEditor, type EditorHandle } from "./ExcelEditor";
 import { WordEditor } from "./WordEditor";
 import { FileCommentLayer } from "./FileCommentLayer";
 import { PRIVATE_BG, PRIVATE_BORDER, PRIVATE_COLOR } from "@/app/components/whiteboard/PrivateBadge";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 // ENHA2-035 自前ファイルビューア
 // 署名付きURLからブラウザが直接ファイルを取得し、レンダリングもすべてブラウザ内で行う。
@@ -20,7 +21,7 @@ function Centered({ children }: { children: ReactNode }) {
 }
 
 function Spinner() {
-  return <Centered><Loader2 style={{ width: 22, height: 22, animation: "spin 1s linear infinite" }} /><span>読み込み中...</span></Centered>;
+  return <Centered><Loader2 style={{ width: 22, height: 22, animation: "spin 1s linear infinite" }} /><span>読み込み中</span></Centered>;
 }
 
 function ErrorBox({ message }: { message: string }) {
@@ -409,8 +410,8 @@ export function FileViewerModal({ file, onClose, onDownload, onOpenInApp, onSave
               </button>
               <button onClick={handleRestore} disabled={restoring}
                 style={{ display: "flex", alignItems: "center", gap: 5, padding: "9px 14px", background: "#F59E0B", color: "#fff", border: "none", borderRadius: 9, fontSize: 13, fontWeight: 700, cursor: restoring ? "default" : "pointer", opacity: restoring ? 0.7 : 1 }}>
-                {restoring ? <Loader2 style={{ width: 13, height: 13, animation: "spin 1s linear infinite" }} /> : <RotateCcw style={{ width: 13, height: 13 }} />}
-                {restoring ? "戻しています..." : "この版に戻す"}
+                <RotateCcw style={{ width: 13, height: 13 }} />
+                この版に戻す{restoring && <BtnSpinner inFlex />}
               </button>
             </div>
           </div>

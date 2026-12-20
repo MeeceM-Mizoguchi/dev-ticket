@@ -6,6 +6,7 @@
 // 描画する。コード変更時は 250ms デバウンスして再描画（編集中の一文字ごとの再描画を防ぐ）。
 import { useEffect, useRef, useState } from "react";
 import { renderMermaid } from "@/app/lib/mermaid";
+import { InlineLoading } from "./PageLoader";
 
 // 拡大表示用: SVG を viewBox 由来の「自然サイズ(px)」に固定する。
 // これで図の要素数に関わらず“1ノードあたりの表示倍率”が一定になり、少ない図が過剰に
@@ -103,7 +104,7 @@ export function MermaidView({ code, align = "left", minHeight = 40, natural = fa
         </div>
       ) : (
         <div style={{ fontSize: 12, color: "#B0A9A4", padding: "6px 2px" }}>
-          {hasCode ? "図を生成中…" : "Mermaidの定義を入力してください"}
+          {hasCode ? <InlineLoading label="図を生成中" /> : "Mermaidの定義を入力してください"}
         </div>
       )}
       {/* 正常図を保持しつつエラーが出ている場合（編集中の途中状態）は、控えめに注意書きを出す。 */}
