@@ -21,7 +21,11 @@ export interface InfraState extends Pick<FlowState, "repo" | "parents" | "prod" 
   hints: Record<string, { place: Place; reason: string }>;
   /** GitHub の権限が無くて、候補を調べられなかった */
   hintsDenied: boolean;
-  vercel: (NonNullable<FlowState["vercel"]> & { projectId: string; projectName: string; connectionId: string; connectionName: string | null }) | null;
+  vercel: (NonNullable<FlowState["vercel"]> & {
+    projectId: string; projectName: string; connectionId: string; connectionName: string | null;
+    /** 本番の環境で SQL を流す接続先と、選べるもの（「本番の DB」の印が付いたもの）。準備がまだなら null（KAIZEN202612-054） */
+    sqlProd?: { targetId: string | null; targets: { id: string; name: string; registered: boolean; confirmed: boolean }[] } | null;
+  }) | null;
   /** 同じリポジトリを使うほかのプロジェクト（オーナー・管理者のときだけ入る） */
   sharedWith: string[];
 }

@@ -189,6 +189,9 @@ export interface VercelLink {
   prodInfo: VercelProd | null; urlInfo: UrlInfo | null;
   /** 環境ごとの場所を選べるようになる前からある結びつけ（場所をまだ選んでいない環境を「Vercel」として扱う） */
   beforePlaces: boolean;
+  /** SQL のファイルを置くフォルダと、本番の環境で SQL を流す接続先。列がまだ無ければ undefined（KAIZEN202612-054） */
+  sqlFolder?: string;
+  sqlProdTargetId?: string | null;
 }
 
 /**
@@ -207,6 +210,7 @@ export async function loadLink(sb: SupabaseClient, organizationId: string | null
     return conn ? {
       organizationId: conn.organizationId, repo, projectId: d.vercel_project_id, projectName: d.vercel_project_name, conn,
       prodInfo: d.prod_info ?? null, urlInfo: d.url_info ?? null, beforePlaces: d.before_places === true,
+      ...(d.sql_folder !== undefined ? { sqlFolder: String(d.sql_folder), sqlProdTargetId: d.sql_prod_target_id ?? null } : {}),
     } : null;
   } catch (e) {
     console.error("[vercel] link", (e as Error)?.message);

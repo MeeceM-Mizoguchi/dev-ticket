@@ -182,14 +182,53 @@ export interface FlowEnvDb {
   stale: boolean;
   by: string | null; at: string;
 }
+/** DB に流す SQL のファイルと、その DB での実行の記録（KAIZEN202612-054） */
+export interface SqlFileRow {
+  path: string; hash: string; addedAt: string | null; pull: number | null;
+  /** 今あるブランチ */
+  branches: string[];
+  /** この接続先を使っている環境のブランチにあるか */
+  inScope: boolean;
+  /** changed … 流した（実行済みにした）ときから、ファイルの中身が変わっている */
+  run: { state: "running" | "success" | "failed" | "unknown" | "manual"; error: string | null; branch: string | null; pulls: number[]; by: string | null; at: string; changed: boolean } | null;
+}
+export interface SqlFileList {
+  target: { id: string; name: string; isProduction: boolean; since: string; confirmed: boolean };
+  folder: string;
+  /** used … この接続先を使っている環境がある。無ければ scope は全部の環境 */
+  scope: string[]; used: boolean;
+  /** リポジトリに追加された順 */
+  files: SqlFileRow[];
+}
+export function fetchSqlFiles(p: FlowAt & { id: string }) {
+  return callGithub<SqlFileList>("flow-sql-files", { body: p });
+}
+/** confirm … 接続文字列を登録したあとの、最初の確かめ */
+export function markSqlDone(p: FlowAt & { id: string; since: string; confirm: boolean; marks: { path: string; hash: string; done: boolean }[] }) {
+  return callGithub<{ targets: FlowDbTarget[] }>("flow-sql-mark", { body: p });
+}
+/** 接続文字列で DB につながるかを確かめる。sqlUrl が空なら、登録してあるもの */
+export function checkDbSql(p: FlowAt & { id?: string; sqlUrl: string }) {
+  return callGithub<{ ok: true; notOwned: number }>("flow-sql-check", { body: p });
+}
+export function saveSqlFolder(p: FlowAt & { folder: string }) {
+  return callGithub<{ sqlFolder: string; targets: FlowDbTarget[] }>("flow-sql-settings", { body: p });
+}
+/** 本番の環境で SQL を流す接続先。空なら外す */
+export function saveSqlProdTarget(p: FlowAt & { prodTargetId: string }) {
+  return callGithub<{ prodTargetId: string | null }>("flow-sql-settings", { body: p });
+}
+
 export interface FlowDbTarget {
+  /** SQL を流すための接続文字列。準備（データベースの更新）がまだなら無い（KAIZEN202612-054） */
+  sql?: { registered: boolean; checkedAt: string | null; checkedBy: string | null };
   id: string; name: string; isProduction: boolean; varNames: string[]; updatedBy: string | null; updatedAt: string; usedBy: string[];
 }
 /** 登録した接続先の一覧・登録と編集・削除（オーナー・管理者だけ）。編集で value が空の変数は、登録してある値のまま */
 export function fetchDbTargets(p: FlowAt) {
-  return callGithub<{ targets: FlowDbTarget[] }>("flow-dbs", { body: p });
+  return callGithub<{ targets: FlowDbTarget[]; sqlFolder?: string }>("flow-dbs", { body: p });
 }
-export function saveDbTarget(p: FlowAt & { id?: string; name: string; isProduction: boolean; vars: { name: string; value: string }[] }) {
+export function saveDbTarget(p: FlowAt & { id?: string; name: string; isProduction: boolean; vars: { name: string; value: string }[]; sqlUrl?: string; sqlRemove?: boolean }) {
   return callGithub<{ id: string; targets: FlowDbTarget[] }>("flow-db-save", { body: p });
 }
 export function deleteDbTarget(p: FlowAt & { id: string }) {

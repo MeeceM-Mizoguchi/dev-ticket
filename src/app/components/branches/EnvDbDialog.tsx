@@ -10,10 +10,12 @@ import { DialogShell } from "@/app/components/shared/DialogShell";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { StepProgressPanel, type StepState } from "@/app/components/shared/StepProgress";
 import {
-  changeFlowEnvDb, deleteDbTarget, fetchDbTargets, isOnVercel, saveDbTarget, type FlowDbTarget, type FlowEnvDb, type FlowState,
+  changeFlowEnvDb, checkDbSql, deleteDbTarget, fetchDbTargets, isOnVercel, saveDbTarget, saveSqlFolder, type FlowDbTarget, type FlowEnvDb, type FlowState,
 } from "@/app/lib/githubFlow";
 import { inputCls } from "@/app/lib/helpers";
-import { C, Chip, Code, MONO, Notice, PrimaryBtn, SmallBtn } from "./parts";
+import { submitOnEnter } from "@/app/lib/submitKey";
+import { C, Chip, Code, LinkBtn, MONO, Notice, PrimaryBtn, SmallBtn } from "./parts";
+import { dayTime, SqlDoneDialog } from "./SqlDoneDialog";
 
 /** プルダウンの「Vercel の設定のまま」 */
 const KEEP = "keep";
@@ -43,14 +45,19 @@ export function EnvDbLine({ branch, db, onChange }: { branch: string; db?: FlowE
 interface VarRow { key: number; name: string; value: string; saved: boolean }
 
 export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged, onTargetsChanged }: {
-  projectId: string; repo: string; flow: Pick<FlowState, "parents" | "prod" | "vercel" | "places">; branch: string;
+  projectId: string; repo: string; flow: Pick<FlowState, "parents" | "prod" | "vercel" | "places">;
+  /** つなぐ DB を選ぶ環境。null なら、接続先の登録・編集だけ（本番では、つなぐ DB を選べないため） */
+  branch: string | null;
   onClose: () => void;
   onChanged: (branch: string, db: FlowEnvDb | null) => void;
   /** 接続先の名前・値が変わった（ほかの環境の表示も読み直す） */
   onTargetsChanged: () => void;
 }) {
-  const db = flow.vercel?.dbs?.[branch];
+  const db = branch === null ? undefined : flow.vercel?.dbs?.[branch];
   const [targets, setTargets] = useState<FlowDbTarget[] | null>(null);
+  const [sqlFolder, setSqlFolder] = useState<string>();
+  /** 実行済みの SQL を見ている接続先 */
+  const [sqlOf, setSqlOf] = useState<FlowDbTarget | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [choice, setChoice] = useState(db?.targetId ?? KEEP);
   const [confirmed, setConfirmed] = useState(false);
@@ -68,7 +75,7 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
   useEffect(() => {
     let alive = true;
     fetchDbTargets({ projectId, repo })
-      .then(r => { if (alive) setTargets(r.targets); })
+      .then(r => { if (alive) { setTargets(r.targets); setSqlFolder(r.sqlFolder); } })
       .catch(e => { if (alive) setLoadError(messageOf(e)); });
     return () => { alive = false; };
   }, [projectId, repo]);
@@ -88,6 +95,7 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
   const canRun = !!targets && !same && !deploying && (!target?.isProduction || confirmed) && (!overwrite || overwriteOk);
 
   const apply = () => run(async () => {
+    if (branch === null) return;
     setStarted(true);
     try {
       const r = await changeFlowEnvDb({ projectId, repo, branch, targetId: target?.id ?? "", confirmProduction: confirmed, overwrite: overwriteOk });
@@ -112,9 +120,21 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
 
   if (form) {
     return (
-      <TargetForm projectId={projectId} repo={repo} target={form === "new" ? null : form} onBack={() => setForm(null)}
-        onSaved={(list, id) => { setTargets(list); if (form === "new") select(id); setForm(null); onTargetsChanged(); }} />
+      <TargetForm projectId={projectId} repo={repo} target={form === "new" ? null : form} sqlReady={sqlFolder !== undefined} onBack={() => setForm(null)}
+        onSaved={(list, id) => {
+          setTargets(list);
+          if (form === "new") select(id);
+          setForm(null);
+          onTargetsChanged();
+          // 接続文字列を登録したら、続けて、どの SQL まで実行済みかを確かめてもらう
+          const saved = list.find(t => t.id === id);
+          if (saved?.sql?.registered && !saved.sql.checkedAt) setSqlOf(saved);
+        }} />
     );
+  }
+  if (sqlOf) {
+    return <SqlDoneDialog projectId={projectId} repo={repo} targetId={sqlOf.id} name={sqlOf.name} onClose={() => setSqlOf(null)}
+      onSaved={list => { setTargets(list); setSqlOf(null); onTargetsChanged(); }} />;
   }
 
   if (started && (busy || db)) {
@@ -144,8 +164,8 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
 
   return (
     <>
-      <DialogShell title={`${branch} がつなぐ DB を選ぶ`} onClose={onClose} minHeight={0} zIndex={320} busy={busy}
-        footer={<>
+      <DialogShell title={branch === null ? "DB の接続先" : `${branch} がつなぐ DB を選ぶ`} onClose={onClose} minHeight={0} zIndex={320} busy={busy}
+        footer={branch === null ? <BtnSecondary onClick={onClose} disabled={busy}>閉じる</BtnSecondary> : <>
           <BtnSecondary onClick={onClose} disabled={busy}>キャンセル</BtnSecondary>
           <PrimaryBtn onClick={() => void apply()} disabled={!canRun} loading={busy}>切り替えてデプロイし直す</PrimaryBtn>
         </>}>
@@ -154,6 +174,7 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
           {db?.stale && db.state === "ready" && <Notice tone="amber">「{db.name}」の登録した値が、切り替えたあとに変わりました。もう一度切り替えると、新しい値になります。</Notice>}
           {deploying && <Notice tone="amber">今、{branch} をデプロイし直しています。終わってから、もう一度お試しください。</Notice>}
           {loadError ? <Notice tone="red">{loadError}</Notice> : !targets ? <InlineLoading label="登録した接続先を読み込んでいます" /> : <>
+            {branch !== null && <>
             <div>
               <p style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}><Code>{branch}</Code> がつなぐ DB</p>
               <CustomSelect value={choice} onChange={select}
@@ -174,8 +195,9 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
             <p style={{ fontSize: 11.5, color: C.sub }}>
               Vercel に、{branch} だけの環境変数を設定して、{branch} をデプロイし直します。本番と、ほかの環境のつなぎ先は変わりません。
             </p>
+            </>}
 
-            <div style={{ borderTop: `1px solid ${C.line}`, paddingTop: 12 }}>
+            <div style={branch === null ? undefined : { borderTop: `1px solid ${C.line}`, paddingTop: 12 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
                 <p style={{ fontSize: 12, fontWeight: 600 }}>登録した接続先</p>
                 <SmallBtn onClick={() => setForm("new")} disabled={busy}><Plus style={{ width: 11, height: 11 }} />接続先を登録</SmallBtn>
@@ -186,6 +208,13 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <p style={{ fontWeight: 600, wordBreak: "break-word" }}>{t.name}{needsProdMark(t) && <span style={{ marginLeft: 6 }}><Chip tone="amber">本番の DB</Chip></span>}</p>
                     <p style={{ fontSize: 11, color: C.sub, fontFamily: MONO, wordBreak: "break-all" }}>{t.varNames.join("、")}</p>
+                    {t.sql && (
+                      <div data-target-sql={t.name} style={{ fontSize: 11, color: C.sub, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                        <span>SQL の自動実行：{!t.sql.registered ? "接続文字列がありません"
+                          : t.sql.checkedAt ? `使えます（${t.sql.checkedBy ?? "不明"}が ${dayTime(t.sql.checkedAt)} に、実行済みの SQL を確かめました）` : "実行済みの SQL を、まだ確かめていません"}</span>
+                        {t.sql.registered && <SmallBtn onClick={() => setSqlOf(t)} disabled={busy}>{t.sql.checkedAt ? "実行済みの SQL" : "確かめる"}</SmallBtn>}
+                      </div>
+                    )}
                     {t.usedBy.length > 0 && (
                       <div style={{ fontSize: 11, color: C.sub, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                         <span>使っている環境：{t.usedBy.join("・")}</span>
@@ -199,6 +228,10 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
                   <SmallBtn onClick={() => setDeleting(t)} disabled={busy || t.usedBy.length > 0} title={t.usedBy.length ? "使っている環境があるので、削除できません" : undefined}>削除</SmallBtn>
                 </div>
               ))}
+              {sqlFolder !== undefined && targets.some(t => t.sql?.registered) && (
+                <SqlFolderRow projectId={projectId} repo={repo} folder={sqlFolder} disabled={busy}
+                  onSaved={(folder, list) => { setSqlFolder(folder); setTargets(list); onTargetsChanged(); }} />
+              )}
             </div>
           </>}
           {error && <div role="alert"><Notice tone="red">{error}</Notice></div>}
@@ -220,9 +253,58 @@ function CheckRow({ checked, onChange, disabled, children }: { checked: boolean;
   );
 }
 
+/** DB に流す SQL のファイルを置いているフォルダ。変えると、どの接続先も、実行済みの SQL を確かめ直す */
+function SqlFolderRow({ projectId, repo, folder, disabled, onSaved }: {
+  projectId: string; repo: string; folder: string; disabled: boolean; onSaved: (folder: string, targets: FlowDbTarget[]) => void;
+}) {
+  const [text, setText] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false); // BUG-05
+  const can = !!text?.trim() && text.trim() !== folder;
+  const save = async () => {
+    if (savingRef.current || !can) return;
+    savingRef.current = true;
+    setSaving(true);
+    setError(null);
+    try {
+      const r = await saveSqlFolder({ projectId, repo, folder: text!.trim() });
+      setText(null);
+      onSaved(r.sqlFolder, r.targets);
+    } catch (e) {
+      setError(messageOf(e));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+  return (
+    <div data-sql-folder="" style={{ borderTop: `1px solid ${C.line}`, paddingTop: 8, fontSize: 11.5, color: C.sub }}>
+      {text === null ? (
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <span>SQL のフォルダ：<Code>{folder}</Code>（直下の .sql のファイル）</span>
+          <SmallBtn onClick={() => setText(folder)} disabled={disabled}>変える</SmallBtn>
+        </div>
+      ) : <>
+        <label htmlFor="sql-folder" style={{ display: "block", fontSize: 12, fontWeight: 600, color: C.text, marginBottom: 6 }}>SQL のフォルダ</label>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <input id="sql-folder" className={inputCls} value={text} maxLength={200} autoFocus autoComplete="off" spellCheck={false} disabled={saving} placeholder="supabase"
+            style={{ fontFamily: MONO, flex: 1, minWidth: 0 }} onChange={e => { setText(e.target.value); setError(null); }} onKeyDown={submitOnEnter(() => void save(), { enabled: can })} />
+          <SmallBtn onClick={() => void save()} disabled={!can || saving}>{saving ? "保存しています" : "保存"}</SmallBtn>
+          <SmallBtn onClick={() => { setText(null); setError(null); }} disabled={saving}>やめる</SmallBtn>
+        </div>
+        <p style={{ marginTop: 4, lineHeight: 1.7 }}>変えると、どの接続先も、実行済みの SQL を確かめ直すまで、自動では流れなくなります。</p>
+        {error && <div role="alert"><Notice tone="red">{error}</Notice></div>}
+      </>}
+    </div>
+  );
+}
+
 /** 接続先の登録・編集。編集では、値を空にしておくと登録してある値のまま */
-function TargetForm({ projectId, repo, target, onBack, onSaved }: {
+function TargetForm({ projectId, repo, target, sqlReady, onBack, onSaved }: {
   projectId: string; repo: string; target: FlowDbTarget | null;
+  /** SQL を流す準備（データベースの更新）が済んでいるか。まだなら、接続文字列の欄を出さない */
+  sqlReady: boolean;
   onBack: () => void; onSaved: (targets: FlowDbTarget[], id: string) => void;
 }) {
   const nextKey = useRef(0);
@@ -230,6 +312,11 @@ function TargetForm({ projectId, repo, target, onBack, onSaved }: {
   const [name, setName] = useState(target?.name ?? "");
   const [isProduction, setIsProduction] = useState(target?.isProduction ?? false);
   const [vars, setVars] = useState<VarRow[]>(() => (target ? target.varNames.map(n => row(n, true)) : [row()]));
+  const [sqlUrl, setSqlUrl] = useState("");
+  const [sqlRemove, setSqlRemove] = useState(false);
+  const [check, setCheck] = useState<{ ok: boolean; text: string } | null>(null);
+  const [checking, setChecking] = useState(false);
+  const sqlSaved = !!target?.sql?.registered && !sqlRemove;
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false); // BUG-05
@@ -239,13 +326,34 @@ function TargetForm({ projectId, repo, target, onBack, onSaved }: {
   const filled = vars.filter(v => v.name.trim() || v.value.trim());
   const ready = !!name.trim() && filled.length > 0 && filled.every(v => v.name.trim() && (v.value.trim() || keeps(v)));
 
+  const checkSql = async () => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setChecking(true);
+    setCheck(null);
+    try {
+      const r = await checkDbSql({ projectId, repo, id: target?.id, sqlUrl: sqlUrl.trim() });
+      setCheck({
+        ok: true, text: `つながりました。テーブルを変えられるユーザーです。${r.notOwned ? `ただし、ほかのユーザーが持ち主のテーブルが ${r.notOwned}件あり、それを変える SQL は失敗することがあります。` : ""}`,
+      });
+    } catch (e) {
+      setCheck({ ok: false, text: messageOf(e) });
+    } finally {
+      savingRef.current = false;
+      setChecking(false);
+    }
+  };
+
   const save = async () => {
     if (savingRef.current || !ready) return;
     savingRef.current = true;
     setSaving(true);
     setError(null);
     try {
-      const r = await saveDbTarget({ projectId, repo, id: target?.id, name: name.trim(), isProduction, vars: filled.map(v => ({ name: v.name.trim(), value: v.value })) });
+      const r = await saveDbTarget({
+        projectId, repo, id: target?.id, name: name.trim(), isProduction, vars: filled.map(v => ({ name: v.name.trim(), value: v.value })),
+        ...(sqlUrl.trim() ? { sqlUrl: sqlUrl.trim() } : sqlRemove ? { sqlRemove: true } : {}),
+      });
       onSaved(r.targets, r.id);
     } catch (e) {
       setError(messageOf(e));
@@ -259,7 +367,7 @@ function TargetForm({ projectId, repo, target, onBack, onSaved }: {
     <DialogShell title={target ? "接続先を編集" : "接続先を登録"} onClose={onBack} minHeight={0} zIndex={320} busy={saving} confirmClose
       footer={<>
         <BtnSecondary onClick={onBack} disabled={saving}>戻る</BtnSecondary>
-        <BtnPrimary onClick={() => void save()} disabled={!ready} loading={saving}>{target ? "保存する" : "登録する"}</BtnPrimary>
+        <BtnPrimary onClick={() => void save()} disabled={!ready || checking} loading={saving}>{target ? "保存する" : "登録する"}</BtnPrimary>
       </>}>
       <div>
         <label htmlFor="db-name" style={{ display: "block", fontSize: 12, fontWeight: 600, color: C.text, marginBottom: 6 }}>名前</label>
@@ -293,6 +401,29 @@ function TargetForm({ projectId, repo, target, onBack, onSaved }: {
         </div>
         <div style={{ marginTop: 8 }}><SmallBtn onClick={() => setVars(list => [...list, row()])} disabled={saving}><Plus style={{ width: 11, height: 11 }} />環境変数を足す</SmallBtn></div>
       </div>
+      {sqlReady && (
+        <div data-sql-url="">
+          <label htmlFor="db-sql-url" style={{ display: "block", fontSize: 12, fontWeight: 600, color: C.text, marginBottom: 4 }}>SQLを流すための接続文字列（任意）</label>
+          <p style={{ fontSize: 11.5, color: C.sub, lineHeight: 1.7, marginBottom: 8 }}>
+            登録すると、マージと一緒に、この DB に SQL を流せるようになります。暗号化して保存し、画面には二度と出しません。Vercel には設定しません。
+          </p>
+          <input id="db-sql-url" type="password" className={inputCls} value={sqlUrl} maxLength={2000} disabled={saving || checking} autoComplete="new-password" spellCheck={false}
+            placeholder={sqlSaved ? "登録済み（変えるときだけ入力）" : "postgresql://ユーザー名:パスワード@ホスト:5432/postgres"}
+            onChange={e => { setSqlUrl(e.target.value); setCheck(null); setError(null); }} />
+          <p style={{ fontSize: 11, color: C.sub, lineHeight: 1.7, marginTop: 4 }}>
+            Supabase では、画面の上の「Connect」を押して出る「Session pooler」の接続文字列を貼り、<Code>[YOUR-PASSWORD]</Code> を DB のパスワードに置き換えてください。「Direct connection」は IPv6 だけなので、つながらないことがあります。
+          </p>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
+            <SmallBtn onClick={() => void checkSql()} disabled={saving || checking || !(sqlUrl.trim() || sqlSaved)}>{checking ? "確かめています" : "接続を確認"}</SmallBtn>
+            {target?.sql?.registered && !sqlUrl.trim() && (sqlRemove
+              ? <span style={{ fontSize: 11.5, color: C.amber }}>保存すると、接続文字列と、実行済みの記録を消します。<LinkBtn onClick={() => setSqlRemove(false)}>やめる</LinkBtn></span>
+              : <SmallBtn onClick={() => { setSqlRemove(true); setCheck(null); }} disabled={saving || checking}>登録した接続文字列を消す</SmallBtn>)}
+          </div>
+          {check && (check.ok
+            ? <p role="status" style={{ fontSize: 12, color: C.green, background: C.greenBg, borderRadius: 8, padding: "8px 10px", lineHeight: 1.6, marginTop: 8 }}>{check.text}</p>
+            : <div role="alert"><Notice tone="red">{check.text}</Notice></div>)}
+        </div>
+      )}
       {target && target.usedBy.length > 0 && <Notice tone="amber">{target.usedBy.join("・")} で使っています。値を変えても、環境で切り替え直すまで反映されません。</Notice>}
       {error && <div role="alert"><Notice tone="red">{error}</Notice></div>}
     </DialogShell>

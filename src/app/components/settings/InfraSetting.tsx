@@ -105,7 +105,8 @@ function RepoInfra({ projectId, orgId, repo, canEdit, version, connections, conn
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const turn = useRef(0);
-  const [dbOf, setDbOf] = useState<string | null>(null);
+  /** つなぐ DB のモーダルを開いている環境。branch が null なら、接続先の登録・編集だけ */
+  const [dbOf, setDbOf] = useState<{ branch: string | null } | null>(null);
   const [dirtyEnvs, setDirtyEnvs] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
@@ -165,7 +166,9 @@ function RepoInfra({ projectId, orgId, repo, canEdit, version, connections, conn
             <InfraEnvRow key={b} projectId={projectId} infra={infra} branch={b} canEdit={canEdit} first={i === 0}
               onPlaces={places => setInfra(prev => prev && { ...prev, places, inherited: false })} onReload={load}
               onUrls={next => setInfra(prev => prev && { ...prev, urls: next.urls, envUrls: next.envUrls })}
-              onChooseDb={() => setDbOf(b)} onDirtyChange={v => setDirtyEnvs(m => (!!m[b] === v ? m : { ...m, [b]: v }))} />
+              onChooseDb={() => setDbOf({ branch: b })} onManageDbs={() => setDbOf({ branch: null })}
+              onSqlProd={targetId => setInfra(prev => (prev?.vercel?.sqlProd ? { ...prev, vercel: { ...prev.vercel, sqlProd: { ...prev.vercel.sqlProd, targetId } } } : prev))}
+              onDirtyChange={v => setDirtyEnvs(m => (!!m[b] === v ? m : { ...m, [b]: v }))} />
           ))}
           {onVercel.length > 0 && (
             <div style={{ borderTop: "1px solid rgba(26,23,20,0.10)", padding: "14px 0 10px" }}>
@@ -181,7 +184,7 @@ function RepoInfra({ projectId, orgId, repo, canEdit, version, connections, conn
         </>}
       </div>
       {dbOf && infra?.vercel?.dbs && (
-        <EnvDbDialog projectId={projectId} repo={repo} branch={dbOf}
+        <EnvDbDialog projectId={projectId} repo={repo} branch={dbOf.branch}
           flow={{ parents: infra.parents, prod: infra.prod, vercel: infra.vercel, places: Object.fromEntries(infra.parents.map(b => [b, infra.places[b].place])) }}
           onClose={() => setDbOf(null)} onChanged={applyDb} onTargetsChanged={() => void load()} />
       )}

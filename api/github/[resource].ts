@@ -53,7 +53,10 @@ import {
 } from "../_lib/githubFlow.js";
 import { guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
 import * as server from "../_lib/serverDeploy.js";
-import { applyEnvDb, DbError, deleteTarget, listTargets, loadEnvDbs, refreshEnvDb, releaseEnvDb, saveTarget } from "../_lib/vercelDb.js";
+import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, releaseEnvDb, saveTarget, sqlUrlOf } from "../_lib/vercelDb.js";
+import { checkSqlUrl, SqlConnError } from "../_lib/sqlConn.js";
+import { addedInfo, inAddedOrder, listSqlFiles, parseSqlFolder, type AddedInfo } from "../_lib/sqlFiles.js";
+import { findSqlTarget, loadRuns, markRuns, saveSqlFolder, saveSqlProdTarget } from "../_lib/sqlRuns.js";
 import { PROJECTS_PATH, projectSettingsPath, withResult } from "../_lib/projectSettingsUrl.js";
 import { changeProdBranch, loadLink, prodPending, reconnectMessage, vercelProd, VercelError, vercelUrls, type VercelLink } from "../_lib/vercel.js";
 
@@ -2226,6 +2229,10 @@ export default async function handler(req: any, res: any) {
       case "flow-dbs":       return await handleFlowDbs(sb, caller, req, res, "list");
       case "flow-db-save":   return await handleFlowDbs(sb, caller, req, res, "save");
       case "flow-db-delete": return await handleFlowDbs(sb, caller, req, res, "delete");
+      case "flow-sql-check": return await handleFlowSqlCheck(sb, caller, req, res);
+      case "flow-sql-files": return await handleFlowSqlFiles(sb, caller, req, res);
+      case "flow-sql-mark":  return await handleFlowSqlMark(sb, caller, req, res);
+      case "flow-sql-settings": return await handleFlowSqlSettings(sb, caller, req, res);
       case "flow-env-db":    return await handleFlowEnvDb(sb, caller, req, res);
       case "flow-env-db-status": return await handleFlowEnvDbStatus(sb, caller, req, res);
       case "flow-env-add": return await handleFlowEnvAdd(sb, caller, req, res);
@@ -5436,6 +5443,7 @@ async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, re
     isOrgAdmin ? otherProjectsOf(sb, ctx) : [],
   ]);
   const autoUrls = withoutElsewhere(readUrls, places);
+  const sqlTargets = link?.sqlFolder !== undefined ? (await listTargets(sb, link!)).filter(t => t.isProduction) : null;
   return res.status(200).json({
     ready: true, repo: ctx.repo, parents: topo.parents, places: current, inherited: !places.saved && !!link?.beforePlaces,
     hints: guess.hints, hintsDenied: guess.denied,
@@ -5444,6 +5452,11 @@ async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, re
     vercel: link && {
       state: link.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel, dbs,
       projectId: link.projectId, projectName: link.projectName, connectionId: link.conn.id, connectionName: link.conn.name,
+      // 本番の環境で SQL を流す接続先（KAIZEN202612-054）
+      sqlProd: sqlTargets && {
+        targetId: link.sqlProdTargetId ?? null,
+        targets: sqlTargets.map(t => ({ id: t.id, name: t.name, registered: !!t.sql?.registered, confirmed: !!t.sql?.checkedAt })),
+      },
     },
     sharedWith,
   });
@@ -5595,7 +5608,7 @@ function assertVercelAdmin(caller: Caller, what: string) {
 
 /** Vercel・接続先の処理の失敗を、画面に出す理由にする */
 const vercelHttpError = (e: unknown) => (e instanceof VercelError ? new HttpError(e.status, e.message)
-  : e instanceof DbError ? new HttpError(e.status, e.message, e.payload) : e);
+  : e instanceof DbError ? new HttpError(e.status, e.message, e.payload) : e instanceof SqlConnError ? new HttpError(409, e.message) : e);
 
 /**
  * つなぐ DB の接続先の一覧・登録・削除（ENHA2-063-5）。オーナー・管理者だけ。
@@ -5620,7 +5633,125 @@ async function handleFlowDbs(sb: SupabaseClient, caller: Caller, req: any, res: 
     if (action === "delete") {
       await writeLog(sb, ctx, caller, "delete_db_target", 0, "ok", await deleteTarget(sb, link, String(body.id ?? "")));
     }
+    return res.status(200).json({ ok: true, targets: await listTargets(sb, link), sqlFolder: link.sqlFolder });
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
+
+// ── DB に流す SQL の記録（KAIZEN202612-054）。どれもオーナー・管理者だけ。接続文字列は、応答にもログにも入れない ──
+
+/**
+ * POST /api/github/flow-sql-check { projectId, repo?, id?, sqlUrl? }
+ * 接続文字列で DB につながるか、テーブルを変えられるユーザーかを確かめる。何も書き込まない。sqlUrl が空なら、登録してあるものを使う
+ */
+async function handleFlowSqlCheck(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  assertVercelAdmin(caller, "つなぐ DB の接続先");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
+  try {
+    const link = await requireLink(sb, ctx);
+    await needSql(sb);
+    const url = String(body.sqlUrl ?? "").trim() || (body.id ? sqlUrlOf(await findTarget(sb, link, String(body.id))) : "");
+    if (!url) throw new HttpError(400, "接続文字列を入力してください。");
+    return res.status(200).json({ ok: true, ...await checkSqlUrl(url) });
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
+
+/**
+ * POST /api/github/flow-sql-files { projectId, repo?, id }
+ *
+ * 接続先ごとの、SQL のファイルと実行の記録。リポジトリに追加された順。
+ * inScope … その接続先を使っている環境のブランチに、今あるファイル。最初の確かめでは、これを「実行済み」にしておく。
+ *           まだ先の環境に入っていないだけのファイルを実行済みにすると、入れるときに流れなくなるため、ほかは外しておく
+ */
+async function handleFlowSqlFiles(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  assertVercelAdmin(caller, "SQL の実行済みの印");
+  const { body, ctx, token, f, defaultBranch } = await flowContext(sb, caller, req, "view");
+  try {
+    const link = await requireLink(sb, ctx);
+    const target = await findSqlTarget(sb, link, String(body.id ?? ""));
+    const [topo, dbs] = await Promise.all([readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), loadEnvDbs(sb, link)]);
+    const prod = (await prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { parents: topo.heads })).branch ?? defaultBranch;
+    const scope = topo.parents.filter(b => dbs?.[b]?.targetId === target.id && b !== prod);
+    if (topo.parents.includes(prod) && (link.sqlProdTargetId === target.id || (target.is_production && !scope.length))) scope.push(prod);
+    const using = scope.length ? scope : topo.parents;
+    const g = (query: string, variables: Record<string, unknown>) => ghGraphql(token, query, variables);
+    const [trees, runs] = await Promise.all([
+      listSqlFiles(g, ctx.repo, link.sqlFolder!, Array.from(topo.heads.values())), loadRuns(sb, target),
+    ]);
+    const treeOf = (b: string) => trees.get(topo.heads.get(b)!);
+    // 中身・追加された日時は、この接続先を使っている環境のものを先に見る
+    const from = new Map<string, string>();
+    for (const b of [...using, ...topo.parents]) for (const p of treeOf(b)?.keys() ?? []) if (!from.has(p)) from.set(p, b);
+    const info = new Map<string, AddedInfo>();
+    await Promise.all(Array.from(new Set(from.values())).map(async b => {
+      const paths = Array.from(from).filter(([, x]) => x === b).map(([p]) => p);
+      for (const [p, i] of await addedInfo(g, ctx.repo, topo.heads.get(b)!, paths)) info.set(p, i);
+    }));
+    return res.status(200).json({
+      target: { id: target.id, name: target.name, isProduction: !!target.is_production, since: target.sql_since, confirmed: !!target.sql_checked_at },
+      folder: link.sqlFolder, scope: using, used: scope.length > 0,
+      files: inAddedOrder(Array.from(from.keys()), info).map(path => {
+        const hash = treeOf(from.get(path)!)!.get(path)!, run = runs.get(path);
+        return {
+          path, hash, addedAt: info.get(path)?.at ?? null, pull: info.get(path)?.pr ?? null,
+          branches: topo.parents.filter(b => treeOf(b)?.has(path)), inScope: using.some(b => treeOf(b)?.has(path)),
+          run: run ? { state: run.state, error: run.error, branch: run.branch, pulls: run.pulls, by: run.by, at: run.at, changed: run.hash !== hash } : null,
+        };
+      }),
+    });
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
+
+/** POST /api/github/flow-sql-mark { projectId, repo?, id, since, confirm?, marks: [{ path, hash, done }] } 「実行済み」の印の付け外し（markRuns を参照） */
+async function handleFlowSqlMark(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  assertVercelAdmin(caller, "SQL の実行済みの印");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
+  try {
+    const link = await requireLink(sb, ctx);
+    await needSql(sb);
+    const r = await markRuns(sb, link, caller, { id: String(body.id ?? ""), since: String(body.since ?? ""), confirm: body.confirm === true, marks: body.marks });
+    const names = (list: string[]) => list.map(p => p.split("/").pop()).join("、");
+    await writeLog(sb, ctx, caller, "mark_sql_done", 0, "ok", body.confirm === true
+      ? `${r.name}：どの SQL まで実行済みかを確かめた（実行済み ${r.done.length}本）`
+      : `${r.name}：${[r.done.length && `実行済みにした ${r.done.length}本（${names(r.done)}）`, r.undone.length && `実行済みを外した ${r.undone.length}本（${names(r.undone)}）`].filter(Boolean).join("、") || "変更なし"}`);
     return res.status(200).json({ ok: true, targets: await listTargets(sb, link) });
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
+
+/**
+ * POST /api/github/flow-sql-settings { projectId, repo?, folder } または { projectId, repo?, prodTargetId }
+ * SQL のフォルダ、または本番の環境で SQL を流す接続先（空なら外す）を保存する。Vercel の環境変数もデプロイも変えない
+ */
+async function handleFlowSqlSettings(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  assertVercelAdmin(caller, "SQL を流す設定");
+  const { body, ctx, token, f, defaultBranch } = await flowContext(sb, caller, req, "view");
+  try {
+    const link = await requireLink(sb, ctx);
+    await needSql(sb);
+    if (body.folder !== undefined) {
+      const v = parseSqlFolder(body.folder);
+      if ("error" in v) throw new HttpError(400, v.error);
+      const topo = await readTopo(sb, f, ctx.id, ctx.repo, defaultBranch);
+      const trees = await listSqlFiles((q, x) => ghGraphql(token, q, x), ctx.repo, v.folder, Array.from(topo.heads.values()));
+      if (!Array.from(trees.values()).some(t => t.size)) throw new HttpError(400, `どの環境のブランチにも、「${v.folder}」の直下に .sql のファイルがありません。フォルダの名前を確かめてください。`);
+      await saveSqlFolder(sb, link, v.folder);
+      await writeLog(sb, ctx, caller, "save_sql_setting", 0, "ok", `SQL のフォルダ → ${v.folder}`);
+      return res.status(200).json({ ok: true, sqlFolder: v.folder, targets: await listTargets(sb, link) });
+    }
+    const name = await saveSqlProdTarget(sb, link, String(body.prodTargetId ?? ""));
+    await writeLog(sb, ctx, caller, "save_sql_setting", 0, "ok", `SQLを流す本番DB → ${name ?? "選んでいない"}`);
+    return res.status(200).json({ ok: true, prodTargetId: String(body.prodTargetId ?? "") || null });
   } catch (e) {
     throw vercelHttpError(e);
   }
