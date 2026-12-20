@@ -1127,7 +1127,7 @@ export type GithubDeployCheckMode = "off" | "warn" | "gate";
 
 /**
  * not-configured … 確認先URLが未設定。確認していないので「問題なし」ではない
- * in-sync        … 本番に既定ブランチの先頭まで入っている
+ * in-sync        … 本番に、本番のブランチの先頭まで入っている
  * behind         … 本番が遅れている（＝マージだけ済んで届いていない状態）
  * unreachable    … 確認先URLに届かなかった
  * unknown        … 値は取れたがコミットとして突き合わせられなかった

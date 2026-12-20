@@ -37,6 +37,7 @@ interface RepoEditRow {
   /** 画面の中だけで使う key */
   key: string;
   repo: string;          // "" = まだ選んでいない
+  /** リポジトリの既定ブランチ（GitHub の値の控え。入力欄は無い） */
   branch: string;
   displayName: string;
   isMain: boolean;
@@ -862,15 +863,15 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
                       </div>
 
                       {r.repos.length > 0 && (
-                        <div style={{ display: "grid", gridTemplateColumns: "28px 130px 1fr 130px 32px", gap: 8, padding: "0 0 4px 22px", fontSize: 10, fontWeight: 700, color: "#8A837B", letterSpacing: "0.06em" }}>
-                          <span style={{ textAlign: "center" as const }}>メイン</span><span>表示名</span><span>リポジトリ</span><span>既定ブランチ</span><span />
+                        <div style={{ display: "grid", gridTemplateColumns: "28px 130px 1fr 32px", gap: 8, padding: "0 0 4px 22px", fontSize: 10, fontWeight: 700, color: "#8A837B", letterSpacing: "0.06em" }}>
+                          <span style={{ textAlign: "center" as const }}>メイン</span><span>表示名</span><span>リポジトリ</span><span />
                         </div>
                       )}
                       {r.repos.map(x => {
                         const dup = x.repo ? (repoUsage.get(x.repo) ?? 0) - 1 : 0;
                         return (
                           <div key={x.key} style={{ padding: "3px 0 3px 22px" }}>
-                            <div style={{ display: "grid", gridTemplateColumns: "28px 130px 1fr 130px 32px", gap: 8, alignItems: "center" }}>
+                            <div style={{ display: "grid", gridTemplateColumns: "28px 130px 1fr 32px", gap: 8, alignItems: "center" }}>
                               <button type="button" onClick={() => handleSetMain(r.id, x.key)}
                                 title={x.isMain ? "メイン（リポジトリの指定が無いときに使う）" : "メインにする"}
                                 aria-pressed={x.isMain}
@@ -881,10 +882,6 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
                                 onChange={e => updateRepos(r.id, list => list.map(y => (y.key === x.key ? { ...y, displayName: e.target.value } : y)))}
                                 style={{ width: "100%", boxSizing: "border-box" as const, padding: "7px 10px", fontSize: 12, borderRadius: 8, border: "1px solid rgba(26,23,20,0.12)", background: "#F9F8F6", color: "#1A1714", outline: "none" }} />
                               <CustomSelect value={x.repo} options={optionsFor(x.repo)} onChange={v => handleRepoChange(r.id, x.key, v)} placeholder="リポジトリを選ぶ" />
-                              <input value={x.branch}
-                                onChange={e => updateRepos(r.id, list => list.map(y => (y.key === x.key ? { ...y, branch: e.target.value } : y)))}
-                                disabled={!x.repo} placeholder={x.repo ? "main" : "—"}
-                                style={{ width: "100%", boxSizing: "border-box" as const, padding: "7px 10px", fontSize: 12, borderRadius: 8, border: "1px solid rgba(26,23,20,0.12)", background: x.repo ? "#F9F8F6" : "#F4F5F6", color: x.repo ? "#1A1714" : "#C9C4BB", outline: "none" }} />
                               <button type="button" onClick={() => handleRemoveRepo(r.id, x.key)} title="削除"
                                 style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 30, height: 30, borderRadius: 7, border: "1px solid rgba(26,23,20,0.10)", background: "#FFF", color: "#9E9690", cursor: "pointer" }}>
                                 <Trash2 style={{ width: 13, height: 13 }} />
@@ -964,12 +961,12 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
           <section style={cardStyle}>
             <SectionTitle no="④" title="リリースノートへの自動反映" />
             <p style={{ fontSize: 12, color: "#6B6458", marginBottom: 12, lineHeight: 1.8 }}>
-              チケットのプルリクエストが既定ブランチへマージされると、
+              チケットのプルリクエストが本番のブランチへマージされると、
               <strong>「リリース待ち」のチケットを自動で「リリース済み」に</strong>します。
               下のWebhookを設定していればマージした瞬間に、していなくても
               マージ直後・GitHubタブを開いたとき・定期実行のいずれかで反映されます。
               <br />
-              判定に使うのは GitHub 上のPRの状態だけなので、そのプロジェクトのデプロイ先には依存しません。
+              判定に使うのは GitHub 上のPRの状態とデプロイの記録（本番のブランチを決めるため）だけなので、そのプロジェクトのデプロイ先には依存しません。
               <br />
               あわせて、<strong>チケットとPRの紐付け（チケット詳細の「関連PR」）も自動で埋めます</strong>。
               こちらはステータスを問わないので、クローズ済み・リリース済みのチケットにも過去のPRが並びます。
@@ -1056,7 +1053,7 @@ export function GithubIntegrationSetting({ isAdmin, orgId, justConnected }: Prop
             <p style={{ fontSize: 12, color: "#6B6458", marginBottom: 12, lineHeight: 1.8 }}>
               GitHub 上でマージが成功していても、デプロイが止まっていれば本番には何も届きません。
               その状態はマージの成否からは分からないため、
-              <strong>本番が公開しているバージョン情報を読んで、既定ブランチと突き合わせます</strong>。
+              <strong>本番が公開しているバージョン情報を読んで、本番のブランチと突き合わせます</strong>。
               <br />
               確認先URLと判定の強さは、各プロジェクトの「設定」ダイアログで指定します。
             </p>

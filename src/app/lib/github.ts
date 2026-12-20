@@ -49,6 +49,9 @@ async function call<T>(resource: string, opts?: { query?: Record<string, string 
   return json as T;
 }
 
+/** ブランチの流れ（lib/githubFlow.ts）からも同じ呼び方を使う */
+export const callGithub = call;
+
 // ── セットアップ ─────────────────────────────────────────────
 // orgId は owner が組織セレクタで他組織を扱うときだけ効く（サーバー側で owner 以外は無視される）。
 export function fetchGithubStatus(orgId?: string | null) {
@@ -104,7 +107,7 @@ export function adoptGithubInstallation(installationId: string, orgId?: string |
 }
 
 /**
- * 「リリース待ち」のうち、紐付いたPRが既定ブランチへマージ済みのチケットを
+ * 「リリース待ち」のうち、紐付いたPRが本番のブランチへマージ済みのチケットを
  * 「リリース済み」に反映する。定期実行と同じ処理を、この組織だけを対象に手動で走らせる。
  */
 export function syncReleasedTickets(orgId?: string | null) {

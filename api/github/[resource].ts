@@ -46,7 +46,7 @@ import crypto from "crypto";
 import dns from "dns";
 import { authenticateApiKey, SCOPE_LABEL, type ApiKeyRow } from "../_lib/apiKeyAuth.js";
 import {
-  addFlowTickets, findFlowBranch, flowReady, loadFlowRows, markImplemented, readFlow, saveFlowBranch, saveFlowMerge,
+  addFlowTickets, findFlowBranch, flowReady, loadFlowRows, markImplemented, prodBranchFor, readFlow, saveFlowBranch, saveFlowMerge,
   ticketIdsOf, touchFlow, type FlowBranchRow, type FlowGh,
 } from "../_lib/githubFlow.js";
 
@@ -1173,7 +1173,7 @@ function summarizeReviews(reviews: any[]): { state: "approved" | "changes_reques
 // ============================================================
 // 本番反映の確認（docs/deploy-verification-design.md）
 //
-// これまでは「PRが既定ブランチへマージされた＝リリース済み」としていた。
+// これまでは「PRが本番のブランチへマージされた＝リリース済み」としていた。
 // マージは成功しているのにデプロイが止まっている（Vercel の blocked 等）と、
 // 本番に何も届いていないのに Dev Ticket 上は全件「リリース済み」になり、
 // 気づく手立てが無くなる。実際に11コミットが滞留した事故が起きている。
@@ -1183,7 +1183,7 @@ function summarizeReviews(reviews: any[]): { state: "approved" | "changes_reques
 //   層B … 本番に反映されたことを確認してから「リリース済み」にする（deploy_check_mode=gate）
 //   層C … 反映の遅れを定期的に観測して知らせる（runDeployCheck → Slack）
 //
-// 判定の中心は「本番が公開しているバージョン情報」と「既定ブランチの先頭」の
+// 判定の中心は「本番が公開しているバージョン情報」と「本番のブランチの先頭」の
 // 突き合わせにしている。デプロイ先（Vercel / Netlify / 自前）に依存せず、
 // ブロックでもビルド失敗でもキャッシュでも、原因を問わず「届いていない」事実を掴めるため。
 // ============================================================
@@ -1597,7 +1597,7 @@ interface DeployEval {
   configured: boolean;
   /**
    * not-configured … 確認先URLが未設定（＝確認していない。成功扱いにはしない）
-   * in-sync        … 本番に既定ブランチの先頭まで入っている
+   * in-sync        … 本番に、本番のブランチの先頭まで入っている
    * behind         … 本番が遅れている（＝今回の事故の状態）
    * unreachable    … 確認先URLに届かなかった
    * unknown        … 値は取れたがコミットとして突き合わせられなかった
@@ -1606,6 +1606,8 @@ interface DeployEval {
   state: "not-configured" | "in-sync" | "behind" | "unreachable" | "unknown" | "error";
   ok: boolean;
   mode: DeployCheckMode;
+  /** 突き合わせた本番のブランチ（prodBranchOf） */
+  branch: string | null;
   deployedRef: string | null;
   deployedSha: string | null;
   headSha: string | null;
@@ -1625,7 +1627,7 @@ interface DeployEval {
 
 function notConfigured(mode: DeployCheckMode): DeployEval {
   return {
-    configured: false, state: "not-configured", ok: false, mode,
+    configured: false, state: "not-configured", ok: false, mode, branch: null,
     deployedRef: null, deployedSha: null, headSha: null, headMessage: null, headCommittedAt: null,
     behindBy: 0, behindSince: null, pendingShas: [], pendingPulls: [], pendingTickets: [],
     check: null,
@@ -1675,18 +1677,24 @@ async function evaluateDeploy(sb: SupabaseClient, project: any): Promise<DeployE
     gh(token, `/repos/${repo}`).catch(() => null),
   ]);
 
-  const branch = repoInfo?.default_branch || project.github_default_branch || "main";
+  let branch: string;
+  try {
+    branch = await prodBranchOf(sb, token, project.id, repo, repoInfo?.default_branch || project.github_default_branch || "main");
+  } catch (e) {
+    return { ...base, state: "error", message: "本番のブランチを確認できませんでした。", error: String((e as Error)?.message ?? e).slice(0, 200) };
+  }
+  base.branch = branch;
   const headCommit = await gh(token, `/repos/${repo}/commits/${encodeURIComponent(branch)}`).catch(() => null);
   const headSha = String(headCommit?.sha ?? "");
   const headMessage = String(headCommit?.commit?.message ?? "").split("\n")[0] || null;
   const headCommittedAt = headCommit?.commit?.committer?.date ?? headCommit?.commit?.author?.date ?? null;
 
-  // 既定ブランチ先頭のチェックは、遅れている理由（blocked など）を出すために必ず取る
+  // 本番のブランチの先頭のチェックは、遅れている理由（blocked など）を出すために必ず取る
   const check = headSha ? await summarizeSha(token, repo, headSha, { deployments: true }) : null;
   const common = { ...base, headSha: headSha || null, headMessage, headCommittedAt, check };
 
   if (!headSha) {
-    return { ...common, state: "error", message: `既定ブランチ（${branch}）の先頭を取得できませんでした。`, error: null };
+    return { ...common, state: "error", message: `本番のブランチ（${branch}）の先頭を取得できませんでした。`, error: null };
   }
   if (probe.error || !probe.ref) {
     return {
@@ -1717,7 +1725,7 @@ async function evaluateDeploy(sb: SupabaseClient, project: any): Promise<DeployE
         error: null,
       };
     }
-    return { ...common, state: "error", deployedRef: ref, message: "本番と既定ブランチの比較に失敗しました。", error: String((e as Error)?.message ?? e).slice(0, 200) };
+    return { ...common, state: "error", deployedRef: ref, message: `本番と ${branch} の比較に失敗しました。`, error: String((e as Error)?.message ?? e).slice(0, 200) };
   }
 
   const status = String(cmp?.status ?? "");
@@ -1825,10 +1833,10 @@ function slackAlertText(project: any, ev: DeployEval, level: "slack" | "critical
   const lines = [
     head,
     `${ev.message}`,
-    ev.deployedSha ? `本番: \`${ev.deployedSha.slice(0, 7)}\` / main: \`${(ev.headSha ?? "").slice(0, 7)}\`` : "",
+    ev.deployedSha ? `本番: \`${ev.deployedSha.slice(0, 7)}\` / ${ev.branch ?? "main"}: \`${(ev.headSha ?? "").slice(0, 7)}\`` : "",
     ev.pendingPulls.length ? `未反映のPR: ${ev.pendingPulls.map(p => `#${p.number}`).join(" ")}` : "",
     ev.pendingTickets.length ? `未反映のチケット: ${ev.pendingTickets.map(t => t.wbs).filter(Boolean).join(" / ")}` : "",
-    ev.check?.state === "failure" ? `main のチェック: ${ev.check.summary}｜${ev.check.checks.filter(c => c.state === "failure").map(c => `${c.name}: ${c.description}`).join(" / ")}` : "",
+    ev.check?.state === "failure" ? `${ev.branch ?? "main"} のチェック: ${ev.check.summary}｜${ev.check.checks.filter(c => c.state === "failure").map(c => `${c.name}: ${c.description}`).join(" / ")}` : "",
     `<https://github.com/${project.github_repo_full_name}/commits|GitHubで確認する>`,
   ];
   return lines.filter(Boolean).join("\n");
@@ -1934,7 +1942,8 @@ function mapDeployRow(row: any, project: any): Record<string, unknown> {
     message: row?.message ?? null,
     error: row?.error ?? null,
     repo: project?.github_repo_full_name ?? null,
-    defaultBranch: project?.github_default_branch ?? null,
+    // 画面の見出しに出す「突き合わせる相手」。本番のブランチが分かっていればそれ（ENHA2-061-2）
+    defaultBranch: project?.__prodBranch ?? project?.github_default_branch ?? null,
     // どのリポジトリの結果か（KAIZEN202612-013-4）
     repoLabel: project?.__label ?? null,
     isMain: isMainDeployView(project),
@@ -1966,6 +1975,20 @@ const DEPLOY_PROJECT_COLUMNS =
   "id, name, organization_id, github_repo_full_name, github_default_branch, "
   + "deploy_check_url, deploy_check_key, deploy_check_mode, require_checks_mode";
 
+/** 控えてある本番のブランチ（"プロジェクト|リポジトリ" → 名前）。GitHub は呼ばない */
+async function savedProdBranches(sb: SupabaseClient, projectIds: string[]): Promise<Map<string, string>> {
+  if (!projectIds.length || !await flowReady(sb)) return new Map();
+  const { data } = await sb.from("github_flow_repos").select("project_id, repo, prod_branch").in("project_id", projectIds);
+  return new Map(((data ?? []) as any[]).filter(r => r.prod_branch)
+    .map(r => [`${r.project_id}|${String(r.repo).toLowerCase()}`, String(r.prod_branch)]));
+}
+
+/** 画面に返す前に、控えてある本番のブランチの名前を view へ添える */
+async function withProdBranch(sb: SupabaseClient, view: any): Promise<any> {
+  const saved = await savedProdBranches(sb, [String(view.id)]).catch(() => new Map<string, string>());
+  return { ...view, __prodBranch: saved.get(`${view.id}|${String(view.github_repo_full_name ?? "").toLowerCase()}`) };
+}
+
 async function handleDeployStatus(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { installation: false, repo: req.query?.repo });
   const { data: projectRow } = await sb.from("projects").select(DEPLOY_PROJECT_COLUMNS).eq("id", ctx.id).maybeSingle();
@@ -1986,10 +2009,10 @@ async function handleDeployStatus(sb: SupabaseClient, caller: Caller, req: any, 
       console.error("[github deploy-status]", ctx.id, (e as Error)?.message);
     });
     const { row: fresh, stored } = await readDeployStatus(sb, project);
-    return res.status(200).json({ deploy: mapDeployRow(stored ? fresh : evalToRow(evaluated), project), level: ctx.level });
+    return res.status(200).json({ deploy: mapDeployRow(stored ? fresh : evalToRow(evaluated), await withProdBranch(sb, project)), level: ctx.level });
   }
 
-  return res.status(200).json({ deploy: mapDeployRow(row, project), level: ctx.level });
+  return res.status(200).json({ deploy: mapDeployRow(row, await withProdBranch(sb, project)), level: ctx.level });
 }
 
 /** 画面の「今すぐ確認する」。観測だけを強制的にやり直す */
@@ -2007,7 +2030,7 @@ async function handleDeployCheck(sb: SupabaseClient, caller: Caller, req: any, r
   }
   const ev = await runDeployCheck(sb, project, { notify: false });
   const { row, stored } = await readDeployStatus(sb, project);
-  return res.status(200).json({ deploy: mapDeployRow(stored ? row : evalToRow(ev), project), level: ctx.level });
+  return res.status(200).json({ deploy: mapDeployRow(stored ? row : evalToRow(ev), await withProdBranch(sb, project)), level: ctx.level });
 }
 
 /**
@@ -2059,17 +2082,23 @@ async function handleDeployOverview(sb: SupabaseClient, caller: Caller, req: any
   const tokenFor = (repo: string) => tokenByOwner.get(repoOwner(repo)) ?? soleToken;
 
   const targets = pairs.slice(0, DEPLOY_OVERVIEW_MAX);
+  // 見るのは本番のブランチ。まだ分かっていないリポジトリは既定ブランチ（ENHA2-061-2）
+  const prodBranches = await savedProdBranches(sb, Array.from(new Set(targets.map(t => String(t.p.id)))))
+    .catch(() => new Map<string, string>());
   const rows: any[] = [];
   // 全件を一度に投げると GitHub 側の連続アクセス制限に当たる。少しずつ進める
   for (let i = 0; i < targets.length; i += DEPLOY_OVERVIEW_CHUNK) {
     const chunk = await Promise.all(targets.slice(i, i + DEPLOY_OVERVIEW_CHUNK).map(async ({ p, entry, view }) => {
       const repo = String(view.github_repo_full_name ?? "");
       let branchProtected: boolean | null = null;
-      let defaultBranch: string = view.github_default_branch ?? "";
+      const prod = prodBranches.get(`${p.id}|${repo.toLowerCase()}`);
+      let defaultBranch: string = prod ?? view.github_default_branch ?? "";
       const token = tokenFor(repo);
       if (token) {
-        const info = await gh(token, `/repos/${repo}`).catch(() => null);
-        defaultBranch = info?.default_branch || defaultBranch || "main";
+        if (!prod) {
+          const info = await gh(token, `/repos/${repo}`).catch(() => null);
+          defaultBranch = info?.default_branch || defaultBranch || "main";
+        }
         const branch = await gh(token, `/repos/${repo}/branches/${encodeURIComponent(defaultBranch)}`).catch(() => null);
         if (branch) branchProtected = !!branch.protected;
       }
@@ -2084,7 +2113,7 @@ async function handleDeployOverview(sb: SupabaseClient, caller: Caller, req: any
         isMain: entry.isMain,
         defaultBranch: defaultBranch || null,
         branchProtected,
-        deploy: mapDeployRow(status, view),
+        deploy: mapDeployRow(status, { ...view, __prodBranch: prod }),
       };
     }));
     rows.push(...chunk);
@@ -2206,7 +2235,7 @@ function sendError(resource: string, e: unknown, res: any) {
 
 // ── リリースノートへの自動反映 ───────────────────────────────
 //
-// 「リリース待ち」のチケットのうち、PRが既定ブランチへマージ済みのものを
+// 「リリース待ち」のチケットのうち、PRが本番のブランチへマージ済みのものを
 // 「リリース済み」にする。見ているのは GitHub 上のPRの状態だけなので、
 // そのプロジェクトのデプロイ先（Vercel / AWS / オンプレ）に依存しない。
 //
@@ -2508,7 +2537,7 @@ async function deployGateFor(
 interface RepoReleaseVerdict {
   /** リリース済みにしてはいけない（開いているPR・状態を確認できないPR・本番へ未反映のマージ） */
   block: boolean;
-  /** 既定ブランチへマージ済みのPR */
+  /** 本番のブランチへマージ済みのPR */
   merged: PrState[];
   /** 走査で見つけた、まだ紐付いていないマージ済みのPR。リリース済みにしたときだけ紐付けとして残す */
   newLinks: Record<string, unknown>[];
@@ -2547,7 +2576,7 @@ async function evaluateRepoReleases(
   let repoInfo: any = null;
 
   for (let page = 1; page <= depth.pages; page++) {
-    // 既定ブランチの確認（1ページ目のときだけ）は走査と同時に投げて往復を増やさない
+    // リポジトリの情報の確認（1ページ目のときだけ）は走査と同時に投げて往復を増やさない
     const [info, chunk] = await Promise.all([
       page === 1 ? gh(token, `/repos/${repo}`).catch(() => null) : Promise.resolve(repoInfo),
       gh(token, `/repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`)
@@ -2569,10 +2598,11 @@ async function evaluateRepoReleases(
     if (!unmatched.size) break;
   }
 
-  // 既定ブランチはリポジトリ側を正とする（接続時に保存した値が古いことがある）。
-  // メインは今までどおり projects の値、2本目以降は登録した行の値を控えに使う
-  const defaultBranch = repoInfo?.default_branch
-    || (entry.isMain ? project.github_default_branch : entry.defaultBranch) || "main";
+  // 「マージ済み」と数えるのは、本番のブランチに入ったものだけ（ENHA2-061-2）。
+  // GitHub のデプロイの記録から決め、分からないリポジトリは今までどおり既定ブランチ。
+  // 確かめられなかったときは例外になり、この回はこのプロジェクトのチケットを進めない
+  const releaseBranch = await prodBranchOf(sb, token, project.id, repo, repoInfo?.default_branch
+    || (entry.isMain ? project.github_default_branch : entry.defaultBranch) || "main");
 
   // ② 明示的に紐付いているのに走査範囲の外だったPRは、番号を指定して引き直す。
   //    存在しない番号（手で紐付けを間違えた等）は判定から外す。ここで「状態不明」の
@@ -2610,8 +2640,8 @@ async function evaluateRepoReleases(
     if (states.some(s => s!.open)) { out.set(t.id, blocked); continue; }
 
     // マージされずに閉じただけのPR（取り下げ・作り直し）は判定から外す。
-    // 1件でも既定ブランチへ入っていればリリース済みとして良い
-    const merged = (states as PrState[]).filter(s => s.merged && s.base === defaultBranch);
+    // 1件でも本番のブランチへ入っていればリリース済みとして良い
+    const merged = (states as PrState[]).filter(s => s.merged && s.base === releaseBranch);
     if (!merged.length) continue;
 
     // マージ済みでも、そのマージコミットがまだ本番に入っていなければ進めない（層B）。
@@ -3517,7 +3547,7 @@ async function handleIssues(sb: SupabaseClient, caller: Caller, req: any, res: a
 async function handleCommits(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
   const token = await installationToken(ctx.installationId);
-  const branch = String(req.query?.branch ?? "") || ctx.defaultBranch;
+  const branch = String(req.query?.branch ?? "") || await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
   const q = branch ? `&sha=${encodeURIComponent(branch)}` : "";
   const list = await gh(token, `/repos/${ctx.repo}/commits?per_page=30${q}`);
   const commits = (list ?? []).map((c: any) => ({
@@ -4621,17 +4651,17 @@ async function createPull(
   sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, body: Record<string, any>,
 ): Promise<{ status: number; body: Record<string, any>; pr?: any }> {
   const head = String(body.head ?? "").trim();
-  const base = String(body.base ?? "").trim() || ctx.defaultBranch || "main";
   const title = String(body.title ?? "").trim();
   const draft = body.draft === true;
 
   if (!head) throw new HttpError(400, "比較するブランチを選択してください。");
   if (!title) throw new HttpError(400, "タイトルを入力してください。");
-  if (head === base) throw new HttpError(400, "比較するブランチとマージ先が同じです。");
 
   await assertPermitted(ctx.installationId, "create-pull");
 
   const token = await installationToken(ctx.installationId);
+  const base = String(body.base ?? "").trim() || await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
+  if (head === base) throw new HttpError(400, "比較するブランチとマージ先が同じです。");
   const text = String(body.body ?? "").trim();
 
   try {
@@ -5170,12 +5200,25 @@ async function defaultBranchOf(token: string, repo: string, saved: string): Prom
 }
 
 /**
- * GET /api/github/flow-state?projectId=&repo=&light=1
+ * 本番のブランチ（ENHA2-061-2）。GitHub のデプロイの記録から決め、分からなければ既定ブランチ。
+ * GitHub を読めず、前に分かった値も無いときは例外を投げる（本番を取り違えたまま先へ進めない）
+ */
+async function prodBranchOf(
+  sb: SupabaseClient, token: string, projectId: string, repo: string, defaultBranch: string,
+): Promise<string> {
+  return (await prodBranchFor(sb, repoGh(token, repo), projectId, repo, defaultBranch)).branch ?? defaultBranch;
+}
+
+/**
+ * GET /api/github/flow-state?projectId=&repo=&light=1&reload=1
  *
  * どのチケットがどのブランチ・どの親まで入っているかを、GitHub の今の状態から読んで返す。
  * 切り替える前からある feature/〈番号〉 のブランチと開いているPRも、ここで記録に取り込む。
  * SQL（supabase/add_github_branch_flow.sql）を当てる前は { ready: false } だけを返す。
- * light … PRの記録だけで求め、コミットの比較をしない（AIで実装のモーダル用）
+ * light  … PRの記録だけで求め、コミットの比較をしない（AIで実装のモーダル用）
+ * reload … 本番のブランチも決め直す（画面の「読み直す」）
+ * prod.branch が null … デプロイの記録からは分からない。判定には既定ブランチを使い（releaseBranch）、
+ *                       画面は prod.help から直し方か理由を出す
  */
 async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
@@ -5186,11 +5229,16 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
 
   const token = await installationToken(ctx.installationId);
   const defaultBranch = await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
-  const flow = await readFlow(sb, repoGh(token, ctx.repo), ctx.id, ctx.repo, defaultBranch, { light: req.query?.light === "1" });
+  const f = repoGh(token, ctx.repo);
+  const flow = await readFlow(sb, f, ctx.id, ctx.repo, defaultBranch, { light: req.query?.light === "1" });
   const parents = Array.from(flow.parents.keys());
+  const prod = await prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { fresh: req.query?.reload === "1", parents: flow.parents });
   return res.status(200).json({
     ready: true, repo: ctx.repo, parents, defaultBranch,
     simple: parents.length === 1,
+    prod: { branch: prod.branch, help: prod.help }, releaseBranch: prod.branch ?? defaultBranch, urls: prod.urls,
+    // 本番のブランチに入ったあと、反映を確かめてからクローズにするか（層B）
+    layerB: ctx.deployCheckMode === "gate",
     ...flow.view, stopped: flow.stopped, partial: flow.partial,
     changedAt: (mark as any)?.changed_at ?? null,
   });
