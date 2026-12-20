@@ -23,7 +23,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Sparkles, Copy, AlertTriangle, Loader2, ChevronRight, ChevronDown, Terminal, KeyRound, Lock } from "lucide-react";
 import { isSupabaseEnabled, supabase } from "@/lib/supabase";
-import { copyText as copyToClipboard } from "@/lib/clipboard";
+import { copyText as copyToClipboard, copyTextWhenReady } from "@/lib/clipboard";
 import { escStack } from "@/app/lib/escStack";
 import { fetchProjectRepos, mainRepoOf } from "@/app/lib/githubRepos";
 import { RepoSelect } from "@/app/components/github/RepoSelect";
@@ -299,35 +299,54 @@ export function AiImplementPanel({
   const reservingRef = useRef(false);
   const [reserveError, setReserveError] = useState<string | null>(null);
 
+  /** 選んだブランチとチケットを記録してから、手順を返す。記録できなければ例外 */
+  const reserveThenPrompt = async () => {
+    reservingRef.current = true;
+    setReserving(true);
+    try {
+      await branchTarget.reserve();
+      return prompt;
+    } finally {
+      reservingRef.current = false;
+      setReserving(false);
+    }
+  };
+
+  const notifyCopied = () => {
+    toast(keyEmbedded ? "手順をコピーしました（APIキー入り）。AIに貼り付けてください" : "手順をコピーしました。AIに貼り付けてください");
+    setManualCopyText(null);
+  };
+
   const handleCopy = async () => {
     if (reservingRef.current) return;
     setReserveError(null);
-    if (flow) {
-      // 選んだブランチとチケットを先に記録する。記録できないまま渡すと、番号の無いブランチ名では PR を作れない
-      reservingRef.current = true;
-      setReserving(true);
-      try {
-        await branchTarget.reserve();
-      } catch (e) {
-        setReserveError((e as Error)?.message ?? "ブランチを記録できませんでした。");
-        return;
-      } finally {
-        reservingRef.current = false;
-        setReserving(false);
-      }
+    let ok: boolean;
+    try {
+      // 記録できないまま渡すと、番号の無いブランチ名では PR を作れないので、記録できたときだけ手順をコピーする。
+      // コピーは押した時点で始める。記録を待ってから始めると、ブラウザに断られることがある（KAIZEN202612-048）
+      ok = flow ? await copyTextWhenReady(reserveThenPrompt()) : await copyToClipboard(prompt);
+    } catch (e) {
+      // ここへ来るのは記録の失敗だけ（コピーの失敗は false で返る）
+      setReserveError((e as Error)?.message ?? "ブランチを記録できませんでした。");
+      return;
     }
-    const ok = await copyToClipboard(prompt);
     // コピーしたら、そのときのチェックの値をチケットへ保存する（コピーし直したら、最後のコピーの値になる）
     void saveOperationCheck(projectId, parentWbsList, operationCheck).then(err => {
       if (err) toast(`「クローズ後に動作確認する」を保存できませんでした（${err}）`, "error");
     });
     if (ok) {
-      toast(keyEmbedded ? "手順をコピーしました（APIキー入り）。AIに貼り付けてください" : "手順をコピーしました。AIに貼り付けてください");
-      setManualCopyText(null);
+      notifyCopied();
     } else {
       setManualCopyText(prompt);
       toast("自動コピーできませんでした。下のテキストを手動でコピーしてください", "error");
     }
+  };
+
+  /** 手動コピーの欄の「コピー」。記録は済んでいるので、何も待たずに欄の全文をコピーする */
+  const handleManualCopy = async () => {
+    if (!manualCopyText) return;
+    if (await copyToClipboard(manualCopyText)) notifyCopied();
+    else toast("コピーできませんでした。下のテキストを選択してコピーしてください", "error");
   };
 
   // ── 描画 ──────────────────────────────────────────────────────
@@ -610,9 +629,18 @@ export function AiImplementPanel({
 
         {manualCopyText && (
           <div>
-            <p style={{ fontSize: 11, fontWeight: 700, color: "#D97706", marginBottom: 5 }}>
-              下のテキストを選択してコピーしてください
-            </p>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 7 }}>
+              <p style={{ fontSize: 11, fontWeight: 700, color: "#D97706" }}>
+                下のテキストを選択してコピーしてください
+              </p>
+              <button type="button" data-manual-copy="" onClick={() => void handleManualCopy()}
+                style={{
+                  display: "inline-flex", alignItems: "center", gap: 6, padding: "8px 14px", fontSize: 12, fontWeight: 700, flexShrink: 0,
+                  color: GREEN, background: "#FFFFFF", border: `1px solid ${GREEN}55`, borderRadius: 9, cursor: "pointer",
+                }}>
+                <Copy style={{ width: 13, height: 13 }} />コピー
+              </button>
+            </div>
             <textarea
               readOnly
               value={manualCopyText}
