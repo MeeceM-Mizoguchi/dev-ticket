@@ -11,10 +11,12 @@ const MENU_Z = 9000;
 
 type Pos = { top: number; left: number; maxHeight: number };
 
-export function AnchoredMenu({ anchorRef, width, maxHeight = 320, onClose, children }: {
+export function AnchoredMenu({ anchorRef, width, maxHeight = 320, align = "left", onClose, children }: {
   anchorRef: RefObject<HTMLElement | null>;
   width: number;
   maxHeight?: number;
+  /** 欄のどちらの端にそろえるか */
+  align?: "left" | "right";
   onClose: () => void;
   children: ReactNode;
 }) {
@@ -35,7 +37,7 @@ export function AnchoredMenu({ anchorRef, width, maxHeight = 320, onClose, child
     const height = Math.min(wanted, Math.max(120, down ? below : above));
     const next = {
       top: down ? r.bottom + GAP : r.top - GAP - height,
-      left: Math.max(MARGIN, Math.min(r.left, window.innerWidth - width - MARGIN)),
+      left: Math.max(MARGIN, Math.min(align === "right" ? r.right - width : r.left, window.innerWidth - width - MARGIN)),
       maxHeight: height,
     };
     setPos(cur => cur && cur.top === next.top && cur.left === next.left && cur.maxHeight === next.maxHeight ? cur : next);

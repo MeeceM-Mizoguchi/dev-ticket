@@ -1,13 +1,13 @@
 // KAIZEN202612-039 依頼リストの予約送信の部品。
 //
-//   ・SendSplitButton … 「登録する」「登録」「再依頼する」の横に ▼ を付け、「予約して送信…」を選べるようにする。
+//   ・SendSplitButton … 「登録する」「登録」「再依頼する」の横に ▼ を付け、「予約して送信」を選べるようにする。
 //                       ボタンそのものを押したときは、今までどおりすぐに送る
 //   ・ScheduleDialog  … 日付（shared/DatePicker）と時刻（5分刻みの候補から選ぶほか、手でも入れられる）を選ぶ
 //   ・ScheduleChip    … 「予約中」「送信できませんでした」のラベル
 //
 // 時刻は日本時間。候補の一覧は、モーダルの中で開いても枠に切られないよう body の直下に出す（AnchoredMenu）。
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { ChevronDown, Clock } from "lucide-react";
+import { ChevronDown, Clock, Loader2 } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
@@ -21,56 +21,74 @@ import { AnchoredMenu, MenuItem } from "./AnchoredMenu";
 
 const GREEN = "linear-gradient(135deg,#059669,#047857)";
 
-/** すぐに送るボタンと、その横の ▼（予約して送信…）。size = md はモーダルの下、sm はログの入力欄の横 */
-export function SendSplitButton({ label, busyLabel, onClick, onSchedule, disabled = false, loading = false, size = "md", scheduleDisabledReason }: {
+/**
+ * すぐに送るボタンと、その横の ▼（予約して送信）。size = md はモーダルの下、sm はログの入力欄の横。
+ * 背景・角の丸み・影は外側の枠だけが持ち、中の2つのボタンは透明にして、1つのボタンに見せる
+ */
+export function SendSplitButton({ label, onClick, onSchedule, disabled = false, loading = false, size = "md", scheduleDisabledReason }: {
   label: string;
-  /** 送っている間の文字（sm だけ。md は BtnPrimary と同じくぐるぐるを出す） */
-  busyLabel?: string;
   onClick: () => void;
   onSchedule: () => void;
   disabled?: boolean;
+  /** 送っている間。緑のまま文字の横にぐるぐるを出す（BtnPrimary の loading と同じ見た目） */
   loading?: boolean;
   size?: "md" | "sm";
   /** ▼ を押せないときの理由（予約中の依頼にログを予約するときなど） */
   scheduleDisabledReason?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const arrowRef = useRef<HTMLButtonElement>(null);
+  const [hover, setHover] = useState<"send" | "menu" | null>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
   const blocked = disabled || loading;
   const sm = size === "sm";
   const arrowBlocked = blocked || !!scheduleDisabledReason;
-  const arrow: CSSProperties = {
-    display: "inline-flex", alignItems: "center", justifyContent: "center", border: "none", fontFamily: "inherit",
-    padding: sm ? "0 7px" : "0 9px", borderRadius: sm ? "0 8px 8px 0" : "0 10px 10px 0",
-    borderLeft: "1px solid rgba(255,255,255,0.35)",
-    background: blocked ? (sm ? "#F4F5F6" : "#E5E7EB") : arrowBlocked ? "#6EBFA5" : sm ? "#059669" : GREEN,
-    color: blocked ? (sm ? "#B0A9A4" : "#9CA3AF") : "#FFF",
-    cursor: arrowBlocked ? "not-allowed" : "pointer",
+  const inner: CSSProperties = {
+    display: "inline-flex", alignItems: "center", justifyContent: "center", border: "none", color: "inherit",
+    fontFamily: "inherit", fontSize: "inherit", fontWeight: "inherit", letterSpacing: "inherit", transition: "background 0.15s",
   };
   return (
-    <div data-send-split="" style={{ display: "inline-flex", alignItems: "stretch", flexShrink: 0 }}>
-      {sm ? (
-        <button type="button" onClick={onClick} disabled={blocked} data-send-now=""
-          style={{ padding: "9px 14px", background: blocked ? "#F4F5F6" : "#059669", color: blocked ? "#B0A9A4" : "#FFF", fontSize: 12, fontWeight: 700, borderRadius: "8px 0 0 8px", border: "none", cursor: blocked ? "not-allowed" : "pointer", fontFamily: "inherit" }}>
-          {loading ? busyLabel ?? label : label}
-        </button>
-      ) : (
-        // BtnPrimary の右の角だけを ▼ とつなげる
-        <span data-send-now="" style={{ display: "inline-flex", borderRadius: "10px 0 0 10px", overflow: "hidden" }}>
-          <BtnPrimary onClick={onClick} disabled={disabled} loading={loading}>{label}</BtnPrimary>
-        </span>
-      )}
-      <button ref={arrowRef} type="button" aria-label="送信の方法を選ぶ" data-send-menu=""
+    <div ref={boxRef} data-send-split=""
+      style={{
+        display: "inline-flex", alignItems: "stretch", flexShrink: 0, overflow: "hidden", borderRadius: sm ? 8 : 10,
+        background: disabled ? "#E5E7EB" : GREEN, color: disabled ? "#9CA3AF" : "#FFF",
+        boxShadow: disabled ? "none" : "0 2px 10px rgba(5,150,105,0.30), inset 0 1px 0 rgba(255,255,255,0.12)",
+        fontSize: sm ? 12 : 13, fontWeight: 700, letterSpacing: "-0.01em",
+      }}>
+      {/* 共通のホバーの膜（暗くなる）は使わず、乗せた側だけを明るくする */}
+      <button type="button" data-send-now="" data-hover="off" disabled={blocked}
+        onClick={() => { setOpen(false); onClick(); }}
+        onMouseEnter={() => setHover("send")} onMouseLeave={() => setHover(null)}
+        style={{
+          ...inner, gap: 7, padding: sm ? "9px 14px" : "9px 16px 9px 20px",
+          background: hover === "send" && !blocked ? "rgba(255,255,255,0.14)" : "transparent",
+          cursor: disabled ? "not-allowed" : loading ? "progress" : "pointer",
+        }}>
+        {label}
+        {loading && (
+          <>
+            <style>{`@keyframes send-split-spin{to{transform:rotate(360deg)}}`}</style>
+            <Loader2 style={{ width: 14, height: 14, flexShrink: 0, animation: "send-split-spin 0.8s linear infinite" }} />
+          </>
+        )}
+      </button>
+      <span aria-hidden="true" style={{ width: 1, flexShrink: 0, margin: sm ? "7px 0" : "8px 0", background: "rgba(255,255,255,0.55)" }} />
+      <button type="button" aria-label="送信の方法を選ぶ" aria-expanded={open} data-send-menu="" data-hover="off"
         title={scheduleDisabledReason ?? "予約して送信"} disabled={arrowBlocked}
-        onClick={() => setOpen(o => !o)} style={arrow}>
-        <ChevronDown style={{ width: 14, height: 14 }} />
+        onClick={() => setOpen(o => !o)}
+        onMouseEnter={() => setHover("menu")} onMouseLeave={() => setHover(null)}
+        style={{
+          ...inner, padding: sm ? "0 7px" : "0 10px",
+          background: arrowBlocked ? "transparent" : open ? "rgba(0,0,0,0.16)" : hover === "menu" ? "rgba(255,255,255,0.14)" : "transparent",
+          cursor: arrowBlocked ? "not-allowed" : "pointer",
+        }}>
+        <ChevronDown style={{ width: 14, height: 14, opacity: !blocked && scheduleDisabledReason ? 0.45 : 1, transform: open ? "rotate(180deg)" : "none", transition: "transform 0.15s" }} />
       </button>
       {open && (
-        <AnchoredMenu anchorRef={arrowRef} width={190} onClose={() => setOpen(false)}>
+        <AnchoredMenu anchorRef={boxRef} width={190} align="right" onClose={() => setOpen(false)}>
           <div style={{ padding: 4 }}>
-            <MenuItem icon={<Clock style={{ width: 13, height: 13, color: "#7C3AED" }} />}
+            <MenuItem icon={<Clock style={{ width: 13, height: 13, color: "#8A8178" }} />}
               onClick={() => { setOpen(false); onSchedule(); }}>
-              予約して送信…
+              予約して送信
             </MenuItem>
           </div>
         </AnchoredMenu>

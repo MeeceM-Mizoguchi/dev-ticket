@@ -751,7 +751,7 @@ export function RequestDetailPanel({
                 mentionPeople={logMentions} {...suggestions} {...linkHandlers} />
             </div>
             <span data-log-submit="">
-              <SendSplitButton size="sm" label="登録" busyLabel="登録中..." loading={logPosting} disabled={isBlankRichText(logText)}
+              <SendSplitButton size="sm" label="登録" loading={logPosting} disabled={isBlankRichText(logText)}
                 onClick={() => void postLog()} onSchedule={() => { if (!logPostingRef.current && canPostLog()) setLogScheduling(true); }}
                 scheduleDisabledReason={scheduled ? "予約中の依頼には、ログを予約できません（依頼を送ったあとに予約できます）" : undefined} />
             </span>
