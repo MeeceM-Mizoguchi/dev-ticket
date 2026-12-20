@@ -1,6 +1,6 @@
 // dev・stg・main・production のブランチの流れ（ENHA2-061）のフロント側クライアント。
 // 計算はすべてサーバー（api/_lib/githubFlow.ts）で行い、ここは型と呼び出しだけを持つ。
-import { callGithub } from "@/app/lib/github";
+import { callGithub, type MergeSqlOpts } from "@/app/lib/github";
 import type { Place } from "@/app/lib/infra";
 import type { VercelState } from "@/app/lib/vercel";
 
@@ -219,6 +219,45 @@ export function saveSqlProdTarget(p: FlowAt & { prodTargetId: string }) {
   return callGithub<{ prodTargetId: string | null }>("flow-sql-settings", { body: p });
 }
 
+/** マージすると流れる SQL の1本 */
+export interface SqlPlanFile {
+  path: string; hash: string; sha: string;
+  /** まだマージ先に無い（今回のマージで入る） */
+  incoming: boolean;
+  pull: number | null; tickets: { wbs: string; title: string }[];
+  /** データや列を消す・書き換える文（文字の検索なので、漏れることがある） */
+  danger: string[];
+  /** 自動では流せない理由。この手前で止まる */
+  stop: string | null;
+  /** 前に失敗したときの理由 */
+  failed: string | null;
+}
+/** マージ先の環境1つ分の、SQL の予定（KAIZEN202612-054）。sqlFirst … SQL を全部流してからマージする（本番の環境・本番の DB） */
+export interface SqlPlan {
+  base: string; isProd: boolean; sqlFirst: boolean;
+  target: { id: string; name: string; isProduction: boolean } | null;
+  /** 流す先が決まらない理由。あるときは自動で流せない */
+  reason: { code: string; text: string } | null;
+  /** 一覧を作ったときの、PR の先頭のコミット */
+  heads: Record<string, string>;
+  files: SqlPlanFile[];
+  /** 流したあとに中身が変わったもの／もう流し終わっているもの */
+  changed: string[]; done: string[];
+}
+/** numbers … これからマージする PR／sources … まだ PR の無い、これから入れるブランチ */
+export interface SqlPlanItem { base: string; numbers?: number[]; sources?: string[] }
+/** 環境ではないブランチ・SQL を流す準備をしていないリポジトリの分は、返らない */
+export function fetchSqlPlans(p: FlowAt & { items: SqlPlanItem[] }) {
+  return callGithub<{ plans: SqlPlan[] }>("flow-sql-plan", { body: p });
+}
+export function fetchSqlText(p: FlowAt & { path: string; hash: string; sha: string }) {
+  return callGithub<{ text: string; marks: { start: number; end: number; word: string }[] }>("flow-sql-text", { body: p });
+}
+/** already … ほかの人が先に流していた */
+export function runSqlFile(p: FlowAt & { base: string; targetId: string; sqlFirst: boolean; path: string; hash: string; numbers?: number[]; heads?: Record<string, string>; reason?: string }) {
+  return callGithub<{ state: "success" | "failed" | "unknown" | "already"; error: string | null }>("flow-sql-run", { body: p });
+}
+
 export interface FlowDbTarget {
   /** SQL を流すための接続文字列。準備（データベースの更新）がまだなら無い（KAIZEN202612-054） */
   sql?: { registered: boolean; checkedAt: string | null; checkedBy: string | null };
@@ -276,8 +315,8 @@ export function prepareFlowPull(p: FlowAt & { source: string; target: string; pu
 }
 
 /** 用意したPR・止まっていたPRをマージする。コンフリクトなら ok: false で、直すPRが返る */
-export function mergeFlowPull(p: FlowAt & { number: number; reason?: string }) {
-  return callGithub<{ ok: true; number: number; tickets?: FlowAdvanced[] } | ({ ok: false; conflict: true } & FlowConflict)>("flow-merge", { body: p });
+export function mergeFlowPull(p: FlowAt & { number: number; reason?: string } & MergeSqlOpts) {
+  return callGithub<{ ok: true; number: number; checked?: boolean; already?: boolean; tickets?: FlowAdvanced[] } | ({ ok: false; conflict: true } & FlowConflict)>("flow-merge", { body: p });
 }
 
 /** 止まっているPRを AI で直すための準備をする。もう直っていれば conflict: false */

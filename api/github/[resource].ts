@@ -54,9 +54,11 @@ import {
 import { guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
 import * as server from "../_lib/serverDeploy.js";
 import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, releaseEnvDb, saveTarget, sqlUrlOf } from "../_lib/vercelDb.js";
-import { checkSqlUrl, SqlConnError } from "../_lib/sqlConn.js";
-import { addedInfo, inAddedOrder, listSqlFiles, parseSqlFolder, type AddedInfo } from "../_lib/sqlFiles.js";
-import { findSqlTarget, loadRuns, markRuns, saveSqlFolder, saveSqlProdTarget } from "../_lib/sqlRuns.js";
+import { checkSqlUrl, runSqlText, SQL_RUN_MAX_MS, SqlConnError, type SqlOutcome } from "../_lib/sqlConn.js";
+import { addedInfo, inAddedOrder, listSqlFiles, parseSqlFolder, readSqlTexts, type AddedInfo, type Gql } from "../_lib/sqlFiles.js";
+import { loadSqlRepo, sqlEnvOf, sqlPlanOf, type SqlEnv, type SqlHead, type SqlPlanBody, type SqlRepo } from "../_lib/sqlPlan.js";
+import { claimRun, findSqlTarget, loadRuns, markRuns, saveSqlFolder, saveSqlProdTarget } from "../_lib/sqlRuns.js";
+import { scanSql } from "../_lib/sqlScan.js";
 import { PROJECTS_PATH, projectSettingsPath, withResult } from "../_lib/projectSettingsUrl.js";
 import { changeProdBranch, loadLink, prodPending, reconnectMessage, vercelProd, VercelError, vercelUrls, type VercelLink } from "../_lib/vercel.js";
 
@@ -2233,6 +2235,9 @@ export default async function handler(req: any, res: any) {
       case "flow-sql-files": return await handleFlowSqlFiles(sb, caller, req, res);
       case "flow-sql-mark":  return await handleFlowSqlMark(sb, caller, req, res);
       case "flow-sql-settings": return await handleFlowSqlSettings(sb, caller, req, res);
+      case "flow-sql-plan":  return await handleFlowSqlPlan(sb, caller, req, res);
+      case "flow-sql-text":  return await handleFlowSqlText(sb, caller, req, res);
+      case "flow-sql-run":   return await handleFlowSqlRun(sb, caller, req, res);
       case "flow-env-db":    return await handleFlowEnvDb(sb, caller, req, res);
       case "flow-env-db-status": return await handleFlowEnvDbStatus(sb, caller, req, res);
       case "flow-env-add": return await handleFlowEnvAdd(sb, caller, req, res);
@@ -5001,6 +5006,13 @@ function overrideReason(body: Record<string, any>): string {
   return String(body?.reason ?? "").trim().slice(0, 300);
 }
 
+/** 画面が SQL の一覧を作ったとき・流したときの、PR の先頭のコミット（KAIZEN202612-054）。違っていたらマージしない */
+function assertSameHead(heads: unknown, number: number, now: unknown) {
+  const was = String((heads as any)?.[number] ?? "");
+  if (!was || was === String(now ?? "")) return;
+  throw new HttpError(409, `SQL の一覧を確かめたあとに、PR #${number} に新しい変更が入ったので、マージしていません。もう一度、SQL の一覧を確かめてから、やり直してください。`);
+}
+
 /**
  * マージしたPRの紐付け行を「マージ済み」にする。
  *
@@ -5051,7 +5063,7 @@ async function handleMerge(sb: SupabaseClient, caller: Caller, req: any, res: an
   const number = Number(body.number ?? 0);
   const method = ["merge", "squash", "rebase"].includes(body.method) ? body.method : "squash";
   if (!number) throw new HttpError(400, "PR番号が不正です。");
-  const r = await mergePull(sb, ctx, caller, number, method, overrideReason(body));
+  const r = await mergePull(sb, ctx, caller, number, method, overrideReason(body), { heads: body.heads, checkOnly: body.checkOnly === true });
   return res.status(r.status).json(r.body);
 }
 
@@ -5062,7 +5074,9 @@ async function handleMerge(sb: SupabaseClient, caller: Caller, req: any, res: an
  */
 async function mergePull(
   sb: SupabaseClient, ctx: ProjectCtx, caller: Caller,
-  number: number, requested: "merge" | "squash" | "rebase", reason: string, opts?: { closeInSimple?: boolean },
+  number: number, requested: "merge" | "squash" | "rebase", reason: string,
+  /** heads … assertSameHead を参照。checkOnly … マージできるかを確かめるだけで、マージしない（先に SQL を流すとき） */
+  opts?: { closeInSimple?: boolean; heads?: unknown; checkOnly?: boolean },
 ): Promise<{ status: number; body: Record<string, any> }> {
   // GitHub を叩く前に権限で止める。実行して初めて分かる状態にしない。
   // 止めた事実もログに残す。残さないと「誰も直さないまま何度も起きている」ことに気付けない
@@ -5102,6 +5116,8 @@ async function mergePull(
 
   // 層A。ここを通さないと、失敗したままのPRが黙って本番ブランチへ入る
   await enforceCheckGate(sb, ctx, caller, token, p, number, reason);
+  assertSameHead(opts?.heads, number, p.head?.sha);
+  if (opts?.checkOnly) return { status: 200, body: { ok: true, checked: true, sha: null } };
 
   const retry = { refreshed: false };
   try {
@@ -5755,6 +5771,200 @@ async function handleFlowSqlSettings(sb: SupabaseClient, caller: Caller, req: an
   } catch (e) {
     throw vercelHttpError(e);
   }
+}
+
+// ── マージと一緒に SQL を流す（KAIZEN202612-054） ──────────────
+
+const gqlOf = (token: string): Gql => (query, variables) => ghGraphql(token, query, variables);
+/** ファイル名にあるチケットの番号。子チケット（〜-054-1）も拾う */
+const SQL_WBS_RE = /[A-Za-z][A-Za-z0-9]*-\d+(?:-\d+)*/g;
+
+/** SQL のファイルごとの、チケットの番号とタイトル。ファイル名の番号 → 追加した PR に紐づくチケット、の順に探す */
+async function ticketsOfSql(sb: SupabaseClient, ctx: ProjectCtx, files: { path: string; pull: number | null }[]): Promise<Map<string, { wbs: string; title: string }[]>> {
+  const out = new Map<string, { wbs: string; title: string }[]>();
+  if (!files.length) return out;
+  // 子の番号が見つからなければ、親の番号で探す
+  const names = new Map(files.map(f => [f.path, (f.path.split("/").pop()!.match(SQL_WBS_RE) ?? [])
+    .map(w => [w.toUpperCase(), w.toUpperCase().split("-").slice(0, 2).join("-")])]));
+  const pulls = Array.from(new Set(files.map(f => f.pull).filter((n): n is number => !!n)));
+  const hasRepo = await hasLinkRepoColumn(sb);
+  const [{ data: sprints }, { data: links }] = await Promise.all([
+    sb.from("sprints").select("id").eq("project_id", ctx.id),
+    pulls.length ? sb.from("ticket_github_links").select(`ticket_id, number${hasRepo ? ", repo" : ""}`).eq("project_id", ctx.id).eq("kind", "pull").in("number", pulls)
+      : Promise.resolve({ data: [] as any[] }),
+  ]);
+  const mine = ((links ?? []) as any[]).filter(l => !l.repo || String(l.repo).toLowerCase() === ctx.repo.toLowerCase());
+  const ids = Array.from(new Set(mine.map(l => String(l.ticket_id))));
+  const [byName, { data: byId }] = await Promise.all([
+    ticketsByWbs(sb, (sprints ?? []).map(s => (s as any).id), Array.from(new Set(Array.from(names.values()).flat(2))), "id, wbs, title"),
+    ids.length ? sb.from("sprint_tickets").select("id, wbs, title").in("id", ids) : Promise.resolve({ data: [] as any[] }),
+  ]);
+  const wbsMap = new Map(byName.map(t => [String(t.wbs).toUpperCase(), t]));
+  const idMap = new Map(((byId ?? []) as any[]).map(t => [String(t.id), t]));
+  for (const f of files) {
+    const named = names.get(f.path)!.map(([full, parent]) => wbsMap.get(full) ?? wbsMap.get(parent)).filter(Boolean);
+    const found = named.length ? named : mine.filter(l => Number(l.number) === f.pull).map(l => idMap.get(String(l.ticket_id))).filter(Boolean);
+    const uniq = new Map(found.map(t => [String(t.id), { wbs: String(t.wbs ?? ""), title: String(t.title ?? "") }]));
+    out.set(f.path, Array.from(uniq.values()).sort((a, b) => (a.wbs < b.wbs ? -1 : 1)));
+  }
+  return out;
+}
+
+const sqlRepoOf = (sb: SupabaseClient, ctx: ProjectCtx, token: string) => loadSqlRepo(sb, {
+  f: repoGh(token, ctx.repo), gql: gqlOf(token), projectId: ctx.id, organizationId: ctx.organizationId, repo: ctx.repo,
+  defaultBranch: () => defaultBranchOf(token, ctx.repo, ctx.defaultBranch),
+});
+
+/** 画面・AI に返す、1つの環境の予定。接続先は名前だけで、接続文字列は入れない */
+async function sqlPlanView(sb: SupabaseClient, ctx: ProjectCtx, env: SqlEnv, heads: SqlHead[], plan: SqlPlanBody | null) {
+  const tickets = await ticketsOfSql(sb, ctx, plan?.files ?? []);
+  return {
+    base: env.base, isProd: env.isProd, sqlFirst: env.sqlFirst, reason: env.reason,
+    target: env.target ? { id: String(env.target.id), name: String(env.target.name), isProduction: !!env.target.is_production } : null,
+    heads: Object.fromEntries(heads.filter(h => h.number).map(h => [h.number!, h.sha])),
+    files: (plan?.files ?? []).map(f => ({ ...f, tickets: tickets.get(f.path) ?? [] })), changed: plan?.changed ?? [], done: plan?.done ?? [],
+  };
+}
+
+/**
+ * POST /api/github/flow-sql-plan { projectId, repo?, items: [{ base, numbers?, sources? }] }
+ *
+ * マージ先の環境が今見ている DB と、マージすると流れる SQL の一覧。マージの権限がある人だけ。
+ * numbers … これからマージする PR／sources … まだ PR の無い、これから入れるブランチ
+ * 環境ではないブランチ・Vercel につないでいないリポジトリでは、返す plans に入らない（画面は何も足さない）
+ */
+async function handleFlowSqlPlan(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge", { repo: body.repo });
+  const items = (Array.isArray(body.items) ? body.items : []).slice(0, 12).map((x: any) => ({
+    base: String(x?.base ?? ""),
+    numbers: (Array.isArray(x?.numbers) ? x.numbers : []).map(Number).filter((n: number) => Number.isInteger(n) && n > 0).slice(0, MAX_BULK_MERGE) as number[],
+    sources: (Array.isArray(x?.sources) ? x.sources : []).map(String).slice(0, 5) as string[],
+  }));
+  try {
+    const token = await installationToken(ctx.installationId);
+    const r = await sqlRepoOf(sb, ctx, token);
+    if (!r) return res.status(200).json({ plans: [] });
+    const plans = await Promise.all(items.map(async (x: typeof items[number]) => {
+      const env = await sqlEnvOf(r, x.base);
+      if (!env) return null;
+      if (env.reason) return sqlPlanView(sb, ctx, env, [], null);
+      const heads: SqlHead[] = [
+        ...await Promise.all(x.numbers.map(async (n: number) => {
+          const p = await gh(token, `/repos/${ctx.repo}/pulls/${n}`);
+          if (String(p?.base?.ref ?? "") !== x.base) throw new HttpError(409, `PR #${n} のマージ先が変わっています。画面を読み直してください。`);
+          return { sha: String(p?.head?.sha ?? ""), number: n, name: String(p?.head?.ref ?? "") };
+        })),
+        ...(await Promise.all(x.sources.map(async (name: string) => ({ name, sha: await readHead(r.f, name) ?? "" })))).filter(h => h.sha),
+      ];
+      return sqlPlanView(sb, ctx, env, heads, await sqlPlanOf(r, env, heads));
+    }));
+    return res.status(200).json({ plans: plans.filter(Boolean) });
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
+
+/** POST /api/github/flow-sql-text { projectId, repo?, path, hash, sha } 流す前に見る中身と、赤い印の位置。SQL のフォルダの中のファイルだけ */
+async function handleFlowSqlText(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { repo: body.repo });
+  const path = String(body.path ?? ""), hash = String(body.hash ?? ""), sha = String(body.sha ?? "");
+  const link = await loadLink(sb, ctx.organizationId, ctx.repo);
+  if (!link?.sqlFolder || !SHA_RE.test(sha)) throw new HttpError(404, "SQL のファイルが見つかりません。");
+  const token = await installationToken(ctx.installationId);
+  const tree = (await listSqlFiles(gqlOf(token), ctx.repo, link.sqlFolder, [sha])).get(sha);
+  if (!hash || tree?.get(path) !== hash) throw new HttpError(404, "SQL のファイルが見つかりません。画面を読み直してください。");
+  const text = (await readSqlTexts(gqlOf(token), repoGh(token, ctx.repo), ctx.repo, [hash])).get(hash) ?? null;
+  if (text === null) throw new HttpError(409, "ファイルを読めないか、大きすぎるので、ここでは表示できません。GitHub で確かめてください。");
+  return res.status(200).json({ text, marks: scanSql(text).marks });
+}
+
+/** 1つのリクエストの中で、SQL に使ってよい時間の締め切り（関数の上限が 60 秒のため） */
+const SQL_DEADLINE_MS = 54_000;
+
+/** SQL のファイルを1本流し、結果を記録する。流してよいか（順番・中身・権限）は、呼ぶ側で確かめておくこと */
+async function execSqlFile(
+  sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, r: Pick<SqlRepo, "gql" | "f" | "repo">, target: any,
+  file: { path: string; hash: string }, from: { branch: string; pulls: number[] }, startedAt: number,
+): Promise<{ state: "success" | "failed" | "unknown"; error: string | null }> {
+  const text = (await readSqlTexts(r.gql, r.f, r.repo, [file.hash])).get(file.hash) ?? null;
+  const stop = text === null ? "ファイルを読めないので、流していません。" : scanSql(text).stop;
+  if (stop) throw new HttpError(409, stop);
+  const url = sqlUrlOf(target);
+  const left = SQL_DEADLINE_MS - (Date.now() - startedAt);
+  if (left < 10_000) throw new HttpError(409, "準備に時間がかかったので、SQL を流していません。もう一度お試しください。");
+  const name = `${file.path} → ${target.name}（${from.branch}）`;
+  const finish = await claimRun(sb, target, caller, file, from);
+  await writeLog(sb, ctx, caller, "run_sql", from.pulls[0] ?? 0, "start", name);
+  let out: SqlOutcome;
+  try {
+    out = await runSqlText(url, text!, Math.min(SQL_RUN_MAX_MS, left - 6_000));
+  } catch (e) {
+    console.error("[sql run]", (e as any)?.code ?? "", (e as Error)?.name ?? "");
+    out = { state: "unknown", error: "実行の途中で思いがけない失敗が起きたため、結果が分かりません。DB を見て、確かめてください。" };
+  }
+  if (out.state === "busy") {
+    await finish(null);
+    throw new HttpError(409, "同じ DB に、ほかの SQL が流れている途中です。終わってから、もう一度お試しください。");
+  }
+  const result = { state: out.state, error: "error" in out ? out.error : null };
+  await finish({ state: result.state, error: result.error ?? undefined });
+  await writeLog(sb, ctx, caller, "run_sql", from.pulls[0] ?? 0, result.state === "success" ? "ok" : "error", `${name}${result.error ? ` / ${result.error}` : ""}`);
+  return result;
+}
+
+/**
+ * POST /api/github/flow-sql-run { projectId, repo?, base, targetId, sqlFirst, path, hash, numbers?, heads?, reason? }
+ *
+ * 予定のいちばん前の SQL を1本だけ流す。画面が、1本ずつくり返し呼ぶ。マージの権限がある人だけ。
+ * ・実行先は呼ばれるたびに環境の設定から読み直し、画面で見せた接続先（targetId・sqlFirst）と違えば流さない
+ * ・中身は、画面で見せたハッシュ（hash）と違えば流さない
+ * ・本番の環境・本番の DB（sqlFirst）は、これからマージする PR（numbers）の分も流す。先に、全部マージできることを確かめる
+ * ・それ以外は、マージ先にもう入っているものだけを流す
+ */
+async function handleFlowSqlRun(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const startedAt = Date.now();
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "merge", { repo: body.repo });
+  try {
+    const token = await installationToken(ctx.installationId);
+    const r = await sqlRepoOf(sb, ctx, token);
+    const env = r && await sqlEnvOf(r, String(body.base ?? ""));
+    if (!r || !env) throw new HttpError(409, "このブランチには、SQL を流す DB がありません。画面を読み直してください。");
+    if (env.reason) throw new HttpError(409, env.reason.text);
+    if (String(env.target.id) !== String(body.targetId ?? "") || env.sqlFirst !== (body.sqlFirst === true)) {
+      throw new HttpError(409, `${env.base} がつなぐ DB が、画面を開いたあとに変わりました（今は「${env.target.name}」）。この SQL は流していません。画面を開き直して、確かめてください。`);
+    }
+    const heads = env.sqlFirst && Array.isArray(body.numbers) && body.numbers.length ? await mergeableHeads(ctx, token, env.base, parseMergeNumbers(body.numbers), body) : [];
+    const plan = await sqlPlanOf(r, env, heads);
+    const path = String(body.path ?? ""), hash = String(body.hash ?? "");
+    if (plan.done.includes(path)) return res.status(200).json({ state: "already", error: null });
+    const file = plan.files.find(x => x.path === path);
+    if (!file || file.hash !== hash) throw new HttpError(409, "画面で見せたあとに、SQL の中身が変わりました。この SQL は流していません。画面を開き直して、確かめてください。");
+    if (plan.files[0] !== file) throw new HttpError(409, `先に流す SQL（${plan.files[0].path}）があります。画面を開き直して、確かめてください。`);
+    if (file.stop) throw new HttpError(409, file.stop);
+    return res.status(200).json(await execSqlFile(sb, ctx, caller, r, env.target, file, { branch: env.base, pulls: heads.length ? heads.map(h => h.number!) : file.pull ? [file.pull] : [] }, startedAt));
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
+
+/** SQL を先に流すときの、これからマージする PR の先頭。1つでもマージできなければ止める（1本も流さない） */
+async function mergeableHeads(ctx: ProjectCtx, token: string, base: string, numbers: number[], body: Record<string, any>): Promise<SqlHead[]> {
+  const pre = await permissionBlock(ctx.installationId, "merge");
+  if (pre) throw new HttpError(403, pre.message, { permission: pre });
+  const rows = await Promise.all(numbers.map(n => precheckPull(token, ctx.repo, n, ctx.requireChecksMode)));
+  for (const c of rows) {
+    if (!c.ok) throw new HttpError(409, `PR #${c.number} をマージできないので、SQL を流していません。${c.reason ?? ""}`);
+    if (c.base !== base) throw new HttpError(409, `PR #${c.number} のマージ先が変わっています。画面を読み直してください。`);
+    if (c.checkGate?.level === "reason" && !overrideReason(body)) throw new HttpError(409, `PR #${c.number} に失敗しているチェックがあるので、SQL を流していません。続ける理由を入れてください。`);
+    if (String(body.heads?.[c.number] ?? "") !== c.headSha) throw new HttpError(409, `SQL の一覧を確かめたあとに、PR #${c.number} に新しい変更が入りました。この SQL は流していません。画面を開き直して、確かめてください。`);
+  }
+  return rows.map(c => ({ sha: c.headSha!, number: c.number, name: c.head ?? "" }));
 }
 
 /**
@@ -6443,7 +6653,7 @@ async function handleFlowMerge(sb: SupabaseClient, caller: Caller, req: any, res
     throw new HttpError(409, `PR #${number} は GitHub で閉じられています。画面を読み直して、もう一度入れ直してください。`);
   }
   try {
-    const r = await mergePull(sb, ctx, caller, number, "squash", overrideReason(body), { closeInSimple: true });
+    const r = await mergePull(sb, ctx, caller, number, "squash", overrideReason(body), { closeInSimple: true, heads: body.heads, checkOnly: body.checkOnly === true });
     return res.status(r.status).json({ ...r.body, number });
   } catch (e) {
     if (!(e instanceof HttpError) || !Number((e.payload as any)?.precheck?.conflicts)) throw e;
@@ -6827,6 +7037,8 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
       });
   }
 
+  for (const c of checks) assertSameHead(body.heads, c.number, c.headSha);
+
   // ── 試しマージ。ここを通るまで本番のマージ先には一切触らない ──────────
   // マージ先ごとに分ける。マージ先が違うPR同士は互いに影響しないため、
   // 1本の捨てブランチにまとめて積むと実際とは違う結果になる
@@ -6912,6 +7124,9 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
     }
   }
 
+  // 先に SQL を流すとき。全部マージできることだけを確かめて、ここで返す（KAIZEN202612-054）
+  if (body.checkOnly === true) return res.status(200).json({ ok: true, checked: true, merged: 0, failed: 0, results: [] });
+
   const results: { number: number; ok: boolean; title: string; sha?: string | null; error?: string; skipped?: boolean }[] = [];
   const retry = { refreshed: false };
   /** 権限で止まったと分かった時点で、残りは叩かずに同じ理由を並べる */
@@ -6947,6 +7162,7 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
 
       // 実行直前にもう一度チェックを見る。前のマージで走り直したCIが落ちていることがある
       await enforceCheckGate(sb, ctx, caller, token, p, number, reason);
+      assertSameHead(body.heads, number, p.head?.sha);
 
       const way = methodOf(checked);
       const result = await runWithFreshToken(ctx.installationId, retry, t =>

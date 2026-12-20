@@ -62,10 +62,15 @@ async function oldestCommits(gql: Gql, repo: string, sha: string, paths: string[
 /** 最初に追加されたときのことは変わらないので、同じサーバーの中では覚えておく */
 const known = new Map<string, AddedInfo>();
 
-/** ファイルごとの、最初に追加された日時と PR。sha … そのファイルがあるコミット */
-export async function addedInfo(gql: Gql, repo: string, sha: string, paths: string[]): Promise<Map<string, AddedInfo>> {
+/**
+ * ファイルごとの、最初に追加された日時と PR。sha … そのファイルがあるコミット
+ * keep … 覚えておくか。まだマージしていないブランチのものは、マージのしかたで変わるので覚えない
+ */
+export async function addedInfo(gql: Gql, repo: string, sha: string, paths: string[], keep = true): Promise<Map<string, AddedInfo>> {
   const key = (p: string) => `${repo.toLowerCase()}#${p}`;
-  const missing = paths.filter(p => !known.has(key(p)));
+  const now = new Map<string, AddedInfo>();
+  for (const p of paths) if (known.has(key(p))) now.set(p, known.get(key(p))!);
+  const missing = paths.filter(p => !now.has(p));
   if (missing.length) {
     const first = await oldestCommits(gql, repo, sha, missing);
     const groups = new Map<string, string[]>();
@@ -83,9 +88,35 @@ export async function addedInfo(gql: Gql, repo: string, sha: string, paths: stri
         console.error("[sql files] inner order", (e as Error)?.message);
       }
     }));
-    for (const [p, o] of first) known.set(key(p), { at: o.at, innerAt: inner.get(p) ?? "", pr: o.pr });
+    for (const [p, o] of first) {
+      const info = { at: o.at, innerAt: inner.get(p) ?? "", pr: o.pr };
+      now.set(p, info);
+      if (keep) known.set(key(p), info);
+    }
   }
-  return new Map(paths.filter(p => known.has(key(p))).map(p => [p, known.get(key(p))!]));
+  return now;
+}
+
+/** 大きすぎるファイルは流さない */
+export const SQL_TEXT_MAX = 1_000_000;
+
+/** 中身。ハッシュ → 文字。読めないもの・大きすぎるものは null */
+export async function readSqlTexts(gql: Gql, rest: (path: string) => Promise<any>, repo: string, hashes: string[]): Promise<Map<string, string | null>> {
+  const list = Array.from(new Set(hashes)).filter(h => SHA_RE.test(h));
+  const out = new Map<string, string | null>();
+  const chunks: string[][] = [];
+  for (let i = 0; i < list.length; i += CHUNK) chunks.push(list.slice(i, i + CHUNK));
+  await Promise.all(chunks.map(async c => {
+    const r = await gql(`query($owner:String!,$name:String!){repository(owner:$owner,name:$name){${
+      c.map((h, i) => `b${i}:object(oid:${q(h)}){... on Blob{text byteSize isTruncated}}`).join(" ")}}}`, nameOf(repo));
+    await Promise.all(c.map(async (h, i) => {
+      const b = r?.repository?.[`b${i}`];
+      if (!b || Number(b.byteSize) > SQL_TEXT_MAX) { out.set(h, null); return; }
+      // 長いものは GraphQL では途中までしか返らない
+      out.set(h, b.isTruncated ? Buffer.from(String((await rest(`/git/blobs/${h}`))?.content ?? ""), "base64").toString("utf8") : b.text == null ? null : String(b.text));
+    }));
+  }));
+  return out;
 }
 
 /** 追加された順に並べる。履歴を読めなかったもの（まず無い）は最後 */

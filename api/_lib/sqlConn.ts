@@ -153,6 +153,74 @@ export async function withDb<T>(url: string, fn: (db: Client) => Promise<T>): Pr
   }
 }
 
+/** 1回の実行にかける時間の上限。これを超えたら取り消す（関数そのものの上限が 60 秒のため） */
+export const SQL_RUN_MAX_MS = 42_000;
+
+/** busy … 同じ DB に、ほかの実行がある（何もしていない） */
+export type SqlOutcome = { state: "success" | "busy" } | { state: "failed" | "unknown"; error: string };
+
+const TIMEOUT = (ms: number) => `${Math.round(ms / 1000)}秒で終わらなかったので、取り消しました。DB は変わっていません。時間のかかる SQL は、手で実行して「実行済み」の印を付けてください。`;
+const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
+
+/** DB が返した失敗の文。何行目かを付ける */
+function sqlErrorText(e: any, text: string, ms: number): string {
+  // 番号（SQLSTATE）の無い失敗は、DB ではなく通信の失敗
+  if (!e?.severity || /^(57P|08)/.test(String(e.code))) return "途中で DB との接続が切れました。この SQL は取り消されていて、DB は変わっていません。";
+  if (e.code === "57014") return TIMEOUT(ms);
+  if (e.code === "55P03") return "ほかの処理がテーブルを使っているため、待ちきれずに取り消しました。DB は変わっていません。少し待ってから、もう一度お試しください。";
+  const line = Number(e.position) > 0 ? `${text.slice(0, Number(e.position)).split("\n").length}行目：` : "";
+  return cut([`${line}${e.message}`, e.detail, e.hint && `（${e.hint}）`].filter(Boolean).join("\n"), 1500)
+    + (e.code === "25001" ? "\nトランザクションの中で流せない SQL です。手で実行して、「実行済み」の印を付けてください。" : "");
+}
+
+/**
+ * SQL のファイル1本を、1つのトランザクションで流す。途中で失敗したら、丸ごと取り消す。
+ * commit を送ったあとに接続が切れたときだけ、DB に残ったかが分からない（unknown）。それより前なら、何も残らない
+ */
+export async function runSqlText(url: string, raw: string, maxMs = SQL_RUN_MAX_MS): Promise<SqlOutcome> {
+  const text = raw.replace(/^\uFEFF/, "");
+  try {
+    return await withDb(url, async db => {
+      const row = async (sql: string) => (await db.query(sql)).rows[0];
+      let timer: ReturnType<typeof setTimeout> | undefined, late = false, committing = false;
+      try {
+        // こちらが途中で切れたとき、DB の側も早く止まるようにする（使えない DB では何もしない）
+        await db.query("set client_connection_check_interval = 2000").catch(() => {});
+        await db.query("begin");
+        await db.query(`set local statement_timeout = ${maxMs}; set local lock_timeout = 15000`);
+        if (!(await row("select pg_try_advisory_xact_lock(hashtext('dev-ticket'), hashtext('sql')) as ok")).ok) {
+          await db.query("rollback");
+          return { state: "busy" };
+        }
+        const before = (await row("select txid_current()::text as id")).id;
+        // statement_timeout は1文ごとに数えるので、ファイル全体の時間はこちらで計る
+        timer = setTimeout(() => { late = true; (db as any).connection?.stream?.destroy(); }, maxMs);
+        await db.query(text);
+        clearTimeout(timer);
+        // 見落としで、SQL の中でトランザクションが終わっていた
+        if ((await row("select pg_catalog.txid_current()::pg_catalog.text as id")).id !== before) {
+          return { state: "unknown", error: "SQL の中でトランザクションが終わっていたため、どこまで流れたかが分かりません。DB を見て、確かめてください。" };
+        }
+        committing = true;
+        const done = await db.query("commit");
+        if (done.command !== "COMMIT") return { state: "failed", error: "DB が確定を断ったため、取り消されました。DB は変わっていません。" };
+        return { state: "success" };
+      } catch (e: any) {
+        // 確定の途中で切れた。DB を止めたとき（57P・08）も、確定したかどうかは分からない
+        if (committing && (!e?.severity || /^(57P|08)/.test(String(e.code)))) {
+          return { state: "unknown", error: "SQL は最後まで流れましたが、確定の返事が来る前に、DB との接続が切れました。DB を見て、変わっているかを確かめてください。" };
+        }
+        return { state: "failed", error: late ? TIMEOUT(maxMs) : sqlErrorText(e, text, maxMs) };
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+  } catch (e) {
+    if (e instanceof SqlConnError) return { state: "failed", error: e.message };
+    throw e;
+  }
+}
+
 /**
  * 接続を確かめる。つないで、テーブルを変えられるユーザーかを見る。何も書き込まない。
  * 変えられないテーブルが一部だけのときは、その数を返す

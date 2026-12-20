@@ -32,7 +32,7 @@ import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
 import {
   fetchPulls, fetchIssues, fetchCommits, fetchBranches, fetchPendingBranches, fetchTicketBranches,
-  mergePull, mergePullsBulk, precheckMerge, mergeBlockReason, relativeTime, fetchDeployStatus,
+  mergePull, mergePullsBulk, precheckMerge, type MergeSqlOpts, mergeBlockReason, relativeTime, fetchDeployStatus,
   runDeployCheck, GithubApiError,
 } from "@/app/lib/github";
 import { NO_GITHUB_PERMS } from "@/app/lib/githubPerms";
@@ -525,9 +525,10 @@ function GithubPageBody({ onReload }: { onReload: () => void }) {
 
   // onMerged は「GitHub 側のマージが終わった」合図。ダイアログの進捗を次の段
   //（一覧の取り直し）へ進めるために呼ぶ
-  const handleMerge = async (method: GithubMergeMethod, onMerged: () => void, reason: string) => {
+  const handleMerge = async (method: GithubMergeMethod, onMerged: () => void, reason: string, sql?: MergeSqlOpts) => {
     if (!project?.id || !mergeTarget) return;
-    await mergePull(project.id, mergeTarget.number, method, reason, projectSlug ?? project.slug, mergeTarget.repo || repo || undefined);
+    await mergePull(project.id, mergeTarget.number, method, reason, projectSlug ?? project.slug, mergeTarget.repo || repo || undefined, sql);
+    if (sql?.checkOnly) return;
     onMerged();
     // 完了の知らせはダイアログが全画面で出す（MergeCelebration）。ここでトーストは重ねない
     // loadedTabs は落とさない。落とすと取り直しの間だけページ全体がローダーに変わり、
@@ -787,6 +788,7 @@ function GithubPageBody({ onReload }: { onReload: () => void }) {
 
       {mergeTarget && (
         <MergeConfirmDialog
+          projectId={project.id}
           pull={mergeTarget}
           repo={mergeTarget.repo || repo}
           actorName={userName}
@@ -813,13 +815,14 @@ function GithubPageBody({ onReload }: { onReload: () => void }) {
 
       {bulkTargets && bulkTargets.length > 0 && (
         <BulkMergeDialog
+          projectId={project.id}
           pulls={bulkTargets}
           repo={repo}
           actorName={userName}
           onClose={() => setBulkTargets(null)}
           onPrecheck={numbers => precheckMerge(project.id, numbers, repo || undefined)}
-          onMerge={(numbers, method, reason, runId) =>
-            mergePullsBulk(project.id, numbers, method, reason, projectSlug ?? project.slug, runId, repo || undefined)}
+          onMerge={(numbers, method, reason, runId, sql) =>
+            mergePullsBulk(project.id, numbers, method, reason, projectSlug ?? project.slug, runId, repo || undefined, sql)}
           onDone={async () => {
             await loadTab("pulls", true);
             void loadDeploy();

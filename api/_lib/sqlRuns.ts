@@ -47,6 +47,50 @@ export async function loadRuns(sb: SupabaseClient, target: { id: string; sql_sin
   return out;
 }
 
+const BUSY = "同じ DB に、ほかの人が SQL を流している途中です。終わってから、もう一度お試しください。";
+
+/**
+ * これから流すファイルを「実行中」にする。同じ DB に流せるのは同時に1つで、流し終わったものはもう流せない（DB の一意の決まりで守る）。
+ * 返り値は、結果を書く関数
+ */
+export async function claimRun(
+  sb: SupabaseClient, target: { id: string; sql_since: string | null }, by: { id: string; name: string },
+  file: { path: string; hash: string }, from: { branch: string; pulls: number[] },
+): Promise<(result: { state: "success" | "failed" | "unknown"; error?: string } | null) => Promise<void>> {
+  const row = {
+    target_id: target.id, path: file.path, content_hash: file.hash, state: "running", error: null, branch: from.branch, pull_numbers: from.pulls,
+    run_by: by.id, run_by_name: by.name, run_at: new Date().toISOString(), finished_at: null,
+  };
+  const { data: old, error: e0 } = await sb.from("vercel_db_sql_runs").select("id").eq("target_id", target.id).eq("path", file.path).eq("state", "failed").maybeSingle();
+  check(e0);
+  const r = old
+    ? await sb.from("vercel_db_sql_runs").update(row).eq("id", (old as any).id).eq("state", "failed").select("id")
+    : await sb.from("vercel_db_sql_runs").insert(row).select("id");
+  if (r.error?.code === "23505") throw new DbError(409, BUSY);
+  check(r.error);
+  const id = (r.data as any[])?.[0]?.id;
+  if (!id) throw new DbError(409, BUSY);
+
+  const finish = async (result: { state: "success" | "failed" | "unknown"; error?: string } | null) => {
+    for (let i = 0; ; i++) {
+      // null … 流さなかった。記録を残さない
+      const { error } = result
+        ? await sb.from("vercel_db_sql_runs").update({ state: result.state, error: result.error ?? null, finished_at: new Date().toISOString() }).eq("id", id)
+        : await sb.from("vercel_db_sql_runs").delete().eq("id", id);
+      if (!error) return;
+      if (i >= 3) throw new DbError(500, result?.state === "success" ? "SQL は流れましたが、記録を書けませんでした。1分半ほどたつと「結果が分からない」になるので、「実行済み」の印を付けてください。" : "SQL の結果を記録できませんでした。");
+      await new Promise(ok => setTimeout(ok, 400 * (i + 1)));
+    }
+  };
+  // 「実行中」にするまでの間に、接続文字列が別の DB に変わっていたら流さない（このあとは、実行中なので変えられない）
+  const { data: now, error } = await sb.from("vercel_db_targets").select("sql_since").eq("id", target.id).maybeSingle();
+  if (error || (now as any)?.sql_since !== target.sql_since) {
+    await finish(null);
+    throw new DbError(409, "接続先の設定が変わったので、SQL を流していません。画面を読み直してください。");
+  }
+  return finish;
+}
+
 /** SQL 用の接続文字列を登録してある接続先。無ければ止める */
 export async function findSqlTarget(sb: SupabaseClient, p: Place, id: string): Promise<any> {
   await needSql(sb);

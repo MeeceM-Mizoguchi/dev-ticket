@@ -290,12 +290,19 @@ export function precheckMerge(projectId: string, numbers: number[], repo?: strin
  * 書かれた理由は監査ログ（github_action_logs）に残る。
  */
 export function mergePull(
-  projectId: string, number: number, method: GithubMergeMethod, reason?: string, projectSlug?: string, repo?: string,
+  projectId: string, number: number, method: GithubMergeMethod, reason?: string, projectSlug?: string, repo?: string, sql?: MergeSqlOpts,
 ) {
   return call<{ ok: true; sha: string | null }>("merge", {
-    body: { projectId, number, method, reason, repo, ...runFields(`#${number} をマージ`, projectSlug) },
+    body: { projectId, number, method, reason, repo, ...sql, ...(sql?.checkOnly ? {} : runFields(`#${number} をマージ`, projectSlug)) },
   });
 }
+
+/**
+ * SQL も一緒に流すマージのときだけ渡す（KAIZEN202612-054）。
+ * heads … SQL の一覧を作ったときの、PR の先頭のコミット。変わっていたらマージしない
+ * checkOnly … マージできるかを確かめるだけで、マージしない（SQL を先に流すとき）
+ */
+export interface MergeSqlOpts { heads?: Record<string, string>; checkOnly?: boolean }
 
 /**
  * 選択した複数のPRを、確認してから1件ずつ順番にマージする。
@@ -306,12 +313,12 @@ export function mergePull(
  */
 export function mergePullsBulk(
   projectId: string, numbers: number[], method: GithubMergeMethod, reason?: string,
-  projectSlug?: string, runId?: string, repo?: string,
+  projectSlug?: string, runId?: string, repo?: string, sql?: MergeSqlOpts,
 ) {
   return call<GithubBulkMergeResult>("merge-bulk", {
     body: {
-      projectId, numbers, method, reason, repo,
-      ...runFields(`${numbers.length}件をまとめてマージ`, projectSlug, runId),
+      projectId, numbers, method, reason, repo, ...sql,
+      ...(sql?.checkOnly ? {} : runFields(`${numbers.length}件をまとめてマージ`, projectSlug, runId)),
     },
   });
 }
