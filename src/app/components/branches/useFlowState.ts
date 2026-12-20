@@ -28,6 +28,27 @@ export interface FlowStateHook {
   applyDb: (branch: string, db: FlowEnvDb | null) => void;
 }
 
+/** デプロイし直している環境があれば、終わるまで進み具合を読む */
+export function useEnvDbWatch(projectId: string, repo: string | null, dbs: Record<string, FlowEnvDb> | null | undefined, onDone: (branch: string, db: FlowEnvDb) => void) {
+  const deploying = Object.entries(dbs ?? {}).filter(([, d]) => d.state === "deploying").map(([b]) => b).join("\n");
+  useEffect(() => {
+    if (!deploying || !repo) return;
+    let alive = true, busy = false;
+    const id = window.setInterval(async () => {
+      if (document.hidden || busy) return;
+      busy = true;
+      for (const branch of deploying.split("\n")) {
+        try {
+          const { db } = await fetchFlowEnvDb({ projectId, repo, branch });
+          if (alive && db && db.state !== "deploying") onDone(branch, db);
+        } catch { /* 次の回でもう一度読む */ }
+      }
+      busy = false;
+    }, DB_WATCH_MS);
+    return () => { alive = false; window.clearInterval(id); };
+  }, [deploying, projectId, repo, onDone]);
+}
+
 export function useFlowState(projectId: string, repo: string | null): FlowStateHook {
   const [flow, setFlow] = useState<FlowState | null>(null);
   const [status, setStatus] = useState<FlowStateHook["status"]>("loading");
@@ -70,24 +91,7 @@ export function useFlowState(projectId: string, repo: string | null): FlowStateH
     });
   }, []);
 
-  // デプロイし直している環境があれば、終わるまで進み具合を読む
-  const deploying = Object.entries(flow?.vercel?.dbs ?? {}).filter(([, d]) => d.state === "deploying").map(([b]) => b).join("\n");
-  useEffect(() => {
-    if (!deploying || !repo) return;
-    let alive = true, busy = false;
-    const id = window.setInterval(async () => {
-      if (document.hidden || busy) return;
-      busy = true;
-      for (const branch of deploying.split("\n")) {
-        try {
-          const { db } = await fetchFlowEnvDb({ projectId, repo, branch });
-          if (alive && db && db.state !== "deploying") applyDb(branch, db);
-        } catch { /* 次の回でもう一度読む */ }
-      }
-      busy = false;
-    }, DB_WATCH_MS);
-    return () => { alive = false; window.clearInterval(id); };
-  }, [deploying, projectId, repo, applyDb]);
+  useEnvDbWatch(projectId, repo, flow?.vercel?.dbs, applyDb);
 
   // リポジトリを切り替えたら、前のリポジトリの木を残さない
   useEffect(() => {

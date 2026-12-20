@@ -38,7 +38,7 @@ const PERM_FLAGS: { key: keyof UserPermissions; label: string; desc: string; mee
   // 画面には入れるのに招待・編集・削除はできない、という中途半端な状態になっていた。
   { key: "canAccessRoles", label: "ロール設定", desc: "ロール設定画面へのアクセスが可能" },
   { key: "canAccessGroups", label: "アサイン計画", desc: "アサイン計画画面へのアクセスが可能" },
-  { key: "canAccessAdminSettings", label: "外部連携", desc: "Slack通知・GitHub連携など、外部サービスとの接続設定画面へのアクセスが可能" },
+  { key: "canAccessAdminSettings", label: "接続の設定", desc: "プロジェクトの「設定」で、GitHub・通知・ファイル保存先などの接続を変更できる" },
   { key: "canAccessReports", label: "レポート管理", desc: "レポート管理画面へのアクセスが可能（進捗・予定・生産性レポートの閲覧/出力）" },
   { key: "canUpdateAnnouncement", label: "お知らせ更新", desc: "ヘッダーお知らせのタイトル・画像・説明を登録・更新できる", meeceOnly: true },
 ];
@@ -52,8 +52,7 @@ export function RolesPage() {
   const isMeeceOrg = selectedOrgName === MEECE_ORG_NAME;
   const visiblePermFlags = PERM_FLAGS.filter(f => {
     if (f.meeceOnly && !isMeeceOrg) return false;
-    // 外部連携が丸ごとプランでOFF（通知もGitHubも無効）の場合だけロール設定から非表示
-    if (f.key === "canAccessAdminSettings" && !plan.featureNotifications && !plan.featureGithub) return false;
+
     return true;
   });
   const [roles, setRoles] = useState<RoleDefinition[]>([]);

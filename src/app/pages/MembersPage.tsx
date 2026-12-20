@@ -1,5 +1,5 @@
 import { useEffect, useState, useRef } from "react";
-import { Search, UserPlus, Globe, Users, ArrowLeft, Sparkles, Zap, Settings2, History } from "lucide-react";
+import { Search, UserPlus, Globe, Users, ArrowLeft, Sparkles, Zap, Settings2, History, AtSign } from "lucide-react";
 import { useLocation, useNavigate, useSearchParams } from "react-router";
 import { NotFoundView } from "@/app/components/shared/NotFoundView";
 import { useAuth } from "@/app/contexts/AuthContext";
@@ -9,6 +9,7 @@ import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { MEMBERS, GROUPS } from "@/app/data/mock";
 import { mapMember } from "@/app/lib/mappers";
 import type { Member, Organization, Skill, MemberSkill, SkillLayer } from "@/app/types";
+import { MemberSlackDialog } from "@/app/components/settings/MemberSlackDialog";
 import { MemberCard } from "@/app/components/members/MemberCard";
 import { MemberDetailDialog } from "@/app/components/members/MemberDetailDialog";
 import { MemberEditDialog } from "@/app/components/members/MemberEditDialog";
@@ -23,8 +24,11 @@ import { SKILL_LAYERS } from "@/app/lib/skills";
 import { fetchSkills, fetchMemberSkills } from "@/app/lib/skillsApi";
 
 export function MembersPage() {
-  const { userRole, userId, isSystemAdmin } = useAuth();
+  const { userRole, userId, isSystemAdmin, userPermissions } = useAuth();
   const { plan } = usePlan();
+  // Slack ID の設定（KAIZEN202612-049 で「外部連携」から移したもの）。出す人と、プランの条件は今までと同じ
+  const canSetSlackIds = plan.featureNotifications && !!userPermissions.canAccessAdminSettings;
+  const [showSlackIds, setShowSlackIds] = useState(false);
   const { toast } = useToast();
   const navigate = useNavigate();
   const location = useLocation();
@@ -321,6 +325,12 @@ export function MembersPage() {
               </button>
             </>
           )}
+          {canSetSlackIds && effectiveOrgId && (
+            <button onClick={() => setShowSlackIds(true)} title="通知のメンションに使う、メンバーの Slack ID を設定する"
+              style={{ display: "flex", alignItems: "center", gap: 5, padding: "8px 12px", fontSize: 11.5, fontWeight: 600, borderRadius: 9, border: "1px solid rgba(26,23,20,0.08)", background: "#FFFFFF", color: "#6B6458", cursor: "pointer" }}>
+              <AtSign style={{ width: 12, height: 12 }} />Slack ID の設定
+            </button>
+          )}
         </div>
 
         {filtered.length === 0
@@ -344,6 +354,8 @@ export function MembersPage() {
               ))}
             </div>
         }
+
+        {canSetSlackIds && showSlackIds && effectiveOrgId && <MemberSlackDialog orgId={effectiveOrgId} onClose={() => setShowSlackIds(false)} />}
 
         {showInvite && (
           <InviteDialog

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { getRoleMeta } from "@/app/lib/helpers";
 import { Avatar } from "@/app/components/shared/Avatar";
@@ -65,6 +65,7 @@ interface MemberSlackSettingProps {
 export function MemberSlackSetting({ orgId }: MemberSlackSettingProps) {
   const [members, setMembers] = useState<MemberRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const savingIds = useRef(new Set<string>());
 
   useEffect(() => {
     if (!isSupabaseEnabled) { setLoading(false); return; }
@@ -72,7 +73,7 @@ export function MemberSlackSetting({ orgId }: MemberSlackSettingProps) {
       .from("profiles")
       .select("id, name, email, role, slack_member_id")
       .in("status", ["active", "invited"])
-      .order("name");
+      .order("name", { ascending: true }).order("id", { ascending: true });
     if (orgId) q = q.eq("organization_id", orgId);
     q.then(({ data }) => {
         if (!data) return;
@@ -93,7 +94,12 @@ export function MemberSlackSetting({ orgId }: MemberSlackSettingProps) {
   const handleSave = async (memberId: string) => {
     if (!isSupabaseEnabled) return;
     const target = members.find(m => m.id === memberId);
-    if (!target) return;
+    if (!target || savingIds.current.has(memberId)) return;
+    savingIds.current.add(memberId); // BUG-05 連打で二重に送らない
+    try { await saveMember(memberId, target); } finally { savingIds.current.delete(memberId); }
+  };
+
+  const saveMember = async (memberId: string, target: MemberRow) => {
     setMembers(prev => prev.map(m => m.id === memberId ? { ...m, saving: true } : m));
     const { error } = await supabase!
       .from("profiles")
@@ -135,10 +141,10 @@ export function MemberSlackSetting({ orgId }: MemberSlackSettingProps) {
   const linked = members.filter(m => m.slackMemberId).length;
 
   return (
-    <div style={{ display: "flex", gap: 24, alignItems: "flex-start" }}>
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 24, alignItems: "flex-start" }}>
 
       {/* 左：カードグリッド */}
-      <div style={{ flex: 1, minWidth: 0 }}>
+      <div style={{ flex: "1 1 300px", minWidth: 0 }}>
 
         {/* 連携状況サマリー */}
         {!loading && members.length > 0 && (

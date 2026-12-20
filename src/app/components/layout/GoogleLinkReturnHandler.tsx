@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { useToast } from "@/app/contexts/ToastContext";
+import { SETTINGS_PARAM } from "@/app/lib/projectSettingsLink";
 import { useGoogleAccountLink } from "@/app/hooks/useGoogleAccountLink";
 import { grantGoogleToSelf, GOOGLE_RESULT_PARAM, GOOGLE_MESSAGE_PARAM } from "@/app/lib/googleDrive";
 
@@ -12,7 +13,7 @@ import { grantGoogleToSelf, GOOGLE_RESULT_PARAM, GOOGLE_MESSAGE_PARAM } from "@/
 //
 // ★ ProtectedShell に1つだけ置く。Topbar に置くと、タブレット版はタブの数だけ Topbar が
 //   マウントされるので、付け直しがタブの数だけ走る。
-// ★ 外部連携画面(/admin-settings)は自前でバナーを出してクエリを消すので、そちらには触らない。
+// ★ プロジェクトの設定（?settings=…）は自前で結果を出してクエリを消すので、そちらには触らない。
 //   付け直しだけはどの画面でも行う。
 
 let handled = false;
@@ -23,13 +24,13 @@ export function GoogleLinkReturnHandler() {
   const { toast } = useToast();
   const { reload } = useGoogleAccountLink();
 
-  // 外部連携画面は描画直後の effect でクエリを消すので、描画中に読んで押さえておく
+  // 設定の画面は描画直後の effect でクエリを消すので、描画中に読んで押さえておく
   const [result] = useState(() => {
     const params = new URLSearchParams(window.location.search);
     return {
       status: params.get(GOOGLE_RESULT_PARAM),
       message: params.get(GOOGLE_MESSAGE_PARAM),
-      onAdminSettings: window.location.pathname.startsWith("/admin-settings"),
+      toSettings: params.has(SETTINGS_PARAM),
     };
   });
 
@@ -38,7 +39,7 @@ export function GoogleLinkReturnHandler() {
     if (result.status !== "success" && result.status !== "error") return;
     handled = true;
 
-    if (!result.onAdminSettings) {
+    if (!result.toSettings) {
       const params = new URLSearchParams(location.search);
       params.delete(GOOGLE_RESULT_PARAM);
       params.delete(GOOGLE_MESSAGE_PARAM);

@@ -1,12 +1,11 @@
-import { useEffect, useState } from "react";
+// プロジェクトの Slack 通知（接続・チャンネル・オンオフ）。プロジェクトの設定の「通知」に出す（KAIZEN202612-049）。
+import { useCallback, useEffect, useRef, useState } from "react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { copyText } from "@/lib/clipboard";
 import { Toggle } from "@/app/components/shared/Toggle";
-import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { labelCls, inputCls } from "@/app/lib/helpers";
-import { BtnSpinner } from "@/app/components/shared/PageLoader";
-
-const LS_KEY = "slack_notification_selected_project";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { ErrorNote, ReadOnlyNote } from "./parts";
 
 const SLACK_ICON = (
   <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
@@ -22,87 +21,80 @@ const SLACK_ICON = (
 );
 
 interface ProjectSlackConfig {
-  id: string;
-  name: string;
-  slug: string;
   slackTeamName: string | null;
   slackChannel: string;
   slackEnabled: boolean;
 }
 
 interface Props {
-  isAdminOrPM: boolean;
-  connectedProjectId?: string | null;
-  orgId?: string | null;
+  projectId: string;
+  /** 接続の設定を変えられる人か（canAccessAdminSettings）。違えば今の状態だけを見せる */
+  canEdit: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
-export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId, orgId }: Props) {
-  const [projects, setProjects] = useState<ProjectSlackConfig[]>([]);
-  const [selectedId, setSelectedId] = useState("");
+export function SlackNotificationSetting({ projectId, canEdit, onDirtyChange }: Props) {
+  const [selected, setSelected] = useState<ProjectSlackConfig | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [error, setError] = useState("");
   const [channel, setChannel] = useState("");
   const [enabled, setEnabled] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [copied, setCopied] = useState(false);
+  const busyRef = useRef(false); // BUG-05 保存・切断の連打よけ
 
-  const selected = projects.find(p => p.id === selectedId) ?? null;
   const isConnected = !!selected?.slackTeamName;
   const inviteCommand = "/invite @Dev Ticket";
+  const dirty = !!selected && isConnected && (channel.trim() !== selected.slackChannel || enabled !== selected.slackEnabled);
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => {
+  const load = useCallback(async () => {
     if (!isSupabaseEnabled) return;
-    let q = supabase!
-      .from("projects")
-      .select("id, name, slug, slack_team_name, slack_channel, slack_notifications_enabled")
-      .order("name");
-    if (orgId) q = q.eq("organization_id", orgId);
-    q.then(({ data }) => {
-        if (!data) return;
-        const mapped: ProjectSlackConfig[] = (data as any[]).map(p => ({
-          id: p.id, name: p.name, slug: p.slug,
-          slackTeamName: p.slack_team_name ?? null,
-          slackChannel: p.slack_channel ?? "",
-          slackEnabled: p.slack_notifications_enabled ?? false,
-        }));
-        setProjects(mapped);
-        const saved = localStorage.getItem(LS_KEY);
-        const initialId =
-          (connectedProjectId && mapped.find(p => p.id === connectedProjectId))
-            ? connectedProjectId
-            : (saved && mapped.find(p => p.id === saved))
-              ? saved
-              : mapped[0]?.id ?? "";
-        setSelectedId(initialId);
-        const initial = mapped.find(p => p.id === initialId);
-        if (initial) { setChannel(initial.slackChannel); setEnabled(initial.slackEnabled); }
-      });
-  }, [connectedProjectId, orgId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const handleProjectChange = (id: string) => {
-    setSelectedId(id);
-    localStorage.setItem(LS_KEY, id);
-    const p = projects.find(pr => pr.id === id);
-    if (p) { setChannel(p.slackChannel); setEnabled(p.slackEnabled); }
-  };
+    const { data, error: dbErr } = await supabase!.from("projects")
+      .select("id, slack_team_name, slack_channel, slack_notifications_enabled")
+      .eq("id", projectId).maybeSingle();
+    if (dbErr || !data) { setLoadError(dbErr?.message ?? "プロジェクトが見つかりません"); return; }
+    const p = data as any;
+    setSelected({ slackTeamName: p.slack_team_name ?? null, slackChannel: p.slack_channel ?? "", slackEnabled: p.slack_notifications_enabled ?? false });
+    setChannel(p.slack_channel ?? "");
+    setEnabled(p.slack_notifications_enabled ?? false);
+    setLoadError("");
+  }, [projectId]);
+  useEffect(() => { void load(); }, [load]);
 
   const handleOAuthStart = () => {
-    if (!selectedId) return;
-    window.location.href = `/api/slack-oauth-start?projectId=${encodeURIComponent(selectedId)}`;
+    window.location.href = `/api/slack-oauth-start?projectId=${encodeURIComponent(projectId)}`;
+  };
+
+  /** projects を書き換える。1行も変わらなければ（権限が無いなど）失敗として知らせる */
+  const update = async (patch: Record<string, unknown>): Promise<boolean> => {
+    const { data, error: dbErr } = await supabase!.from("projects").update(patch).eq("id", projectId).select("id");
+    if (dbErr || !data?.length) {
+      setError(dbErr ? "保存に失敗しました。時間をおいて再度お試しください。" : "保存できませんでした。編集権限をご確認ください。");
+      return false;
+    }
+    setError("");
+    return true;
   };
 
   const handleDisconnect = async () => {
-    if (!selectedId || !isSupabaseEnabled) return;
+    if (!isSupabaseEnabled || busyRef.current) return;
+    busyRef.current = true;
     setDisconnecting(true);
-    await supabase!.from("projects").update({
-      slack_access_token: null, slack_team_name: null,
-      slack_channel: null, slack_notifications_enabled: false,
-    }).eq("id", selectedId);
-    setProjects(prev => prev.map(p =>
-      p.id === selectedId ? { ...p, slackTeamName: null, slackChannel: "", slackEnabled: false } : p
-    ));
-    setChannel(""); setEnabled(false);
-    setDisconnecting(false);
+    try {
+      const ok = await update({
+        slack_access_token: null, slack_team_name: null,
+        slack_channel: null, slack_notifications_enabled: false,
+      });
+      if (!ok) return;
+      setSelected({ slackTeamName: null, slackChannel: "", slackEnabled: false });
+      setChannel(""); setEnabled(false);
+    } finally {
+      busyRef.current = false;
+      setDisconnecting(false);
+    }
   };
 
   const handleCopyInvite = async () => {
@@ -113,36 +105,44 @@ export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId, orgI
   };
 
   const handleSave = async () => {
-    if (!selectedId || !isSupabaseEnabled) return;
+    if (!isSupabaseEnabled || busyRef.current) return;
+    busyRef.current = true;
     setSaving(true);
-    await supabase!.from("projects").update({
-      slack_channel: channel.trim() || null,
-      slack_notifications_enabled: enabled,
-    }).eq("id", selectedId);
-    setProjects(prev => prev.map(p =>
-      p.id === selectedId ? { ...p, slackChannel: channel.trim(), slackEnabled: enabled } : p
-    ));
-    setSaving(false); setSaved(true);
-    setTimeout(() => setSaved(false), 2200);
+    try {
+      const ok = await update({ slack_channel: channel.trim() || null, slack_notifications_enabled: enabled });
+      if (!ok) return;
+      setSelected(prev => prev && ({ ...prev, slackChannel: channel.trim(), slackEnabled: enabled }));
+      setChannel(channel.trim());
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2200);
+    } finally {
+      busyRef.current = false;
+      setSaving(false);
+    }
   };
 
-  if (!isAdminOrPM) return <p style={{ fontSize: 12, color: "#A09790" }}>管理者またはプロジェクトマネージャーのみ変更できます。</p>;
   if (!isSupabaseEnabled) return <p style={{ fontSize: 12, color: "#A09790" }}>Supabase未接続のため利用できません。</p>;
+  if (!selected) return loadError ? <ErrorNote>通知の設定を読み込めませんでした（{loadError}）</ErrorNote> : <InlineLoading />;
+
+  // 変えられない人には、今の状態だけを見せる
+  if (!canEdit) {
+    return (
+      <div>
+        <ReadOnlyNote>接続の設定を変える権限がありません。変更が必要なときは、管理者に依頼してください。</ReadOnlyNote>
+        <dl style={{ display: "grid", gridTemplateColumns: "max-content minmax(0,1fr)", gap: "8px 18px", fontSize: 13, color: "#1A1714" }}>
+          <dt style={{ color: "#6B6458" }}>Slack</dt><dd>{isConnected ? `接続済み（${selected.slackTeamName}）` : "接続していません"}</dd>
+          <dt style={{ color: "#6B6458" }}>通知先チャンネル</dt><dd style={{ wordBreak: "break-all" }}>{selected.slackChannel || "未設定"}</dd>
+          <dt style={{ color: "#6B6458" }}>Slack通知</dt><dd>{selected.slackEnabled ? "有効" : "無効"}</dd>
+        </dl>
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+      {error && <ErrorNote>{error}</ErrorNote>}
 
-      {/* プロジェクト選択 */}
-      <div>
-        <label className={labelCls}>対象プロジェクト</label>
-        <CustomSelect
-          value={selectedId}
-          options={projects.map(p => ({ value: p.id, label: p.name }))}
-          onChange={handleProjectChange}
-        />
-      </div>
-
-      {selected && (isConnected ? (
+      {(isConnected ? (
         /* ── 接続済み ── */
         <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
 
@@ -180,9 +180,9 @@ export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId, orgI
             </p>
 
             {/* プライベートチャンネル招待コマンド */}
-            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 2 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 2 }}>
               <p style={{ fontSize: 11, color: "#A09790", flexShrink: 0 }}>プライベートチャンネルの場合のみ</p>
-              <div style={{ flex: 1, padding: "7px 10px", background: "#F4F5F6", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 7 }}>
+              <div style={{ flex: "1 1 160px", padding: "7px 10px", background: "#F4F5F6", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 7 }}>
                 <code style={{ fontSize: 12, fontFamily: "var(--font-mono)", color: "#1A1714" }}>
                   {inviteCommand}
                 </code>
@@ -211,7 +211,7 @@ export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId, orgI
           </div>
 
           {/* 通知 ON/OFF */}
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 0", borderTop: "1px solid rgba(26,23,20,0.06)" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "14px 0", borderTop: "1px solid rgba(26,23,20,0.06)" }}>
             <div>
               <p style={{ fontSize: 13, fontWeight: 600, color: "#1A1714" }}>Slack通知を有効にする</p>
               <p style={{ fontSize: 11, color: "#A09790", marginTop: 3 }}>担当割り当て・レビュー・@メンション時に、対象者を @メンションしてチャンネルに通知します</p>
@@ -238,7 +238,7 @@ export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId, orgI
                 transition: "all 0.15s",
               }}
             >
-              {saved ? "✓ 保存しました" : "設定を保存"}{saving && <BtnSpinner />}
+              {saved ? "✓ 保存しました" : "保存する"}{saving && <BtnSpinner />}
             </button>
           </div>
         </div>
@@ -262,7 +262,7 @@ export function SlackNotificationSetting({ isAdminOrPM, connectedProjectId, orgI
           {/* 接続の流れ */}
           <div style={{ width: "100%", background: "#fff", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10, padding: "14px 16px", marginBottom: 24 }}>
             <p style={{ fontSize: 10, fontWeight: 700, color: "#A09790", letterSpacing: "0.08em", textTransform: "uppercase" as const, marginBottom: 12 }}>接続の流れ</p>
-            {["「Slackに接続する」をクリック", "Slackの認証画面でワークスペースを選択・許可", "このページに戻ったら通知先チャンネルを入力して保存"].map((text, i) => (
+            {["「Slackに接続する」をクリック", "Slackの認証画面でワークスペースを選択・許可", "この画面に戻ったら通知先チャンネルを入力して保存"].map((text, i) => (
               <div key={i} style={{ display: "flex", alignItems: "center", gap: 12, padding: "6px 0", borderBottom: i < 2 ? "1px solid rgba(26,23,20,0.05)" : "none" }}>
                 <div style={{ width: 22, height: 22, borderRadius: "50%", background: "linear-gradient(135deg,#059669,#047857)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, fontWeight: 700, color: "#fff", flexShrink: 0, boxShadow: "0 1px 4px rgba(5,150,105,0.3)" }}>
                   {i + 1}

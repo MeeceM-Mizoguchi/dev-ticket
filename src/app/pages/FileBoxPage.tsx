@@ -476,7 +476,8 @@ export function FileBoxPage() {
       supabase!.from("project_files").select("*").eq("project_id", p.id).order("created_at", { ascending: false }),
       userRole === "owner" ? Promise.resolve({ data: null }) :
         supabase!.from("project_member_permissions").select("permissions").eq("project_id", p.id).eq("member_id", userId).maybeSingle(),
-      p.organization_id
+      // プロジェクトだけの保存先があるとき（KAIZEN202612-051）は、組織の設定は使わない
+      p.google_drive_mode ? Promise.resolve({ data: p }) : p.organization_id
         ? supabase!.from("organizations")
           .select("google_drive_mode, google_shared_drive_name").eq("id", p.organization_id).maybeSingle()
         : Promise.resolve({ data: null }),

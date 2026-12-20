@@ -1,4 +1,4 @@
-export type Page = "login" | "dashboard" | "projects" | "clients" | "members" | "sprint" | "permissions" | "roles" | "admin-settings" | "my-actions" | "requests" | "release-notes" | "organization" | "announcement-settings" | "reports";
+export type Page = "login" | "dashboard" | "projects" | "clients" | "members" | "sprint" | "permissions" | "roles" | "my-actions" | "requests" | "release-notes" | "organization" | "announcement-settings" | "reports";
 
 export interface AnnouncementItem {
   imageUrl: string;
@@ -1198,7 +1198,7 @@ export interface GithubDeployStatus {
   isMain?: boolean;
 }
 
-/** 外部連携画面の診断（組織のプロジェクトを横に並べる）。1行＝1リポジトリ（KAIZEN202612-013-4） */
+/** プロジェクトの設定の「GitHub」に出す診断。1行＝1リポジトリ（KAIZEN202612-013-4） */
 export interface GithubDeployOverviewRow {
   projectId: string;
   projectName: string;

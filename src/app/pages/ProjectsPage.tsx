@@ -1,5 +1,6 @@
 import { useEffect, useState, useRef } from "react";
-import { useNavigate } from "react-router";
+import { useNavigate, useSearchParams } from "react-router";
+import { connectionNotice, takeGithubReturn, withoutSettingsParams } from "@/app/lib/projectSettingsLink";
 import { Search, Plus, FolderKanban, ChevronDown, X, Check, Archive } from "lucide-react";
 import { useTabNavigation } from "@/app/hooks/useTabNavigation";
 import { useAuth } from "@/app/contexts/AuthContext";
@@ -67,6 +68,25 @@ export function ProjectsPage() {
   const [categoryTarget, setCategoryTarget] = useState<Project | null>(null);
   const [tagsEditTarget, setProjectTagsEditTarget] = useState<Project | null>(null);
   const [envMemoTarget, setEnvMemoTarget] = useState<Project | null>(null);
+
+  // Slack・GitHub の接続から、どのプロジェクトから始めたか分からずに戻ったとき。
+  // 控えてあればその設定へ移し、無ければ結果だけを伝える（Google は GoogleLinkReturnHandler が伝える）
+  const [searchParams, setSearchParams] = useSearchParams();
+  const navigateToReturn = useNavigate();
+  useEffect(() => {
+    if (!searchParams.has("github") && !searchParams.has("slack")) return;
+    const back = searchParams.has("github") ? takeGithubReturn() : null;
+    if (back) {
+      const [path, qs] = back.split("?");
+      const next = new URLSearchParams(qs);
+      for (const k of ["github", "message", "repos", "action"]) { const v = searchParams.get(k); if (v) next.set(k, v); }
+      navigateToReturn(`${path}?${next}`, { replace: true });
+      return;
+    }
+    const notice = connectionNotice(searchParams);
+    if (notice) toast(notice.message, notice.type);
+    setSearchParams(withoutSettingsParams(searchParams), { replace: true });
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   // 🌟 BRU11-020: プロジェクト推移（ガント）モーダルの対象
   const [timelineTarget, setTimelineTarget] = useState<Project | null>(null);
 
@@ -532,7 +552,7 @@ export function ProjectsPage() {
         <ProjectSettingsDialog
           project={envMemoTarget}
           onClose={() => setEnvMemoTarget(null)}
-          onUpdated={() => { refreshProjects(); setEnvMemoTarget(null); }}
+          onUpdated={() => { refreshProjects(); }}
         />
       )}
     </div>

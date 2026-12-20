@@ -795,7 +795,7 @@ export function Topbar() {
             onClick={() => {
               if (showUserMenu) { setShowUserMenu(false); return; }
               void refreshBioState();
-              // 外部連携画面で解除・連携し直した分も拾う
+              // プロジェクトの設定で解除・連携し直した分も拾う
               void googleLink.reload().catch(() => undefined);
               setShowUserMenu(true);
             }}

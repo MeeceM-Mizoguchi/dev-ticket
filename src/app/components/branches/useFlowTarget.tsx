@@ -16,9 +16,15 @@ import { C, MONO, SmallBtn, radioLabel } from "./parts";
 
 interface Choice { name: string; label: string }
 
-/** 入れ先 parent を選んだときに選べる、既にある開発ブランチ */
+/**
+ * 入れ先 parent を選んだときに選べる、既にある開発ブランチ。
+ * 中のチケットがすべて main（flow.base）に入ったものは、終わったブランチなので出さない（KAIZEN202612-053）。
+ * チケットの記録が1件も無いブランチは、終わったかどうかが分からないので出す。
+ * flow.live は名前の重なりの確認とブランチ管理でも使うので、そちらからは除かない
+ */
 function existingChoices(flow: FlowState, parent: string): Choice[] {
-  const live = new Map(flow.live.map(b => [b.name, b.ticketIds.length]));
+  const finished = (ids: string[]) => ids.length > 0 && ids.every(id => flow.tickets[id]?.in.includes(flow.base));
+  const live = new Map(flow.live.filter(b => !finished(b.ticketIds)).map(b => [b.name, b.ticketIds.length]));
   const out = new Map<string, string>();
   const add = (name: string, note: string) => {
     if (live.has(name) && !out.has(name)) out.set(name, `${name}（${live.get(name)}件${note}）`);
@@ -73,7 +79,9 @@ export function useFlowTarget({ projectId, repo, wbsList, initialTarget = "" }: 
   const newName = name.trim().replace(/^refs\/heads\//, "");
   const taken = !!flow && !!newName && (parents.includes(newName) || flow.live.some(b => b.name === newName) || flow.bundles.some(b => b.name === newName));
   const nameError = !newName ? "新しい開発ブランチの名前を入れてください。"
-    : taken ? "このブランチは既にあります。別の名前にするか、「既にある開発ブランチに入れる」から選んでください。"
+    : taken ? (choices.some(x => x.name === newName)
+      ? "このブランチは既にあります。別の名前にするか、「既にある開発ブランチに入れる」から選んでください。"
+      : "このブランチは既にあります。別の名前にしてください。")
       : branchNameError(newName);
 
   /** 手順書へ渡す入れ先。親が1本だけのリポジトリでは渡さない（今までと同じ手順） */

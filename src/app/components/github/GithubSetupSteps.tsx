@@ -25,13 +25,13 @@ export function GithubSetupSteps({ state, onJump }: {
   const currentIndex = STEPS.findIndex(s => !state[s.key]);
 
   return (
-    <div style={{ display: "flex", alignItems: "stretch", background: "#FFF", border: "1px solid #E5E7EB", borderRadius: 12, padding: "12px 8px", marginBottom: 16 }}>
+    <div style={{ display: "flex", flexWrap: "wrap" as const, rowGap: 10, alignItems: "stretch", background: "#FFF", border: "1px solid #E5E7EB", borderRadius: 12, padding: "12px 8px", marginBottom: 16 }}>
       {STEPS.map((s, i) => {
         const done = state[s.key];
         const active = i === currentIndex;
         const color = done ? "#059669" : active ? "#1F2328" : "#C9C4BB";
         return (
-          <div key={s.key} style={{ flex: 1, display: "flex", alignItems: "center", gap: 10, padding: "0 10px" }}>
+          <div key={s.key} style={{ flex: "1 1 160px", display: "flex", alignItems: "center", gap: 10, padding: "0 10px" }}>
             <button
               type="button"
               onClick={() => onJump?.(s.key)}
@@ -59,8 +59,8 @@ export function GithubSetupSteps({ state, onJump }: {
  * 以前はこれを出して設定ブロックを畳んでいたが、設定画面なのに中身が消えて
  * 一行だけの殺風景な画面になってしまうため、畳まずに設定はそのまま表示する。
  */
-export function GithubSetupDone({ linkedCount, grantedCount }: {
-  linkedCount: number; grantedCount: number;
+export function GithubSetupDone({ repoCount, grantedCount }: {
+  repoCount: number; grantedCount: number;
 }) {
   return (
     <div style={{ display: "flex", alignItems: "center", gap: 10, background: "#F0FDF4", border: "1px solid #BBF7D0", borderRadius: 12, padding: "13px 16px", marginBottom: 16 }}>
@@ -70,7 +70,7 @@ export function GithubSetupDone({ linkedCount, grantedCount }: {
       <div>
         <span style={{ fontSize: 13, fontWeight: 700, color: "#15803D" }}>セットアップ完了</span>
         <span style={{ fontSize: 12, color: "#166534", marginLeft: 10 }}>
-          {linkedCount}プロジェクトに紐付け済み ・ {grantedCount}名に権限を付与済み
+          リポジトリ {repoCount}本を紐付け済み ・ {grantedCount}名に権限を付与済み
         </span>
       </div>
     </div>
