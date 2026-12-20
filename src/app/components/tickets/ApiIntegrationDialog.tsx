@@ -901,6 +901,7 @@ export function ApiIntegrationDialog({
         { m: "POST", path: "/api/v1/ticket-pull", desc: "作成したPRをチケットへ紐づける（権限: すべて）" },
         { m: "POST", path: "/api/github/ticket-pull-create", desc: "Dev Ticket の bot 名義でPRを作り、チケットへ紐づける（権限: すべて）" },
         { m: "POST", path: "/api/github/ticket-merge", desc: "チケットに紐づいたPRを bot 名義で Squash マージする。dev・stg などの環境のあるリポジトリではマージコミット（権限: すべて）" },
+        { m: "POST", path: "/api/github/ticket-sql-run", desc: "チケットに紐づいたPRのマージ先の環境が今見ている DB に、まだ流していない SQL を流す（権限: すべて）" },
       ];
     const fields = isBacklog
       ? [

@@ -22,11 +22,12 @@
 //   POST /api/github/ticket-pull-create { wbs, head, title, body?, base?, repo? } … APIキーで bot 名義のPRを作り、チケットへ紐づける
 //   POST /api/github/ticket-merge       { wbs, number, repo? }                   … APIキーで、チケットに紐づいたPRを bot 名義で Squash マージする
 //                                                                                  （dev・stg のあるリポジトリのブランチどうしはマージコミット。ENHA2-061-5）
+//   POST /api/github/ticket-sql-run     { wbs, number, productionDb, repo? }     … APIキーで、チケットに紐づいたPRのマージ先の環境が今見ている DB に、まだ流していない SQL を流す（KAIZEN202612-054）
 //     repo（"owner/name"）を省略したらメインのリポジトリ。登録していないリポジトリは 400（KAIZEN202612-013）
 //
 // 認証は「ログイン中ユーザーの Supabase アクセストークン」。
 //   Authorization: Bearer <supabase access_token>
-// ticket-pull-create / ticket-merge だけは Dev Ticket の APIキー（権限「すべて」）で認証する（BRU21-001）。
+// ticket-pull-create / ticket-merge / ticket-sql-run だけは Dev Ticket の APIキー（権限「すべて」）で認証する（BRU21-001）。
 //   Authorization: Bearer dvt_live_xxxxx
 //   「AIで実装」で AI が gh pr create / gh pr merge を使うと、PRとマージコミットが個人アカウント名義になり、
 //   Vercel のプロジェクトに権限の無いアカウントだと本番デプロイが「Deployment was blocked」で止まる。
@@ -2182,7 +2183,7 @@ export default async function handler(req: any, res: any) {
   }
 
   // APIキーで bot 名義のPR作成・マージを行う入口（BRU21-001）。ログインのアクセストークンは受けない
-  if (resource === "ticket-pull-create" || resource === "ticket-merge") {
+  if (resource === "ticket-pull-create" || resource === "ticket-merge" || resource === "ticket-sql-run") {
     try {
       return await handleApiKeyAction(sb, resource, req, res);
     } catch (e) {
@@ -5197,7 +5198,7 @@ async function handleApiKeyAction(sb: SupabaseClient, resource: string, req: any
   if (!auth.ok) return res.status(auth.status).json({ error: auth.error });
 
   const key = auth.key;
-  const what = resource === "ticket-merge" ? "PRをマージ" : "PRを作成";
+  const what = resource === "ticket-merge" ? "PRをマージ" : resource === "ticket-sql-run" ? "SQLを実行" : "PRを作成";
   if (key.scope !== "full") {
     throw new HttpError(403, `このAPIキー（権限: ${SCOPE_LABEL[key.scope]}）では${what}できません。権限が「すべて」のキーを発行して使ってください。`);
   }
@@ -5205,9 +5206,9 @@ async function handleApiKeyAction(sb: SupabaseClient, resource: string, req: any
   const body = parseBody(req);
   const ticket = await ticketForApiKey(sb, key.project_id, String(body.wbs ?? "").trim());
 
-  return resource === "ticket-merge"
-    ? handleTicketMerge(sb, caller, key, ticket, body, res)
-    : handleTicketPullCreate(sb, caller, key, ticket, body, res);
+  return resource === "ticket-merge" ? handleTicketMerge(sb, caller, key, ticket, body, res)
+    : resource === "ticket-sql-run" ? handleTicketSqlRun(sb, caller, key, ticket, body, res)
+      : handleTicketPullCreate(sb, caller, key, ticket, body, res);
 }
 
 /**
@@ -5953,18 +5954,115 @@ async function handleFlowSqlRun(sb: SupabaseClient, caller: Caller, req: any, re
   }
 }
 
-/** SQL を先に流すときの、これからマージする PR の先頭。1つでもマージできなければ止める（1本も流さない） */
-async function mergeableHeads(ctx: ProjectCtx, token: string, base: string, numbers: number[], body: Record<string, any>): Promise<SqlHead[]> {
+/** SQL を先に流すときの、これからマージする PR の先頭。1つでもマージできなければ止める（1本も流さない）。body が null … APIキーから（一覧を見せていない・理由を入れられない） */
+async function mergeableHeads(ctx: ProjectCtx, token: string, base: string, numbers: number[], body: Record<string, any> | null): Promise<SqlHead[]> {
   const pre = await permissionBlock(ctx.installationId, "merge");
   if (pre) throw new HttpError(403, pre.message, { permission: pre });
   const rows = await Promise.all(numbers.map(n => precheckPull(token, ctx.repo, n, ctx.requireChecksMode)));
   for (const c of rows) {
     if (!c.ok) throw new HttpError(409, `PR #${c.number} をマージできないので、SQL を流していません。${c.reason ?? ""}`);
     if (c.base !== base) throw new HttpError(409, `PR #${c.number} のマージ先が変わっています。画面を読み直してください。`);
-    if (c.checkGate?.level === "reason" && !overrideReason(body)) throw new HttpError(409, `PR #${c.number} に失敗しているチェックがあるので、SQL を流していません。続ける理由を入れてください。`);
-    if (String(body.heads?.[c.number] ?? "") !== c.headSha) throw new HttpError(409, `SQL の一覧を確かめたあとに、PR #${c.number} に新しい変更が入りました。この SQL は流していません。画面を開き直して、確かめてください。`);
+    if (c.checkGate?.level === "reason" && !(body && overrideReason(body))) {
+      throw new HttpError(409, `PR #${c.number} に失敗しているチェックがあるので、SQL を流していません。${body ? "続ける理由を入れてください。" : "理由を入力して押し切るかどうかは人が判断するため、Dev Ticket の画面からマージしてください。"}`);
+    }
+    if (body && String(body.heads?.[c.number] ?? "") !== c.headSha) throw new HttpError(409, `SQL の一覧を確かめたあとに、PR #${c.number} に新しい変更が入りました。この SQL は流していません。画面を開き直して、確かめてください。`);
   }
   return rows.map(c => ({ sha: c.headSha!, number: c.number, name: c.head ?? "" }));
+}
+
+/** 続けて次の SQL を流してよい、始めてからの時間。過ぎたら、残りは次の呼び出しで流す（1本に使える時間を減らさないため） */
+const SQL_NEXT_MS = 6_000;
+
+/**
+ * POST /api/github/ticket-sql-run { wbs, number, productionDb, repo? }
+ *
+ * 「AIで実装」の AI が呼ぶ。チケットに紐づいた PR のマージ先の環境が、今見ている DB に、まだ流していない SQL を順に流す。
+ * ・本番の環境・本番の DB … マージの前に呼ぶ。マージできることを先に確かめ、PR の分も流す。
+ *   データや列を消す・書き換える SQL や、自動では流せない SQL が1本でもあれば、1本も流さない（人が画面で中身を見てからマージする）
+ * ・それ以外 … マージのあとに呼ぶ
+ * productionDb … 手順書をコピーしたときに「本番の環境・本番の DB」だったか。今と違えば、流さずに止める。
+ * 時間内に終わらなければ complete: false を返す。同じ内容でもう一度呼ぶと、続きを流す。
+ */
+async function handleTicketSqlRun(sb: SupabaseClient, caller: Caller, key: ApiKeyRow, ticket: { id: string; wbs: string }, body: Record<string, any>, res: any) {
+  const startedAt = Date.now();
+  if (typeof body.productionDb !== "boolean") throw new HttpError(400, "productionDb（手順書をコピーしたときに、本番の DB だったか）は true か false で指定してください。");
+  const { ctx, number } = await pullOfTicket(sb, caller, key, ticket, body, "SQL を流しません");
+  try {
+    const token = await installationToken(ctx.installationId);
+    const pr = await gh(token, `/repos/${ctx.repo}/pulls/${number}`);
+    const base = String(pr?.base?.ref ?? "");
+    const merged = !!(pr?.merged_at || pr?.merged);
+    let r = await sqlRepoOf(sb, ctx, token);
+    const env = r && await sqlEnvOf(r, base);
+    if (!r || !env) throw new HttpError(409, `${base} には、SQL を流す DB がありません。SQL は流していません。`);
+    if (env.reason) throw new HttpError(409, `${env.reason.text}SQL は流していません。`);
+    if (env.sqlFirst !== body.productionDb) {
+      throw new HttpError(409, env.sqlFirst
+        ? `${base} がつなぐ DB が、手順書をコピーしたあとに本番の DB「${env.target.name}」に変わったので、SQL は流していません。人が Dev Ticket の画面で確かめてください。`
+        : `${base} がつなぐ DB が、手順書をコピーしたあとに、本番ではない DB「${env.target.name}」に変わったので、SQL は流していません。SQL とマージの順番が変わるため、手順書をコピーし直してください。`);
+    }
+    if (!env.sqlFirst) {
+      if (!merged) throw new HttpError(409, `PR #${number} がまだマージされていないので、SQL は流していません。${base} は、マージしてから SQL を流します。`);
+      // マージした直後は、GitHub がまだ前の先頭を返すことがある
+      for (let i = 0; !await containsCommit(r, base, String(pr.merge_commit_sha ?? "")); i++) {
+        if (i >= 2) throw new HttpError(409, `${base} にマージした内容を、GitHub からまだ読めません（反映待ち）。SQL は流していません。1分ほど待ってから、もう一度お試しください。`);
+        await new Promise(ok => setTimeout(ok, 1500));
+        r = (await sqlRepoOf(sb, ctx, token)) ?? r;
+      }
+    }
+    const heads = env.sqlFirst && !merged ? await mergeableHeads(ctx, token, base, [number], null) : [];
+    const plan = await sqlPlanOf(r, env, heads);
+    const info = { wbs: ticket.wbs, number, base, database: String(env.target.name), productionDb: env.sqlFirst };
+    const name = (p: string) => p.split("/").pop()!;
+    if (env.sqlFirst && plan.files.length) {
+      const refuse = (error: string, files: string[]) => new HttpError(409, `${error}SQL は1本も流していません。マージもしないで、Dev Ticket の画面で中身を確かめてからマージしてください。`, { ...info, files });
+      if (merged) throw refuse(`PR #${number} は、もうマージされています。流していない SQL が ${plan.files.length}本残っています。`, plan.files.map(f => f.path));
+      const danger = plan.files.filter(f => f.danger.length);
+      if (danger.length) throw refuse(`本番の DB「${info.database}」に流す SQL に、データや列を消す・書き換える文があります（${danger.map(f => `${name(f.path)}：${f.danger.join("・")}`).join("、")}）。`, danger.map(f => f.path));
+      const stop = plan.files.find(f => f.stop);
+      if (stop) throw refuse(`${name(stop.path)} は、自動では流せません。${stop.stop}`, [stop.path]);
+    }
+    const ran: { file: string; result: "success" | "failed" | "unknown"; error?: string }[] = [];
+    const rest = () => plan.files.slice(ran.filter(x => x.result === "success").length).map(f => f.path);
+    const from = { branch: base, pulls: [number] };
+    for (const f of plan.files) {
+      if (ran.length && Date.now() - startedAt > SQL_NEXT_MS) break;
+      if (f.stop) throw new HttpError(409, `${name(f.path)} は自動では流せないので、その手前で止めました。${f.stop}`, { ...info, ran, remaining: rest() });
+      let out: Awaited<ReturnType<typeof execSqlFile>>;
+      try {
+        out = await execSqlFile(sb, ctx, caller, r, env.target, f, heads.length || !f.pull ? from : { branch: base, pulls: [f.pull] }, startedAt);
+      } catch (e) {
+        if (e instanceof HttpError) throw new HttpError(e.status, `${name(f.path)} を流していません。${e.message}`, { ...info, ran, remaining: rest() });
+        throw e;
+      }
+      ran.push({ file: f.path, result: out.state, ...(out.error ? { error: out.error } : {}) });
+      if (out.state !== "success") {
+        throw new HttpError(409, `「${info.database}」で ${name(f.path)} ${out.state === "failed" ? "が失敗したので、この1本を取り消して止めました" : "の結果が分からないので、止めました"}。${out.error ?? ""}${env.sqlFirst ? "（マージはしていません）" : "（マージは済んでいます）"}`, { ...info, ran, remaining: rest() });
+      }
+    }
+    const remaining = rest();
+    return res.status(200).json({
+      ok: true, complete: !remaining.length, ...info, ran, remaining,
+      ...(heads.length ? { headSha: heads[0].sha } : {}),
+      ...(plan.changed.length ? { warnings: [`流したあとに、中身が変わっている SQL があります（もう一度は流していません）：${plan.changed.map(name).join("、")}`] } : {}),
+    });
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
+
+/** 環境のブランチの先頭に、そのコミットが入っているか */
+async function containsCommit(r: SqlRepo, base: string, sha: string): Promise<boolean> {
+  const head = r.topo.heads.get(base);
+  if (!head || !sha) return false;
+  if (head === sha) return true;
+  try {
+    const c = await r.f(`/compare/${sha}...${head}?per_page=1`);
+    return c?.status === "ahead" || c?.status === "identical";
+  } catch (e) {
+    if (e instanceof GithubError && e.status === 404) return false;
+    throw e;
+  }
 }
 
 /**
@@ -6733,8 +6831,9 @@ async function prepareFix(
 }
 
 /**
- * POST /api/github/ticket-merge { wbs, number, repo? }
+ * POST /api/github/ticket-merge { wbs, number, repo?, headSha? }
  *
+ * headSha … 先に SQL を流したとき（ticket-sql-run）の、PR の先頭。新しい変更が入っていたらマージしない（KAIZEN202612-054）。
  * repo … PRのリポジトリ。省略したらメイン。登録していなければ 400（KAIZEN202612-013）。
  * そのチケットに紐づいたPRだけを、bot 名義で Squash マージする
  * （環境のあるリポジトリのブランチどうしは、mergePull がマージコミットに切り替える。ENHA2-061-5）。
@@ -6745,6 +6844,25 @@ async function handleTicketMerge(
   sb: SupabaseClient, caller: Caller, key: ApiKeyRow, ticket: { id: string; wbs: string },
   body: Record<string, any>, res: any,
 ) {
+  const { ctx, number } = await pullOfTicket(sb, caller, key, ticket, body, "マージしません");
+
+  try {
+    const r = await mergePull(sb, ctx, caller, number, "squash", "", body.headSha ? { heads: { [number]: String(body.headSha) } } : undefined);
+    return res.status(r.status).json(r.status === 200 ? { ...r.body, wbs: ticket.wbs, number } : r.body);
+  } catch (e) {
+    if (e instanceof HttpError && (e.payload as any)?.precheck?.needsReason) {
+      throw new HttpError(e.status,
+        `${e.message.replace(/続ける場合は理由を入力してください。$/, "")}理由を入力して押し切るかどうかは人が判断するため、APIではマージしません。Dev Ticket の画面からマージしてください。`,
+        e.payload);
+    }
+    throw e;
+  }
+}
+
+/** APIキーで指定された PR。発行した人のマージの権限と、チケットに紐づいていることを確かめる */
+async function pullOfTicket(
+  sb: SupabaseClient, caller: Caller, key: ApiKeyRow, ticket: { id: string; wbs: string }, body: Record<string, any>, refused: string,
+): Promise<{ ctx: ProjectCtx; number: number }> {
   const number = Number(body.number ?? 0);
   if (!Number.isInteger(number) || number <= 0) throw new HttpError(400, "number（プルリクエストの番号）は正の整数で指定してください。");
 
@@ -6757,20 +6875,9 @@ async function handleTicketMerge(
   if (await hasLinkRepoColumn(sb)) linkQ = linkQ.eq("repo", ctx.repo);
   const { data: link } = await linkQ.maybeSingle();
   if (!link) {
-    throw new HttpError(400, `PR #${number} はチケット「${ticket.wbs}」に紐づいていないため、マージしません。`);
+    throw new HttpError(400, `PR #${number} はチケット「${ticket.wbs}」に紐づいていないため、${refused}。`);
   }
-
-  try {
-    const r = await mergePull(sb, ctx, caller, number, "squash", "");
-    return res.status(r.status).json(r.status === 200 ? { ...r.body, wbs: ticket.wbs, number } : r.body);
-  } catch (e) {
-    if (e instanceof HttpError && (e.payload as any)?.precheck?.needsReason) {
-      throw new HttpError(e.status,
-        `${e.message.replace(/続ける場合は理由を入力してください。$/, "")}理由を入力して押し切るかどうかは人が判断するため、APIではマージしません。Dev Ticket の画面からマージしてください。`,
-        e.payload);
-    }
-    throw e;
-  }
+  return { ctx, number };
 }
 
 /** 一度に扱えるPRの上限。多すぎると実行時間が読めなくなるため */

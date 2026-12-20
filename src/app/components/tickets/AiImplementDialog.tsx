@@ -41,6 +41,7 @@ import {
   bulkStatusPlan, buildBulkImplementPrompt, FINAL_STATUSES, finalStatusLockedReason, setFinalStatus, setNotProd,
   type ImplementSelection, type ImplementStep, type BulkImplementTicket, type FinalStatus,
 } from "@/app/lib/apiImplementPrompt";
+import { AiSqlOption, useAiSql } from "@/app/components/branches/AiSqlOption";
 import { FlowFinalNote, FlowMergeNote, FlowTargetField, useFlowTarget } from "@/app/components/branches/useFlowTarget";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
@@ -134,6 +135,11 @@ export function AiImplementPanel({
   const flow = selection.branch ? branchTarget.promptFlow : null;
   const notProd = flow && !flow.isProd ? flow.target : null;
   useEffect(() => { setSelection(prev => setNotProd(prev, notProd)); }, [notProd]);
+  // SQLも自動で実行する（KAIZEN202612-054-3）。入れ先が決まるまでは調べない
+  const aiSql = useAiSql({
+    projectId, repo, enabled: selection.merge && !branchTarget.loading,
+    base: flow?.target ?? defaultBranch,
+  });
 
   const [issuing, setIssuing] = useState(false);
   const issuingRef = useRef(false);
@@ -266,15 +272,15 @@ export function AiImplementPanel({
   // ── 手順書 ────────────────────────────────────────────────────
   const prompt = useMemo(() => bulk
     ? buildBulkImplementPrompt({
-      baseUrl, projectName, tickets: bulk, selection, repo, defaultBranch, flow,
+      baseUrl, projectName, tickets: bulk, selection, repo, defaultBranch, flow, sql: aiSql.sql,
       plainKey: revealedKey ?? undefined,
     })
     : buildImplementPrompt({
       baseUrl, projectName, wbs: ticket?.wbs ?? "", title: ticket?.title ?? "",
-      target, selection, repo, defaultBranch, flow,
+      target, selection, repo, defaultBranch, flow, sql: aiSql.sql,
       plainKey: revealedKey ?? undefined,
       // flow は描画のたびに作り直されるので、中身で比べる
-    }), [bulk, baseUrl, projectName, ticket?.wbs, ticket?.title, target, selection, repo, defaultBranch, JSON.stringify(flow), revealedKey]);
+    }), [bulk, baseUrl, projectName, ticket?.wbs, ticket?.title, target, selection, repo, defaultBranch, JSON.stringify(flow), JSON.stringify(aiSql.sql), revealedKey]);
 
   const keyEmbedded = !!revealedKey && !keyProblem;
   /**
@@ -285,6 +291,7 @@ export function AiImplementPanel({
     !selection.implement ? "「実装」にチェックを入れると、コピーできるようになります"
       : loading || revealing ? "キーを読み込んでいます"
         : selection.branch && branchTarget.problem ? branchTarget.problem
+        : aiSql.loading ? "SQL の実行先を調べています"
         : keyProblem ? keyProblem
           : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
             : null;
@@ -514,6 +521,11 @@ export function AiImplementPanel({
                 {s.id === "branch" && checked && (branchTarget.flow || branchTarget.loading || branchTarget.error) && (
                   <div style={{ padding: "0 14px 12px 41px", background: "#F0FDF4" }}>
                     <FlowTargetField s={branchTarget} />
+                  </div>
+                )}
+                {s.id === "merge" && checked && (aiSql.loading || aiSql.error || aiSql.plan) && (
+                  <div style={{ padding: "0 14px 12px 41px", background: "#F0FDF4" }}>
+                    <AiSqlOption s={aiSql} />
                   </div>
                 )}
                 {/* 最後に進めるステータス。label の中に置くと、選ぶたびにチェックが切り替わりうるので外に出す */}
