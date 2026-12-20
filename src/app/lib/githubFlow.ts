@@ -58,11 +58,26 @@ export interface FlowState {
   trees: Record<string, FlowNode[]>;
   pending: { name: string; ticketIds: string[] }[];
   bundles: { name: string; ticketIds: string[] }[];
+  /** GitHub に今ある開発ブランチ */
+  live: { name: string; ticketIds: string[] }[];
   pullDown: { name: string; into: string; number: number; url: string; ticketIds: string[]; missing: string[] }[];
   stopped: FlowStopped[];
   /** 件数が多く、まだ読み切れていない（続けて読むと残りが埋まる） */
   partial: boolean;
   changedAt: string | null;
+}
+
+/** その親のブランチに入ったら本番に入ったことになるか。本番が分からないときは既定ブランチを本番として扱う */
+export function reachesProd(flow: Pick<FlowState, "parents" | "releaseBranch">, branch: string): boolean {
+  const prod = flow.parents.indexOf(flow.releaseBranch);
+  return branch === flow.releaseBranch || (prod >= 0 && flow.parents.indexOf(branch) >= prod);
+}
+
+/** AIで実装で選んだブランチと、そこで実装するチケットを記録する（GitHub には何も作らない） */
+export function reserveFlowBranch(p: {
+  projectId: string; repo: string; target: string; mode: "new" | "existing" | "hotfix"; name?: string; wbs: string[];
+}) {
+  return callGithub<{ ready: boolean }>("flow-reserve", { body: p });
 }
 
 /**

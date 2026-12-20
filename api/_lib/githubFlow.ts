@@ -157,6 +157,23 @@ export async function markImplemented(sb: SupabaseClient, branchId: number, tick
   if (error) throw new Error(error.message);
 }
 
+/**
+ * まだ実装していないチケットを、keep 以外のブランチから外す（1つのチケットの作業中のブランチは1本）。
+ * 外したあと空になり、まだ push もされていないブランチの記録は消す（選び直しただけのものを残さない）。
+ */
+export async function releaseFlowTickets(sb: SupabaseClient, rows: FlowRows, keep: number, ticketIds: string[]) {
+  const drop = rows.tickets.filter(t => t.branch_id !== keep && !t.implemented_at && ticketIds.includes(t.ticket_id));
+  for (const id of new Set(drop.map(t => t.branch_id))) {
+    const gone = drop.filter(t => t.branch_id === id).map(t => t.ticket_id);
+    const { error } = await sb.from("github_flow_branch_tickets").delete()
+      .eq("branch_id", id).in("ticket_id", gone).is("implemented_at", null);
+    if (error) throw new Error(error.message);
+    const b = rows.branches.find(x => x.id === id);
+    const left = rows.tickets.some(t => t.branch_id === id && !gone.includes(t.ticket_id));
+    if (b && b.kind !== "bundle" && !b.head_sha && !left) await sb.from("github_flow_branches").delete().eq("id", id);
+  }
+}
+
 export async function addFlowMember(sb: SupabaseClient, projectId: string, bundleId: number, branchId: number) {
   const { error } = await sb.from("github_flow_branch_members").upsert(
     { bundle_id: bundleId, branch_id: branchId, project_id: projectId },
@@ -469,6 +486,8 @@ export interface FlowView {
   /** どの親にもまだ入っていないチケットがある開発ブランチ（チケットは、入っていないものだけ） */
   pending: { name: string; ticketIds: string[] }[];
   bundles: { name: string; ticketIds: string[] }[];
+  /** GitHub に今ある開発ブランチ（AIで実装で選べるもの） */
+  live: { name: string; ticketIds: string[] }[];
   /** 直接入れた直しのうち、下の親に入っていないもの */
   pullDown: { name: string; into: string; number: number; url: string; ticketIds: string[]; missing: string[] }[];
 }
@@ -569,6 +588,8 @@ export function buildFlowView(rows: FlowRows, parents: string[], edges: FlowEdge
 
   return {
     tickets, trees, pending, pullDown,
+    live: rows.branches.filter(b => b.kind === "dev" && !b.deleted_at && !!b.head_sha)
+      .map(b => ({ name: b.name, ticketIds: own.get(b.name) ?? [] })),
     bundles: rows.branches.filter(b => b.kind === "bundle" && !b.deleted_at)
       .map(b => ({ name: b.name, ticketIds: ticketIdsOf(rows, b.name) })),
   };

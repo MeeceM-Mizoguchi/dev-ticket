@@ -46,8 +46,8 @@ import crypto from "crypto";
 import dns from "dns";
 import { authenticateApiKey, SCOPE_LABEL, type ApiKeyRow } from "../_lib/apiKeyAuth.js";
 import {
-  addFlowTickets, findFlowBranch, flowReady, loadFlowRows, markImplemented, prodBranchFor, readFlow, saveFlowBranch, saveFlowMerge,
-  ticketIdsOf, touchFlow, type FlowBranchRow, type FlowGh,
+  addFlowTickets, FLOW_PARENTS, findFlowBranch, flowReady, loadFlowRows, markImplemented, patchFlowBranch, prodBranchFor, readFlow, readHead,
+  readParents, releaseFlowTickets, saveFlowBranch, saveFlowMerge, ticketIdsOf, touchFlow, type FlowBranchRow, type FlowGh,
 } from "../_lib/githubFlow.js";
 
 const GITHUB_API = "https://api.github.com";
@@ -2195,6 +2195,7 @@ export default async function handler(req: any, res: any) {
       case "commits":  return await handleCommits(sb, caller, req, res);
       case "branches": return await handleBranches(sb, caller, req, res);
       case "flow-state": return await handleFlowState(sb, caller, req, res);
+      case "flow-reserve": return await handleFlowReserve(sb, caller, req, res);
       case "pending-branches": return await handlePendingBranches(sb, caller, req, res);
       // ブランチ作成は数百ミリ秒で終わり、失敗しても作り直せる。
       // 「実行中」を残す3つ（create-pull / merge / merge-bulk）には入れない
@@ -2930,6 +2931,7 @@ async function applyPullRequestEvent(sb: SupabaseClient, project: any, repo: str
   if (!pr?.number) return;
 
   await autoLink(sb, project.id, repo, [mapPull(pr)]);
+  await dropHotfixBranch(sb, token, project.id, repo, pr);
   await syncProjectReleases(sb, project, {
     projectId: project.id, projectName: project.name ?? "", released: [],
   }, SYNC_INTERACTIVE);
@@ -4950,6 +4952,27 @@ async function markLinksMerged(sb: SupabaseClient, projectId: string, repo: stri
   } catch { /* 表示用。落ちてもマージの結果には影響させない */ }
 }
 
+/**
+ * main・production へ直接入れるために作った一時的なブランチ（hotfix）を、マージのあとに消す（ENHA2-061-3）。
+ * 消すのは、AIで実装で用意したもの（分岐元を記録してあるもの）だけ。人が作った hotfix/… は消さない。
+ * マージのあとに新しいコミットが積まれていたら残す。消せなくてもマージの結果は変えない。PRは残る。
+ */
+async function dropHotfixBranch(sb: SupabaseClient, token: string, projectId: string, repo: string, pr: any) {
+  try {
+    const name = String(pr?.head?.ref ?? "");
+    if (!name || !(pr?.merged_at || pr?.merged) || !await flowReady(sb)) return;
+    if (String(pr.head?.repo?.full_name ?? repo).toLowerCase() !== repo.toLowerCase()) return;
+    const b = await findFlowBranch(sb, projectId, repo, name);
+    if (!b || b.kind !== "hotfix" || !b.base_sha || b.deleted_at) return;
+    const head = await readHead(repoGh(token, repo), name);
+    if (head && head !== pr.head?.sha) return;
+    if (head) await gh(token, `/repos/${repo}/git/refs/heads/${name.split("/").map(encodeURIComponent).join("/")}`, { method: "DELETE" });
+    await patchFlowBranch(sb, b.id, { head_sha: pr.head?.sha ?? b.head_sha, deleted_at: new Date().toISOString() });
+  } catch (e) {
+    console.error("[github flow] hotfix", (e as Error)?.message);
+  }
+}
+
 async function handleMerge(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
   const body = parseBody(req);
@@ -5016,6 +5039,7 @@ async function mergePull(
       }));
     await writeLog(sb, ctx, caller, "merge", number, "ok", `${method} / ${result?.sha ?? ""}`);
     await markLinksMerged(sb, ctx.id, ctx.repo, [number]);
+    await dropHotfixBranch(sb, token, ctx.id, ctx.repo, { ...p, merged: true });
     // マージした直後に「リリース待ち → リリース済み」を反映する
     await syncReleasesNow(sb, ctx.id);
     return { status: 200, body: { ok: true, sha: result?.sha ?? null } };
@@ -5053,6 +5077,15 @@ async function ticketForApiKey(sb: SupabaseClient, projectId: string, wbs: strin
   return { id: String(hit[0].id), wbs: String(hit[0].wbs) };
 }
 
+/** 同じPRで実装したチケット（wbsList）。指定した wbs 自身も含めて、重なりを除いた id を返す */
+async function ticketsForPull(sb: SupabaseClient, projectId: string, ticket: { id: string }, raw: unknown): Promise<string[]> {
+  const list = Array.from(new Set((Array.isArray(raw) ? raw : []).map(w => String(w ?? "").trim()).filter(Boolean)));
+  if (list.length > 100) throw new HttpError(400, "wbsList に入れられるのは100件までです。");
+  const ids = [ticket.id];
+  for (const w of list) ids.push((await ticketForApiKey(sb, projectId, w)).id);
+  return Array.from(new Set(ids));
+}
+
 /** ブランチ名にチケット番号が入っているか。T-012 が T-0123 に当たらないよう、前後が番号の続きでないことも見る */
 function branchHasWbs(head: string, wbs: string): boolean {
   return new RegExp(`(^|[^A-Za-z0-9])${wbs}(?![0-9])`, "i").test(head);
@@ -5078,8 +5111,9 @@ async function handleApiKeyAction(sb: SupabaseClient, resource: string, req: any
 }
 
 /**
- * POST /api/github/ticket-pull-create { wbs, head, title, body?, base?, repo? }
+ * POST /api/github/ticket-pull-create { wbs, head, title, body?, base?, repo?, wbsList? }
  *
+ * wbsList … 1本の開発ブランチでまとめて実装したチケット（ENHA2-061-3）。全部をこのPRに紐づける。
  * repo … PRを作るリポジトリ。省略したらメイン。登録していなければ 400（KAIZEN202612-013）。
  * bot 名義でPRを作り、そのままチケットへ紐づける。
  * 作るのは、ブランチの記録（ENHA2-061-1）にあるブランチか、名前にチケット番号が入ったブランチだけ。
@@ -5099,8 +5133,9 @@ async function handleTicketPullCreate(
     throw new HttpError(400, `ブランチ名「${head}」にチケット番号「${ticket.wbs}」が入っていないため、PRを作成しません。ブランチ名に ${ticket.wbs} を含めてください。`);
   }
   const base = String(body.base ?? "").trim() || rec?.parent_branch || undefined;
+  const ticketIds = await ticketsForPull(sb, key.project_id, ticket, body.wbsList);
   // PRを作った時点の自動の紐付けに間に合うよう、先にブランチへ入れておく
-  if (rec) await addFlowTickets(sb, ctx.id, rec.id, [ticket.id]);
+  if (rec) await addFlowTickets(sb, ctx.id, rec.id, ticketIds);
 
   // 同じ開発ブランチに2件目を入れたときは、前のPRが開いたまま残っていることがある。GitHub は同じ組のPRを
   // 2つ作れないので、そのPRを使う（push した変更はもう入っている）
@@ -5110,7 +5145,7 @@ async function handleTicketPullCreate(
     : await createPull(sb, ctx, caller, { head, title: body.title, body: body.body, base });
   if (r.status !== 200 || !r.pr?.number) return res.status(r.status).json(r.body);
   if (ready) {
-    await recordTicketPull(sb, ctx, caller, rec, ticket.id, r.pr, !!open)
+    await recordTicketPull(sb, ctx, caller, rec, ticketIds, r.pr, !!open)
       .catch(e => console.error("[github flow record]", (e as Error)?.message));
   }
 
@@ -5121,17 +5156,16 @@ async function handleTicketPullCreate(
   let linkError: string | null = null;
   try {
     const hasRepo = await hasLinkRepoColumn(sb);
-    let prevQ = sb
-      .from("ticket_github_links").select("auto_linked")
-      .eq("project_id", ctx.id).eq("ticket_id", ticket.id).eq("kind", "pull").eq("number", pr.number);
-    if (hasRepo) prevQ = prevQ.eq("repo", ctx.repo);
-    const { data: prev } = await prevQ.maybeSingle();
-    if (prev?.auto_linked === false) {
-      linked = true;
-    } else {
+    for (const ticketId of ticketIds) {
+      let prevQ = sb
+        .from("ticket_github_links").select("auto_linked")
+        .eq("project_id", ctx.id).eq("ticket_id", ticketId).eq("kind", "pull").eq("number", pr.number);
+      if (hasRepo) prevQ = prevQ.eq("repo", ctx.repo);
+      const { data: prev } = await prevQ.maybeSingle();
+      if (prev?.auto_linked === false) continue;
       const { error } = await sb.from("ticket_github_links").upsert(withLinkRepo(hasRepo, {
         project_id: ctx.id,
-        ticket_id: ticket.id,
+        ticket_id: ticketId,
         kind: "pull",
         number: pr.number,
         title: pr.title ?? "",
@@ -5140,9 +5174,9 @@ async function handleTicketPullCreate(
         auto_linked: true,
         auto_reason: "AIで実装（APIからPR作成）",
       } as Record<string, unknown>, ctx.repo), { onConflict: linkConflict(hasRepo) });
-      linked = !error;
       if (error) linkError = error.message;
     }
+    linked = !linkError;
   } catch (e) {
     linkError = (e as Error)?.message ?? String(e);
   }
@@ -5170,7 +5204,7 @@ async function openPullOf(ctx: ProjectCtx, head: string, base: string): Promise<
  * チケットの「実装し終えた」時刻は GitHub の時計に合わせる（マージの時刻と前後を比べるため）
  */
 async function recordTicketPull(
-  sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, rec: FlowBranchRow | null, ticketId: string, pr: any, reused: boolean,
+  sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, rec: FlowBranchRow | null, ticketIds: string[], pr: any, reused: boolean,
 ) {
   const head = String(pr.head?.ref ?? "");
   const base = String(pr.base?.ref ?? "");
@@ -5179,8 +5213,8 @@ async function recordTicketPull(
   const id = await saveFlowBranch(sb, ctx.id, ctx.repo, {
     name: head, kind, headSha: sha, ...(rec ? {} : { parent: base, by: { id: caller.id, name: caller.name } }),
   });
-  await addFlowTickets(sb, ctx.id, id, [ticketId]);
-  await markImplemented(sb, id, [ticketId], String((reused ? pr.updated_at : pr.created_at) ?? new Date().toISOString()), sha);
+  await addFlowTickets(sb, ctx.id, id, ticketIds);
+  await markImplemented(sb, id, ticketIds, String((reused ? pr.updated_at : pr.created_at) ?? new Date().toISOString()), sha);
   const rows = await loadFlowRows(sb, ctx.id, ctx.repo);
   await saveFlowMerge(sb, ctx.id, ctx.repo, Number(pr.number), {
     source_branch: head, target_branch: base, head_branch: head, head_sha: sha, state: "open",
@@ -5242,6 +5276,81 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
     ...flow.view, stopped: flow.stopped, partial: flow.partial,
     changedAt: (mark as any)?.changed_at ?? null,
   });
+}
+
+/**
+ * POST /api/github/flow-reserve { projectId, repo?, target, mode, name?, wbs: [] }
+ *
+ * AIで実装の「手順をコピー」で、どのチケットをどのブランチで実装するかを先に記録する（ENHA2-061-3）。
+ * ブランチそのものは AI が手元の git で作って push する。ここでは GitHub には何も作らない。
+ *   mode=new      … 新しい開発ブランチ（name）。既定ブランチから作る
+ *   mode=existing … 既にある開発ブランチ（name）に入れる
+ *   mode=hotfix   … main・production に直接入れる一時的なブランチ hotfix/〈番号〉（チケットごとに1本）
+ */
+async function handleFlowReserve(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { repo: body.repo });
+  if (!await flowReady(sb)) return res.status(200).json({ ready: false });
+
+  const mode = String(body.mode ?? "");
+  if (!["new", "existing", "hotfix"].includes(mode)) throw new HttpError(400, "ブランチの選び方が不正です。");
+  const list = Array.from(new Set((Array.isArray(body.wbs) ? body.wbs : []).map((w: unknown) => String(w ?? "").trim()).filter(Boolean))) as string[];
+  if (!list.length || list.length > 100) throw new HttpError(400, "実装するチケットは1〜100件で指定してください。");
+  const bad = list.find(w => !API_WBS_RE.test(w));
+  if (bad) throw new HttpError(400, `チケット番号の形式が正しくありません: ${bad}`);
+  const { data: sprints } = await sb.from("sprints").select("id").eq("project_id", ctx.id);
+  const hits = await ticketsByWbs(sb, (sprints ?? []).map(s => (s as any).id), list, "id, wbs");
+  const tickets = list.map(w => {
+    const hit = hits.find(h => h.wbs === w) ?? hits.find(h => String(h.wbs).toUpperCase() === w.toUpperCase());
+    if (!hit) throw new HttpError(404, `チケット「${w}」がこのプロジェクトに見つかりません。`);
+    return { id: String(hit.id), wbs: String(hit.wbs) };
+  });
+
+  const token = await installationToken(ctx.installationId);
+  const f = repoGh(token, ctx.repo);
+  const defaultBranch = await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
+  const parents = await readParents(f, defaultBranch);
+  const target = String(body.target ?? "").trim();
+  if (!parents.has(target)) throw new HttpError(400, `入れ先のブランチ「${target}」がリポジトリにありません。画面を開き直してください。`);
+  // main・production には開発ブランチを作らない。dev・stg には hotfix を使わない
+  if ((mode === "hotfix") === (target === "dev" || target === "stg")) throw new HttpError(400, `「${target}」には、この入れ方はできません。`);
+
+  const by = { id: caller.id, name: caller.name };
+  const rows = await loadFlowRows(sb, ctx.id, ctx.repo);
+  const recOf = (name: string) => rows.branches.find(b => b.name === name) ?? null;
+  const plan: { name: string; ids: string[] }[] = mode === "hotfix"
+    ? tickets.map(t => ({ name: `hotfix/${t.wbs}`, ids: [t.id] }))
+    : [{ name: String(body.name ?? "").trim().replace(/^refs\/heads\//, ""), ids: tickets.map(t => t.id) }];
+
+  for (const { name } of plan) {
+    const err = branchNameError(name);
+    if (err) throw new HttpError(400, err);
+    const rec = recOf(name);
+    const live = await readHead(f, name);
+    if (mode === "existing") {
+      if (!rec || rec.kind !== "dev" || !live) throw new HttpError(409, `開発ブランチ「${name}」が見つかりません。画面を開き直して選び直してください。`);
+    } else if (mode === "new") {
+      if (live || parents.has(name) || (FLOW_PARENTS as readonly string[]).includes(name) || rec?.kind === "bundle" || rec?.deleted_at) {
+        throw new HttpError(409, `ブランチ「${name}」は既にあります（前に使った名前も使えません）。別の名前にするか、既にある開発ブランチから選んでください。`);
+      }
+    } else if (live) {
+      throw new HttpError(409, `一時的なブランチ「${name}」が GitHub に残っています。作業中でなければ、GitHub でそのブランチを消してからもう一度お試しください。`);
+    }
+  }
+
+  const baseName = mode === "hotfix" ? target : defaultBranch;
+  const baseSha = mode === "existing" ? null : (parents.get(baseName) ?? await readHead(f, baseName));
+  for (const { name, ids } of plan) {
+    const id = await saveFlowBranch(sb, ctx.id, ctx.repo, mode === "existing"
+      ? { name, kind: "dev" }
+      : { name, kind: mode === "hotfix" ? "hotfix" : "dev", parent: target, baseSha, by });
+    await addFlowTickets(sb, ctx.id, id, ids);
+    // 前に別のブランチを選んでいたチケットは、まだ実装していなければそちらから外す
+    await releaseFlowTickets(sb, rows, id, ids);
+  }
+  await touchFlow(sb, ctx.id, ctx.repo);
+  return res.status(200).json({ ready: true, target, branches: plan.map(p => p.name) });
 }
 
 /**
