@@ -482,6 +482,28 @@ export function walkEntries(branch: string, since: string, edges: FlowEdge[]): M
   return out;
 }
 
+/**
+ * 親に入っているかを確かめるときに調べるコミット。
+ * 開発ブランチの先頭だけでは足りない。Squash でマージすると元のコミットは親に残らず、PRを使わずに次の親へ
+ * 反映されたときに「入っていない」ことになる。ほかの親にマージしたときのコミットも合わせて調べる。
+ */
+export function commitsOf(rows: FlowRows, b: FlowBranchRow, implementedSha: string | null, walked: Map<string, FlowEntry>): { head: string | null; merged: string[] } {
+  const head = implementedSha ?? b.head_sha;
+  const tracked = new Set(rows.branches.map(x => x.name));
+  const merged = new Set<string>();
+  for (const [name, { via }] of walked) {
+    // まとめのブランチなど、親ではないブランチへのマージは見ない
+    if (!via || tracked.has(name)) continue;
+    const sha = rows.merges.find(m => m.pr_number === via.number)?.merge_sha;
+    if (sha) merged.add(sha);
+  }
+  // 作ったばかりで何も入れていないブランチは、分岐元と同じなので「入っている」ことになってしまう
+  return { head: head && head !== b.base_sha ? head : null, merged: Array.from(merged) };
+}
+
+/** 控えで、その親に入っていると分かっているか */
+export const knownInside = (b: FlowBranchRow, shas: string[], parent: string) => shas.some(s => b.contained?.[s]?.[parent] === "yes");
+
 /** 記録にあるマージ済みのPR（古い順） */
 export function edgesOf(rows: FlowRows, repo: string): FlowEdge[] {
   return rows.merges.filter(m => m.state === "merged" && m.merged_at)
@@ -657,7 +679,7 @@ async function paged(gh: FlowGh, path: string, pages: number): Promise<any[]> {
   return out;
 }
 
-/** 終わっているチケット。今あるブランチの取り込みと、compare の対象にしない */
+/** 終わっているチケット。今あるブランチの取り込みの対象にしない。compare は、次の親に入ったかだけを調べる */
 const DONE_STATUSES = new Set(["released", "closed", "done", "withdrawn"]);
 
 /** 止まっている・開いたままのPR */
@@ -760,23 +782,25 @@ export async function readFlow(
   const extra = new Map<string, Set<string>>();
   const groups = new Map<string, { b: FlowBranchRow; sha: string; parent: string; key: string }[]>();
   const byId = new Map(rows.branches.map(b => [b.id, b]));
-  for (const t of rows.tickets) {
+  // 上限を超えたときに後へ回るよう、終わっているチケットは最後に並べる
+  const isDone = (t: FlowTicketRow) => adoption.done.has(t.ticket_id);
+  for (const t of [...rows.tickets.filter(t => !isDone(t)), ...rows.tickets.filter(isDone)]) {
     const b = byId.get(t.branch_id);
     if (!b || !t.implemented_at) continue;
-    const sha = t.implemented_sha ?? b.head_sha;
-    // 作ったばかりで何も入れていないブランチは、分岐元と同じなので「入っている」ことになってしまう
-    if (!sha || sha === b.base_sha) continue;
     const walked = walkEntries(b.name, t.implemented_at, edges);
+    const { head, merged } = commitsOf(rows, b, t.implemented_sha, walked);
+    const shas = Array.from(new Set([...(head ? [head] : []), ...merged]));
     const key = `${b.id}#${t.ticket_id}`;
-    for (const p of names) {
-      if (walked.has(p)) continue;
-      const memo = b.contained?.[sha]?.[p];
-      if (memo === "yes") extra.set(key, (extra.get(key) ?? new Set()).add(p));
-      else if (memo !== parents.get(p) && !adoption.done.has(t.ticket_id)) {
+    const top = Math.max(...names.map((p, i) => (walked.has(p) ? i : -1)));
+    names.forEach((p, i) => {
+      if (walked.has(p)) return;
+      if (knownInside(b, shas, p)) { extra.set(key, (extra.get(key) ?? new Set()).add(p)); return; }
+      for (const sha of !isDone(t) ? shas : i > top ? merged : []) {
+        if (b.contained?.[sha]?.[p] === parents.get(p)) continue;
         const k = `${sha}#${p}`;
         groups.set(k, [...(groups.get(k) ?? []), { b, sha, parent: p, key }]);
       }
-    }
+    });
   }
   const todo = opts?.light ? [] : Array.from(groups.values()).slice(0, COMPARE_MAX);
   const dirty = new Set<FlowBranchRow>();
