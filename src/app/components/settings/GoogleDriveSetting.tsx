@@ -74,9 +74,32 @@ export function GoogleDriveSetting({ isAdmin, projectId, returnPath, onDirtyChan
     }
   };
 
+  // 押してから待つ間は、押したボタンにぐるぐるを出す（KAIZEN202612-069）
+  const [retrying, setRetrying] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const pendingRef = useRef(false); // BUG-05
+  const retry = async () => {
+    if (pendingRef.current) return;
+    pendingRef.current = true;
+    setRetrying(true);
+    try { await reload(); } finally { pendingRef.current = false; setRetrying(false); }
+  };
+  const connect = async () => {
+    if (pendingRef.current) return;
+    pendingRef.current = true;
+    setStarting(true);
+    setError("");
+    // うまくいけば Google の画面へ移るので、ぐるぐるは出したままにする
+    try { await startGoogleOAuth(returnPath); } catch (e) {
+      setError(e instanceof Error ? e.message : "Google への接続を始められませんでした");
+      pendingRef.current = false;
+      setStarting(false);
+    }
+  };
+
   if (!isSupabaseEnabled) return <p style={{ fontSize: 12, color: "#A09790" }}>Supabase未接続のため利用できません。</p>;
   if (!state) return error
-    ? <div><ErrorNote>{error}</ErrorNote><div style={{ margin: "8px 0 16px" }}><SmallBtn onClick={() => void reload()}>読み直す</SmallBtn></div></div>
+    ? <div><ErrorNote>{error}</ErrorNote><div style={{ margin: "8px 0 16px" }}><SmallBtn onClick={() => void retry()} loading={retrying}>読み直す</SmallBtn></div></div>
     : <div style={{ padding: "4px 0 16px" }}><InlineLoading /></div>;
 
   if (!isAdmin) {
@@ -141,9 +164,9 @@ export function GoogleDriveSetting({ isAdmin, projectId, returnPath, onDirtyChan
             共有ドライブの選択と設定の保存には、Googleアカウントの連携が必要です。<br />
             DevTicket が作成したファイルのみにアクセスします（他のファイルは見えません）。
           </p>
-          <button onClick={() => { void startGoogleOAuth(returnPath); }}
-            style={{ display: "inline-flex", alignItems: "center", gap: 9, padding: "11px 26px", fontSize: 13, fontWeight: 600, borderRadius: 10, border: "1px solid rgba(26,23,20,0.12)", cursor: "pointer", background: "#fff", color: "#1A1714" }}>
-            {GOOGLE_ICON} Googleに接続する
+          <button onClick={() => void connect()} disabled={starting} aria-busy={starting || undefined}
+            style={{ display: "inline-flex", alignItems: "center", gap: 9, padding: "11px 26px", fontSize: 13, fontWeight: 600, borderRadius: 10, border: "1px solid rgba(26,23,20,0.12)", cursor: starting ? "progress" : "pointer", background: "#fff", color: "#1A1714" }}>
+            {GOOGLE_ICON} Googleに接続する{starting && <BtnSpinner inFlex />}
           </button>
         </div>
       )}

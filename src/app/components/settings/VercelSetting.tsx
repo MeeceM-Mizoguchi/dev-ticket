@@ -138,6 +138,7 @@ export function VercelSetting({ orgId, onDirtyChange }: { orgId?: string | null;
                     ? <CustomSelect value={r.vercelProjectId ?? NONE} options={options} onChange={v => { if (v !== (r.vercelProjectId ?? NONE)) void link(r.repo, v === NONE ? "" : v); }} />
                     : !projectsError && <p style={{ fontSize: 12, color: "#92400E" }}>このリポジトリにつながる Vercel のプロジェクトがありません。Vercel にあるはずのときは、キーの範囲に入っているかを確かめてください。</p>}
               </div>
+              {linkingRepo === r.repo && <span data-vercel-saving={r.repo} style={{ fontSize: 12, color: "#6B6458" }}><InlineLoading label="保存しています" size={12} /></span>}
             </div>
             {linkErrors[r.repo] && <p role="alert" style={{ fontSize: 12, color: "#B91C1C", marginTop: 8 }}>{linkErrors[r.repo]}</p>}
           </div>

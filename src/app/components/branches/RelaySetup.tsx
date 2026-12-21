@@ -183,7 +183,7 @@ export function RelaySetup({ projectId, repo, id, saved, form, onForm, notReady,
         </Notice>
         {notReady && tried && <p role="alert" style={fieldError}>{notReady}</p>}
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          <SmallBtn onClick={makeFile} disabled={off || (tried && (blocked || !!notReady))}><Download style={{ width: 12, height: 12 }} />{busy === "save" ? "作っています" : update ? "保存して、設定ファイルを作り直す" : "保存して、設定ファイルを作る"}</SmallBtn>
+          <SmallBtn onClick={makeFile} disabled={off || (tried && (blocked || !!notReady))} loading={busy === "save"}><Download style={{ width: 12, height: 12 }} />{busy === "save" ? "作っています" : update ? "保存して、設定ファイルを作り直す" : "保存して、設定ファイルを作る"}</SmallBtn>
           {saved && <LinkBtn onClick={() => setNow(saved.step)}>入力を変えずに戻る</LinkBtn>}
         </div>
       </Step>
@@ -212,7 +212,7 @@ export function RelaySetup({ projectId, repo, id, saved, form, onForm, notReady,
           作成されるもの：中継役（Lambda「{name}」）・その実行の役割・中継役のセキュリティグループ（DB のポートへの送信だけ）・DB のセキュリティグループに足す「中継役からの接続を許す」設定・呼び出し用の URL・記録（30 日で消えます）。
           記録には、パスワードと SQL の本文を残しません。
         </p>
-        <div><SmallBtn onClick={() => void created()} disabled={off}>{busy === "created" ? "進めています" : `${update ? "UPDATE_COMPLETE" : "CREATE_COMPLETE"} になった`}</SmallBtn></div>
+        <div><SmallBtn onClick={() => void created()} disabled={off} loading={busy === "created"}>{busy === "created" ? "進めています" : `${update ? "UPDATE_COMPLETE" : "CREATE_COMPLETE"} になった`}</SmallBtn></div>
       </Step>
 
       <Step n={4} now={now} title="中継役の URL を貼って、接続を確かめる" onEdit={() => setNow(4)} summary={saved?.url ? <span style={{ fontFamily: MONO }}>{saved.url}</span> : null}>
@@ -223,7 +223,7 @@ export function RelaySetup({ projectId, repo, id, saved, form, onForm, notReady,
             aria-invalid={!!urlBad} style={{ width: "100%", boxSizing: "border-box", fontFamily: MONO }} onChange={e => { setUrl(e.target.value); setCheck(null); setError(null); }} />
           {urlBad && <p role="alert" data-relay-problem="url" style={fieldError}>{urlBad}</p>}
         </div>
-        <div><SmallBtn onClick={checkUrl} disabled={off || !url.trim() || !!urlBad}>{busy === "check" ? "確かめています" : "接続を確かめる"}</SmallBtn></div>
+        <div><SmallBtn onClick={checkUrl} disabled={off || !url.trim() || !!urlBad} loading={busy === "check"}>{busy === "check" ? "確かめています" : "接続を確かめる"}</SmallBtn></div>
         {check && !check.ok && <div role="alert" data-relay-check="ng"><Notice tone="red">{check.text}</Notice></div>}
       </Step>
 

@@ -154,6 +154,7 @@ export function VercelLink({ orgId, infra, connections, connectionsError, envs, 
               </div>
             </div>
           )}
+      {linking && <p data-vercel-saving style={{ marginTop: 8, color: "#6B6458" }}><InlineLoading label="保存しています" size={12} /></p>}
       {connections && list.length > 0 && <AutoNote auto={infra.vercelAuto} linked={!!vercel} list={list} picked={currentId}
         onPick={id => { setPicked(id); setLinkError(""); }} onNew={() => setDialog("new")} />}
       {conn && conn.state !== "ok" && (

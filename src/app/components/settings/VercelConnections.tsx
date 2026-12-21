@@ -54,19 +54,24 @@ export function VercelConnectionsDialog({ orgId, connections, onClose, onChanged
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false); // BUG-05
 
+  /** 終わったら true。読み直しが終わるまで busy のまま（押したボタンのぐるぐるを出し続ける） */
   const run = async (id: string, fn: () => Promise<string>) => {
-    if (busyRef.current) return;
+    if (busyRef.current) return false;
     busyRef.current = true;
     setBusy(true);
     setErrors(m => ({ ...m, [id]: "" }));
-    try { toast(await fn()); } catch (e) { setErrors(m => ({ ...m, [id]: message(e) })); }
+    let ok = false;
+    try { toast(await fn()); ok = true; } catch (e) { setErrors(m => ({ ...m, [id]: message(e) })); }
     try { await onChanged(); } finally { busyRef.current = false; setBusy(false); }
+    return ok;
   };
-  const rename = (c: VercelConnection) => run(c.id, async () => {
-    const { name } = await renameVercel(orgId, { connectionId: c.id, name: renaming!.name.trim() });
-    setRenaming(null);
-    return `接続の名前を「${name}」に変えました`;
-  });
+  const rename = async (c: VercelConnection) => {
+    const ok = await run(c.id, async () => {
+      const { name } = await renameVercel(orgId, { connectionId: c.id, name: renaming!.name.trim() });
+      return `接続の名前を「${name}」に変えました`;
+    });
+    if (ok) setRenaming(null);
+  };
   const askRemove = (c: VercelConnection) => {
     if (c.usedBy.length) setErrors(m => ({ ...m, [c.id]: "使っている所があるので、外せません。先に、下の「使っている所」の結びつけを外すか、そのプロジェクトで別の接続に変えてください。" }));
     else setRemoving(c);
@@ -89,7 +94,7 @@ export function VercelConnectionsDialog({ orgId, connections, onClose, onChanged
                     <input className={inputCls} aria-label="接続の名前" value={edit.name} maxLength={50} autoFocus autoComplete="off" disabled={busy}
                       onChange={e => setRenaming({ id: c.id, name: e.target.value })} onKeyDown={submitOnEnter(() => void rename(c), { enabled: canSave })} />
                   </div>
-                  <SmallBtn onClick={() => void rename(c)} disabled={!canSave || busy}>保存する</SmallBtn>
+                  <SmallBtn onClick={() => void rename(c)} disabled={!canSave || busy} loading={busy}>保存する</SmallBtn>
                   <SmallBtn onClick={() => setRenaming(null)} disabled={busy}>やめる</SmallBtn>
                 </> : <>
                   <p style={{ flex: "1 1 200px", minWidth: 0, fontSize: 13, fontWeight: 700, color: "#1A1714", wordBreak: "break-word" }}>{connectionLabel(c)}</p>

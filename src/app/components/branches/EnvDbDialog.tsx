@@ -105,12 +105,15 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
   }, [projectId, repo]);
 
   const select = (v: string) => { setChoice(v); setConfirmed(false); setOverwrite(null); setOverwriteOk(false); setError(null); };
-  const run = async (fn: () => Promise<void>) => {
+  /** what … 押したボタン。そのボタンにだけぐるぐるを出す（KAIZEN202612-069。「切り替える」は apply のときだけ） */
+  const [running, setRunning] = useState<string | null>(null);
+  const run = async (fn: () => Promise<void>, what = "apply") => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
+    setRunning(what);
     setError(null);
-    try { await fn(); } catch (e) { setError(messageOf(e)); } finally { busyRef.current = false; setBusy(false); }
+    try { await fn(); } catch (e) { setError(messageOf(e)); } finally { busyRef.current = false; setBusy(false); setRunning(null); }
   };
 
   const target = targets?.find(t => t.id === choice) ?? null;
@@ -149,13 +152,13 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
   const remove = (t: FlowDbTarget) => run(async () => {
     setTargets((await deleteDbTarget({ projectId, repo, id: t.id })).targets);
     if (choice === t.id) select(KEEP);
-  });
+  }, "remove");
   /** 一覧から外した環境・本番になったブランチ・Vercel ではなくなった環境に残っている設定を外す */
   const release = (b: string) => run(async () => {
     await changeFlowEnvDb({ projectId, repo, branch: b, release: true });
     onChanged(b, null);
     setTargets((await fetchDbTargets({ projectId, repo })).targets);
-  });
+  }, `release:${b}`);
   const isLeft = (b: string) => !flow.parents.includes(b) || !isOnVercel(flow, b) || b === flow.prod.branch || b === flow.prod.live;
 
   if (form) {
@@ -230,7 +233,7 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
       <DialogShell title={branch === null ? "DB の接続先" : `${branch} がつなぐ DB を選ぶ`} onClose={onClose} minHeight={0} zIndex={320} busy={busy}
         footer={branch === null ? <BtnSecondary onClick={onClose} disabled={busy}>閉じる</BtnSecondary> : <>
           <BtnSecondary onClick={onClose} disabled={busy}>キャンセル</BtnSecondary>
-          <PrimaryBtn onClick={() => void apply()} disabled={!canRun} loading={busy}>{sql.on ? "SQL を流してから切り替える" : "切り替えてデプロイし直す"}</PrimaryBtn>
+          <PrimaryBtn onClick={() => void apply()} disabled={!canRun || busy} loading={running === "apply"}>{sql.on ? "SQL を流してから切り替える" : "切り替えてデプロイし直す"}</PrimaryBtn>
         </>}>
         <div style={{ display: "flex", flexDirection: "column", gap: 14, fontSize: 12.5, color: C.text, lineHeight: 1.8 }}>
           {db?.state === "failed" && db.message && <Notice tone="amber">前回の切り替えは失敗しました。{db.message}</Notice>}
@@ -287,7 +290,7 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
                       <div style={{ fontSize: 11, color: C.sub, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                         <span>使っている環境：{t.usedBy.join("・")}</span>
                         {t.usedBy.filter(isLeft).map(b => (
-                          <SmallBtn key={b} onClick={() => void release(b)} disabled={busy} title={`${b} は、環境の一覧に無いか、今は本番か、Vercel ではない場所で動いています。Vercel に残っている設定を消します（デプロイはしません）`}>{b} に残っている設定を外す</SmallBtn>
+                          <SmallBtn key={b} onClick={() => void release(b)} disabled={busy} loading={running === `release:${b}`} title={`${b} は、環境の一覧に無いか、今は本番か、Vercel ではない場所で動いています。Vercel に残っている設定を消します（デプロイはしません）`}>{b} に残っている設定を外す</SmallBtn>
                         ))}
                       </div>
                     )}
@@ -368,7 +371,7 @@ export function SqlFolderRow({ projectId, repo, folder, disabled, onSaved }: {
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           <input id="sql-folder" className={inputCls} value={text} maxLength={200} autoFocus autoComplete="off" spellCheck={false} disabled={saving} placeholder="supabase"
             style={{ fontFamily: MONO, flex: 1, minWidth: 0 }} onChange={e => { setText(e.target.value); setError(null); }} onKeyDown={submitOnEnter(() => void save(), { enabled: can })} />
-          <SmallBtn onClick={() => void save()} disabled={!can || saving}>{saving ? "保存しています" : "保存"}</SmallBtn>
+          <SmallBtn onClick={() => void save()} disabled={!can || saving} loading={saving}>{saving ? "保存しています" : "保存"}</SmallBtn>
           <SmallBtn onClick={() => { setText(null); setError(null); }} disabled={saving}>やめる</SmallBtn>
         </div>
         <p style={{ marginTop: 4, lineHeight: 1.7 }}>変えると、どの接続先も、実行済みの SQL を確かめ直すまで、自動では流れなくなります。</p>
@@ -528,7 +531,7 @@ function TargetForm({ projectId, repo, target, sqlReady, kindReady, relayReady, 
   const checkRow = (
     <>
       <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
-        <SmallBtn onClick={() => void checkSql()} disabled={off || !hasSql || (entered && !!urlProblem) || needKind}>{checking ? "確かめています" : "接続を確かめる"}</SmallBtn>
+        <SmallBtn onClick={() => void checkSql()} disabled={off || !hasSql || (entered && !!urlProblem) || needKind} loading={checking}>{checking ? "確かめています" : "接続を確かめる"}</SmallBtn>
         {target?.sql?.registered && !entered && (sqlRemove
           ? <span style={{ fontSize: 11.5, color: C.amber }}>保存すると、接続文字列と、実行済みの記録を消します。<LinkBtn onClick={() => setSqlRemove(false)}>やめる</LinkBtn></span>
           : <SmallBtn onClick={() => { setSqlRemove(true); setCheck(null); }} disabled={off}>登録した接続文字列を消す</SmallBtn>)}

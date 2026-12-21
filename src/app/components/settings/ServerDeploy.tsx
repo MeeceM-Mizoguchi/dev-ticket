@@ -49,6 +49,15 @@ export function ServerDeploy({ projectId, repo, branch, onDirtyChange }: ServerE
     }
   }, [projectId, repo, branch]);
   useEffect(() => { void load(); return () => { turn.current++; }; }, [load]);
+  // ［読み直す］を押した間は、押したボタンにぐるぐるを出す（KAIZEN202612-069）
+  const [reloading, setReloading] = useState(false);
+  const reloadingRef = useRef(false); // BUG-05
+  const reload = async () => {
+    if (reloadingRef.current) return;
+    reloadingRef.current = true;
+    setReloading(true);
+    try { await load(); } finally { reloadingRef.current = false; setReloading(false); }
+  };
 
   const run = async (what: "check" | "delete", fn: () => Promise<void>) => {
     if (busyRef.current) return;
@@ -64,7 +73,7 @@ export function ServerDeploy({ projectId, repo, branch, onDirtyChange }: ServerE
   });
 
   if (state === undefined) return error
-    ? <div data-server-deploy={branch}><ErrorNote>{error}</ErrorNote><div style={{ marginTop: 8 }}><SmallBtn onClick={() => void load()}>読み直す</SmallBtn></div></div>
+    ? <div data-server-deploy={branch}><ErrorNote>{error}</ErrorNote><div style={{ marginTop: 8 }}><SmallBtn onClick={() => void reload()} loading={reloading}>読み直す</SmallBtn></div></div>
     : <InlineLoading />;
   if (state === null) return <p data-server-deploy={branch} style={hintStyle}>サーバーへ送る機能は、準備（データベースの更新）がまだ終わっていません。</p>;
 
@@ -95,7 +104,7 @@ export function ServerDeploy({ projectId, repo, branch, onDirtyChange }: ServerE
         </dl>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <BtnPrimary onClick={() => setSending({})} disabled={!checked || !!busy || now?.state === "running"}>送る</BtnPrimary>
-          <SmallBtn onClick={() => void check()} disabled={!!busy}>{busy === "check" ? "確かめています" : "接続を確かめる"}</SmallBtn>
+          <SmallBtn onClick={() => void check()} disabled={!!busy} loading={busy === "check"}>{busy === "check" ? "確かめています" : "接続を確かめる"}</SmallBtn>
           <SmallBtn onClick={() => { setError(""); setEditing(true); }} disabled={!!busy}>接続先を変える</SmallBtn>
           <SmallBtn onClick={() => setDeleting(true)} disabled={!!busy}>接続先を消す</SmallBtn>
         </div>
@@ -105,7 +114,7 @@ export function ServerDeploy({ projectId, repo, branch, onDirtyChange }: ServerE
       {now?.state === "running" && !sending && (
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 12, color: "#1E40AF", background: "#EFF6FF", borderRadius: 8, padding: "8px 12px" }}>
           <span style={{ flex: 1, minWidth: 180 }}>{now.by || "ほかの人"}さんが送っています（{now.processed.toLocaleString()} / {now.total.toLocaleString()}件）</span>
-          <SmallBtn onClick={() => void load()}>読み直す</SmallBtn>
+          <SmallBtn onClick={() => void reload()} loading={reloading}>読み直す</SmallBtn>
         </div>
       )}
       {stuck && target && !editing && !sending && (
