@@ -19,6 +19,7 @@
 // 親のブランチ（dev・stg・main・production）が2本以上あるリポジトリでは、「ブランチ作成」の下で
 //   入れ先と開発ブランチを選ぶ（ENHA2-061-3。欄と読み込みは components/branches/useFlowTarget.tsx）
 // モーダルの枠から開いたときは、左に選ぶもの・右にステータスの進み方と APIキー・フッターに手順をコピーの2列で出す（KAIZEN202612-065）。
+//   左のチェックの行は、チェックを付け外ししても高さを変えない。選んだ作業の設定（最後に進めるステータス・入れ先・マージ・SQL）は右の列の上に出す
 //   API連携のタブの中（ApiIntegrationDialog）では、今までどおり1列で出す
 // 依存関係と手順書の中身は src/app/lib/apiImplementPrompt.ts が持つ。
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
@@ -451,21 +452,30 @@ export function AiImplementPanel({
         {keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"}{reserving && <BtnSpinner inFlex />}
       </button>
   );
-  const intro = <>
+  const introText = (oneBranch: boolean) => (
         <p style={{ fontSize: 12.5, color: "#4B4640", lineHeight: 1.8 }}>
           どこまでやるかを選んで手順をコピーし、AIに貼り付けてください。
           {bulk
-            ? <>選んだ <strong>{bulk.length} 件のチケット</strong>を、AIが上から1件ずつ読み取って実装します（{flow && !flow.hotfix ? "ブランチ・PRは、全部のチケットで1本です" : "ブランチ・PRを作るときは、チケットごとに分かれます"}）。本文・画像・コメント・子チケットは、AIが自分で読み取ります。</>
+            ? <>選んだ <strong>{bulk.length} 件のチケット</strong>を、AIが上から1件ずつ読み取って実装します（{oneBranch ? "ブランチ・PRは、全部のチケットで1本です" : "ブランチ・PRを作るときは、チケットごとに分かれます"}）。本文・画像・コメント・子チケットは、AIが自分で読み取ります。</>
             : <>チケットの本文・画像・コメント{target.childCount > 0 ? <>・<strong>子チケット {target.childCount} 件</strong></> : ""}は、AIが自分で読み取ります。</>}
           <strong>コピーして貼り直す必要はありません。</strong>
         </p>
-      </>;
+  );
+  const oneBranch = !!flow && !flow.hotfix;
+  // 2列のときは、文の長さが変わっても高さが変わらないよう、2通りの文を同じ場所に重ね、長いほうの高さで場所を取る。
+  // チェックを付け外ししても、下のチェックボックスの位置を動かさない（KAIZEN202612-065）
+  const intro = split && bulk ? (
+        <div style={{ display: "grid" }}>
+          <div style={{ gridArea: "1 / 1", visibility: oneBranch ? "visible" : "hidden" }} aria-hidden={!oneBranch}>{introText(true)}</div>
+          <div style={{ gridArea: "1 / 1", visibility: oneBranch ? "hidden" : "visible" }} aria-hidden={oneBranch}>{introText(false)}</div>
+        </div>
+      ) : introText(oneBranch);
   const ticketList = <>
         {/* 実装するチケット（複数選んだときだけ）。この順に実装させる */}
         {bulk && (
           <div>
             <p style={sectionTitle}>実装するチケット（上から順に）</p>
-            <div style={{ border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, background: "#FFFFFF", maxHeight: 180, overflowY: "auto" }}>
+            <div style={{ border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, background: "#FFFFFF", maxHeight: split ? 112 : 180, overflowY: "auto" }}>
               {bulk.map((t, i) => (
                 <div key={t.wbs} style={{ display: "flex", alignItems: "center", gap: 9, padding: "8px 14px", borderTop: i === 0 ? "none" : "1px solid rgba(26,23,20,0.06)", minWidth: 0 }}>
                   <span style={{ fontSize: 10.5, color: "#B0A9A4", width: 16, flexShrink: 0, textAlign: "right" }}>{i + 1}</span>
@@ -499,6 +509,64 @@ export function AiImplementPanel({
           </div>
         )}
       </>;
+  /** 最後に進めるステータスの欄（1列のときは「ステータスの更新」の下、2列のときは右の列に出す） */
+  const finalStatusField = <>
+                    <p style={{ fontSize: 11, fontWeight: 700, color: "#4B4640", marginBottom: 5 }}>最後に進めるステータス</p>
+                    <div style={{ maxWidth: 280 }}>
+                      <CustomSelect
+                        value={selection.finalStatus}
+                        onChange={v => setSelection(prev => setFinalStatus(prev, v as FinalStatus))}
+                        options={FINAL_STATUSES.map(st => {
+                          const why = finalStatusLockedReason(st, selection);
+                          return { value: st, label: why ? `${st}（${why}）` : st, disabled: !!why };
+                        })}
+                      />
+                    </div>
+                    <p style={{ fontSize: 10.5, color: "#9E9690", marginTop: 4, lineHeight: 1.6 }}>
+                      作業のチェックを付け外しすると、範囲に合わせて切り替わります（マージ → {notProd ? "進行中" : "クローズ"}／PR作成 → レビュー中）。
+                      {bulk && bulk.some(t => t.isChild) ? "子チケットは「対応完了」までです。" : ""}
+                    </p>
+                    <FlowFinalNote s={branchTarget} merge={selection.merge} />
+  </>;
+  /**
+   * 2列のときに右の列の上に出す、選んだ作業の設定（KAIZEN202612-065）。
+   * 左のチェックの行の下へ差し込むと、下の行が押し下げられてチェックボックスの位置が動くので、こちらへ分ける
+   */
+  const showFinal = selection.status && canChooseFinal;
+  const showBranch = selection.branch && !!(branchTarget.flow || branchTarget.loading || branchTarget.error);
+  const showMerge = selection.merge;
+  const settingsSection = (showFinal || showBranch || showMerge) ? (
+        <div data-aiimpl-settings="" style={{ border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, background: "#FFFFFF" }}>
+          {[
+            showFinal && { key: "status", title: "ステータスの更新", body: finalStatusField },
+            showBranch && {
+              key: "branch", title: "ブランチ作成",
+              body: <>
+                {branchTarget.multi && (
+                  <p style={{ fontSize: 10.5, color: "#9E9690", lineHeight: 1.6, marginBottom: 8 }}>入れ先を選び、そこへ入れるためのブランチを作ります（既にある開発ブランチに入れることもできます）。</p>
+                )}
+                <FlowTargetField s={branchTarget} />
+              </>,
+            },
+            showMerge && {
+              key: "merge", title: "マージ",
+              body: <>
+                <FlowMergeNote s={branchTarget} />
+                {(aiSql.loading || aiSql.error || aiSql.plan) ? (
+                  <div style={{ marginTop: 8 }}><AiSqlOption s={aiSql} /></div>
+                ) : branchTarget.loading && repo && knownFieldHeight(aiSqlHeightKey(repo)) ? (
+                  <div style={{ marginTop: 8 }}><LoadingField label="SQL の実行先を調べています" height={knownFieldHeight(aiSqlHeightKey(repo))!} /></div>
+                ) : null}
+              </>,
+            },
+          ].filter((x): x is { key: string; title: string; body: React.ReactNode } => !!x).map((x, i) => (
+            <div key={x.key} style={{ padding: "11px 14px", borderTop: i === 0 ? "none" : "1px solid rgba(26,23,20,0.06)" }}>
+              <p style={{ fontSize: 11.5, fontWeight: 800, color: GREEN, marginBottom: 6 }}>{x.title}</p>
+              {x.body}
+            </div>
+          ))}
+        </div>
+      ) : null;
   const stepsSection = <>
         {/* どこまでやるか */}
         <div>
@@ -523,6 +591,28 @@ export function AiImplementPanel({
                     onChange={e => handleToggle(s.id, e.target.checked)}
                     style={{ width: 16, height: 16, marginTop: 1, accentColor: GREEN, flexShrink: 0, cursor: locked ? "not-allowed" : "pointer" }}
                   />
+                  {split ? (
+                    // 2列のとき：行の中身はチェックの状態で変えない。鍵の理由は見出しと同じ行の右に出し、
+                    // 選んだ作業の設定（ステータス・入れ先・マージ・SQL）は右の列に出す（KAIZEN202612-065）
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <p style={{ fontSize: 12.5, fontWeight: 700, color: "#1A1714", display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <span style={{ flexShrink: 0 }}>{s.label}</span>
+                        {s.id === "merge" && (
+                          <span style={{ fontSize: 10, fontWeight: 700, color: "#B45309", background: "#FFFBEB", padding: "1px 7px", borderRadius: 5, flexShrink: 0 }}>取り消せません</span>
+                        )}
+                        <span data-step-lock="" title={locked ?? undefined} style={{
+                          marginLeft: "auto", fontSize: 10.5, fontWeight: 400, color: "#6B6458", display: "inline-flex", alignItems: "center", gap: 4,
+                          minWidth: 0, overflow: "hidden", whiteSpace: "nowrap", visibility: locked ? "visible" : "hidden",
+                        }}>
+                          <Lock style={{ width: 10, height: 10, flexShrink: 0 }} />
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{locked ?? "\u00A0"}</span>
+                        </span>
+                      </p>
+                      <p style={{ fontSize: 11, color: "#9E9690", marginTop: 2, lineHeight: 1.65 }}>
+                        {s.description}{s.id === "pr" ? "。他のPRと衝突するときは、PRの本文にそのことを書きます" : ""}
+                      </p>
+                    </div>
+                  ) : (
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <p style={{ fontSize: 12.5, fontWeight: 700, color: "#1A1714", display: "flex", alignItems: "center", gap: 6 }}>
                       {s.label}
@@ -543,43 +633,29 @@ export function AiImplementPanel({
                       </p>
                     )}
                   </div>
+                  )}
                 </label>
                 {/* 入れ先と開発ブランチ（ENHA2-061-3）。リポジトリが未登録・SQL を当てる前は出さない */}
-                {s.id === "branch" && checked && (branchTarget.flow || branchTarget.loading || branchTarget.error) && (
+                {!split && s.id === "branch" && checked && (branchTarget.flow || branchTarget.loading || branchTarget.error) && (
                   <div style={{ padding: "0 14px 12px 41px", background: "#F0FDF4" }}>
                     <FlowTargetField s={branchTarget} />
                   </div>
                 )}
-                {s.id === "merge" && checked && (aiSql.loading || aiSql.error || aiSql.plan) && (
+                {!split && s.id === "merge" && checked && (aiSql.loading || aiSql.error || aiSql.plan) && (
                   <div style={{ padding: "0 14px 12px 41px", background: "#F0FDF4" }}>
                     <AiSqlOption s={aiSql} />
                   </div>
                 )}
                 {/* 入れ先を読み込んでいる間は、前にこのリポジトリで SQL の欄が出ていたら、その高さで場所を取る（KAIZEN202612-065） */}
-                {s.id === "merge" && checked && !(aiSql.loading || aiSql.error || aiSql.plan) && branchTarget.loading && repo && knownFieldHeight(aiSqlHeightKey(repo)) && (
+                {!split && s.id === "merge" && checked && !(aiSql.loading || aiSql.error || aiSql.plan) && branchTarget.loading && repo && knownFieldHeight(aiSqlHeightKey(repo)) && (
                   <div style={{ padding: "0 14px 12px 41px", background: "#F0FDF4" }}>
                     <LoadingField label="SQL の実行先を調べています" height={knownFieldHeight(aiSqlHeightKey(repo))!} />
                   </div>
                 )}
                 {/* 最後に進めるステータス。label の中に置くと、選ぶたびにチェックが切り替わりうるので外に出す */}
-                {s.id === "status" && checked && canChooseFinal && (
+                {!split && s.id === "status" && checked && canChooseFinal && (
                   <div style={{ padding: "0 14px 12px 41px", background: "#F0FDF4" }}>
-                    <p style={{ fontSize: 11, fontWeight: 700, color: "#4B4640", marginBottom: 5 }}>最後に進めるステータス</p>
-                    <div style={{ maxWidth: 280 }}>
-                      <CustomSelect
-                        value={selection.finalStatus}
-                        onChange={v => setSelection(prev => setFinalStatus(prev, v as FinalStatus))}
-                        options={FINAL_STATUSES.map(st => {
-                          const why = finalStatusLockedReason(st, selection);
-                          return { value: st, label: why ? `${st}（${why}）` : st, disabled: !!why };
-                        })}
-                      />
-                    </div>
-                    <p style={{ fontSize: 10.5, color: "#9E9690", marginTop: 4, lineHeight: 1.6 }}>
-                      作業のチェックを付け外しすると、範囲に合わせて切り替わります（マージ → {notProd ? "進行中" : "クローズ"}／PR作成 → レビュー中）。
-                      {bulk && bulk.some(t => t.isChild) ? "子チケットは「対応完了」までです。" : ""}
-                    </p>
-                    <FlowFinalNote s={branchTarget} merge={selection.merge} />
+                    {finalStatusField}
                   </div>
                 )}
                 </Fragment>
@@ -746,7 +822,7 @@ export function AiImplementPanel({
             {intro}{ticketList}{repoSection}{stepsSection}{operationCheckSection}
           </div>
           <div className="aiimpl-col aiimpl-right" data-aiimpl-right="" style={{ flex: "1 1 0", minWidth: 0, overflowY: "auto", padding: "18px 24px 20px 22px", borderLeft: "1px solid rgba(26,23,20,0.07)", display: "flex", flexDirection: "column", gap: 17 }}>
-            {statusPlanSection}{keySection}{pasteSection}{promptSection}{manualSection}
+            {settingsSection}{statusPlanSection}{keySection}{pasteSection}{promptSection}{manualSection}
           </div>
         </div>
         <div data-aiimpl-footer="" style={{ padding: "12px 24px", borderTop: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10, flexWrap: "wrap", flexShrink: 0 }}>
@@ -797,8 +873,9 @@ export function AiImplementDialog({
       <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
 
       <div style={{
-        position: "fixed", top: "5vh", left: "50%", transform: "translateX(-50%)",
-        width: "min(96vw, 1040px)", maxHeight: "90vh",
+        position: "fixed", top: "3vh", left: "50%", transform: "translateX(-50%)",
+        // 高さは固定する。中身に合わせて伸び縮みさせると、チェックを付け外しするたびに枠の下端とフッターのボタンが動く（KAIZEN202612-065）
+        width: "min(96vw, 1040px)", height: "94vh",
         background: "#FAFAF8", zIndex: zIndexBase + 1, borderRadius: 16,
         boxShadow: "0 24px 80px rgba(0,0,0,0.22)",
         display: "flex", flexDirection: "column", overflow: "hidden",
