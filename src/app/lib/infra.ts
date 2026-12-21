@@ -44,6 +44,8 @@ export interface InfraDbTarget {
   /** SQL を流すための接続文字列を登録してあるか／どの SQL まで実行済みかを確かめたか */
   registered: boolean; confirmed: boolean; checkedAt: string | null; checkedBy: string | null;
   usedBy: string[]; sqlUsedBy: string[];
+  /** 中継役を通す接続先（KAIZEN202612-061）。ready … 中継役の URL まで登録した。直接つなぐなら null */
+  relay?: { step: number; ready: boolean } | null;
 }
 /**
  * 環境ごとの設定。targetId … SQL を流す接続先（選んでいなければ null）／auto … マージのときに SQL を自動で流す（前からの設定のままなら null）。

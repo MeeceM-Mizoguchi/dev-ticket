@@ -108,9 +108,12 @@ export function InfraDbSection({ projectId, repo, branch, isProd, db, canEdit, o
           <div data-infra-db-target={target.name} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", ...note }}>
               {target.kind && <span>種類：{DB_KIND_LABEL[target.kind]}</span>}
+              {target.relay && <span>つなぎ方：AWS の中の中継役を通す</span>}
               {target.isProduction && <Chip tone="amber">本番の DB</Chip>}
             </div>
-            {!target.registered ? (
+            {target.relay && !target.relay.ready ? (
+              <p style={warn}>「{target.name}」は、中継役の設定がまだ終わっていません（手順{target.relay.step}まで）。設定が終わるまでは、SQL は流れません。{canEdit && "「登録した DB を編集」から、続きを進めてください。"}</p>
+            ) : !target.registered ? (
               <p style={warn}>「{target.name}」に、SQL を流すための接続文字列がありません。{canEdit && "「登録した DB を編集」から登録してください。"}</p>
             ) : target.confirmed ? (
               <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", ...note }}>

@@ -54,7 +54,8 @@ import {
 } from "../_lib/githubFlow.js";
 import { autoSetPlaces, decidedByUser, guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, placesBase, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
 import * as server from "../_lib/serverDeploy.js";
-import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, releaseEnvDb, saveTarget, sqlReady, sqlUrlOf, type DbTarget, type EnvDb, type Place as DbPlace } from "../_lib/vercelDb.js";
+import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, relayOf, relayReady, relayTemplateOf, releaseEnvDb, saveRelayStep, saveTarget, sqlReady, sqlUrlOf, type DbTarget, type EnvDb, type Place as DbPlace } from "../_lib/vercelDb.js";
+import { relayCheck, relayNameOf, relayRun } from "../_lib/sqlRelay.js";
 import { checkSqlUrl, kindProblem, parseDbKind, parseSqlUrl, runSqlText, SQL_RUN_MAX_MS, SqlConnError, type SqlOutcome } from "../_lib/sqlConn.js";
 import { loadDbHome, saveSqlEnv, type DbHome } from "../_lib/dbSettings.js";
 import { addedInfo, inAddedOrder, listSqlFiles, parseSqlFolder, readSqlTexts, type AddedInfo, type Gql } from "../_lib/sqlFiles.js";
@@ -2491,6 +2492,7 @@ export default async function handler(req: any, res: any) {
       case "flow-db-save":   return await handleFlowDbs(sb, caller, req, res, "save");
       case "flow-db-delete": return await handleFlowDbs(sb, caller, req, res, "delete");
       case "flow-sql-check": return await handleFlowSqlCheck(sb, caller, req, res);
+      case "flow-db-relay":  return await handleFlowDbRelay(sb, caller, req, res);
       case "flow-sql-files": return await handleFlowSqlFiles(sb, caller, req, res);
       case "flow-sql-mark":  return await handleFlowSqlMark(sb, caller, req, res);
       case "flow-sql-settings": return await handleFlowSqlSettings(sb, caller, req, res);
@@ -5982,7 +5984,7 @@ async function handleFlowDbs(sb: SupabaseClient, caller: Caller, req: any, res: 
     if (action === "delete") {
       await writeLog(sb, ctx, caller, "delete_db_target", 0, "ok", await deleteTarget(sb, place, String(body.id ?? "")));
     }
-    return res.status(200).json({ ok: true, targets: await listTargets(sb, place), sqlFolder: home && await sqlReady(sb) ? home.folder : undefined });
+    return res.status(200).json({ ok: true, targets: await listTargets(sb, place), sqlFolder: home && await sqlReady(sb) ? home.folder : undefined, relayReady: await relayReady(sb) });
   } catch (e) {
     throw vercelHttpError(e);
   }
@@ -6002,13 +6004,56 @@ async function handleFlowSqlCheck(sb: SupabaseClient, caller: Caller, req: any, 
   try {
     const { place } = await requireDbPlace(sb, ctx);
     await needSql(sb);
-    const url = String(body.sqlUrl ?? "").trim() || (body.id ? sqlUrlOf(await findTarget(sb, place, String(body.id))) : "");
+    const target = body.id ? await findTarget(sb, place, String(body.id)) : null;
+    const url = String(body.sqlUrl ?? "").trim() || (target ? sqlUrlOf(target) : "");
     if (!url) throw new HttpError(400, "接続文字列を入力してください。");
     // 選んだ種類と、接続文字列のホスト名が合うか（KAIZEN202612-060）
     const kind = parseDbKind(body.kind);
     const bad = kind && kindProblem(kind, parseSqlUrl(url));
     if (bad) throw new HttpError(400, bad);
+    // 中継役を通す接続先は、中継役につないでもらう。つながったら、手順を「つながった」に進める（KAIZEN202612-061）
+    const relay = target && relayOf(target);
+    if (relay) {
+      const out = await relayCheck(relay, relayNameOf(String(target.id)), url);
+      const setup = await saveRelayStep(sb, place, String(target.id), { step: 5 });
+      return res.status(200).json({ ok: true, ...out, relayStep: setup.step });
+    }
     return res.status(200).json({ ok: true, ...await checkSqlUrl(url) });
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
+
+/**
+ * POST /api/github/flow-db-relay { projectId, repo?, id, action, url? }（KAIZEN202612-061）。オーナー・管理者だけ。
+ *   action=template … 中継役の設定ファイル（CloudFormation）を返す → { fileName, name, text }。DB のパスワードは入れない
+ *   action=created  … 「AWS で作成した」に進める
+ *   action=url      … 中継役の URL（AWS の「出力」の RelayUrl）を保存する
+ * どれも、接続先の手順の進み具合（relay）を返す。応答・ログに、秘密の値と接続文字列は入れない
+ */
+async function handleFlowDbRelay(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  assertVercelAdmin(caller, "つなぐ DB の接続先");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
+  try {
+    const { place } = await requireDbPlace(sb, ctx);
+    if (!await relayReady(sb)) throw new HttpError(409, "中継役を通す準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。");
+    const id = String(body.id ?? "");
+    const action = String(body.action ?? "");
+    if (action === "template") {
+      const target = await findTarget(sb, place, id);
+      const file = relayTemplateOf(target);
+      await writeLog(sb, ctx, caller, "relay_template", 0, "ok", `${target.name}（${file.name}）`);
+      return res.status(200).json({ ok: true, ...file, relay: target.relay_setup });
+    }
+    if (action === "created") return res.status(200).json({ ok: true, relay: await saveRelayStep(sb, place, id, { step: 4 }) });
+    if (action === "url") {
+      const relay = await saveRelayStep(sb, place, id, { url: String(body.url ?? "") });
+      await touchFlow(sb, ctx.id, ctx.repo);
+      return res.status(200).json({ ok: true, relay });
+    }
+    throw new HttpError(400, "action の指定が不正です。");
   } catch (e) {
     throw vercelHttpError(e);
   }
@@ -6147,6 +6192,8 @@ function dbViewOf(home: DbHome, targets: DbTarget[], parents: string[], isProd: 
       id: t.id, name: t.name, kind: t.kind, isProduction: t.isProduction, hasVars: t.varNames.length > 0,
       registered: !!t.sql?.registered, confirmed: !!t.sql?.checkedAt, checkedAt: t.sql?.checkedAt ?? null, checkedBy: t.sql?.checkedBy ?? null,
       usedBy: t.usedBy, sqlUsedBy: t.sqlUsedBy,
+      // 中継役を通す接続先（KAIZEN202612-061）。ready … 中継役の URL まで登録した
+      relay: t.relay ? { step: t.relay.step, ready: !!t.relay.url } : null,
     })),
     envs: Object.fromEntries(parents.map(b => {
       const s = home.envs[b];
@@ -6282,14 +6329,18 @@ async function execSqlFile(
   const stop = text === null ? "ファイルを読めないので、流していません。" : scanSql(text).stop;
   if (stop) throw new HttpError(409, stop);
   const url = sqlUrlOf(target);
+  // 中継役を通す接続先（KAIZEN202612-061）。設定が途中なら、ここで止める
+  const relay = relayOf(target);
   const left = SQL_DEADLINE_MS - (Date.now() - startedAt);
-  if (left < 10_000) throw new HttpError(409, "準備に時間がかかったので、SQL を流していません。もう一度お試しください。");
+  // 中継役では、中継役が DB につなぐ時間（10 秒まで）と、返事が届くまでの時間も取っておく
+  const ms = Math.min(SQL_RUN_MAX_MS, left - (relay ? 16_000 : 6_000));
+  if (left < 10_000 || ms < 4_000) throw new HttpError(409, "準備に時間がかかったので、SQL を流していません。もう一度お試しください。");
   const name = `${file.path} → ${target.name}（${from.branch}）`;
   const finish = await claimRun(sb, target, caller, file, from);
   await writeLog(sb, ctx, caller, "run_sql", from.pulls[0] ?? 0, "start", name);
   let out: SqlOutcome;
   try {
-    out = await runSqlText(url, text!, Math.min(SQL_RUN_MAX_MS, left - 6_000));
+    out = relay ? await relayRun(relay, relayNameOf(String(target.id)), url, text!, ms) : await runSqlText(url, text!, ms);
   } catch (e) {
     console.error("[sql run]", (e as any)?.code ?? "", (e as Error)?.name ?? "");
     out = { state: "unknown", error: "実行の途中で思いがけない失敗が起きたため、結果が分かりません。DB を見て、確かめてください。" };

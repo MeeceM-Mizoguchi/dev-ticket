@@ -211,7 +211,8 @@ export function markSqlDone(p: FlowAt & { id: string; since: string; confirm: bo
 /** 接続文字列で DB につながるかを確かめる。sqlUrl が空なら、登録してあるもの */
 /** kind … 選んだ DB の種類。接続文字列のホスト名と合わなければ、つながずに止める（KAIZEN202612-060） */
 export function checkDbSql(p: FlowAt & { id?: string; sqlUrl: string; kind?: DbKind }) {
-  return callGithub<{ ok: true; notOwned: number }>("flow-sql-check", { body: p });
+  /** relayStep … 中継役を通す接続先なら、確かめたあとの手順（KAIZEN202612-061） */
+  return callGithub<{ ok: true; notOwned: number; relayStep?: number }>("flow-sql-check", { body: p });
 }
 export function saveSqlFolder(p: FlowAt & { folder: string }) {
   return callGithub<{ sqlFolder: string; targets: FlowDbTarget[] }>("flow-sql-settings", { body: p });
@@ -296,13 +297,42 @@ export interface FlowDbTarget {
   id: string; name: string; isProduction: boolean; varNames: string[]; updatedBy: string | null; updatedAt: string; usedBy: string[];
   /** インフラの「データベース」で、SQL を流す先に選んでいる環境／DB の種類（KAIZEN202612-060。準備がまだなら無い） */
   sqlUsedBy?: string[]; kind?: DbKind | null;
+  /** 中継役の設定（KAIZEN202612-061）。直接つなぐなら null、準備がまだなら無い */
+  relay?: FlowRelay | null;
 }
+
+/** 中継役を通すときに入力する値（パスワードは別に送る） */
+export interface FlowRelayInput {
+  host: string; port: string; database: string; user: string;
+  region: string; vpcId: string; subnetIds: string; securityGroupId: string;
+}
+/**
+ * 中継役の設定（KAIZEN202612-061）。パスワードと秘密の値は返らない。
+ * step … 3 設定ファイルを作った／4 AWS で作成した／5 つながった。name … AWS の関数とスタックの名前
+ */
+export interface FlowRelay {
+  step: 3 | 4 | 5; name: string; url: string | null;
+  host: string; port: number; database: string; user: string;
+  region: string; vpcId: string; subnetIds: string[]; securityGroupId: string;
+}
+
 /** 登録した接続先の一覧・登録と編集・削除（オーナー・管理者だけ）。編集で value が空の変数は、登録してある値のまま */
 export function fetchDbTargets(p: FlowAt) {
-  return callGithub<{ targets: FlowDbTarget[]; sqlFolder?: string }>("flow-dbs", { body: p });
+  /** relayReady … 中継役を通す準備（データベースの更新）が済んでいるか（KAIZEN202612-061） */
+  return callGithub<{ targets: FlowDbTarget[]; sqlFolder?: string; relayReady?: boolean }>("flow-dbs", { body: p });
 }
-export function saveDbTarget(p: FlowAt & { id?: string; name: string; isProduction: boolean; vars: { name: string; value: string }[]; sqlUrl?: string; sqlRemove?: boolean; kind?: DbKind }) {
+/** conn … つなぎ方（KAIZEN202612-061）。relay のときは relay と sqlPassword（空なら登録してあるもの）を送る */
+export function saveDbTarget(p: FlowAt & {
+  id?: string; name: string; isProduction: boolean; vars: { name: string; value: string }[]; sqlUrl?: string; sqlRemove?: boolean; kind?: DbKind;
+  conn?: "relay" | "direct"; relay?: FlowRelayInput; sqlPassword?: string;
+}) {
   return callGithub<{ id: string; targets: FlowDbTarget[] }>("flow-db-save", { body: p });
+}
+/** 中継役の手順（KAIZEN202612-061）。template … 設定ファイルを返す／created … AWS で作成した／url … 中継役の URL を保存する */
+export function relayStep(p: FlowAt & { id: string; action: "template"; }): Promise<{ fileName: string; name: string; text: string; relay: FlowRelay }>;
+export function relayStep(p: FlowAt & { id: string; action: "created" | "url"; url?: string }): Promise<{ relay: FlowRelay }>;
+export function relayStep(p: FlowAt & { id: string; action: string; url?: string }) {
+  return callGithub<any>("flow-db-relay", { body: p });
 }
 export function deleteDbTarget(p: FlowAt & { id: string }) {
   return callGithub<{ targets: FlowDbTarget[] }>("flow-db-delete", { body: p });

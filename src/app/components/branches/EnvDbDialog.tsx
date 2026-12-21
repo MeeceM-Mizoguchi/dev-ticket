@@ -2,6 +2,7 @@
 // 接続先の登録・編集も同じモーダルの中で行う。登録した値は、画面に二度と出さない（サーバーが返さない）。
 // プロジェクトの設定の「インフラ」の「データベース」からも開く（KAIZEN202612-060）。Vercel に接続していないときは、
 // 環境変数の欄を出さず、SQL を流すための接続文字列だけで登録できる。
+// 種類が「AWS（RDS・Aurora）」のときは、つなぎ方を「AWS の中の中継役を通す」「直接つなぐ」から選べる（KAIZEN202612-061。手順は RelaySetup.tsx）。
 import { useEffect, useRef, useState } from "react";
 import { Plus, X } from "lucide-react";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
@@ -12,8 +13,10 @@ import { DialogShell } from "@/app/components/shared/DialogShell";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { StepProgressPanel, type StepState } from "@/app/components/shared/StepProgress";
 import {
-  changeFlowEnvDb, checkDbSql, DB_KIND_LABEL, deleteDbTarget, fetchDbTargets, isOnVercel, saveDbTarget, saveSqlFolder, type DbKind, type FlowDbTarget, type FlowEnvDb, type FlowState,
+  changeFlowEnvDb, checkDbSql, DB_KIND_LABEL, deleteDbTarget, fetchDbTargets, isOnVercel, saveDbTarget, saveSqlFolder, type DbKind, type FlowDbTarget, type FlowEnvDb, type FlowRelay, type FlowState,
 } from "@/app/lib/githubFlow";
+import { relayFormOf, type RelayForm } from "@/app/lib/relayInput";
+import { RelaySetup } from "./RelaySetup";
 import { DB_KIND_GUIDE, DB_KINDS, sqlUrlProblem } from "@/app/lib/dbKind";
 import { inputCls } from "@/app/lib/helpers";
 import { submitOnEnter } from "@/app/lib/submitKey";
@@ -67,6 +70,8 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
   const db = branch === null ? undefined : flow.vercel?.dbs?.[branch];
   const [targets, setTargets] = useState<FlowDbTarget[] | null>(null);
   const [sqlFolder, setSqlFolder] = useState<string>();
+  /** 中継役を通す準備（データベースの更新）が済んでいるか（KAIZEN202612-061） */
+  const [relayReady, setRelayReady] = useState(false);
   /** 実行済みの SQL を見ている接続先 */
   const [sqlOf, setSqlOf] = useState<FlowDbTarget | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -88,7 +93,7 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
   useEffect(() => {
     let alive = true;
     fetchDbTargets({ projectId, repo })
-      .then(r => { if (alive) { setTargets(r.targets); setSqlFolder(r.sqlFolder); } })
+      .then(r => { if (alive) { setTargets(r.targets); setSqlFolder(r.sqlFolder); setRelayReady(!!r.relayReady); } })
       .catch(e => { if (alive) setLoadError(messageOf(e)); });
     return () => { alive = false; };
   }, [projectId, repo]);
@@ -151,7 +156,9 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
     if (register && !targets && !loadError) return null;
     return (
       <TargetForm projectId={projectId} repo={repo} target={form === "new" ? null : form} sqlReady={sqlFolder !== undefined || !!register}
-        kindReady={kindReady} showVars={!!flow.vercel} defaults={form === "new" && register ? { name: uniqueName(`${register.branch} の DB`, targets ?? []), isProduction: register.isProd } : undefined}
+        kindReady={kindReady} relayReady={relayReady} showVars={!!flow.vercel}
+        onDraft={() => { onTargetsChanged(); fetchDbTargets({ projectId, repo }).then(r => setTargets(r.targets)).catch(() => {}); }}
+        defaults={form === "new" && register ? { name: uniqueName(`${register.branch} の DB`, targets ?? []), isProduction: register.isProd } : undefined}
         onBack={() => (oneShot ? onClose() : setForm(null))}
         onSaved={async (list, id) => {
           let linked = true;
@@ -259,7 +266,8 @@ export function EnvDbDialog({ projectId, repo, flow, branch, onClose, onChanged,
                 <div key={t.id} data-db-target={t.name} style={{ borderTop: `1px solid ${C.line}`, padding: "8px 0", display: "flex", gap: 10, alignItems: "flex-start" }}>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <p style={{ fontWeight: 600, wordBreak: "break-word" }}>{t.name}{needsProdMark(t) && <span style={{ marginLeft: 6 }}><Chip tone="amber">本番の DB</Chip></span>}</p>
-                    {t.kind && <p style={{ fontSize: 11, color: C.sub }}>種類：{DB_KIND_LABEL[t.kind]}</p>}
+                    {t.kind && <p style={{ fontSize: 11, color: C.sub }}>種類：{DB_KIND_LABEL[t.kind]}{t.relay && "・AWS の中の中継役を通す"}</p>}
+                    {t.relay && !t.relay.url && <p style={{ fontSize: 11, color: C.amber }}>中継役の設定が途中です（手順{t.relay.step}まで）。「編集」から続きを進めてください。</p>}
                     {t.varNames.length > 0 && <p style={{ fontSize: 11, color: C.sub, fontFamily: MONO, wordBreak: "break-all" }}>{t.varNames.join("、")}</p>}
                     {t.sql && (
                       <div data-target-sql={t.name} style={{ fontSize: 11, color: C.sub, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
@@ -368,11 +376,15 @@ export function SqlFolderRow({ projectId, repo, folder, disabled, onSaved }: {
  * 接続先の登録・編集。編集では、値を空にしておくと登録してある値のまま。
  * kindReady のときは、DB の種類を選び、環境変数は任意（SQL を流すためだけの接続先も登録できる。KAIZEN202612-060）
  */
-function TargetForm({ projectId, repo, target, sqlReady, kindReady, showVars, defaults, onBack, onSaved }: {
+function TargetForm({ projectId, repo, target, sqlReady, kindReady, relayReady, showVars, defaults, onBack, onSaved, onDraft }: {
   projectId: string; repo: string; target: FlowDbTarget | null;
   /** SQL を流す準備（データベースの更新）が済んでいるか。まだなら、接続文字列の欄を出さない */
   sqlReady: boolean;
   kindReady: boolean;
+  /** 中継役を通す準備が済んでいるか（KAIZEN202612-061） */
+  relayReady: boolean;
+  /** 中継役の手順の途中で、接続先を保存した */
+  onDraft?: () => void;
   /** Vercel の環境変数の欄を出すか（Vercel に接続していないときは出さない） */
   showVars: boolean;
   defaults?: { name: string; isProduction: boolean };
@@ -393,6 +405,12 @@ function TargetForm({ projectId, repo, target, sqlReady, kindReady, showVars, de
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false); // BUG-05
+  // 中継役（KAIZEN202612-061）。新しく登録するときは「中継役を通す」から始める（AWS の DB は、外からの接続を断っていることが多いため）
+  const [conn, setConn] = useState<"relay" | "direct">(target && !target.relay ? "direct" : "relay");
+  const [relayForm, setRelayForm] = useState<RelayForm>(() => relayFormOf(target?.relay));
+  const [relayId, setRelayId] = useState<string | null>(target?.id ?? null);
+  const [relay, setRelay] = useState<FlowRelay | null>(target?.relay ?? null);
+  const useRelay = sqlReady && kindReady && relayReady && kind === "aws" && conn === "relay";
   const edit = (key: number, patch: Partial<VarRow>) => { setError(null); setVars(list => list.map(v => (v.key === key ? { ...v, ...patch } : v))); };
   // 登録してある変数の名前を変えたら、値も入れ直してもらう
   const keeps = (v: VarRow) => v.saved && !!target?.varNames.includes(v.name.trim());
@@ -402,7 +420,27 @@ function TargetForm({ projectId, repo, target, sqlReady, kindReady, showVars, de
   const urlProblem = kindReady && sqlUrl.trim() ? sqlUrlProblem(kind, sqlUrl) : null;
   const needKind = kindReady && (!!sqlUrl.trim() || sqlSaved) && !kind;
   const hasSql = !!sqlUrl.trim() || sqlSaved;
-  const ready = !!name.trim() && varsOk && !urlProblem && !needKind && (kindReady ? filled.length > 0 || hasSql : filled.length > 0);
+  const ready = useRelay ? !!name.trim() && varsOk && relay?.step === 5
+    : !!name.trim() && varsOk && !urlProblem && !needKind && (kindReady ? filled.length > 0 || hasSql : filled.length > 0);
+  /** 中継役の値（パスワードは別に送る） */
+  const relayInput = () => {
+    const { password: _pw, ...input } = relayForm;
+    return input;
+  };
+  /** 中継役の手順の途中で保存する（手順 2 の「設定ファイルを作る」） */
+  const saveDraft = async () => {
+    const r = await saveDbTarget({
+      projectId, repo, id: relayId ?? undefined, name: name.trim(), isProduction, vars: filled.map(v => ({ name: v.name.trim(), value: v.value })),
+      kind: "aws", conn: "relay", relay: relayInput(), sqlPassword: relayForm.password,
+    });
+    const saved = r.targets.find(t => t.id === r.id)?.relay;
+    if (!saved) throw new Error("中継役の設定を保存できませんでした。画面を読み直してください。");
+    setRelayId(r.id);
+    setRelay(saved);
+    setRelayForm(f => ({ ...f, password: "" }));
+    onDraft?.();
+    return { id: r.id, relay: saved };
+  };
 
   const checkSql = async () => {
     if (savingRef.current) return;
@@ -428,11 +466,18 @@ function TargetForm({ projectId, repo, target, sqlReady, kindReady, showVars, de
     setSaving(true);
     setError(null);
     try {
-      const r = await saveDbTarget({
-        projectId, repo, id: target?.id, name: name.trim(), isProduction, vars: filled.map(v => ({ name: v.name.trim(), value: v.value })),
-        ...(sqlUrl.trim() ? { sqlUrl: sqlUrl.trim() } : sqlRemove ? { sqlRemove: true } : {}),
-        ...(kindReady && kind ? { kind } : {}),
-      });
+      const r = await saveDbTarget(useRelay
+        ? {
+          projectId, repo, id: relayId ?? undefined, name: name.trim(), isProduction, vars: filled.map(v => ({ name: v.name.trim(), value: v.value })),
+          kind: "aws", conn: "relay", relay: relayInput(), sqlPassword: relayForm.password,
+        }
+        : {
+          projectId, repo, id: relayId ?? target?.id, name: name.trim(), isProduction, vars: filled.map(v => ({ name: v.name.trim(), value: v.value })),
+          ...(sqlUrl.trim() ? { sqlUrl: sqlUrl.trim() } : sqlRemove ? { sqlRemove: true } : {}),
+          ...(kindReady && kind ? { kind } : {}),
+          // 中継役を通していた接続先を、直接つなぐに変えた（KAIZEN202612-061）
+          ...(relay ? { conn: "direct" as const } : {}),
+        });
       await onSaved(r.targets, r.id);
     } catch (e) {
       setError(messageOf(e));
@@ -443,10 +488,10 @@ function TargetForm({ projectId, repo, target, sqlReady, kindReady, showVars, de
   };
 
   return (
-    <DialogShell title={target ? "接続先を編集" : "接続先を登録"} onClose={onBack} minHeight={0} zIndex={320} busy={saving} confirmClose
+    <DialogShell title={target ? "接続先を編集" : "接続先を登録"} onClose={onBack} minHeight={0} zIndex={320} busy={saving} confirmClose size={useRelay ? "lg" : "md"}
       footer={<>
         <BtnSecondary onClick={onBack} disabled={saving}>戻る</BtnSecondary>
-        <BtnPrimary onClick={() => void save()} disabled={!ready || checking} loading={saving}>{target ? "保存する" : "登録する"}</BtnPrimary>
+        <BtnPrimary onClick={() => void save()} disabled={!ready || checking} loading={saving}>{useRelay ? "完了する" : target ? "保存する" : "登録する"}</BtnPrimary>
       </>}>
       <div>
         <label htmlFor="db-name" style={{ display: "block", fontSize: 12, fontWeight: 600, color: C.text, marginBottom: 6 }}>名前</label>
@@ -490,7 +535,30 @@ function TargetForm({ projectId, repo, target, sqlReady, kindReady, showVars, de
         </div>
         <div style={{ marginTop: 8 }}><SmallBtn onClick={() => setVars(list => [...list, row()])} disabled={saving}><Plus style={{ width: 11, height: 11 }} />環境変数を足す</SmallBtn></div>
       </div>}
-      {sqlReady && (
+      {sqlReady && kindReady && relayReady && kind === "aws" && (
+        <div data-db-conn="" role="radiogroup" aria-label="つなぎ方">
+          <p style={{ fontSize: 12, fontWeight: 600, color: C.text, marginBottom: 6 }}>つなぎ方</p>
+          {([
+            ["relay", "AWS の中の中継役を通す", "DB が外からの接続を断っている（パブリックアクセスが「なし」）とき。DB と同じ AWS の中に中継役を置き、そこから SQL を流します。DB は外に公開しません。"],
+            ["direct", "直接つなぐ", "DB を外に公開していて、Dev Ticket から直接つなげるとき。"],
+          ] as const).map(([value, title, note]) => (
+            <label key={value} style={{ display: "flex", alignItems: "flex-start", gap: 8, marginTop: 6, cursor: saving ? "default" : "pointer" }}>
+              <input type="radio" name="db-conn" value={value} checked={conn === value} disabled={saving} style={{ marginTop: 3 }} onChange={() => { setConn(value); setCheck(null); setError(null); }} />
+              <span>
+                <span style={{ fontSize: 12.5, fontWeight: 600, color: C.text }}>{title}</span>
+                <span style={{ display: "block", fontSize: 11.5, color: C.sub, lineHeight: 1.7 }}>{note}</span>
+              </span>
+            </label>
+          ))}
+          {conn === "direct" && relay && <p style={{ fontSize: 11.5, color: C.amber, lineHeight: 1.7, marginTop: 6 }}>保存すると、中継役の設定を消します。AWS の中継役は残るので、要らなければ AWS の CloudFormation でスタック「{relay.name}」を削除してください。</p>}
+        </div>
+      )}
+      {useRelay && (
+        <RelaySetup projectId={projectId} repo={repo} id={relayId} saved={relay} form={relayForm} onForm={setRelayForm} disabled={saving}
+          notReady={!name.trim() ? "上の「名前」を入力してください。" : !varsOk ? "環境変数の値を入力してください。" : null}
+          saveDraft={saveDraft} onProgress={setRelay} />
+      )}
+      {sqlReady && !useRelay && (
         <div data-sql-url="">
           <label htmlFor="db-sql-url" style={{ display: "block", fontSize: 12, fontWeight: 600, color: C.text, marginBottom: 4 }}>SQLを流すための接続文字列{showVars && "（任意）"}</label>
           <p style={{ fontSize: 11.5, color: C.sub, lineHeight: 1.7, marginBottom: 8 }}>
