@@ -61,6 +61,8 @@ const QUICK_KEY_DAYS = 90;
 const SPLIT_CSS = `@media (max-width: 760px) {
   .aiimpl-split { flex-direction: column !important; overflow-y: auto; }
   .aiimpl-split > .aiimpl-col { flex: none !important; overflow: visible !important; }
+  .aiimpl-right-inner { position: static !important; }
+  .aiimpl-split > .aiimpl-right { padding: 0 !important; }
   .aiimpl-split > .aiimpl-right { border-left: none !important; border-top: 1px solid rgba(26,23,20,0.07); }
   .aiimpl-fill { flex: none !important; }
   .aiimpl-prompt { flex: none !important; max-height: 280px; }
@@ -949,8 +951,12 @@ export function AiImplementPanel({
           <div className="aiimpl-col" data-aiimpl-left="" style={{ flex: "1.45 1 0", minWidth: 0, overflowY: "auto", padding: "14px 22px 14px 24px", display: "flex", flexDirection: "column", gap: 12 }}>
             {intro}{ticketList}{repoSection}{stepsSection}{operationCheckSection}
           </div>
-          <div className="aiimpl-col aiimpl-right" data-aiimpl-right="" style={{ flex: "1 1 0", minWidth: 0, overflowY: "auto", padding: "18px 24px 20px 22px", borderLeft: "1px solid rgba(26,23,20,0.07)", display: "flex", flexDirection: "column", gap: 14 }}>
-            {settingsSection}{keySection}{pasteSection}{promptSection}{manualSection}
+          {/* 右の列は、中身を枠いっぱいに重ねて置き、本文の高さに数えない（本文の高さは左の列で決まる）。左右の余白は外側にも持たせ、列の幅を左の列との割合どおりに保つ。
+              右の中身はチェックで増減するので、高さに数えると枠が伸び縮みする（KAIZEN202612-065） */}
+          <div className="aiimpl-col aiimpl-right" style={{ flex: "1 1 0", minWidth: 0, position: "relative", padding: "0 24px 0 22px", borderLeft: "1px solid rgba(26,23,20,0.07)" }}>
+            <div className="aiimpl-right-inner" data-aiimpl-right="" style={{ position: "absolute", inset: 0, overflowY: "auto", padding: "14px 24px 14px 22px", display: "flex", flexDirection: "column", gap: 14 }}>
+              {settingsSection}{keySection}{pasteSection}{promptSection}{manualSection}
+            </div>
           </div>
         </div>
         <div data-aiimpl-footer="" style={{ padding: "12px 24px", borderTop: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10, flexWrap: "wrap", flexShrink: 0 }}>
@@ -1002,9 +1008,10 @@ export function AiImplementDialog({
       <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
 
       <div style={{
-        position: "fixed", top: "3vh", left: "50%", transform: "translateX(-50%)",
-        // 高さは固定する。中身に合わせて伸び縮みさせると、チェックを付け外しするたびに枠の下端とフッターのボタンが動く（KAIZEN202612-065）
-        width: "min(96vw, 1040px)", height: "94vh",
+        position: "fixed", top: "50%", left: "50%", transform: "translate(-50%,-50%)",
+        // 高さは中身（左の列）に合わせる。左の列はチェックを付け外ししても高さが変わらず、右の列は高さに数えないので、
+        // 付け外しで枠の下端とフッターのボタンは動かない。下に空きも残さない（KAIZEN202612-065）
+        width: "min(96vw, 1040px)", maxHeight: "94vh",
         background: "#FAFAF8", zIndex: zIndexBase + 1, borderRadius: 16,
         boxShadow: "0 24px 80px rgba(0,0,0,0.22)",
         display: "flex", flexDirection: "column", overflow: "hidden",
