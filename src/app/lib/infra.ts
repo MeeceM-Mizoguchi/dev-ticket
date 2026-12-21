@@ -1,7 +1,7 @@
 // 環境ごとに動いている場所（KAIZEN202612-050）のフロント側クライアント。
 // 候補の計算と権限の判定はサーバー（api/_lib/envPlaces.ts・api/github/[resource].ts）で行う。
 import { callGithub } from "@/app/lib/github";
-import type { FlowState } from "@/app/lib/githubFlow";
+import type { DbKind, FlowState } from "@/app/lib/githubFlow";
 
 export type Place = "vercel" | "aws" | "server" | "other";
 export const PLACE_LABEL: Record<Place, string> = { vercel: "Vercel", aws: "AWS", server: "レンタルサーバー", other: "その他" };
@@ -32,7 +32,28 @@ export interface InfraState extends Pick<FlowState, "repo" | "parents" | "prod" 
   }) | null;
   /** 同じリポジトリを使うほかのプロジェクト（オーナー・管理者のときだけ入る） */
   sharedWith: string[];
+  /** インフラの「データベース」（KAIZEN202612-060）。Vercel に接続していなくても入る。DB の準備がまだなら null */
+  db?: InfraDb | null;
 }
+
+/** 登録した接続先。接続文字列は入らない */
+export interface InfraDbTarget {
+  id: string; name: string; kind: DbKind | null; isProduction: boolean;
+  /** Vercel の環境変数を登録してあるか（無ければ、Vercel の「つなぐ DB」には選べない） */
+  hasVars: boolean;
+  /** SQL を流すための接続文字列を登録してあるか／どの SQL まで実行済みかを確かめたか */
+  registered: boolean; confirmed: boolean; checkedAt: string | null; checkedBy: string | null;
+  usedBy: string[]; sqlUsedBy: string[];
+}
+/**
+ * 環境ごとの設定。targetId … SQL を流す接続先（選んでいなければ null）／auto … マージのときに SQL を自動で流す（前からの設定のままなら null）。
+ * viaVercel … Vercel で「つなぐ DB」を選んでいるので、そちらに流す（targetId より優先）
+ */
+export interface InfraDbEnv {
+  targetId: string | null; auto: boolean | null; saved: boolean;
+  viaVercel: { targetId: string | null; name: string | null; state: string; stale: boolean } | null;
+}
+export interface InfraDb { folder: string; targets: InfraDbTarget[]; envs: Record<string, InfraDbEnv> }
 
 /** DB の準備（add_infra_places_KAIZEN202612-050.sql）がまだなら null */
 export async function fetchInfra(projectId: string, repo: string): Promise<InfraState | null> {

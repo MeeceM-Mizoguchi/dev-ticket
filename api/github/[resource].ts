@@ -54,8 +54,9 @@ import {
 } from "../_lib/githubFlow.js";
 import { autoSetPlaces, decidedByUser, guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, placesBase, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
 import * as server from "../_lib/serverDeploy.js";
-import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, releaseEnvDb, saveTarget, sqlUrlOf } from "../_lib/vercelDb.js";
-import { checkSqlUrl, runSqlText, SQL_RUN_MAX_MS, SqlConnError, type SqlOutcome } from "../_lib/sqlConn.js";
+import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, releaseEnvDb, saveTarget, sqlReady, sqlUrlOf, type DbTarget, type EnvDb, type Place as DbPlace } from "../_lib/vercelDb.js";
+import { checkSqlUrl, kindProblem, parseDbKind, parseSqlUrl, runSqlText, SQL_RUN_MAX_MS, SqlConnError, type SqlOutcome } from "../_lib/sqlConn.js";
+import { loadDbHome, saveSqlEnv, type DbHome } from "../_lib/dbSettings.js";
 import { addedInfo, inAddedOrder, listSqlFiles, parseSqlFolder, readSqlTexts, type AddedInfo, type Gql } from "../_lib/sqlFiles.js";
 import { loadSqlRepo, sqlDiffOf, sqlEnvOf, sqlPlanOf, type SqlEnv, type SqlHead, type SqlPlanBody, type SqlRepo } from "../_lib/sqlPlan.js";
 import { claimRun, findSqlTarget, loadRuns, markRuns, saveSqlFolder, saveSqlProdTarget } from "../_lib/sqlRuns.js";
@@ -5730,6 +5731,8 @@ async function handleFlowUrl(sb: SupabaseClient, caller: Caller, req: any, res: 
  * 候補が1つに決まる環境は、開いたときに自動でセットして保存する（KAIZEN202612-059）。開いた人の権限は問わない。
  * 人が選んだ環境（未設定に戻した場合も含む）は、自動では上書きしない
  * sharedWith … 同じリポジトリを使うほかのプロジェクト（オーナー・管理者にだけ返す）
+ * db         … インフラの「データベース」。環境ごとの SQL を流す DB・自動で流す、登録した接続先、SQL のフォルダ（KAIZEN202612-060）。
+ *              Vercel に接続していなくても返す。SQL（add_db_settings_KAIZEN202612-060.sql）を当てる前は null
  */
 async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { installation: false, repo: req.query?.repo });
@@ -5761,7 +5764,14 @@ async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, re
   const current = Object.fromEntries(topo.parents.map(b => [b, placeOf(after, link, b)])) as EnvPlaces;
   const autoUrls = withoutElsewhere(readUrls, after);
   const sqlTargets = link?.sqlFolder !== undefined ? (await listTargets(sb, link!)).filter(t => t.isProduction) : null;
+  // インフラの「データベース」（KAIZEN202612-060）。新しい表と SQL の表が無ければ null（今までどおり、Vercel の欄だけを出す）
+  const home = await sqlReady(sb) ? await loadDbHome(sb, ctx.organizationId, ctx.repo, link).catch(e => { console.error("[flow-places] db", (e as Error)?.message); return null; }) : null;
+  const prodOf = (b: string) => b === (prod.branch ?? (topo.parents.includes(defaultBranch) ? defaultBranch : null)) || b === prod.live;
+  const db = home?.ready
+    ? dbViewOf(home, await listTargets(sb, home.place), topo.parents, prodOf, b => (link && current[b]?.place === "vercel" ? dbs?.[b] ?? null : null))
+    : null;
   return res.status(200).json({
+    db,
     ready: true, repo: ctx.repo, parents: topo.parents, places: current, inherited: !after.saved && !!link?.beforePlaces,
     hints: Object.fromEntries(Object.entries(guess.hints).filter(([b]) => !current[b]?.place)), hintsDenied: guess.denied,
     prod: { branch: prod.branch, help: null, live: prod.live, pending: prod.pending },
@@ -5901,6 +5911,24 @@ async function handleServer(sb: SupabaseClient, caller: Caller, resource: string
 
 const NOT_LINKED = "このリポジトリは、Vercel のプロジェクトに結びつけていません。プロジェクトの「設定」の「インフラ」で結びつけてください。";
 
+/**
+ * DB の接続先・SQL の設定を置く場所（KAIZEN202612-060）。新しい表があれば、Vercel に接続していなくても使える。
+ * home … SQL を流す設定（SQL の列・表がまだ無ければ null。接続先の登録だけはできる）
+ */
+async function requireDbPlace(sb: SupabaseClient, ctx: ProjectCtx): Promise<{ place: DbPlace; home: DbHome | null; link: VercelLink | null }> {
+  const link = await loadLink(sb, ctx.organizationId, ctx.repo);
+  const home = await loadDbHome(sb, ctx.organizationId, ctx.repo, link);
+  if (home) return { place: home.place, home, link };
+  if (link) return { place: link, home: null, link };
+  throw new HttpError(409, NOT_LINKED);
+}
+async function requireDbHome(sb: SupabaseClient, ctx: ProjectCtx): Promise<DbHome> {
+  const { home } = await requireDbPlace(sb, ctx);
+  await needSql(sb);
+  if (!home) throw new HttpError(409, NOT_LINKED);
+  return home;
+}
+
 /** 使える Vercel のつなぎ先。無ければ理由を付けて止める */
 async function requireLink(sb: SupabaseClient, ctx: ProjectCtx): Promise<VercelLink> {
   const link = await loadLink(sb, ctx.organizationId, ctx.repo);
@@ -5943,19 +5971,18 @@ async function handleFlowDbs(sb: SupabaseClient, caller: Caller, req: any, res: 
   assertVercelAdmin(caller, "つなぐ DB の接続先");
   const body = parseBody(req);
   const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
-  const link = await loadLink(sb, ctx.organizationId, ctx.repo);
-  if (!link) throw new HttpError(409, NOT_LINKED);
+  const { place, home } = await requireDbPlace(sb, ctx);
   try {
     if (action === "save") {
-      const id = await saveTarget(sb, link, caller.name, body);
+      const id = await saveTarget(sb, place, caller.name, body);
       await writeLog(sb, ctx, caller, "save_db_target", 0, "ok", String(body.name ?? "").trim());
       await touchFlow(sb, ctx.id, ctx.repo);
-      return res.status(200).json({ ok: true, id, targets: await listTargets(sb, link) });
+      return res.status(200).json({ ok: true, id, targets: await listTargets(sb, place) });
     }
     if (action === "delete") {
-      await writeLog(sb, ctx, caller, "delete_db_target", 0, "ok", await deleteTarget(sb, link, String(body.id ?? "")));
+      await writeLog(sb, ctx, caller, "delete_db_target", 0, "ok", await deleteTarget(sb, place, String(body.id ?? "")));
     }
-    return res.status(200).json({ ok: true, targets: await listTargets(sb, link), sqlFolder: link.sqlFolder });
+    return res.status(200).json({ ok: true, targets: await listTargets(sb, place), sqlFolder: home && await sqlReady(sb) ? home.folder : undefined });
   } catch (e) {
     throw vercelHttpError(e);
   }
@@ -5973,10 +6000,14 @@ async function handleFlowSqlCheck(sb: SupabaseClient, caller: Caller, req: any, 
   const body = parseBody(req);
   const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
   try {
-    const link = await requireLink(sb, ctx);
+    const { place } = await requireDbPlace(sb, ctx);
     await needSql(sb);
-    const url = String(body.sqlUrl ?? "").trim() || (body.id ? sqlUrlOf(await findTarget(sb, link, String(body.id))) : "");
+    const url = String(body.sqlUrl ?? "").trim() || (body.id ? sqlUrlOf(await findTarget(sb, place, String(body.id))) : "");
     if (!url) throw new HttpError(400, "接続文字列を入力してください。");
+    // 選んだ種類と、接続文字列のホスト名が合うか（KAIZEN202612-060）
+    const kind = parseDbKind(body.kind);
+    const bad = kind && kindProblem(kind, parseSqlUrl(url));
+    if (bad) throw new HttpError(400, bad);
     return res.status(200).json({ ok: true, ...await checkSqlUrl(url) });
   } catch (e) {
     throw vercelHttpError(e);
@@ -5994,16 +6025,18 @@ async function handleFlowSqlFiles(sb: SupabaseClient, caller: Caller, req: any, 
   assertVercelAdmin(caller, "SQL の実行済みの印");
   const { body, ctx, token, f, defaultBranch } = await flowContext(sb, caller, req, "view");
   try {
-    const link = await requireLink(sb, ctx);
-    const target = await findSqlTarget(sb, link, String(body.id ?? ""));
-    const [topo, dbs] = await Promise.all([readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), loadEnvDbs(sb, link)]);
+    const home = await requireDbHome(sb, ctx);
+    const target = await findSqlTarget(sb, home.place, String(body.id ?? ""));
+    const [topo, dbs] = await Promise.all([readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), home.link ? loadEnvDbs(sb, home.link) : null]);
     const prod = (await prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { parents: topo.heads })).branch ?? defaultBranch;
-    const scope = topo.parents.filter(b => dbs?.[b]?.targetId === target.id && b !== prod);
-    if (topo.parents.includes(prod) && (link.sqlProdTargetId === target.id || (target.is_production && !scope.length))) scope.push(prod);
+    // Vercel の「つなぐ DB」か、インフラの「データベース」で、この接続先を選んでいる環境（KAIZEN202612-060）
+    const scope = topo.parents.filter(b => b !== prod && (dbs?.[b]?.targetId === target.id || home.envs[b]?.targetId === target.id));
+    const prodTarget = home.envs[prod] ? home.envs[prod].targetId : home.legacyProdId;
+    if (topo.parents.includes(prod) && (prodTarget === target.id || (target.is_production && !scope.length))) scope.push(prod);
     const using = scope.length ? scope : topo.parents;
     const g = (query: string, variables: Record<string, unknown>) => ghGraphql(token, query, variables);
     const [trees, runs] = await Promise.all([
-      listSqlFiles(g, ctx.repo, link.sqlFolder!, Array.from(topo.heads.values())), loadRuns(sb, target),
+      listSqlFiles(g, ctx.repo, home.folder, Array.from(topo.heads.values())), loadRuns(sb, target),
     ]);
     const treeOf = (b: string) => trees.get(topo.heads.get(b)!);
     // 中身・追加された日時は、この接続先を使っている環境のものを先に見る
@@ -6016,7 +6049,7 @@ async function handleFlowSqlFiles(sb: SupabaseClient, caller: Caller, req: any, 
     }));
     return res.status(200).json({
       target: { id: target.id, name: target.name, isProduction: !!target.is_production, since: target.sql_since, confirmed: !!target.sql_checked_at },
-      folder: link.sqlFolder, scope: using, used: scope.length > 0,
+      folder: home.folder, scope: using, used: scope.length > 0,
       files: inAddedOrder(Array.from(from.keys()), info).map(path => {
         const hash = treeOf(from.get(path)!)!.get(path)!, run = runs.get(path);
         return {
@@ -6038,14 +6071,13 @@ async function handleFlowSqlMark(sb: SupabaseClient, caller: Caller, req: any, r
   const body = parseBody(req);
   const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
   try {
-    const link = await requireLink(sb, ctx);
-    await needSql(sb);
-    const r = await markRuns(sb, link, caller, { id: String(body.id ?? ""), since: String(body.since ?? ""), confirm: body.confirm === true, marks: body.marks });
+    const home = await requireDbHome(sb, ctx);
+    const r = await markRuns(sb, home, caller, { id: String(body.id ?? ""), since: String(body.since ?? ""), confirm: body.confirm === true, marks: body.marks });
     const names = (list: string[]) => list.map(p => p.split("/").pop()).join("、");
     await writeLog(sb, ctx, caller, "mark_sql_done", 0, "ok", body.confirm === true
       ? `${r.name}：どの SQL まで実行済みかを確かめた（実行済み ${r.done.length}本）`
       : `${r.name}：${[r.done.length && `実行済みにした ${r.done.length}本（${names(r.done)}）`, r.undone.length && `実行済みを外した ${r.undone.length}本（${names(r.undone)}）`].filter(Boolean).join("、") || "変更なし"}`);
-    return res.status(200).json({ ok: true, targets: await listTargets(sb, link) });
+    return res.status(200).json({ ok: true, targets: await listTargets(sb, home.place) });
   } catch (e) {
     throw vercelHttpError(e);
   }
@@ -6053,30 +6085,79 @@ async function handleFlowSqlMark(sb: SupabaseClient, caller: Caller, req: any, r
 
 /**
  * POST /api/github/flow-sql-settings { projectId, repo?, folder } または { projectId, repo?, prodTargetId }
- * SQL のフォルダ、または本番の環境で SQL を流す接続先（空なら外す）を保存する。Vercel の環境変数もデプロイも変えない
+ *                                    または { projectId, repo?, branch, targetId, auto }（KAIZEN202612-060）
+ * SQL のフォルダ、本番の環境で SQL を流す接続先（空なら外す）、または環境ごとの SQL を流す接続先と「自動で流す」を保存する。
+ * Vercel の環境変数もデプロイも変えない
  */
 async function handleFlowSqlSettings(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   assertVercelAdmin(caller, "SQL を流す設定");
   const { body, ctx, token, f, defaultBranch } = await flowContext(sb, caller, req, "view");
   try {
-    const link = await requireLink(sb, ctx);
-    await needSql(sb);
+    const home = await requireDbHome(sb, ctx);
+    if (body.branch !== undefined) return await saveSqlEnvOf(sb, ctx, caller, home, f, defaultBranch, body, res);
     if (body.folder !== undefined) {
       const v = parseSqlFolder(body.folder);
       if ("error" in v) throw new HttpError(400, v.error);
       const topo = await readTopo(sb, f, ctx.id, ctx.repo, defaultBranch);
       const trees = await listSqlFiles((q, x) => ghGraphql(token, q, x), ctx.repo, v.folder, Array.from(topo.heads.values()));
       if (!Array.from(trees.values()).some(t => t.size)) throw new HttpError(400, `どの環境のブランチにも、「${v.folder}」の直下に .sql のファイルがありません。フォルダの名前を確かめてください。`);
-      await saveSqlFolder(sb, link, v.folder);
+      await saveSqlFolder(sb, home, v.folder, caller.name);
       await writeLog(sb, ctx, caller, "save_sql_setting", 0, "ok", `SQL のフォルダ → ${v.folder}`);
-      return res.status(200).json({ ok: true, sqlFolder: v.folder, targets: await listTargets(sb, link) });
+      return res.status(200).json({ ok: true, sqlFolder: v.folder, targets: await listTargets(sb, home.place) });
     }
-    const name = await saveSqlProdTarget(sb, link, String(body.prodTargetId ?? ""));
+    if (!home.link) throw new HttpError(409, NOT_LINKED);
+    const name = await saveSqlProdTarget(sb, home.link, String(body.prodTargetId ?? ""));
     await writeLog(sb, ctx, caller, "save_sql_setting", 0, "ok", `SQLを流す本番DB → ${name ?? "選んでいない"}`);
     return res.status(200).json({ ok: true, prodTargetId: String(body.prodTargetId ?? "") || null });
   } catch (e) {
     throw vercelHttpError(e);
   }
+}
+
+/**
+ * 環境の、SQL を流す接続先と「マージのときに SQL を自動で流す」を保存する（KAIZEN202612-060）。
+ * targetId が空なら「選んでいない」。auto は、どの SQL まで実行済みかを確かめた接続先でなければオンにできない
+ */
+async function saveSqlEnvOf(sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, home: DbHome, f: FlowGh, defaultBranch: string, body: Record<string, any>, res: any) {
+  const branch = String(body.branch ?? "").trim();
+  const topo = await readTopo(sb, f, ctx.id, ctx.repo, defaultBranch);
+  if (!topo.parents.includes(branch)) throw new HttpError(400, notParent(branch));
+  const prod = await prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { parents: topo.heads });
+  const isProd = branch === (prod.branch ?? (topo.parents.includes(defaultBranch) ? defaultBranch : null)) || branch === prod.live;
+  const id = String(body.targetId ?? "").trim();
+  const auto = body.auto === true;
+  const target = id ? await findTarget(sb, home.place, id) : null;
+  if (target && !target.sql_cipher) throw new HttpError(409, `「${target.name}」に、SQLを流すための接続文字列が登録されていません。接続先を編集して、登録してください。`);
+  if (target && isProd && !target.is_production) {
+    throw new HttpError(400, `${branch} は本番の環境なので、「本番の DB」の印が付いた接続先だけを選べます。「${target.name}」を編集して、印を付けてください。`);
+  }
+  if (auto && !target) throw new HttpError(400, "SQL を流す DB を選んでから、オンにしてください。");
+  if (auto && !target.sql_checked_at) throw new HttpError(409, `「${target.name}」は、どの SQL まで実行済みかを、まだ確かめていません。確かめてから、オンにできます。`);
+  await saveSqlEnv(sb, home, branch, { targetId: target ? String(target.id) : null, auto }, caller.name);
+  await writeLog(sb, ctx, caller, "save_sql_setting", 0, "ok", `${branch} の SQL を流す DB → ${target?.name ?? "選んでいない"}・マージのときに自動で流す：${auto ? "オン" : "オフ"}`);
+  await touchFlow(sb, ctx.id, ctx.repo);
+  return res.status(200).json({ ok: true });
+}
+
+/** インフラの「データベース」に出すもの（KAIZEN202612-060）。接続文字列は入れない */
+function dbViewOf(home: DbHome, targets: DbTarget[], parents: string[], isProd: (b: string) => boolean, vercelDbOf: (b: string) => EnvDb | null) {
+  return {
+    folder: home.folder,
+    targets: targets.map(t => ({
+      id: t.id, name: t.name, kind: t.kind, isProduction: t.isProduction, hasVars: t.varNames.length > 0,
+      registered: !!t.sql?.registered, confirmed: !!t.sql?.checkedAt, checkedAt: t.sql?.checkedAt ?? null, checkedBy: t.sql?.checkedBy ?? null,
+      usedBy: t.usedBy, sqlUsedBy: t.sqlUsedBy,
+    })),
+    envs: Object.fromEntries(parents.map(b => {
+      const s = home.envs[b];
+      // Vercel で「つなぐ DB」を選んでいる環境は、そちらに流す（sqlEnvOf と同じ決め方）
+      const v = isProd(b) ? null : vercelDbOf(b);
+      return [b, {
+        targetId: s ? s.targetId : isProd(b) ? home.legacyProdId : null, auto: s ? s.auto : null, saved: !!s,
+        viaVercel: v && (v.targetId || v.state !== "ready") ? { targetId: v.targetId, name: v.name, state: v.state, stale: v.stale } : null,
+      }];
+    })),
+  };
 }
 
 // ── マージと一緒に SQL を流す（KAIZEN202612-054） ──────────────
@@ -6125,7 +6206,7 @@ const sqlRepoOf = (sb: SupabaseClient, ctx: ProjectCtx, token: string) => loadSq
 async function sqlPlanView(sb: SupabaseClient, ctx: ProjectCtx, env: SqlEnv, heads: SqlHead[], plan: SqlPlanBody | null) {
   const tickets = await ticketsOfSql(sb, ctx, plan?.files ?? []);
   return {
-    base: env.base, isProd: env.isProd, sqlFirst: env.sqlFirst, reason: env.reason,
+    base: env.base, isProd: env.isProd, sqlFirst: env.sqlFirst, reason: env.reason, auto: env.auto,
     target: env.target ? { id: String(env.target.id), name: String(env.target.name), isProduction: !!env.target.is_production } : null,
     heads: Object.fromEntries(heads.filter(h => h.number).map(h => [h.number!, h.sha])),
     files: (plan?.files ?? []).map(f => ({ ...f, tickets: tickets.get(f.path) ?? [] })), changed: plan?.changed ?? [], done: plan?.done ?? [],
@@ -6179,10 +6260,10 @@ async function handleFlowSqlText(sb: SupabaseClient, caller: Caller, req: any, r
   const body = parseBody(req);
   const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { repo: body.repo });
   const path = String(body.path ?? ""), hash = String(body.hash ?? ""), sha = String(body.sha ?? "");
-  const link = await loadLink(sb, ctx.organizationId, ctx.repo);
-  if (!link?.sqlFolder || !SHA_RE.test(sha)) throw new HttpError(404, "SQL のファイルが見つかりません。");
+  const home = await loadDbHome(sb, ctx.organizationId, ctx.repo);
+  if (!home || !SHA_RE.test(sha)) throw new HttpError(404, "SQL のファイルが見つかりません。");
   const token = await installationToken(ctx.installationId);
-  const tree = (await listSqlFiles(gqlOf(token), ctx.repo, link.sqlFolder, [sha])).get(sha);
+  const tree = (await listSqlFiles(gqlOf(token), ctx.repo, home.folder, [sha])).get(sha);
   if (!hash || tree?.get(path) !== hash) throw new HttpError(404, "SQL のファイルが見つかりません。画面を読み直してください。");
   const text = (await readSqlTexts(gqlOf(token), repoGh(token, ctx.repo), ctx.repo, [hash])).get(hash) ?? null;
   if (text === null) throw new HttpError(409, "ファイルを読めないか、大きすぎるので、ここでは表示できません。GitHub で確かめてください。");
