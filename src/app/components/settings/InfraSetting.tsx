@@ -1,16 +1,19 @@
 // プロジェクトの設定の「インフラ」（KAIZEN202612-050）。
 // 環境（ブランチ管理の親のブランチ）ごとに動いている場所を選び、保存した場所に合う設定だけを出す。
-// GitHub から読み取った候補は、根拠と一緒に出すだけで、人が選ぶまで保存しない。
+// GitHub から読み取った候補が1つに決まる環境は、開いたときにサーバーが自動でセットして保存する（KAIZEN202612-059）。
+// 人が選んだ環境（未設定に戻した場合も含む）は、自動では上書きしない。
+// 環境ごとの「データベース」と、リポジトリごとの SQL のフォルダは、Vercel に接続していなくても出す（KAIZEN202612-060）。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
-import { EnvDbDialog } from "@/app/components/branches/EnvDbDialog";
-import { SmallBtn } from "@/app/components/branches/parts";
+import { EnvDbDialog, SqlFolderRow } from "@/app/components/branches/EnvDbDialog";
+import { Code, SmallBtn } from "@/app/components/branches/parts";
+import { SqlDoneDialog } from "@/app/components/branches/SqlDoneDialog";
 import { useEnvDbWatch } from "@/app/components/branches/useFlowState";
 import { useAuth } from "@/app/contexts/AuthContext";
-import type { FlowEnvDb } from "@/app/lib/githubFlow";
+import { saveSqlEnv, type FlowEnvDb } from "@/app/lib/githubFlow";
 import { fetchProjectRepos } from "@/app/lib/githubRepos";
-import { fetchInfra, saveEnvPlace, type InfraState } from "@/app/lib/infra";
+import { fetchInfra, saveEnvPlace, type InfraDbTarget, type InfraState } from "@/app/lib/infra";
 import { fetchVercelStatus, type VercelConnection } from "@/app/lib/vercel";
 import { InfraEnvRow } from "./InfraEnvRow";
 import { ErrorNote, OrgWideNote, PanelHead, ReadOnlyNote } from "./parts";
@@ -73,8 +76,11 @@ export function InfraSetting({ projectId, orgId, reposVersion, onDirtyChange, on
   </>;
 
   return <>
-    <PanelHead title="インフラ" desc="環境（ブランチ）ごとに、動いている場所を選びます。選んだ場所に合う設定が出ます"
-      save={canEdit ? "動いている場所は、選ぶとその場で保存します。URL とメモは、［保存する］を押すと保存します" : undefined} />
+    <PanelHead title="インフラ" desc="環境（ブランチ）ごとに、動いている場所を GitHub から読み取ってセットします。場所に合う設定が出ます"
+      save={canEdit ? "動いている場所は、選び直すとその場で保存します。URL とメモは、［保存する］を押すと保存します" : undefined} />
+    <p data-infra-about="" style={{ fontSize: 12.5, color: "#374151", lineHeight: 1.8, background: "#F9F8F6", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10, padding: "10px 14px", marginBottom: 14 }}>
+      マージするだけなら、この設定は要りません。設定すると、マージのときに SQL を自動で流す・環境がつなぐ DB を切り替える・レンタルサーバーにファイルを送る、ができます。
+    </p>
     {!canEdit && <ReadOnlyNote>インフラの設定を変えられるのは、オーナーと管理者だけです。</ReadOnlyNote>}
     {reposError && <ErrorNote>{reposError}</ErrorNote>}
     {!repos ? !reposError && <InlineLoading /> : !repos.length ? (
@@ -105,8 +111,10 @@ function RepoInfra({ projectId, orgId, repo, canEdit, version, connections, conn
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const turn = useRef(0);
-  /** つなぐ DB のモーダルを開いている環境。branch が null なら、接続先の登録・編集だけ */
-  const [dbOf, setDbOf] = useState<{ branch: string | null } | null>(null);
+  /** つなぐ DB のモーダルを開いている環境。branch が null なら、接続先の登録・編集だけ。register … その環境のための DB を登録する */
+  const [dbOf, setDbOf] = useState<{ branch: string | null; register?: { branch: string; isProd: boolean } } | null>(null);
+  /** どの SQL まで実行済みかを確かめている接続先（KAIZEN202612-060） */
+  const [sqlOf, setSqlOf] = useState<InfraDbTarget | null>(null);
   const [dirtyEnvs, setDirtyEnvs] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
@@ -159,7 +167,7 @@ function RepoInfra({ projectId, orgId, repo, canEdit, version, connections, conn
           {!infra.parents.length && <p style={{ fontSize: 12, color: "#6B6458", padding: "12px 0" }}>環境になるブランチ（dev・stg・main・production）が、GitHub にありません。</p>}
           {infra.hintsDenied && infra.parents.some(b => !infra.places[b].place) && (
             <p data-hints-denied="" style={{ fontSize: 12, color: "#92400E", paddingTop: 12, lineHeight: 1.7 }}>
-              GitHub の権限（Deployments: Read）が無いので、候補は出せません。動いている場所は、手で選べます。
+              GitHub の権限（Deployments: Read）が無いので、デプロイの記録から動いている場所を読み取れません。動いている場所は、手で選べます。
             </p>
           )}
           {infra.parents.map((b, i) => (
@@ -168,8 +176,16 @@ function RepoInfra({ projectId, orgId, repo, canEdit, version, connections, conn
               onUrls={next => setInfra(prev => prev && { ...prev, urls: next.urls, envUrls: next.envUrls })}
               onChooseDb={() => setDbOf({ branch: b })} onManageDbs={() => setDbOf({ branch: null })}
               onSqlProd={targetId => setInfra(prev => (prev?.vercel?.sqlProd ? { ...prev, vercel: { ...prev.vercel, sqlProd: { ...prev.vercel.sqlProd, targetId } } } : prev))}
+              onRegisterDb={() => setDbOf({ branch: null, register: { branch: b, isProd: b === infra.prod.branch || b === infra.prod.live } })} onConfirmDb={setSqlOf}
               onDirtyChange={v => setDirtyEnvs(m => (!!m[b] === v ? m : { ...m, [b]: v }))} />
           ))}
+          {infra.db && infra.parents.length > 0 && (
+            <div data-infra-sql-folder="" style={{ borderTop: "1px solid rgba(26,23,20,0.10)", padding: "12px 0" }}>
+              {canEdit
+                ? <SqlFolderRow projectId={projectId} repo={repo} folder={infra.db.folder} disabled={false} onSaved={() => void load()} />
+                : <p style={{ fontSize: 11.5, color: "#6B6458" }}>SQL のフォルダ：<Code>{infra.db.folder}</Code>（直下の .sql のファイル）</p>}
+            </div>
+          )}
           {onVercel.length > 0 && (
             <div style={{ borderTop: "1px solid rgba(26,23,20,0.10)", padding: "14px 0 10px" }}>
               <VercelLink orgId={orgId} infra={infra} connections={connections} connectionsError={connectionsError} envs={onVercel} onReload={onVercelChanged}
@@ -183,10 +199,15 @@ function RepoInfra({ projectId, orgId, repo, canEdit, version, connections, conn
           )}
         </>}
       </div>
-      {dbOf && infra?.vercel?.dbs && (
-        <EnvDbDialog projectId={projectId} repo={repo} branch={dbOf.branch}
+      {dbOf && infra && (infra.vercel?.dbs || infra.db) && (
+        <EnvDbDialog projectId={projectId} repo={repo} branch={dbOf.branch} kindReady={!!infra.db} register={dbOf.register}
           flow={{ parents: infra.parents, prod: infra.prod, vercel: infra.vercel, places: Object.fromEntries(infra.parents.map(b => [b, infra.places[b].place])) }}
+          onRegistered={async id => { if (dbOf.register) await saveSqlEnv({ projectId, repo, branch: dbOf.register.branch, targetId: id, auto: false }); }}
           onClose={() => setDbOf(null)} onChanged={applyDb} onTargetsChanged={() => void load()} />
+      )}
+      {sqlOf && (
+        <SqlDoneDialog projectId={projectId} repo={repo} targetId={sqlOf.id} name={sqlOf.name}
+          onClose={() => setSqlOf(null)} onSaved={() => { setSqlOf(null); void load(); }} />
       )}
     </div>
   );

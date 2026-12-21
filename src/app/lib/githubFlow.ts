@@ -1,6 +1,7 @@
 // dev・stg・main・production のブランチの流れ（ENHA2-061）のフロント側クライアント。
 // 計算はすべてサーバー（api/_lib/githubFlow.ts）で行い、ここは型と呼び出しだけを持つ。
 import { callGithub, type MergeSqlOpts } from "@/app/lib/github";
+import { trackDeploy, type GithubDeployTrack } from "@/app/lib/deployTracker";
 import type { Place } from "@/app/lib/infra";
 import type { VercelState } from "@/app/lib/vercel";
 
@@ -208,8 +209,10 @@ export function markSqlDone(p: FlowAt & { id: string; since: string; confirm: bo
   return callGithub<{ targets: FlowDbTarget[] }>("flow-sql-mark", { body: p });
 }
 /** 接続文字列で DB につながるかを確かめる。sqlUrl が空なら、登録してあるもの */
-export function checkDbSql(p: FlowAt & { id?: string; sqlUrl: string }) {
-  return callGithub<{ ok: true; notOwned: number }>("flow-sql-check", { body: p });
+/** kind … 選んだ DB の種類。接続文字列のホスト名と合わなければ、つながずに止める（KAIZEN202612-060） */
+export function checkDbSql(p: FlowAt & { id?: string; sqlUrl: string; kind?: DbKind }) {
+  /** relayStep … 中継役を通す接続先なら、確かめたあとの手順（KAIZEN202612-061） */
+  return callGithub<{ ok: true; notOwned: number; relayStep?: number }>("flow-sql-check", { body: p });
 }
 export function saveSqlFolder(p: FlowAt & { folder: string }) {
   return callGithub<{ sqlFolder: string; targets: FlowDbTarget[] }>("flow-sql-settings", { body: p });
@@ -218,6 +221,14 @@ export function saveSqlFolder(p: FlowAt & { folder: string }) {
 export function saveSqlProdTarget(p: FlowAt & { prodTargetId: string }) {
   return callGithub<{ prodTargetId: string | null }>("flow-sql-settings", { body: p });
 }
+/** 環境の、SQL を流す接続先（空なら選んでいない）と「マージのときに SQL を自動で流す」（KAIZEN202612-060） */
+export function saveSqlEnv(p: FlowAt & { branch: string; targetId: string; auto: boolean }) {
+  return callGithub<{ ok: true }>("flow-sql-settings", { body: p });
+}
+
+/** DB の種類（KAIZEN202612-060） */
+export type DbKind = "supabase" | "aws" | "other";
+export const DB_KIND_LABEL: Record<DbKind, string> = { supabase: "Supabase", aws: "AWS（RDS・Aurora）", other: "その他の PostgreSQL" };
 
 /** マージすると流れる SQL の1本 */
 export interface SqlPlanFile {
@@ -238,6 +249,8 @@ export interface SqlPlan {
   target: { id: string; name: string; isProduction: boolean } | null;
   /** 流す先が決まらない理由。あるときは自動で流せない */
   reason: { code: string; text: string } | null;
+  /** 環境の「マージのときに SQL を自動で流す」。前からの設定のままの環境は null（KAIZEN202612-060）。true なら、チェックを入れた状態から始める */
+  auto?: boolean | null;
   /** 一覧を作ったときの、PR の先頭のコミット */
   heads: Record<string, string>;
   files: SqlPlanFile[];
@@ -282,13 +295,44 @@ export interface FlowDbTarget {
   /** SQL を流すための接続文字列。準備（データベースの更新）がまだなら無い（KAIZEN202612-054） */
   sql?: { registered: boolean; checkedAt: string | null; checkedBy: string | null };
   id: string; name: string; isProduction: boolean; varNames: string[]; updatedBy: string | null; updatedAt: string; usedBy: string[];
+  /** インフラの「データベース」で、SQL を流す先に選んでいる環境／DB の種類（KAIZEN202612-060。準備がまだなら無い） */
+  sqlUsedBy?: string[]; kind?: DbKind | null;
+  /** 中継役の設定（KAIZEN202612-061）。直接つなぐなら null、準備がまだなら無い */
+  relay?: FlowRelay | null;
 }
+
+/** 中継役を通すときに入力する値（パスワードは別に送る） */
+export interface FlowRelayInput {
+  host: string; port: string; database: string; user: string;
+  region: string; vpcId: string; subnetIds: string; securityGroupId: string;
+}
+/**
+ * 中継役の設定（KAIZEN202612-061）。パスワードと秘密の値は返らない。
+ * step … 3 設定ファイルを作った／4 AWS で作成した／5 つながった。name … AWS の関数とスタックの名前
+ */
+export interface FlowRelay {
+  step: 3 | 4 | 5; name: string; url: string | null;
+  host: string; port: number; database: string; user: string;
+  region: string; vpcId: string; subnetIds: string[]; securityGroupId: string;
+}
+
 /** 登録した接続先の一覧・登録と編集・削除（オーナー・管理者だけ）。編集で value が空の変数は、登録してある値のまま */
 export function fetchDbTargets(p: FlowAt) {
-  return callGithub<{ targets: FlowDbTarget[]; sqlFolder?: string }>("flow-dbs", { body: p });
+  /** relayReady … 中継役を通す準備（データベースの更新）が済んでいるか（KAIZEN202612-061） */
+  return callGithub<{ targets: FlowDbTarget[]; sqlFolder?: string; relayReady?: boolean }>("flow-dbs", { body: p });
 }
-export function saveDbTarget(p: FlowAt & { id?: string; name: string; isProduction: boolean; vars: { name: string; value: string }[]; sqlUrl?: string; sqlRemove?: boolean }) {
+/** conn … つなぎ方（KAIZEN202612-061）。relay のときは relay と sqlPassword（空なら登録してあるもの）を送る */
+export function saveDbTarget(p: FlowAt & {
+  id?: string; name: string; isProduction: boolean; vars: { name: string; value: string }[]; sqlUrl?: string; sqlRemove?: boolean; kind?: DbKind;
+  conn?: "relay" | "direct"; relay?: FlowRelayInput; sqlPassword?: string;
+}) {
   return callGithub<{ id: string; targets: FlowDbTarget[] }>("flow-db-save", { body: p });
+}
+/** 中継役の手順（KAIZEN202612-061）。template … 設定ファイルを返す／created … AWS で作成した／url … 中継役の URL を保存する */
+export function relayStep(p: FlowAt & { id: string; action: "template"; }): Promise<{ fileName: string; name: string; text: string; relay: FlowRelay }>;
+export function relayStep(p: FlowAt & { id: string; action: "created" | "url"; url?: string }): Promise<{ relay: FlowRelay }>;
+export function relayStep(p: FlowAt & { id: string; action: string; url?: string }) {
+  return callGithub<any>("flow-db-relay", { body: p });
 }
 export function deleteDbTarget(p: FlowAt & { id: string }) {
   return callGithub<{ targets: FlowDbTarget[] }>("flow-db-delete", { body: p });
@@ -336,7 +380,12 @@ export function prepareFlowPull(p: FlowAt & { source: string; target: string; pu
 
 /** 用意したPR・止まっていたPRをマージする。コンフリクトなら ok: false で、直すPRが返る */
 export function mergeFlowPull(p: FlowAt & { number: number; reason?: string } & MergeSqlOpts) {
-  return callGithub<{ ok: true; number: number; checked?: boolean; already?: boolean; tickets?: FlowAdvanced[] } | ({ ok: false; conflict: true } & FlowConflict)>("flow-merge", { body: p });
+  return callGithub<{ ok: true; number: number; checked?: boolean; already?: boolean; tickets?: FlowAdvanced[]; deploy?: GithubDeployTrack } | ({ ok: false; conflict: true } & FlowConflict)>("flow-merge", { body: p })
+    .then(r => {
+      // 本番のブランチへのマージだけ、サーバーが deploy を添える（KAIZEN202612-058）
+      if (r.ok && r.deploy) trackDeploy({ projectId: p.projectId, ...r.deploy, label: `${r.deploy.branch} へのマージ（PR #${p.number}）` });
+      return r;
+    });
 }
 
 /** 止まっているPRを AI で直すための準備をする。もう直っていれば conflict: false */

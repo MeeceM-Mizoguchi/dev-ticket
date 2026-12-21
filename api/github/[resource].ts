@@ -52,10 +52,12 @@ import {
   markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
   saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, vercelProdOf, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
 } from "../_lib/githubFlow.js";
-import { guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
+import { autoSetPlaces, decidedByUser, guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, placesBase, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
 import * as server from "../_lib/serverDeploy.js";
-import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, releaseEnvDb, saveTarget, sqlUrlOf } from "../_lib/vercelDb.js";
-import { checkSqlUrl, runSqlText, SQL_RUN_MAX_MS, SqlConnError, type SqlOutcome } from "../_lib/sqlConn.js";
+import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, relayOf, relayReady, relayTemplateOf, releaseEnvDb, saveRelayStep, saveTarget, sqlReady, sqlUrlOf, type DbTarget, type EnvDb, type Place as DbPlace } from "../_lib/vercelDb.js";
+import { relayCheck, relayNameOf, relayRun } from "../_lib/sqlRelay.js";
+import { checkSqlUrl, kindProblem, parseDbKind, parseSqlUrl, runSqlText, SQL_RUN_MAX_MS, SqlConnError, type SqlOutcome } from "../_lib/sqlConn.js";
+import { loadDbHome, saveSqlEnv, type DbHome } from "../_lib/dbSettings.js";
 import { addedInfo, inAddedOrder, listSqlFiles, parseSqlFolder, readSqlTexts, type AddedInfo, type Gql } from "../_lib/sqlFiles.js";
 import { loadSqlRepo, sqlDiffOf, sqlEnvOf, sqlPlanOf, type SqlEnv, type SqlHead, type SqlPlanBody, type SqlRepo } from "../_lib/sqlPlan.js";
 import { claimRun, findSqlTarget, loadRuns, markRuns, saveSqlFolder, saveSqlProdTarget } from "../_lib/sqlRuns.js";
@@ -200,18 +202,33 @@ async function installationToken(installationId: string): Promise<string> {
   // 残り5分を切ったら取り直す
   if (hit && hit.expiresAt - Date.now() > 5 * 60_000) return hit.token;
 
-  const res = await fetch(`${GITHUB_API}/app/installations/${installationId}/access_tokens`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${appJwt()}`,
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": UA,
-    },
-  });
+  // 失敗の理由を種類ごとに分けて投げる（KAIZEN202612-057）。
+  // 「接続が解除されている」と記録してよいのは、GitHub が外されている・止められていると答えたときだけ。
+  // 鍵が読めない（App の設定の誤り）は、再接続では直らないので別の種類にする
+  let jwt: string;
+  try {
+    jwt = appJwt();
+  } catch (e) {
+    throw new InstallationTokenError(500, String((e as Error)?.message ?? e), "auth");
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${GITHUB_API}/app/installations/${installationId}/access_tokens`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${jwt}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": UA,
+      },
+    });
+  } catch {
+    throw new InstallationTokenError(502, "installation token の取得で GitHub につながりませんでした", "transient");
+  }
   if (!res.ok) {
-    const body = await res.text();
-    throw new GithubError(res.status, `installation token の取得に失敗しました: ${body.slice(0, 200)}`);
+    const body = await res.text().catch(() => "");
+    throw new InstallationTokenError(res.status, `installation token の取得に失敗しました: ${body.slice(0, 200)}`,
+      tokenFailureReason(res.status, body));
   }
   const json = await res.json() as { token: string; expires_at: string };
   tokenCache.set(installationId, { token: json.token, expiresAt: new Date(json.expires_at).getTime() });
@@ -221,6 +238,46 @@ async function installationToken(installationId: string): Promise<string> {
 class GithubError extends Error {
   status: number;
   constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
+/**
+ * 接続（インストール）が使えなかった理由（KAIZEN202612-057）。
+ *   gone      … GitHub から App が外されている（404）
+ *   suspended … GitHub 側で App が止められている（403 suspended）
+ *   auth      … Dev Ticket の App 自身の認証が通らない（401・鍵が読めない）。再接続では直らない
+ *   transient … 通信の失敗・GitHub の 5xx・回数制限など。時間をおけば直る
+ * revoked_at を書き込むのは gone と suspended のときだけ。
+ */
+type InstallFailure = "gone" | "suspended" | "auth" | "transient";
+
+class InstallationTokenError extends GithubError {
+  reason: InstallFailure;
+  constructor(status: number, message: string, reason: InstallFailure) { super(status, message); this.reason = reason; }
+}
+
+function tokenFailureReason(status: number, body: string): InstallFailure {
+  if (status === 404) return "gone";
+  if (status === 401) return "auth";
+  if (status === 403 && /suspend/i.test(body)) return "suspended";
+  return "transient";
+}
+
+/** 接続の確認で起きた失敗の種類。トークン以外の失敗は、止められている場合を除いて一時的とみなす */
+function installFailureReason(e: unknown): InstallFailure {
+  if (e instanceof InstallationTokenError) return e.reason;
+  if (e instanceof GithubError && e.status === 403 && /suspend/i.test(e.message)) return "suspended";
+  return "transient";
+}
+
+const NOT_CONNECTED = "GitHubとの接続が解除されています。管理者に再接続を依頼してください。";
+
+function installFailureMessage(reason: InstallFailure): string {
+  switch (reason) {
+    case "gone": return NOT_CONNECTED;
+    case "suspended": return "GitHub 側で Dev Ticket の GitHub App が止められています。管理者に再接続を依頼してください。";
+    case "auth": return "Dev Ticket の GitHub App の認証が通りませんでした。再接続では直りません。Dev Ticket の GitHub App の設定（App ID と秘密鍵）を、システムの管理者に確かめてもらってください。";
+    default: return "GitHub につながりませんでした。時間をおいて、もう一度お試しください。";
+  }
 }
 
 async function gh(token: string, path: string, init?: { method?: string; body?: unknown }) {
@@ -243,10 +300,15 @@ async function gh(token: string, path: string, init?: { method?: string; body?: 
 
 /** GitHub の英語メッセージをそのまま出さない（docs/github-integration-design.md 8-7） */
 function jaMessage(e: unknown): { status: number; message: string } {
+  // 接続のトークンが取れなかったときは、理由の種類ごとに文を分ける（KAIZEN202612-057）。
+  // 再接続の案内は、本当に外れている・止められているときだけ
+  if (e instanceof InstallationTokenError) {
+    return { status: 502, message: installFailureMessage(e.reason) };
+  }
   if (e instanceof GithubError) {
     const raw = (e.message || "").toLowerCase();
     if (e.status === 401 || e.status === 404) {
-      if (raw.includes("installation")) {
+      if (e.status === 404 && raw.includes("installation")) {
         return { status: 502, message: "GitHubとの接続が解除されています。管理者に再接続を依頼してください。" };
       }
       return { status: 502, message: "リポジトリにアクセスできません。GitHub側で Dev Ticket の許可対象から外れた可能性があります。" };
@@ -1047,7 +1109,62 @@ function repoOwner(repo: string | null | undefined): string {
   return String(repo ?? "").split("/")[0].trim().toLowerCase();
 }
 
-const NOT_CONNECTED = "GitHubとの接続が解除されています。管理者に再接続を依頼してください。";
+/**
+ * revoked_at が入った接続を、GitHub に確かめ直す（KAIZEN202612-057）。
+ *
+ * 一時的な失敗で revoked_at が書かれると、実際はつながっていても全操作が止まっていた。
+ * トークンが取れれば revoked_at を消して null（使える）を返し、取れなければ失敗の種類を返す。
+ * 同じ接続の確かめ直しは短い間まとめ、失敗を繰り返して GitHub へ何度も送らない。
+ */
+const RECHECK_TTL_MS = 60_000;
+const recheckMemo = new Map<string, { at: number; result: Promise<InstallFailure | null> }>();
+
+async function recheckInstallation(sb: SupabaseClient, orgId: string | null, row: InstallationRow): Promise<InstallFailure | null> {
+  const key = `${orgId ?? ""}|${row.installation_id}`;
+  const hit = recheckMemo.get(key);
+  if (hit && Date.now() - hit.at < RECHECK_TTL_MS) return hit.result;
+  const result = (async (): Promise<InstallFailure | null> => {
+    try {
+      await installationToken(row.installation_id);
+    } catch (e) {
+      return installFailureReason(e);
+    }
+    await sb.from("github_installations").update({ revoked_at: null })
+      .eq("organization_id", String(orgId ?? "")).eq("installation_id", row.installation_id);
+    row.revoked_at = null;
+    return null;
+  })();
+  recheckMemo.set(key, { at: Date.now(), result });
+  return result;
+}
+
+/** 確かめ直しに失敗したときのエラー。外れている・止められているときだけ再接続を案内する */
+function installFailureError(reason: InstallFailure): HttpError {
+  return new HttpError(reason === "gone" || reason === "suspended" ? 409 : 502, installFailureMessage(reason));
+}
+
+/**
+ * 組織の接続のうち、使えるもの（BRU14-014・KAIZEN202612-057）。
+ * revoked_at が入った接続は GitHub に確かめ直し、つながっていれば使える側に戻す。
+ * 1つも使えないときは、失敗の種類に合ったエラーを投げる。
+ */
+async function usableInstallations(sb: SupabaseClient, orgId: string | null): Promise<InstallationRow[]> {
+  const rows = await listInstallations(sb, orgId);
+  if (!rows.length) throw new HttpError(409, NOT_CONNECTED);
+  const failures: InstallFailure[] = [];
+  const checked = await Promise.all(rows.map(async r => {
+    if (!r.revoked_at) return true;
+    const failure = await recheckInstallation(sb, orgId, r);
+    if (failure) failures.push(failure);
+    return !failure;
+  }));
+  const usable = rows.filter((_, i) => checked[i]);
+  if (!usable.length) {
+    // 一時的な失敗・App の認証エラーが混ざっていれば、そちらを出す（再接続では直らないため）
+    throw installFailureError(failures.find(f => f === "transient") ?? failures.find(f => f === "auth") ?? failures[0] ?? "gone");
+  }
+  return usable;
+}
 
 /**
  * そのリポジトリを扱えるインストールを選ぶ。
@@ -1055,22 +1172,34 @@ const NOT_CONNECTED = "GitHubとの接続が解除されています。管理者
  * GitHub App のインストールはアカウント単位で、アクセスできるのは
  * そのアカウントが所有するリポジトリだけ。したがって owner 名で一意に決まる。
  * repo を渡さない呼び出し（組織全体に対する処理）は最初に接続したものを使う。
+ *
+ * 選んだ接続に revoked_at が入っていれば、その接続だけを GitHub に確かめ直す（KAIZEN202612-057）。
+ * 接続が正常なとき（revoked_at が空）は、GitHub へは問い合わせない。
  */
 async function getInstallationId(sb: SupabaseClient, orgId: string | null, repo?: string | null): Promise<string> {
-  const live = (await listInstallations(sb, orgId)).filter(r => !r.revoked_at);
-  if (!live.length) throw new HttpError(409, NOT_CONNECTED);
-
+  const rows = await listInstallations(sb, orgId);
+  const live = rows.filter(r => !r.revoked_at);
   const owner = repoOwner(repo);
-  if (!owner) return live[0].installation_id;
 
-  const hit = live.find(r => String(r.account_login ?? "").toLowerCase() === owner);
-  if (hit) return hit.installation_id;
+  let pick: InstallationRow | undefined;
+  if (!owner) {
+    pick = live[0] ?? rows[0];
+  } else {
+    pick = rows.find(r => String(r.account_login ?? "").toLowerCase() === owner);
+    // GitHub 側でアカウント名が変わった直後などは owner が一致しない。
+    // 接続が1つしか無ければ選びようがないので、従来どおりそれを使う。
+    if (!pick && live.length === 1) pick = live[0];
+    if (!pick && !live.length && rows.length === 1) pick = rows[0];
+  }
+  if (!pick) {
+    if (!live.length) throw new HttpError(409, NOT_CONNECTED);
+    throw new HttpError(409, `${repo} を扱えるGitHubアカウント（${owner}）が接続されていません。プロジェクトの「設定」の「GitHub」から ${owner} を追加してください。`);
+  }
+  if (!pick.revoked_at) return pick.installation_id;
 
-  // GitHub 側でアカウント名が変わった直後などは owner が一致しない。
-  // 接続が1つしか無ければ選びようがないので、従来どおりそれを使う。
-  if (live.length === 1) return live[0].installation_id;
-
-  throw new HttpError(409, `${repo} を扱えるGitHubアカウント（${owner}）が接続されていません。プロジェクトの「設定」の「GitHub」から ${owner} を追加してください。`);
+  const failure = await recheckInstallation(sb, orgId, pick);
+  if (failure) throw installFailureError(failure);
+  return pick.installation_id;
 }
 
 /** 1つのリポジトリに向けた GitHub の呼び出し（api/_lib/githubFlow.ts に渡す形） */
@@ -2050,6 +2179,135 @@ async function handleDeployCheck(sb: SupabaseClient, caller: Caller, req: any, r
   return res.status(200).json({ deploy: mapDeployRow(stored ? row : evalToRow(ev), await withProdBranch(sb, project)), level: ctx.level });
 }
 
+// ── 本番へマージしたあとのデプロイの進み具合（KAIZEN202612-058） ─────────────
+//
+// マージした人の画面にだけ出すモーダルが、出している間だけ5秒おきに呼ぶ。
+// 見るのは GitHub に届いたデプロイの記録（Vercel などが書く Deployments）だけで、
+// ％は返さない（Vercel からは届かない）。画面は、開始の時刻と目安の秒数から％の目安を作る。
+
+/** 過去の記録が無いときの目安の秒数 */
+const DEPLOY_EXPECT_DEFAULT_SEC = 120;
+/** 目安の秒数は、同じリポジトリ・環境なら10分使い回す（モーダルを開くたびに GitHub へ何度も聞かない） */
+const DEPLOY_EXPECT_TTL_MS = 10 * 60_000;
+const deployExpectCache = new Map<string, { sec: number; at: number }>();
+
+/** Dev Ticket 自身のリポジトリ（Vercel が渡すときだけ分かる）。分からなければ null */
+function selfRepo(): string | null {
+  const owner = (process.env.VERCEL_GIT_REPO_OWNER || "").trim();
+  const slug = (process.env.VERCEL_GIT_REPO_SLUG || "").trim();
+  return owner && slug ? `${owner}/${slug}`.toLowerCase() : null;
+}
+
+/** そのコミットのデプロイの記録のうち、追うもの。本番の環境を優先し、無ければ一番新しいもの */
+function pickDeployment(list: any[]): any | null {
+  if (!list.length) return null;
+  return list.find(d => /prod/i.test(String(d?.environment ?? ""))) ?? list[0];
+}
+
+interface DeployProgressView {
+  /** running … 開始前・組み立て中／success … 公開完了／failure … 失敗／canceled … 取り消された */
+  state: "running" | "success" | "failure" | "canceled";
+  environment: string;
+  /** デプロイの記録ができた時刻（組み立ての工程の始まり） */
+  createdAt: string | null;
+  finishedAt: string | null;
+  /** デプロイの記録（ログ）を開く URL */
+  logUrl: string | null;
+  description: string;
+}
+
+async function deploymentView(token: string, repo: string, d: any): Promise<DeployProgressView> {
+  const sts = await gh(token, `/repos/${repo}/deployments/${d?.id}/statuses?per_page=10`).catch(() => null);
+  const list = (Array.isArray(sts) ? sts : []) as any[];
+  const latest = list[0] ?? null;
+  const raw = String(latest?.state ?? "");
+  const description = String(latest?.description ?? "").slice(0, 200);
+  let state: DeployProgressView["state"];
+  if (!latest || raw === "queued" || raw === "pending" || raw === "in_progress") state = "running";
+  else if (raw === "success") state = "success";
+  // inactive … あとのデプロイに置き換わった。成功してから置き換わったのか、途中で止められたのかを分ける
+  else if (raw === "inactive") state = list.some(s => s?.state === "success") ? "success" : "canceled";
+  // 続けてマージしたときは、前のデプロイが途中で取り消される。失敗とは分ける
+  else state = /cancel/i.test(description) ? "canceled" : "failure";
+  return {
+    state,
+    environment: String(d?.environment ?? ""),
+    createdAt: (d?.created_at as string) ?? null,
+    finishedAt: state === "running" ? null : (latest?.created_at as string) ?? null,
+    logUrl: (latest?.log_url as string) || (latest?.target_url as string) || null,
+    description,
+  };
+}
+
+/** 直近の成功した本番デプロイの所要時間（秒）の中央値。記録が無ければ 120 秒 */
+async function expectedDeploySec(token: string, repo: string, environment: string): Promise<number> {
+  const key = `${repo.toLowerCase()}|${environment}`;
+  const hit = deployExpectCache.get(key);
+  if (hit && Date.now() - hit.at < DEPLOY_EXPECT_TTL_MS) return hit.sec;
+  const env = environment ? `&environment=${encodeURIComponent(environment)}` : "";
+  const ds = await gh(token, `/repos/${repo}/deployments?per_page=10${env}`).catch(() => null);
+  const list = (Array.isArray(ds) ? ds : []) as any[];
+  const secs = (await Promise.all(list.slice(0, 8).map(async d => {
+    const sts = await gh(token, `/repos/${repo}/deployments/${d?.id}/statuses?per_page=10`).catch(() => null);
+    const ok = (Array.isArray(sts) ? sts : []).find((s: any) => s?.state === "success");
+    if (!ok?.created_at || !d?.created_at) return null;
+    const sec = (new Date(ok.created_at).getTime() - new Date(d.created_at).getTime()) / 1000;
+    return sec >= 10 && sec <= 1800 ? sec : null;
+  }))).filter((s): s is number => s != null).sort((a, b) => a - b);
+  const sec = secs.length ? Math.round(secs[Math.floor(secs.length / 2)]) : DEPLOY_EXPECT_DEFAULT_SEC;
+  deployExpectCache.set(key, { sec, at: Date.now() });
+  return sec;
+}
+
+async function handleDeployProgress(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const sha = String(req.query?.sha ?? "").trim();
+  if (!SHA_RE.test(sha)) throw new HttpError(400, "コミットの指定が不正です。");
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
+  const self = selfRepo() ? selfRepo() === ctx.repo.toLowerCase() : null;
+  const wantEstimate = req.query?.estimate === "1" || req.query?.estimate === 1;
+  const token = await installationToken(ctx.installationId);
+
+  let list: any[];
+  try {
+    const json = await gh(token, `/repos/${ctx.repo}/deployments?sha=${sha}&per_page=10`);
+    list = Array.isArray(json) ? json : [];
+  } catch (e) {
+    // Deployments: Read の権限が無い。待ち続けずに、その旨を画面へ返す
+    if (e instanceof GithubError && e.status === 403 && !/rate limit/i.test(e.message)) {
+      return res.status(200).json({ permission: false, found: false, self });
+    }
+    throw e;
+  }
+
+  const pick = pickDeployment(list);
+  if (!pick) {
+    return res.status(200).json({
+      permission: true, found: false, self,
+      ...(wantEstimate ? { expectedSec: await expectedDeploySec(token, ctx.repo, "Production") } : {}),
+    });
+  }
+
+  let view = await deploymentView(token, ctx.repo, pick);
+  let followedSha: string | null = null;
+  if (view.state === "canceled") {
+    // 続けてマージして、このデプロイが取り消された。同じ環境のあとのデプロイを追う
+    const env = view.environment ? `&environment=${encodeURIComponent(view.environment)}` : "";
+    const later = await gh(token, `/repos/${ctx.repo}/deployments?per_page=5${env}`).catch(() => null);
+    const next = ((Array.isArray(later) ? later : []) as any[])
+      .find(d => String(d?.sha ?? "") !== sha && String(d?.created_at ?? "") > String(pick?.created_at ?? ""));
+    if (next) {
+      view = await deploymentView(token, ctx.repo, next);
+      followedSha = String(next.sha);
+    }
+  }
+
+  return res.status(200).json({
+    permission: true, found: true, self, ...view,
+    ...(followedSha ? { followedSha } : {}),
+    ...(wantEstimate ? { expectedSec: await expectedDeploySec(token, ctx.repo, view.environment) } : {}),
+  });
+}
+
 /**
  * プロジェクトの設定の「GitHub」に出す診断。「未保護」「反映確認 未設定」「遅延中」を見せる。
  * projectId を渡すと、そのプロジェクトだけを見る（渡さなければ組織のプロジェクトを横に並べる）。
@@ -2089,7 +2347,8 @@ async function handleDeployOverview(sb: SupabaseClient, caller: Caller, req: any
 
   // ブランチ保護は GitHub を叩かないと分からない。接続が無ければ判定不能のまま返す。
   // 複数アカウントを接続できるので、リポジトリの owner ごとにトークンを使い分ける
-  const live = (await listInstallations(sb, orgId)).filter(r => !r.revoked_at);
+  // revoked_at が入った接続は確かめ直してから使う（KAIZEN202612-057）。1つも使えなければ判定不能のまま返す
+  const live = await usableInstallations(sb, orgId).catch(() => [] as InstallationRow[]);
   const tokenByOwner = new Map<string, string>();
   for (const inst of live) {
     try {
@@ -2233,6 +2492,7 @@ export default async function handler(req: any, res: any) {
       case "flow-db-save":   return await handleFlowDbs(sb, caller, req, res, "save");
       case "flow-db-delete": return await handleFlowDbs(sb, caller, req, res, "delete");
       case "flow-sql-check": return await handleFlowSqlCheck(sb, caller, req, res);
+      case "flow-db-relay":  return await handleFlowDbRelay(sb, caller, req, res);
       case "flow-sql-files": return await handleFlowSqlFiles(sb, caller, req, res);
       case "flow-sql-mark":  return await handleFlowSqlMark(sb, caller, req, res);
       case "flow-sql-settings": return await handleFlowSqlSettings(sb, caller, req, res);
@@ -2256,6 +2516,7 @@ export default async function handler(req: any, res: any) {
       case "ticket-branches": return await handleTicketBranches(sb, caller, req, res);
       case "deploy-status":   return await handleDeployStatus(sb, caller, req, res);
       case "deploy-check":    return await handleDeployCheck(sb, caller, req, res);
+      case "deploy-progress": return await handleDeployProgress(sb, caller, req, res);
       case "deploy-overview": return await handleDeployOverview(sb, caller, req, res);
       case "links":    return await handleLinks(sb, caller, req, res);
       // 取り消しの効かない3つだけは「実行中」を残す。閉じて開き直したときに
@@ -3249,6 +3510,8 @@ async function handleStatus(sb: SupabaseClient, caller: Caller, req: any, res: a
   const installations = await Promise.all(rows.map(async row => {
     let repoCount: number | null = null;
     let revoked = !!row.revoked_at;
+    /** 一時的な失敗・App の認証エラーで確かめられなかったときの理由（解除とは記録しない） */
+    let checkError: string | null = null;
     try {
       const token = await installationToken(row.installation_id);
       const repos = await gh(token, "/installation/repositories?per_page=1");
@@ -3258,11 +3521,19 @@ async function handleStatus(sb: SupabaseClient, caller: Caller, req: any, res: a
           .eq("organization_id", orgId).eq("installation_id", row.installation_id);
         revoked = false;
       }
-    } catch {
-      revoked = true;
-      if (!row.revoked_at) {
-        await sb.from("github_installations").update({ revoked_at: new Date().toISOString() })
-          .eq("organization_id", orgId).eq("installation_id", row.installation_id);
+    } catch (e) {
+      // 「解除」と記録するのは、GitHub が外されている・止められていると答えたときだけ（KAIZEN202612-057）。
+      // 通信の失敗・5xx・回数制限・App の認証エラーで書き込むと、つながっていても全操作が止まる
+      const reason = installFailureReason(e);
+      if (reason === "gone" || reason === "suspended") {
+        revoked = true;
+        if (!row.revoked_at) {
+          await sb.from("github_installations").update({ revoked_at: new Date().toISOString() })
+            .eq("organization_id", orgId).eq("installation_id", row.installation_id);
+        }
+      } else {
+        revoked = false;
+        checkError = installFailureMessage(reason);
       }
     }
     return {
@@ -3274,6 +3545,7 @@ async function handleStatus(sb: SupabaseClient, caller: Caller, req: any, res: a
       connectedByName: row.connected_by ? (byUser.get(String(row.connected_by)) ?? null) : null,
       repoCount,
       revoked,
+      checkError,
       manageUrl: installationManageUrl(row),
     };
   }));
@@ -3463,8 +3735,8 @@ async function handleDisconnect(sb: SupabaseClient, caller: Caller, req: any, re
  * 全部落として空を返すと「リポジトリが1件も無い」と誤読されるため。
  */
 async function handleRepos(sb: SupabaseClient, caller: Caller, req: any, res: any) {
-  const live = (await listInstallations(sb, targetOrgId(caller, req))).filter(r => !r.revoked_at);
-  if (!live.length) throw new HttpError(409, NOT_CONNECTED);
+  // revoked_at が入った接続は確かめ直してから使う。1つも使えなければ理由に合ったエラーになる（KAIZEN202612-057）
+  const live = await usableInstallations(sb, targetOrgId(caller, req));
 
   const out: { fullName: string; defaultBranch: string; private: boolean; accountLogin: string }[] = [];
   const seen = new Set<string>();
@@ -5071,6 +5343,20 @@ async function handleMerge(sb: SupabaseClient, caller: Caller, req: any, res: an
 }
 
 /**
+ * 本番のブランチへのマージなら、デプロイの進み具合を追うためのコミットを返す（KAIZEN202612-058）。
+ * 本番のブランチは、控えてある名前（ENHA2-061）か、無ければリポジトリの既定のブランチ。
+ * dev・stg などへのマージでは null（画面はモーダルを出さない）。
+ */
+async function deployTrackOf(
+  sb: SupabaseClient, ctx: ProjectCtx, base: string, sha: string | null,
+): Promise<{ sha: string; branch: string; repo: string } | null> {
+  if (!sha || !base) return null;
+  const saved = await savedProdBranches(sb, [ctx.id]).catch(() => new Map<string, string>());
+  const prod = saved.get(`${ctx.id}|${ctx.repo.toLowerCase()}`) ?? ctx.defaultBranch;
+  return prod && base === prod ? { sha, branch: base, repo: ctx.repo } : null;
+}
+
+/**
  * 1件のマージの本体。画面からの merge と、APIキーからの ticket-merge（BRU21-001）で共用する。
  * マージ前の確認（権限・衝突・CI・層A）で止めるときは HttpError を投げ、
  * GitHub 側の失敗は status と本文で返す（従来の handleMerge と同じ）。
@@ -5144,7 +5430,8 @@ async function mergePull(
     const tickets = await afterFlowMerges(sb, token, ctx, ctx.repo, [number], { actor: caller.name, closeInSimple: opts?.closeInSimple });
     // マージした直後に「リリース待ち → リリース済み」を反映する
     await syncReleasesNow(sb, ctx.id);
-    return { status: 200, body: { ok: true, sha: result?.sha ?? null, ...(tickets.length ? { tickets } : {}) } };
+    const deploy = await deployTrackOf(sb, ctx, String(p?.base?.ref ?? ""), result?.sha ?? null);
+    return { status: 200, body: { ok: true, sha: result?.sha ?? null, ...(tickets.length ? { tickets } : {}), ...(deploy ? { deploy } : {}) } };
   } catch (e) {
     const block = await explainForbidden(ctx.installationId, "merge", e);
     const m = jaMessage(e);
@@ -5442,8 +5729,12 @@ async function handleFlowUrl(sb: SupabaseClient, caller: Caller, req: any, res: 
  * プロジェクトの設定の「インフラ」に出す、環境ごとの場所・メモ・URL と、GitHub から読み取った候補（KAIZEN202612-050）。
  * SQL（add_infra_places_KAIZEN202612-050.sql）を当てる前は { ready: false }。画面は今までの Vercel 連携の設定を出す。
  * inherited  … まだ1度も選んでおらず、前からある Vercel の結びつけから「Vercel」としている
- * hints      … まだ選んでいない環境の候補と根拠。保存はしない
+ * hints      … 自動でセットできなかった環境の候補と根拠（保存はしない）
+ * 候補が1つに決まる環境は、開いたときに自動でセットして保存する（KAIZEN202612-059）。開いた人の権限は問わない。
+ * 人が選んだ環境（未設定に戻した場合も含む）は、自動では上書きしない
  * sharedWith … 同じリポジトリを使うほかのプロジェクト（オーナー・管理者にだけ返す）
+ * db         … インフラの「データベース」。環境ごとの SQL を流す DB・自動で流す、登録した接続先、SQL のフォルダ（KAIZEN202612-060）。
+ *              Vercel に接続していなくても返す。SQL（add_db_settings_KAIZEN202612-060.sql）を当てる前は null
  */
 async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { installation: false, repo: req.query?.repo });
@@ -5455,19 +5746,36 @@ async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, re
   const [topo, envUrls, link] = await Promise.all([
     readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), loadEnvUrls(sb, ctx.id, ctx.repo), loadLink(sb, ctx.organizationId, ctx.repo),
   ]);
-  const current = Object.fromEntries(topo.parents.map(b => [b, placeOf(places, link, b)])) as EnvPlaces;
+  const before = Object.fromEntries(topo.parents.map(b => [b, placeOf(places, link, b)])) as EnvPlaces;
   const isOrgAdmin = caller.role === "owner" || caller.role === "admin";
   const [prod, readUrls, dbs, guess, sharedWith] = await Promise.all([
     prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { parents: topo.heads }),
     link ? vercelUrls(sb, link, topo.parents) : {}, link ? loadEnvDbs(sb, link) : null,
-    guessPlaces(f, topo.heads, topo.parents.filter(b => !current[b].place)),
+    // 人が未設定に戻した環境は調べない（自動ではセットしないため）
+    guessPlaces(f, topo.heads, topo.parents.filter(b => !before[b].place && !decidedByUser(places, b))),
     isOrgAdmin ? otherProjectsOf(sb, ctx) : [],
   ]);
-  const autoUrls = withoutElsewhere(readUrls, places);
+  // 候補が1つに決まった環境は、その場で保存する。Vercel の設定は変えず、デプロイもしない
+  const auto = Object.keys(guess.hints).length
+    ? await autoSetPlaces(sb, ctx.id, ctx.repo, topo.parents, link, guess.hints).catch(e => { console.error("[flow-places] auto", (e as Error)?.message); return null; })
+    : null;
+  for (const b of auto?.set ?? []) {
+    await writeLog(sb, ctx, caller, "update_env_place", 0, "ok", `${b}：未設定 → ${PLACE_LABEL[guess.hints[b].place]}（GitHub から読み取って自動でセット）`);
+  }
+  const after = auto?.places ?? places;
+  const current = Object.fromEntries(topo.parents.map(b => [b, placeOf(after, link, b)])) as EnvPlaces;
+  const autoUrls = withoutElsewhere(readUrls, after);
   const sqlTargets = link?.sqlFolder !== undefined ? (await listTargets(sb, link!)).filter(t => t.isProduction) : null;
+  // インフラの「データベース」（KAIZEN202612-060）。新しい表と SQL の表が無ければ null（今までどおり、Vercel の欄だけを出す）
+  const home = await sqlReady(sb) ? await loadDbHome(sb, ctx.organizationId, ctx.repo, link).catch(e => { console.error("[flow-places] db", (e as Error)?.message); return null; }) : null;
+  const prodOf = (b: string) => b === (prod.branch ?? (topo.parents.includes(defaultBranch) ? defaultBranch : null)) || b === prod.live;
+  const db = home?.ready
+    ? dbViewOf(home, await listTargets(sb, home.place), topo.parents, prodOf, b => (link && current[b]?.place === "vercel" ? dbs?.[b] ?? null : null))
+    : null;
   return res.status(200).json({
-    ready: true, repo: ctx.repo, parents: topo.parents, places: current, inherited: !places.saved && !!link?.beforePlaces,
-    hints: guess.hints, hintsDenied: guess.denied,
+    db,
+    ready: true, repo: ctx.repo, parents: topo.parents, places: current, inherited: !after.saved && !!link?.beforePlaces,
+    hints: Object.fromEntries(Object.entries(guess.hints).filter(([b]) => !current[b]?.place)), hintsDenied: guess.denied,
     prod: { branch: prod.branch, help: null, live: prod.live, pending: prod.pending },
     urls: { ...prod.urls, ...autoUrls, ...envUrls }, envUrls,
     vercel: link && {
@@ -5521,8 +5829,13 @@ async function handleFlowPlace(sb: SupabaseClient, caller: Caller, req: any, res
     throw new HttpError(409, "ほかの人がこの環境の設定を変えました。画面を読み直してから、もう一度お試しください。");
   }
   // 1度も設定していなければ、今の見え方（前からある Vercel の結びつけ）をほかの環境の分も一緒に書く
-  const base = places.saved ?? Object.fromEntries(topo.parents.map(b => [b, placeOf(places, link, b)]).filter(([, v]) => (v as EnvPlaces[string]).place));
-  const next: EnvPlaces = { ...base, [branch]: { place, memo } };
+  const base = placesBase(places, link, topo.parents);
+  // 場所を変えたら「人が選んだ」印を付ける（未設定に戻したときも。次に開いたときに自動でセットし直さない。KAIZEN202612-059）。
+  // メモだけを変えたときは、自動でセットした印と根拠をそのまま残す
+  const next: EnvPlaces = {
+    ...base,
+    [branch]: now.place === place ? { ...base[branch], place, memo } : { place, memo, by: "user", at: new Date().toISOString() },
+  };
   const { error } = await sb.from("github_flow_repos").upsert(
     { project_id: ctx.id, repo: ctx.repo, env_places: next, changed_at: new Date().toISOString() }, { onConflict: "project_id,repo" });
   if (error) throw new Error(error.message);
@@ -5600,6 +5913,24 @@ async function handleServer(sb: SupabaseClient, caller: Caller, resource: string
 
 const NOT_LINKED = "このリポジトリは、Vercel のプロジェクトに結びつけていません。プロジェクトの「設定」の「インフラ」で結びつけてください。";
 
+/**
+ * DB の接続先・SQL の設定を置く場所（KAIZEN202612-060）。新しい表があれば、Vercel に接続していなくても使える。
+ * home … SQL を流す設定（SQL の列・表がまだ無ければ null。接続先の登録だけはできる）
+ */
+async function requireDbPlace(sb: SupabaseClient, ctx: ProjectCtx): Promise<{ place: DbPlace; home: DbHome | null; link: VercelLink | null }> {
+  const link = await loadLink(sb, ctx.organizationId, ctx.repo);
+  const home = await loadDbHome(sb, ctx.organizationId, ctx.repo, link);
+  if (home) return { place: home.place, home, link };
+  if (link) return { place: link, home: null, link };
+  throw new HttpError(409, NOT_LINKED);
+}
+async function requireDbHome(sb: SupabaseClient, ctx: ProjectCtx): Promise<DbHome> {
+  const { home } = await requireDbPlace(sb, ctx);
+  await needSql(sb);
+  if (!home) throw new HttpError(409, NOT_LINKED);
+  return home;
+}
+
 /** 使える Vercel のつなぎ先。無ければ理由を付けて止める */
 async function requireLink(sb: SupabaseClient, ctx: ProjectCtx): Promise<VercelLink> {
   const link = await loadLink(sb, ctx.organizationId, ctx.repo);
@@ -5642,19 +5973,18 @@ async function handleFlowDbs(sb: SupabaseClient, caller: Caller, req: any, res: 
   assertVercelAdmin(caller, "つなぐ DB の接続先");
   const body = parseBody(req);
   const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
-  const link = await loadLink(sb, ctx.organizationId, ctx.repo);
-  if (!link) throw new HttpError(409, NOT_LINKED);
+  const { place, home } = await requireDbPlace(sb, ctx);
   try {
     if (action === "save") {
-      const id = await saveTarget(sb, link, caller.name, body);
+      const id = await saveTarget(sb, place, caller.name, body);
       await writeLog(sb, ctx, caller, "save_db_target", 0, "ok", String(body.name ?? "").trim());
       await touchFlow(sb, ctx.id, ctx.repo);
-      return res.status(200).json({ ok: true, id, targets: await listTargets(sb, link) });
+      return res.status(200).json({ ok: true, id, targets: await listTargets(sb, place) });
     }
     if (action === "delete") {
-      await writeLog(sb, ctx, caller, "delete_db_target", 0, "ok", await deleteTarget(sb, link, String(body.id ?? "")));
+      await writeLog(sb, ctx, caller, "delete_db_target", 0, "ok", await deleteTarget(sb, place, String(body.id ?? "")));
     }
-    return res.status(200).json({ ok: true, targets: await listTargets(sb, link), sqlFolder: link.sqlFolder });
+    return res.status(200).json({ ok: true, targets: await listTargets(sb, place), sqlFolder: home && await sqlReady(sb) ? home.folder : undefined, relayReady: await relayReady(sb) });
   } catch (e) {
     throw vercelHttpError(e);
   }
@@ -5672,11 +6002,58 @@ async function handleFlowSqlCheck(sb: SupabaseClient, caller: Caller, req: any, 
   const body = parseBody(req);
   const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
   try {
-    const link = await requireLink(sb, ctx);
+    const { place } = await requireDbPlace(sb, ctx);
     await needSql(sb);
-    const url = String(body.sqlUrl ?? "").trim() || (body.id ? sqlUrlOf(await findTarget(sb, link, String(body.id))) : "");
+    const target = body.id ? await findTarget(sb, place, String(body.id)) : null;
+    const url = String(body.sqlUrl ?? "").trim() || (target ? sqlUrlOf(target) : "");
     if (!url) throw new HttpError(400, "接続文字列を入力してください。");
+    // 選んだ種類と、接続文字列のホスト名が合うか（KAIZEN202612-060）
+    const kind = parseDbKind(body.kind);
+    const bad = kind && kindProblem(kind, parseSqlUrl(url));
+    if (bad) throw new HttpError(400, bad);
+    // 中継役を通す接続先は、中継役につないでもらう。つながったら、手順を「つながった」に進める（KAIZEN202612-061）
+    const relay = target && relayOf(target);
+    if (relay) {
+      const out = await relayCheck(relay, relayNameOf(String(target.id)), url);
+      const setup = await saveRelayStep(sb, place, String(target.id), { step: 5 });
+      return res.status(200).json({ ok: true, ...out, relayStep: setup.step });
+    }
     return res.status(200).json({ ok: true, ...await checkSqlUrl(url) });
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
+
+/**
+ * POST /api/github/flow-db-relay { projectId, repo?, id, action, url? }（KAIZEN202612-061）。オーナー・管理者だけ。
+ *   action=template … 中継役の設定ファイル（CloudFormation）を返す → { fileName, name, text }。DB のパスワードは入れない
+ *   action=created  … 「AWS で作成した」に進める
+ *   action=url      … 中継役の URL（AWS の「出力」の RelayUrl）を保存する
+ * どれも、接続先の手順の進み具合（relay）を返す。応答・ログに、秘密の値と接続文字列は入れない
+ */
+async function handleFlowDbRelay(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  assertVercelAdmin(caller, "つなぐ DB の接続先");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
+  try {
+    const { place } = await requireDbPlace(sb, ctx);
+    if (!await relayReady(sb)) throw new HttpError(409, "中継役を通す準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。");
+    const id = String(body.id ?? "");
+    const action = String(body.action ?? "");
+    if (action === "template") {
+      const target = await findTarget(sb, place, id);
+      const file = relayTemplateOf(target);
+      await writeLog(sb, ctx, caller, "relay_template", 0, "ok", `${target.name}（${file.name}）`);
+      return res.status(200).json({ ok: true, ...file, relay: target.relay_setup });
+    }
+    if (action === "created") return res.status(200).json({ ok: true, relay: await saveRelayStep(sb, place, id, { step: 4 }) });
+    if (action === "url") {
+      const relay = await saveRelayStep(sb, place, id, { url: String(body.url ?? "") });
+      await touchFlow(sb, ctx.id, ctx.repo);
+      return res.status(200).json({ ok: true, relay });
+    }
+    throw new HttpError(400, "action の指定が不正です。");
   } catch (e) {
     throw vercelHttpError(e);
   }
@@ -5693,16 +6070,18 @@ async function handleFlowSqlFiles(sb: SupabaseClient, caller: Caller, req: any, 
   assertVercelAdmin(caller, "SQL の実行済みの印");
   const { body, ctx, token, f, defaultBranch } = await flowContext(sb, caller, req, "view");
   try {
-    const link = await requireLink(sb, ctx);
-    const target = await findSqlTarget(sb, link, String(body.id ?? ""));
-    const [topo, dbs] = await Promise.all([readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), loadEnvDbs(sb, link)]);
+    const home = await requireDbHome(sb, ctx);
+    const target = await findSqlTarget(sb, home.place, String(body.id ?? ""));
+    const [topo, dbs] = await Promise.all([readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), home.link ? loadEnvDbs(sb, home.link) : null]);
     const prod = (await prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { parents: topo.heads })).branch ?? defaultBranch;
-    const scope = topo.parents.filter(b => dbs?.[b]?.targetId === target.id && b !== prod);
-    if (topo.parents.includes(prod) && (link.sqlProdTargetId === target.id || (target.is_production && !scope.length))) scope.push(prod);
+    // Vercel の「つなぐ DB」か、インフラの「データベース」で、この接続先を選んでいる環境（KAIZEN202612-060）
+    const scope = topo.parents.filter(b => b !== prod && (dbs?.[b]?.targetId === target.id || home.envs[b]?.targetId === target.id));
+    const prodTarget = home.envs[prod] ? home.envs[prod].targetId : home.legacyProdId;
+    if (topo.parents.includes(prod) && (prodTarget === target.id || (target.is_production && !scope.length))) scope.push(prod);
     const using = scope.length ? scope : topo.parents;
     const g = (query: string, variables: Record<string, unknown>) => ghGraphql(token, query, variables);
     const [trees, runs] = await Promise.all([
-      listSqlFiles(g, ctx.repo, link.sqlFolder!, Array.from(topo.heads.values())), loadRuns(sb, target),
+      listSqlFiles(g, ctx.repo, home.folder, Array.from(topo.heads.values())), loadRuns(sb, target),
     ]);
     const treeOf = (b: string) => trees.get(topo.heads.get(b)!);
     // 中身・追加された日時は、この接続先を使っている環境のものを先に見る
@@ -5715,7 +6094,7 @@ async function handleFlowSqlFiles(sb: SupabaseClient, caller: Caller, req: any, 
     }));
     return res.status(200).json({
       target: { id: target.id, name: target.name, isProduction: !!target.is_production, since: target.sql_since, confirmed: !!target.sql_checked_at },
-      folder: link.sqlFolder, scope: using, used: scope.length > 0,
+      folder: home.folder, scope: using, used: scope.length > 0,
       files: inAddedOrder(Array.from(from.keys()), info).map(path => {
         const hash = treeOf(from.get(path)!)!.get(path)!, run = runs.get(path);
         return {
@@ -5737,14 +6116,13 @@ async function handleFlowSqlMark(sb: SupabaseClient, caller: Caller, req: any, r
   const body = parseBody(req);
   const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
   try {
-    const link = await requireLink(sb, ctx);
-    await needSql(sb);
-    const r = await markRuns(sb, link, caller, { id: String(body.id ?? ""), since: String(body.since ?? ""), confirm: body.confirm === true, marks: body.marks });
+    const home = await requireDbHome(sb, ctx);
+    const r = await markRuns(sb, home, caller, { id: String(body.id ?? ""), since: String(body.since ?? ""), confirm: body.confirm === true, marks: body.marks });
     const names = (list: string[]) => list.map(p => p.split("/").pop()).join("、");
     await writeLog(sb, ctx, caller, "mark_sql_done", 0, "ok", body.confirm === true
       ? `${r.name}：どの SQL まで実行済みかを確かめた（実行済み ${r.done.length}本）`
       : `${r.name}：${[r.done.length && `実行済みにした ${r.done.length}本（${names(r.done)}）`, r.undone.length && `実行済みを外した ${r.undone.length}本（${names(r.undone)}）`].filter(Boolean).join("、") || "変更なし"}`);
-    return res.status(200).json({ ok: true, targets: await listTargets(sb, link) });
+    return res.status(200).json({ ok: true, targets: await listTargets(sb, home.place) });
   } catch (e) {
     throw vercelHttpError(e);
   }
@@ -5752,30 +6130,81 @@ async function handleFlowSqlMark(sb: SupabaseClient, caller: Caller, req: any, r
 
 /**
  * POST /api/github/flow-sql-settings { projectId, repo?, folder } または { projectId, repo?, prodTargetId }
- * SQL のフォルダ、または本番の環境で SQL を流す接続先（空なら外す）を保存する。Vercel の環境変数もデプロイも変えない
+ *                                    または { projectId, repo?, branch, targetId, auto }（KAIZEN202612-060）
+ * SQL のフォルダ、本番の環境で SQL を流す接続先（空なら外す）、または環境ごとの SQL を流す接続先と「自動で流す」を保存する。
+ * Vercel の環境変数もデプロイも変えない
  */
 async function handleFlowSqlSettings(sb: SupabaseClient, caller: Caller, req: any, res: any) {
   assertVercelAdmin(caller, "SQL を流す設定");
   const { body, ctx, token, f, defaultBranch } = await flowContext(sb, caller, req, "view");
   try {
-    const link = await requireLink(sb, ctx);
-    await needSql(sb);
+    const home = await requireDbHome(sb, ctx);
+    if (body.branch !== undefined) return await saveSqlEnvOf(sb, ctx, caller, home, f, defaultBranch, body, res);
     if (body.folder !== undefined) {
       const v = parseSqlFolder(body.folder);
       if ("error" in v) throw new HttpError(400, v.error);
       const topo = await readTopo(sb, f, ctx.id, ctx.repo, defaultBranch);
       const trees = await listSqlFiles((q, x) => ghGraphql(token, q, x), ctx.repo, v.folder, Array.from(topo.heads.values()));
       if (!Array.from(trees.values()).some(t => t.size)) throw new HttpError(400, `どの環境のブランチにも、「${v.folder}」の直下に .sql のファイルがありません。フォルダの名前を確かめてください。`);
-      await saveSqlFolder(sb, link, v.folder);
+      await saveSqlFolder(sb, home, v.folder, caller.name);
       await writeLog(sb, ctx, caller, "save_sql_setting", 0, "ok", `SQL のフォルダ → ${v.folder}`);
-      return res.status(200).json({ ok: true, sqlFolder: v.folder, targets: await listTargets(sb, link) });
+      return res.status(200).json({ ok: true, sqlFolder: v.folder, targets: await listTargets(sb, home.place) });
     }
-    const name = await saveSqlProdTarget(sb, link, String(body.prodTargetId ?? ""));
+    if (!home.link) throw new HttpError(409, NOT_LINKED);
+    const name = await saveSqlProdTarget(sb, home.link, String(body.prodTargetId ?? ""));
     await writeLog(sb, ctx, caller, "save_sql_setting", 0, "ok", `SQLを流す本番DB → ${name ?? "選んでいない"}`);
     return res.status(200).json({ ok: true, prodTargetId: String(body.prodTargetId ?? "") || null });
   } catch (e) {
     throw vercelHttpError(e);
   }
+}
+
+/**
+ * 環境の、SQL を流す接続先と「マージのときに SQL を自動で流す」を保存する（KAIZEN202612-060）。
+ * targetId が空なら「選んでいない」。auto は、どの SQL まで実行済みかを確かめた接続先でなければオンにできない
+ */
+async function saveSqlEnvOf(sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, home: DbHome, f: FlowGh, defaultBranch: string, body: Record<string, any>, res: any) {
+  const branch = String(body.branch ?? "").trim();
+  const topo = await readTopo(sb, f, ctx.id, ctx.repo, defaultBranch);
+  if (!topo.parents.includes(branch)) throw new HttpError(400, notParent(branch));
+  const prod = await prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { parents: topo.heads });
+  const isProd = branch === (prod.branch ?? (topo.parents.includes(defaultBranch) ? defaultBranch : null)) || branch === prod.live;
+  const id = String(body.targetId ?? "").trim();
+  const auto = body.auto === true;
+  const target = id ? await findTarget(sb, home.place, id) : null;
+  if (target && !target.sql_cipher) throw new HttpError(409, `「${target.name}」に、SQLを流すための接続文字列が登録されていません。接続先を編集して、登録してください。`);
+  if (target && isProd && !target.is_production) {
+    throw new HttpError(400, `${branch} は本番の環境なので、「本番の DB」の印が付いた接続先だけを選べます。「${target.name}」を編集して、印を付けてください。`);
+  }
+  if (auto && !target) throw new HttpError(400, "SQL を流す DB を選んでから、オンにしてください。");
+  if (auto && !target.sql_checked_at) throw new HttpError(409, `「${target.name}」は、どの SQL まで実行済みかを、まだ確かめていません。確かめてから、オンにできます。`);
+  await saveSqlEnv(sb, home, branch, { targetId: target ? String(target.id) : null, auto }, caller.name);
+  await writeLog(sb, ctx, caller, "save_sql_setting", 0, "ok", `${branch} の SQL を流す DB → ${target?.name ?? "選んでいない"}・マージのときに自動で流す：${auto ? "オン" : "オフ"}`);
+  await touchFlow(sb, ctx.id, ctx.repo);
+  return res.status(200).json({ ok: true });
+}
+
+/** インフラの「データベース」に出すもの（KAIZEN202612-060）。接続文字列は入れない */
+function dbViewOf(home: DbHome, targets: DbTarget[], parents: string[], isProd: (b: string) => boolean, vercelDbOf: (b: string) => EnvDb | null) {
+  return {
+    folder: home.folder,
+    targets: targets.map(t => ({
+      id: t.id, name: t.name, kind: t.kind, isProduction: t.isProduction, hasVars: t.varNames.length > 0,
+      registered: !!t.sql?.registered, confirmed: !!t.sql?.checkedAt, checkedAt: t.sql?.checkedAt ?? null, checkedBy: t.sql?.checkedBy ?? null,
+      usedBy: t.usedBy, sqlUsedBy: t.sqlUsedBy,
+      // 中継役を通す接続先（KAIZEN202612-061）。ready … 中継役の URL まで登録した
+      relay: t.relay ? { step: t.relay.step, ready: !!t.relay.url } : null,
+    })),
+    envs: Object.fromEntries(parents.map(b => {
+      const s = home.envs[b];
+      // Vercel で「つなぐ DB」を選んでいる環境は、そちらに流す（sqlEnvOf と同じ決め方）
+      const v = isProd(b) ? null : vercelDbOf(b);
+      return [b, {
+        targetId: s ? s.targetId : isProd(b) ? home.legacyProdId : null, auto: s ? s.auto : null, saved: !!s,
+        viaVercel: v && (v.targetId || v.state !== "ready") ? { targetId: v.targetId, name: v.name, state: v.state, stale: v.stale } : null,
+      }];
+    })),
+  };
 }
 
 // ── マージと一緒に SQL を流す（KAIZEN202612-054） ──────────────
@@ -5824,7 +6253,7 @@ const sqlRepoOf = (sb: SupabaseClient, ctx: ProjectCtx, token: string) => loadSq
 async function sqlPlanView(sb: SupabaseClient, ctx: ProjectCtx, env: SqlEnv, heads: SqlHead[], plan: SqlPlanBody | null) {
   const tickets = await ticketsOfSql(sb, ctx, plan?.files ?? []);
   return {
-    base: env.base, isProd: env.isProd, sqlFirst: env.sqlFirst, reason: env.reason,
+    base: env.base, isProd: env.isProd, sqlFirst: env.sqlFirst, reason: env.reason, auto: env.auto,
     target: env.target ? { id: String(env.target.id), name: String(env.target.name), isProduction: !!env.target.is_production } : null,
     heads: Object.fromEntries(heads.filter(h => h.number).map(h => [h.number!, h.sha])),
     files: (plan?.files ?? []).map(f => ({ ...f, tickets: tickets.get(f.path) ?? [] })), changed: plan?.changed ?? [], done: plan?.done ?? [],
@@ -5878,10 +6307,10 @@ async function handleFlowSqlText(sb: SupabaseClient, caller: Caller, req: any, r
   const body = parseBody(req);
   const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { repo: body.repo });
   const path = String(body.path ?? ""), hash = String(body.hash ?? ""), sha = String(body.sha ?? "");
-  const link = await loadLink(sb, ctx.organizationId, ctx.repo);
-  if (!link?.sqlFolder || !SHA_RE.test(sha)) throw new HttpError(404, "SQL のファイルが見つかりません。");
+  const home = await loadDbHome(sb, ctx.organizationId, ctx.repo);
+  if (!home || !SHA_RE.test(sha)) throw new HttpError(404, "SQL のファイルが見つかりません。");
   const token = await installationToken(ctx.installationId);
-  const tree = (await listSqlFiles(gqlOf(token), ctx.repo, link.sqlFolder, [sha])).get(sha);
+  const tree = (await listSqlFiles(gqlOf(token), ctx.repo, home.folder, [sha])).get(sha);
   if (!hash || tree?.get(path) !== hash) throw new HttpError(404, "SQL のファイルが見つかりません。画面を読み直してください。");
   const text = (await readSqlTexts(gqlOf(token), repoGh(token, ctx.repo), ctx.repo, [hash])).get(hash) ?? null;
   if (text === null) throw new HttpError(409, "ファイルを読めないか、大きすぎるので、ここでは表示できません。GitHub で確かめてください。");
@@ -5900,14 +6329,18 @@ async function execSqlFile(
   const stop = text === null ? "ファイルを読めないので、流していません。" : scanSql(text).stop;
   if (stop) throw new HttpError(409, stop);
   const url = sqlUrlOf(target);
+  // 中継役を通す接続先（KAIZEN202612-061）。設定が途中なら、ここで止める
+  const relay = relayOf(target);
   const left = SQL_DEADLINE_MS - (Date.now() - startedAt);
-  if (left < 10_000) throw new HttpError(409, "準備に時間がかかったので、SQL を流していません。もう一度お試しください。");
+  // 中継役では、中継役が DB につなぐ時間（10 秒まで）と、返事が届くまでの時間も取っておく
+  const ms = Math.min(SQL_RUN_MAX_MS, left - (relay ? 16_000 : 6_000));
+  if (left < 10_000 || ms < 4_000) throw new HttpError(409, "準備に時間がかかったので、SQL を流していません。もう一度お試しください。");
   const name = `${file.path} → ${target.name}（${from.branch}）`;
   const finish = await claimRun(sb, target, caller, file, from);
   await writeLog(sb, ctx, caller, "run_sql", from.pulls[0] ?? 0, "start", name);
   let out: SqlOutcome;
   try {
-    out = await runSqlText(url, text!, Math.min(SQL_RUN_MAX_MS, left - 6_000));
+    out = relay ? await relayRun(relay, relayNameOf(String(target.id)), url, text!, ms) : await runSqlText(url, text!, ms);
   } catch (e) {
     console.error("[sql run]", (e as any)?.code ?? "", (e as Error)?.name ?? "");
     out = { state: "unknown", error: "実行の途中で思いがけない失敗が起きたため、結果が分かりません。DB を見て、確かめてください。" };
@@ -7288,6 +7721,8 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
   let blocked: PermissionBlock | null = null;
   /** 1件でも失敗したら以降は実行しない。中途半端に入る件数を増やさないため */
   let stopped = false;
+  /** 入ったマージのコミットとマージ先。最後の本番へのマージのデプロイを追う（KAIZEN202612-058） */
+  const mergedInto: { sha: string; base: string }[] = [];
 
   await reportProgress(sb, runId, { step: "merge", done: 0, total });
 
@@ -7334,6 +7769,7 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
         }));
       await writeLog(sb, ctx, caller, "merge", number, "ok", `bulk / ${way} / ${result?.sha ?? ""}`);
       results.push({ number, ok: true, title, sha: result?.sha ?? null });
+      if (result?.sha) mergedInto.push({ sha: String(result.sha), base: String(p?.base?.ref ?? "") });
       await reportProgress(sb, runId, {
         step: "merge", done: results.filter(r => r.ok).length, total, current: number,
       });
@@ -7356,7 +7792,13 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
   // まとめてマージしたぶんも、最後に1回だけ反映する
   if (results.some(r => r.ok)) await syncReleasesNow(sb, ctx.id);
 
+  let deploy: Awaited<ReturnType<typeof deployTrackOf>> = null;
+  for (let i = mergedInto.length - 1; i >= 0 && !deploy; i--) {
+    deploy = await deployTrackOf(sb, ctx, mergedInto[i].base, mergedInto[i].sha);
+  }
+
   return res.status(200).json({
+    ...(deploy ? { deploy } : {}),
     ok: true,
     merged: results.filter(r => r.ok).length,
     failed: results.filter(r => !r.ok).length,

@@ -2,7 +2,8 @@
 //
 // 実行先は、入れ先の環境が今見ている DB。コピーしたあとに設定を変えても、API が呼ばれたときの DB に流れる
 // （本番の DB かどうかが変わっていたら、API が流さずに止める）。
-// 環境ではないブランチ・Vercel につないでいないリポジトリでは何も出さず、手順書も今までと同じ。
+// 環境ではないブランチ・SQL を流す DB を選んでいない環境では何も出さず、手順書も今までと同じ。
+// チェックは、環境の「マージのときに SQL を自動で流す」がオンならオンから始める（KAIZEN202612-060）。
 import { useEffect, useState } from "react";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { fetchSqlPlans, type SqlPlan } from "@/app/lib/githubFlow";
@@ -21,7 +22,12 @@ export function useAiSql({ projectId, repo, base, enabled }: { projectId: string
     if (!key) { setLoaded(null); return; }
     let alive = true;
     fetchSqlPlans({ projectId, repo: repo!, items: [{ base: base! }] })
-      .then(r => { if (alive) setLoaded({ key, plan: r.plans[0] ?? null, error: null }); })
+      .then(r => {
+        if (!alive) return;
+        const plan = r.plans[0] ?? null;
+        setLoaded({ key, plan, error: null });
+        if (plan?.auto === true && !plan.reason) setOn(true);
+      })
       .catch(e => { if (alive) setLoaded({ key, plan: null, error: (e as Error)?.message || "読み込めませんでした。" }); });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps

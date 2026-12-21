@@ -4,6 +4,7 @@
 // 権限判定もサーバーでやり直されるため、ここでの level は表示の出し分け用でしかない。
 import { supabase } from "@/lib/supabase";
 import { rememberGithubReturn } from "@/app/lib/projectSettingsLink";
+import { trackDeploy, type GithubDeployTrack } from "@/app/lib/deployTracker";
 import type {
   GithubStatus, GithubRepo, GithubPull, GithubIssue, GithubCommit, GithubBranch,
   TicketGithubLink, TicketGithubLinkCandidate, GithubMergeMethod, GithubAccessLevel,
@@ -292,8 +293,12 @@ export function precheckMerge(projectId: string, numbers: number[], repo?: strin
 export function mergePull(
   projectId: string, number: number, method: GithubMergeMethod, reason?: string, projectSlug?: string, repo?: string, sql?: MergeSqlOpts,
 ) {
-  return call<{ ok: true; sha: string | null }>("merge", {
+  return call<{ ok: true; sha: string | null; deploy?: GithubDeployTrack }>("merge", {
     body: { projectId, number, method, reason, repo, ...sql, ...(sql?.checkOnly ? {} : runFields(`#${number} をマージ`, projectSlug)) },
+  }).then(r => {
+    // 本番のブランチへのマージだけ、サーバーが deploy を添える（KAIZEN202612-058）
+    if (r.deploy) trackDeploy({ projectId, ...r.deploy, label: `${r.deploy.branch} へのマージ（PR #${number}）` });
+    return r;
   });
 }
 
@@ -315,12 +320,44 @@ export function mergePullsBulk(
   projectId: string, numbers: number[], method: GithubMergeMethod, reason?: string,
   projectSlug?: string, runId?: string, repo?: string, sql?: MergeSqlOpts,
 ) {
-  return call<GithubBulkMergeResult>("merge-bulk", {
+  return call<GithubBulkMergeResult & { deploy?: GithubDeployTrack }>("merge-bulk", {
     body: {
       projectId, numbers, method, reason, repo, ...sql,
       ...(sql?.checkOnly ? {} : runFields(`${numbers.length}件をまとめてマージ`, projectSlug, runId)),
     },
+  }).then(r => {
+    // 追うのは、最後に本番へ入ったマージのコミット（KAIZEN202612-058）
+    if (r.deploy) {
+      const merged = r.results.filter(x => x.ok).map(x => `#${x.number}`);
+      const line = merged.length > 6 ? `${merged.slice(0, 6).join(" / ")} ほか${merged.length - 6}件` : merged.join(" / ");
+      trackDeploy({ projectId, ...r.deploy, label: `${r.deploy.branch} へのまとめてマージ（PR ${line}）` });
+    }
+    return r;
   });
+}
+
+/** デプロイの進み具合（KAIZEN202612-058）。％は返らない（開始の時刻と目安の秒数から画面で作る） */
+export interface GithubDeployProgress {
+  /** false … GitHub App に「Deployments: Read」の権限が無く、記録を読めない */
+  permission: boolean;
+  /** そのコミットのデプロイの記録が GitHub に届いているか */
+  found: boolean;
+  /** Dev Ticket 自身のリポジトリか。サーバーが分からなければ null */
+  self: boolean | null;
+  state?: "running" | "success" | "failure" | "canceled";
+  environment?: string;
+  createdAt?: string | null;
+  finishedAt?: string | null;
+  logUrl?: string | null;
+  description?: string;
+  /** 取り消されたので、あとのデプロイ（このコミット）を追っている */
+  followedSha?: string;
+  /** 直近の成功した本番デプロイの所要時間から作った目安（秒）。estimate を付けたときだけ入る */
+  expectedSec?: number;
+}
+
+export function fetchDeployProgress(projectId: string, repo: string, sha: string, estimate: boolean) {
+  return call<GithubDeployProgress>("deploy-progress", { query: { projectId, repo, sha, estimate: estimate ? 1 : undefined } });
 }
 
 export function reviewPull(projectId: string, number: number, event: "APPROVE" | "REQUEST_CHANGES", body: string, repo?: string) {

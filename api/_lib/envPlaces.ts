@@ -3,7 +3,9 @@
 //
 // 保存先は github_flow_repos.env_places（supabase/add_infra_places_KAIZEN202612-050.sql）。
 // 列が無いあいだは null を返し、呼び出し側は今までどおりに動く。
-// 場所は人が選んで保存する。GitHub から読み取った候補（guessPlaces）は、画面に出すだけで保存しない。
+// 場所は人が選んで保存する。GitHub から読み取った候補（guessPlaces）が1つに決まる環境は、
+// 「インフラ」を開いたときに、自動でセットした印（by: "auto"）と根拠を付けて保存する（KAIZEN202612-059）。
+// 人が選んだ環境（未設定に戻した場合も含む）は by: "user" で、自動では上書きしない。
 // ============================================================
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { parseJobs, type FlowGh } from "./githubFlow.js";
@@ -14,8 +16,13 @@ export type Place = typeof PLACES[number];
 export const PLACE_LABEL: Record<Place, string> = { vercel: "Vercel", aws: "AWS", server: "レンタルサーバー", other: "その他" };
 export const MEMO_MAX = 1000;
 
-/** 場所を選んでいない環境は place が null */
-export interface EnvPlace { place: Place | null; memo: string }
+/**
+ * 場所を選んでいない環境は place が null。
+ * by … auto は GitHub から読み取って自動でセットした、user は人が選んだ（未設定に戻した場合も含む）。
+ *       印の無いものは KAIZEN202612-059 より前に保存したもの（場所があれば人が選んだもの）。
+ * reason … 自動でセットした根拠（画面にそのまま出す文）。at … セットした・選んだ時刻
+ */
+export interface EnvPlace { place: Place | null; memo: string; by?: "auto" | "user"; reason?: string; at?: string }
 export type EnvPlaces = Record<string, EnvPlace>;
 
 export const isPlace = (v: unknown): v is Place => (PLACES as readonly unknown[]).includes(v);
@@ -33,10 +40,67 @@ export async function loadEnvPlaces(sb: SupabaseClient, projectId: string, repo:
   }
   const raw = (data as any)?.env_places;
   if (!raw || typeof raw !== "object") return { saved: null };
-  return {
-    saved: Object.fromEntries(Object.entries(raw as Record<string, any>).map(([b, v]) =>
-      [b, { place: isPlace(v?.place) ? v.place : null, memo: String(v?.memo ?? "") }])),
-  };
+  return { saved: parsePlaces(raw) };
+}
+
+function parsePlaces(raw: Record<string, any>): EnvPlaces {
+  return Object.fromEntries(Object.entries(raw).map(([b, v]) => [b, {
+    place: isPlace(v?.place) ? v.place : null,
+    memo: String(v?.memo ?? ""),
+    ...(v?.by === "auto" || v?.by === "user" ? { by: v.by } : {}),
+    ...(typeof v?.reason === "string" && v.reason ? { reason: v.reason } : {}),
+    ...(typeof v?.at === "string" && v.at ? { at: v.at } : {}),
+  }]));
+}
+
+/** 人が場所を決めた環境か（未設定に戻した場合も含む）。自動ではセットしない */
+export const decidedByUser = (p: SavedPlaces, branch: string) => p.saved?.[branch]?.by === "user";
+
+/** 1度も保存していなければ、今の見え方（前からある Vercel の結びつけ）を、保存する形にする */
+export function placesBase(p: SavedPlaces, link: Pick<VercelLink, "beforePlaces"> | null, parents: string[]): EnvPlaces {
+  return p.saved ?? Object.fromEntries(parents.map(b => [b, placeOf(p, link, b)]).filter(([, v]) => (v as EnvPlace).place));
+}
+
+/**
+ * まだ場所の無い環境に、候補を自動でセットして保存する（KAIZEN202612-059）。
+ * 書く直前に読み直し、人が選んだ環境・もう場所のある環境は飛ばす。
+ * 読んでから書くまでにほかの保存（人の選択など）があったら、何も書かない（次に開いたときにやり直す）。
+ * 戻り値は、保存したあとの値と、セットした環境。保存できなかったときは null
+ */
+export async function autoSetPlaces(
+  sb: SupabaseClient, projectId: string, repo: string, parents: string[],
+  link: Pick<VercelLink, "beforePlaces"> | null, hints: Record<string, PlaceHint>,
+): Promise<{ places: SavedPlaces; set: string[] } | null> {
+  const { data, error } = await sb.from("github_flow_repos").select("env_places, changed_at")
+    .eq("project_id", projectId).eq("repo", repo).maybeSingle();
+  if (error) return null;
+  const raw = (data as any)?.env_places;
+  const fresh: SavedPlaces = { saved: raw && typeof raw === "object" ? parsePlaces(raw) : null };
+  const next: EnvPlaces = { ...placesBase(fresh, link, parents) };
+  const at = new Date().toISOString();
+  const set: string[] = [];
+  for (const b of parents) {
+    const hint = hints[b];
+    const cur = next[b];
+    if (!hint || cur?.place || decidedByUser(fresh, b)) continue;
+    next[b] = { place: hint.place, memo: cur?.memo ?? "", by: "auto", reason: hint.basis, at };
+    set.push(b);
+  }
+  if (!set.length) return { places: fresh, set };
+
+  if (!data) {
+    // まだ行が無い。同時に作られていたら書かない
+    const { error: e } = await sb.from("github_flow_repos")
+      .upsert({ project_id: projectId, repo, env_places: next, changed_at: at }, { onConflict: "project_id,repo", ignoreDuplicates: true });
+    if (e) { console.error("[env places] auto", e.message); return null; }
+    const after = await loadEnvPlaces(sb, projectId, repo);
+    return after ? { places: after, set: set.filter(b => after.saved?.[b]?.by === "auto") } : null;
+  }
+  const { data: rows, error: e } = await sb.from("github_flow_repos").update({ env_places: next, changed_at: at })
+    .eq("project_id", projectId).eq("repo", repo).eq("changed_at", (data as any).changed_at).select("project_id");
+  if (e) { console.error("[env places] auto", e.message); return null; }
+  if (!rows?.length) return null;
+  return { places: { saved: next }, set };
 }
 
 /** 環境の場所。1度も設定していないリポジトリは、前からある Vercel の結びつけがあれば、どの環境も Vercel として扱う */
@@ -57,7 +121,8 @@ export const withoutElsewhere = <T>(m: Record<string, T>, p: SavedPlaces | null)
 
 // ── 候補 ──────────────────────────────────────────────────────
 
-export interface PlaceHint { place: Place; reason: string }
+/** reason … 候補の根拠。basis … 自動でセットしたときに画面に出す文 */
+export interface PlaceHint { place: Place; reason: string; basis: string }
 /** denied … GitHub の権限（Deployments: Read）が無くて読めない */
 export interface PlaceHints { hints: Record<string, PlaceHint>; denied: boolean }
 
@@ -127,13 +192,13 @@ export async function guessPlaces(gh: FlowGh, heads: Map<string, string>, branch
   const others = new Set<string>();
   for (const b of branches) {
     const d = deploys.find(x => bare(x.ref) === b || x.sha === heads.get(b));
-    if (d && isVercel(d)) hints[b] = { place: "vercel", reason: `${b} のデプロイの記録あり（${day(d.created_at)}）` };
+    if (d && isVercel(d)) hints[b] = { place: "vercel", reason: `${b} のデプロイの記録あり（${day(d.created_at)}）`, basis: `GitHub のデプロイの記録から自動でセットしました（${day(d.created_at)}）` };
     else if (d) others.add(b);
   }
   const lastVercel = deploys.find(isVercel);
   // ほかの仕組みで載せた記録がある環境は、GitHub Actions の中身で見分ける
   for (const b of lastVercel ? left().filter(x => !others.has(x)) : []) {
-    hints[b] = { place: "vercel", reason: `このリポジトリに Vercel のデプロイの記録あり（${day(lastVercel.created_at)}）` };
+    hints[b] = { place: "vercel", reason: `このリポジトリに Vercel のデプロイの記録あり（${day(lastVercel.created_at)}）`, basis: `GitHub のデプロイの記録（このリポジトリの Vercel のデプロイ）から自動でセットしました（${day(lastVercel.created_at)}）` };
   }
   if (!left().length) return { hints, denied: false };
 
@@ -149,7 +214,7 @@ export async function guessPlaces(gh: FlowGh, heads: Map<string, string>, branch
     }))).flat();
     for (const b of left()) {
       const hit = found.filter(f => !f.on || f.on.includes(b));
-      if (new Set(hit.map(f => f.place)).size === 1) hints[b] = { place: hit[0].place, reason: `GitHub Actions の ${hit[0].name} に載せる処理あり` };
+      if (new Set(hit.map(f => f.place)).size === 1) hints[b] = { place: hit[0].place, reason: `GitHub Actions の ${hit[0].name} に載せる処理あり`, basis: `GitHub Actions の ${hit[0].name} から自動でセットしました` };
     }
   } catch { /* フォルダが無い・読めない */ }
   if (!left().length) return { hints, denied: false };
@@ -162,7 +227,7 @@ export async function guessPlaces(gh: FlowGh, heads: Map<string, string>, branch
       return hit ? [{ place: hit[0], name: String(f.name) }] : [];
     });
     if (new Set(found.map(f => f.place)).size === 1) {
-      for (const b of left()) hints[b] = { place: found[0].place, reason: `リポジトリに ${found[0].name} あり` };
+      for (const b of left()) hints[b] = { place: found[0].place, reason: `リポジトリに ${found[0].name} あり`, basis: `リポジトリの ${found[0].name} から自動でセットしました` };
     }
   } catch { /* 読めない */ }
   return { hints, denied: false };

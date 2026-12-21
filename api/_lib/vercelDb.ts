@@ -11,10 +11,18 @@
 //
 // 接続先には、SQL を流すための接続文字列も登録できる（KAIZEN202612-054。supabase/add_db_sql_runs_KAIZEN202612-054.sql）。
 // 環境変数とは別に暗号化して持ち、Vercel には設定しない。実行の記録は sqlRuns.ts。
+//
+// Vercel の環境変数を持たない、SQL を流すためだけの接続先も登録できる（KAIZEN202612-060。環境変数は空の組を暗号化して持つ）。
+// そうした接続先は、Vercel の「つなぐ DB」には選べない。DB の種類（kind）と、環境ごとの設定は dbSettings.ts。
+//
+// 外からつなげない AWS の DB には、AWS の中の中継役を通してつなげる（KAIZEN202612-061。supabase/add_db_relay_KAIZEN202612-061.sql）。
+// relay_setup に、入力した値（パスワードは入れない）・手順の進み具合・中継役の URL を、relay_cipher に、署名の秘密の値（暗号化）を持つ。
+// relay_setup が null なら直接つなぐ。中継役は sqlRelay.ts。
 // ============================================================
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { decryptSecret, encryptSecret } from "./secretBox.js";
-import { dbKeyOf, parseSqlUrl, SqlConnError, supabaseRefsIn } from "./sqlConn.js";
+import { dbKeyOf, kindOfHost, kindProblem, parseDbKind, parseSqlUrl, SqlConnError, supabaseRefsIn, type DbKind } from "./sqlConn.js";
+import { newRelaySecret, normalizeRelayUrl, parseRelayInput, relayNameOf, relaySqlUrl, relayTemplate, relayUrlProblem, type RelayInput, type RelayRef, type RelaySetup } from "./sqlRelay.js";
 import { callSaved, isMissingTable, projectPath, readProjectNow, VercelError, type VercelLink } from "./vercel.js";
 
 export class DbError extends Error {
@@ -29,6 +37,7 @@ const STUCK_MS = 2 * 60_000;
 export const SQL_RUN_STALE_MS = 90_000;
 
 type Vars = Record<string, string>;
+const names = (v: Vars) => Object.keys(v);
 export type Place = { organizationId: string; repo: string };
 export const at = (q: any, p: Place) => q.eq("organization_id", p.organizationId).eq("repo", p.repo);
 export const check = (error: { code?: string; message: string } | null) => {
@@ -91,34 +100,76 @@ export async function needSql(sb: SupabaseClient) {
   if (!await sqlReady(sb)) throw new DbError(409, SQL_NOT_READY);
 }
 
+let settingsCache: { at: number; ok: boolean } | null = null;
+/** 環境ごとの設定の表（db_sql_envs）と、接続先の種類の列があるか（KAIZEN202612-060。SQL を当てる前は false） */
+export async function dbSettingsReady(sb: SupabaseClient): Promise<boolean> {
+  if (settingsCache && Date.now() - settingsCache.at < READY_TTL_MS) return settingsCache.ok;
+  const { error } = await sb.from("db_sql_envs").select("branch").limit(1);
+  if (error && !isMissingTable(error)) return settingsCache?.ok ?? false;
+  settingsCache = { at: Date.now(), ok: !error };
+  return !error;
+}
+
+/** その接続先を、SQL を流す先に選んでいる環境（db_sql_envs） */
+const RELAY_NOT_READY = "中継役を通す準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。";
+let relayCache: { at: number; ok: boolean } | null = null;
+/** 列が無い（SQL を当てる前） */
+const isMissingColumn = (e: { code?: string } | null) => !!e && (e.code === "42703" || e.code === "PGRST204" || isMissingTable(e));
+/** 中継役の列があるか（KAIZEN202612-061。SQL を当てる前は false） */
+export async function relayReady(sb: SupabaseClient): Promise<boolean> {
+  if (relayCache && Date.now() - relayCache.at < READY_TTL_MS) return relayCache.ok;
+  const { error } = await sb.from("vercel_db_targets").select("relay_setup").limit(1);
+  if (error && !isMissingColumn(error)) return relayCache?.ok ?? false;
+  relayCache = { at: Date.now(), ok: !error };
+  return !error;
+}
+
+export async function sqlEnvsUsing(sb: SupabaseClient, p: Place, id: string): Promise<string[]> {
+  if (!await dbSettingsReady(sb)) return [];
+  const { data, error } = await at(sb.from("db_sql_envs").select("branch"), p).eq("target_id", id).order("branch", { ascending: true });
+  check(error);
+  return ((data ?? []) as any[]).map(r => String(r.branch));
+}
+
 export interface DbTarget {
   id: string; name: string; isProduction: boolean; varNames: string[]; updatedBy: string | null; updatedAt: string;
-  /** この接続先を選んでいる環境 */
+  /** この接続先を選んでいる環境（Vercel の「つなぐ DB」） */
   usedBy: string[];
+  /** この接続先を、SQL を流す先に選んでいる環境（インフラの「データベース」。KAIZEN202612-060） */
+  sqlUsedBy: string[];
+  /** DB の種類。この列を足す前に登録したものは null */
+  kind: DbKind | null;
   /** SQL を流すための接続文字列（値は返さない）。準備がまだなら無い */
   sql?: { registered: boolean; checkedAt: string | null; checkedBy: string | null };
+  /** 中継役の設定（KAIZEN202612-061。パスワードと秘密の値は返さない）。直接つなぐなら null、準備がまだなら無い。name … AWS の関数とスタックの名前 */
+  relay?: (RelaySetup & { name: string }) | null;
 }
 
 export async function listTargets(sb: SupabaseClient, p: Place): Promise<DbTarget[]> {
-  const sql = await sqlReady(sb);
-  const [targets, envs] = await Promise.all([
-    at(sb.from("vercel_db_targets").select(`id, name, is_production, var_names, updated_by_name, updated_at${sql ? ", sql_cipher, sql_checked_at, sql_checked_by_name" : ""}`), p)
+  const [sql, settings, relay] = await Promise.all([sqlReady(sb), dbSettingsReady(sb), relayReady(sb)]);
+  const [targets, envs, sqlEnvs] = await Promise.all([
+    at(sb.from("vercel_db_targets").select(`id, name, is_production, var_names, updated_by_name, updated_at${sql ? ", sql_cipher, sql_checked_at, sql_checked_by_name" : ""}${settings ? ", kind" : ""}${relay ? ", relay_setup" : ""}`), p)
       .order("created_at", { ascending: true }).order("id", { ascending: true }),
     at(sb.from("vercel_env_dbs").select("branch, target_id"), p).order("branch", { ascending: true }),
+    settings ? at(sb.from("db_sql_envs").select("branch, target_id"), p).order("branch", { ascending: true }) : Promise.resolve({ data: [] as any[], error: null }),
   ]);
-  check(targets.error); check(envs.error);
+  check(targets.error); check(envs.error); check(sqlEnvs.error);
   return ((targets.data ?? []) as any[]).map(t => ({
     id: String(t.id), name: t.name, isProduction: !!t.is_production, varNames: t.var_names ?? [],
     updatedBy: t.updated_by_name ?? null, updatedAt: t.updated_at,
     usedBy: ((envs.data ?? []) as any[]).filter(e => e.target_id === t.id).map(e => String(e.branch)),
+    sqlUsedBy: ((sqlEnvs.data ?? []) as any[]).filter(e => e.target_id === t.id).map(e => String(e.branch)),
+    kind: parseDbKind(t.kind),
     ...(sql ? { sql: { registered: !!t.sql_cipher, checkedAt: t.sql_checked_at ?? null, checkedBy: t.sql_checked_by_name ?? null } } : {}),
+    ...(relay ? { relay: t.relay_setup ? { ...(t.relay_setup as RelaySetup), name: relayNameOf(String(t.id)) } : null } : {}),
   }));
 }
 
 export async function findTarget(sb: SupabaseClient, p: Place, id: string): Promise<any> {
   if (!/^[0-9a-f-]{36}$/i.test(id)) throw new DbError(400, "接続先の指定が不正です。");
-  const sql = await sqlReady(sb) ? ", sql_cipher, sql_db_key, sql_since, sql_checked_at" : "";
-  const { data, error } = await at(sb.from("vercel_db_targets").select(`id, name, is_production, vars_cipher, version${sql}`), p).eq("id", id).maybeSingle();
+  const [sqlOk, relay] = await Promise.all([sqlReady(sb), relayReady(sb)]);
+  const sql = sqlOk ? ", sql_cipher, sql_db_key, sql_since, sql_checked_at" : "";
+  const { data, error } = await at(sb.from("vercel_db_targets").select(`id, name, is_production, vars_cipher, version${sql}${relay ? ", relay_setup, relay_cipher" : ""}`), p).eq("id", id).maybeSingle();
   check(error);
   if (!data) throw new DbError(404, "接続先が見つかりません。ほかの人が削除した可能性があります。画面を読み直してください。");
   return data;
@@ -137,6 +188,88 @@ export function sqlUrlOf(target: any): string {
   return url;
 }
 
+/** 中継役の設定が途中（中継役の URL がまだ無い）なら、その理由。直接つなぐ接続先・設定が済んだものは null（KAIZEN202612-061） */
+export const relayUnfinished = (t: any): string | null => (t?.relay_setup && !t.relay_setup.url
+  ? `「${t.name}」は、中継役の設定がまだ終わっていません（中継役の URL が登録されていません）。接続先を編集して、続きから進めてください。` : null);
+
+/** 中継役を通す接続先なら、呼ぶときに要るもの（秘密の値を含む。応答・ログに入れないこと）。直接つなぐなら null */
+export function relayOf(target: any): RelayRef | null {
+  const s = target?.relay_setup as RelaySetup | null | undefined;
+  if (!s) return null;
+  const unfinished = relayUnfinished(target);
+  if (unfinished) throw new DbError(409, unfinished);
+  const secret = decryptSecret(target.relay_cipher ?? null, "db-relay");
+  if (!secret) throw new DbError(409, `「${target.name}」の中継役の秘密の値を読めなくなっています。接続先を編集して、設定ファイルを作り直し、AWS でスタックを更新してください。`);
+  return { url: s.url!, secret };
+}
+
+/** 中継役の設定ファイル（CloudFormation）。DB のパスワードは入れない */
+export function relayTemplateOf(target: any): { fileName: string; name: string; text: string } {
+  const s = target?.relay_setup as RelaySetup | null | undefined;
+  if (!s) throw new DbError(409, "この接続先は、中継役を通す設定ではありません。画面を読み直してください。");
+  const secret = decryptSecret(target.relay_cipher ?? null, "db-relay");
+  if (!secret) throw new DbError(409, `「${target.name}」の中継役の秘密の値を読めなくなっています。接続先を編集して、保存し直してください。`);
+  const name = relayNameOf(String(target.id));
+  return { fileName: `${name}.json`, name, text: relayTemplate(s, secret, String(target.id)) };
+}
+
+/** 設定ファイルに書く値（変わったら、AWS のスタックを更新し直す） */
+const stackValues = (s: RelayInput) => JSON.stringify([s.region, s.vpcId, [...s.subnetIds].sort(), s.securityGroupId, s.host, s.port]);
+
+/**
+ * 中継役の分の、書き換える列と、中継役に渡す接続文字列（KAIZEN202612-061）。conn が無ければ何も変えない。
+ * パスワードが空なら、登録してある接続文字列のパスワードを使う（画面には返さないため）。
+ * 設定ファイルに書く値が変わったら、手順を「設定ファイルを作った」に戻す（AWS のスタックを更新し直すため）
+ */
+async function relayColumns(sb: SupabaseClient, old: any, body: any): Promise<{ row: Record<string, unknown>; sqlUrl: string | null }> {
+  const conn = body?.conn;
+  if (conn !== "relay" && conn !== "direct") return { row: {}, sqlUrl: null };
+  const ready = await relayReady(sb);
+  if (conn === "direct") return { row: ready && old?.relay_setup ? { relay_setup: null, relay_cipher: null } : {}, sqlUrl: null };
+  if (!ready) throw new DbError(409, RELAY_NOT_READY);
+  let input: RelayInput;
+  try {
+    input = parseRelayInput(body?.relay);
+  } catch (e) {
+    throw e instanceof SqlConnError ? new DbError(400, e.message) : e;
+  }
+  let password = String(body?.sqlPassword ?? "");
+  if (!password && old?.sql_cipher) {
+    const url = decryptSecret(old.sql_cipher, "db-sql");
+    try { password = url ? parseSqlUrl(url).password : ""; } catch { password = ""; }
+    if (!password) throw new DbError(400, "保存してあるパスワードを読めなくなっています。パスワードを入れ直してください。");
+  }
+  if (!password) throw new DbError(400, "DB のパスワードを入力してください。");
+  if (password.length > 500) throw new DbError(400, "パスワードが長すぎます。");
+  const prev = (old?.relay_setup ?? null) as RelaySetup | null;
+  const same = !!prev && stackValues(prev) === stackValues(input);
+  const setup: RelaySetup = { ...input, step: same ? prev!.step : 3, url: prev && prev.region === input.region ? prev.url : null };
+  // 秘密の値は、一度作ったら変えない（変えると、作成した中継役が依頼を断るようになる）
+  const keep = !!old?.relay_cipher && !!decryptSecret(old.relay_cipher, "db-relay");
+  return { row: { relay_setup: setup, ...(keep ? {} : { relay_cipher: encryptSecret(newRelaySecret(), "db-relay") }) }, sqlUrl: relaySqlUrl(input, password) };
+}
+
+/**
+ * 中継役の手順を進める（戻さない。KAIZEN202612-061）。url を渡したら、中継役の URL を保存する。
+ * URL が変わったら、つながるかを確かめ直すまで「AWS で作成した」にする
+ */
+export async function saveRelayStep(sb: SupabaseClient, p: Place, id: string, patch: { step?: 4 | 5; url?: string }): Promise<RelaySetup> {
+  const t = await findTarget(sb, p, id);
+  const s = t.relay_setup as RelaySetup | null | undefined;
+  if (!s) throw new DbError(409, "この接続先は、中継役を通す設定ではありません。画面を読み直してください。");
+  let url = s.url;
+  if (patch.url !== undefined) {
+    const problem = relayUrlProblem(patch.url, s.region);
+    if (problem) throw new DbError(400, problem);
+    url = normalizeRelayUrl(patch.url);
+  }
+  const step = (url !== s.url ? 4 : Math.max(s.step, patch.step ?? (url ? 4 : s.step))) as RelaySetup["step"];
+  const next: RelaySetup = { ...s, url, step };
+  const { error } = await at(sb.from("vercel_db_targets").update({ relay_setup: next }), p).eq("id", id);
+  check(error);
+  return next;
+}
+
 /** 本番の環境で SQL を流す先に選ばれている接続先か */
 async function isSqlProd(sb: SupabaseClient, p: Place, id: string): Promise<boolean> {
   const { data, error } = await at(sb.from("vercel_links").select("sql_prod_target_id"), p).maybeSingle();
@@ -148,34 +281,43 @@ async function isSqlProd(sb: SupabaseClient, p: Place, id: string): Promise<bool
  * SQL 用の接続文字列の分の、書き換える列。接続文字列が空なら登録してあるものを使う（sqlRemove なら登録を消す）。
  * reset … 別の DB になったので、前の DB の実行の記録を引き継がない
  */
-async function sqlColumns(sb: SupabaseClient, p: Place, old: any, body: any, vars: Vars): Promise<{ row: Record<string, unknown>; reset: boolean }> {
+async function sqlColumns(sb: SupabaseClient, p: Place, old: any, body: any, vars: Vars): Promise<{ row: Record<string, unknown>; reset: boolean; has: boolean }> {
   const raw = String(body?.sqlUrl ?? "").trim(), remove = body?.sqlRemove === true;
   if (!await sqlReady(sb)) {
     if (raw || remove) throw new DbError(409, SQL_NOT_READY);
-    return { row: {}, reset: false };
+    return { row: {}, reset: false, has: false };
   }
+  // 種類（KAIZEN202612-060）。選んでいなければ、接続文字列のホスト名から決める
+  const settings = await dbSettingsReady(sb);
+  const chosen = settings ? parseDbKind(body?.kind) : null;
+  if (settings && body?.kind !== undefined && body?.kind !== null && body?.kind !== "" && !chosen) throw new DbError(400, "DB の種類の指定が不正です。");
   if (old && !body?.isProduction && old.is_production && await isSqlProd(sb, p, String(old.id))) {
     throw new DbError(409, "この接続先は「SQLを流す本番DB」に選ばれているので、「本番の DB」の印を外せません。先に、インフラの本番の環境で、別の接続先を選んでください。");
   }
   if (remove && !raw) {
     return old?.sql_cipher
-      ? { row: { sql_cipher: null, sql_db_key: null, sql_since: null, sql_checked_at: null, sql_checked_by_name: null }, reset: true } : { row: {}, reset: false };
+      ? { row: { sql_cipher: null, sql_db_key: null, sql_since: null, sql_checked_at: null, sql_checked_by_name: null, ...(settings ? { kind: chosen } : {}) }, reset: true, has: false }
+      : { row: {}, reset: false, has: false };
   }
   const url = raw || (old?.sql_cipher ? decryptSecret(old.sql_cipher, "db-sql") ?? "" : "");
-  if (!url) return { row: {}, reset: false };
+  if (!url) return { row: settings && chosen ? { kind: chosen } : {}, reset: false, has: false };
 
-  let key: string, ref: string | null;
+  let key: string, ref: string | null, kind: DbKind;
   try {
     const t = parseSqlUrl(url);
     key = dbKeyOf(t); ref = t.supabaseRef;
+    const bad = chosen && kindProblem(chosen, t);
+    if (bad) throw new SqlConnError("format", bad);
+    kind = chosen ?? kindOfHost(t.host);
   } catch (e) {
     throw e instanceof SqlConnError ? new DbError(400, e.message) : e;
   }
+  const kindRow = settings ? { kind } : {};
   const refs = supabaseRefsIn(Object.values(vars));
   if (ref && refs.length && !refs.includes(ref)) {
     throw new DbError(409, "接続文字列の Supabase のプロジェクトが、環境変数の Supabase の URL のプロジェクトと違います。画面が見ている DB と違う DB に SQL を流してしまうので、保存していません。同じプロジェクトの接続文字列を貼ってください。");
   }
-  if (!raw) return { row: {}, reset: false };
+  if (!raw) return { row: kindRow, reset: false, has: true };
   const { data: same, error } = await at(sb.from("vercel_db_targets").select("id, name"), p).eq("sql_db_key", key)
     .order("created_at", { ascending: true }).order("id", { ascending: true });
   check(error);
@@ -183,8 +325,8 @@ async function sqlColumns(sb: SupabaseClient, p: Place, old: any, body: any, var
   if (other) throw new DbError(409, `この接続文字列は、登録してある「${other.name}」と同じ DB です。同じ DB は、1つのリポジトリに1つだけ登録できます。`);
   const cipher = encryptSecret(raw, "db-sql");
   // パスワードやつなぎ方だけが変わったときは、同じ DB なので記録をそのまま使う
-  if (old?.sql_db_key === key) return { row: { sql_cipher: cipher }, reset: false };
-  return { row: { sql_cipher: cipher, sql_db_key: key, sql_since: new Date().toISOString(), sql_checked_at: null, sql_checked_by_name: null }, reset: !!old?.sql_db_key };
+  if (old?.sql_db_key === key) return { row: { sql_cipher: cipher, ...kindRow }, reset: false, has: true };
+  return { row: { sql_cipher: cipher, sql_db_key: key, sql_since: new Date().toISOString(), sql_checked_at: null, sql_checked_by_name: null, ...kindRow }, reset: !!old?.sql_db_key, has: true };
 }
 
 /**
@@ -197,10 +339,13 @@ export async function saveTarget(sb: SupabaseClient, p: Place, by: string, body:
   if (name.length > NAME_MAX) throw new DbError(400, `接続先の名前は ${NAME_MAX} 文字までです。`);
   const id = String(body?.id ?? "");
   const old = id ? await findTarget(sb, p, id) : null;
+  // 中継役を通すときは、入力した値から接続文字列を作る（KAIZEN202612-061）
+  const relay = await relayColumns(sb, old, body);
+  if (relay.sqlUrl) body = { ...body, sqlUrl: relay.sqlUrl, kind: "aws", sqlRemove: false };
   const oldVars = old ? varsOf(old) : {};
 
-  const raw = Array.isArray(body?.vars) ? body.vars as any[] : [];
-  if (!raw.length) throw new DbError(400, "環境変数を1つ以上入力してください。");
+  // 名前も値も空の行は、無いものとする（SQL を流すためだけの接続先では、環境変数は要らない。KAIZEN202612-060）
+  const raw = (Array.isArray(body?.vars) ? body.vars as any[] : []).filter(v => String(v?.name ?? "").trim() || String(v?.value ?? "").trim());
   if (raw.length > VARS_MAX) throw new DbError(400, `環境変数は ${VARS_MAX} 個までです。`);
   const vars: Vars = {};
   for (const v of raw) {
@@ -219,6 +364,11 @@ export async function saveTarget(sb: SupabaseClient, p: Place, by: string, body:
   }
 
   const sql = await sqlColumns(sb, p, old, body, vars);
+  if (!names(vars).length) {
+    if (!sql.has) throw new DbError(400, "環境変数か、SQL を流すための接続文字列の、どちらかを入力してください。");
+    const used = old ? (await at(sb.from("vercel_env_dbs").select("branch"), p).eq("target_id", id)).data ?? [] : [];
+    if (used.length) throw new DbError(409, `この接続先は ${(used as any[]).map(u => u.branch).join("・")} の「つなぐ DB」で使っているので、環境変数を空にはできません。`);
+  }
   if (sql.reset) {
     const { data: running, error } = await sb.from("vercel_db_sql_runs").select("run_at").eq("target_id", id).eq("state", "running").limit(1);
     check(error);
@@ -231,6 +381,7 @@ export async function saveTarget(sb: SupabaseClient, p: Place, by: string, body:
     name, is_production: body?.isProduction === true, var_names: Object.keys(vars), updated_by_name: by, updated_at: new Date().toISOString(),
     ...(same ? {} : { vars_cipher: encryptSecret(JSON.stringify(vars), "vercel-db"), version: Number(old?.version ?? 0) + 1 }),
     ...sql.row,
+    ...relay.row,
   };
   const { data, error } = old
     ? await at(sb.from("vercel_db_targets").update(row), p).eq("id", id).select("id")
@@ -250,7 +401,8 @@ export async function saveTarget(sb: SupabaseClient, p: Place, by: string, body:
 
 export async function deleteTarget(sb: SupabaseClient, p: Place, id: string): Promise<string> {
   const target = await findTarget(sb, p, id);
-  const used = (await listTargets(sb, p)).find(t => t.id === String(target.id))?.usedBy ?? [];
+  const listed = (await listTargets(sb, p)).find(t => t.id === String(target.id));
+  const used = Array.from(new Set([...listed?.usedBy ?? [], ...listed?.sqlUsedBy ?? []]));
   const inUse = (names: string[]) => new DbError(409, `この接続先は ${names.join("・") || "環境"} で使っています。先に、その環境のつなぎ先を変えてください。`);
   if (used.length) throw inUse(used);
   if (await sqlReady(sb) && await isSqlProd(sb, p, id)) {
@@ -287,6 +439,9 @@ export async function applyEnvDb(
   const target = p.targetId ? await findTarget(sb, link, p.targetId) : null;
   const vars = target ? varsOf(target) : {};
   if (!vars) throw new DbError(409, "登録してある値を読めなくなっています。接続先を編集して、値をすべて入れ直してください。");
+  if (target && !Object.keys(vars).length) {
+    throw new DbError(400, `「${target.name}」には環境変数が登録されていないので、つなぐ DB には選べません（SQL を流す DB としてだけ使えます）。`);
+  }
   if (target?.is_production && !p.confirmProduction) {
     throw new DbError(409, "本番の DB です。この環境での操作で、本番のデータが変わります。確かめてから、もう一度実行してください。", { needsProductionConfirm: true });
   }
