@@ -1,6 +1,7 @@
 // プロジェクトの設定の「インフラ」（KAIZEN202612-050）。
 // 環境（ブランチ管理の親のブランチ）ごとに動いている場所を選び、保存した場所に合う設定だけを出す。
-// GitHub から読み取った候補は、根拠と一緒に出すだけで、人が選ぶまで保存しない。
+// GitHub から読み取った候補が1つに決まる環境は、開いたときにサーバーが自動でセットして保存する（KAIZEN202612-059）。
+// 人が選んだ環境（未設定に戻した場合も含む）は、自動では上書きしない。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
@@ -73,8 +74,11 @@ export function InfraSetting({ projectId, orgId, reposVersion, onDirtyChange, on
   </>;
 
   return <>
-    <PanelHead title="インフラ" desc="環境（ブランチ）ごとに、動いている場所を選びます。選んだ場所に合う設定が出ます"
-      save={canEdit ? "動いている場所は、選ぶとその場で保存します。URL とメモは、［保存する］を押すと保存します" : undefined} />
+    <PanelHead title="インフラ" desc="環境（ブランチ）ごとに、動いている場所を GitHub から読み取ってセットします。場所に合う設定が出ます"
+      save={canEdit ? "動いている場所は、選び直すとその場で保存します。URL とメモは、［保存する］を押すと保存します" : undefined} />
+    <p data-infra-about="" style={{ fontSize: 12.5, color: "#374151", lineHeight: 1.8, background: "#F9F8F6", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10, padding: "10px 14px", marginBottom: 14 }}>
+      マージするだけなら、この設定は要りません。設定すると、マージのときに SQL を自動で流す・環境がつなぐ DB を切り替える・レンタルサーバーにファイルを送る、ができます。
+    </p>
     {!canEdit && <ReadOnlyNote>インフラの設定を変えられるのは、オーナーと管理者だけです。</ReadOnlyNote>}
     {reposError && <ErrorNote>{reposError}</ErrorNote>}
     {!repos ? !reposError && <InlineLoading /> : !repos.length ? (
@@ -159,7 +163,7 @@ function RepoInfra({ projectId, orgId, repo, canEdit, version, connections, conn
           {!infra.parents.length && <p style={{ fontSize: 12, color: "#6B6458", padding: "12px 0" }}>環境になるブランチ（dev・stg・main・production）が、GitHub にありません。</p>}
           {infra.hintsDenied && infra.parents.some(b => !infra.places[b].place) && (
             <p data-hints-denied="" style={{ fontSize: 12, color: "#92400E", paddingTop: 12, lineHeight: 1.7 }}>
-              GitHub の権限（Deployments: Read）が無いので、候補は出せません。動いている場所は、手で選べます。
+              GitHub の権限（Deployments: Read）が無いので、デプロイの記録から動いている場所を読み取れません。動いている場所は、手で選べます。
             </p>
           )}
           {infra.parents.map((b, i) => (

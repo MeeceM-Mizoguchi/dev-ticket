@@ -52,7 +52,7 @@ import {
   markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
   saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, vercelProdOf, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
 } from "../_lib/githubFlow.js";
-import { guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
+import { autoSetPlaces, decidedByUser, guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, placesBase, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
 import * as server from "../_lib/serverDeploy.js";
 import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, releaseEnvDb, saveTarget, sqlUrlOf } from "../_lib/vercelDb.js";
 import { checkSqlUrl, runSqlText, SQL_RUN_MAX_MS, SqlConnError, type SqlOutcome } from "../_lib/sqlConn.js";
@@ -5726,7 +5726,9 @@ async function handleFlowUrl(sb: SupabaseClient, caller: Caller, req: any, res: 
  * プロジェクトの設定の「インフラ」に出す、環境ごとの場所・メモ・URL と、GitHub から読み取った候補（KAIZEN202612-050）。
  * SQL（add_infra_places_KAIZEN202612-050.sql）を当てる前は { ready: false }。画面は今までの Vercel 連携の設定を出す。
  * inherited  … まだ1度も選んでおらず、前からある Vercel の結びつけから「Vercel」としている
- * hints      … まだ選んでいない環境の候補と根拠。保存はしない
+ * hints      … 自動でセットできなかった環境の候補と根拠（保存はしない）
+ * 候補が1つに決まる環境は、開いたときに自動でセットして保存する（KAIZEN202612-059）。開いた人の権限は問わない。
+ * 人が選んだ環境（未設定に戻した場合も含む）は、自動では上書きしない
  * sharedWith … 同じリポジトリを使うほかのプロジェクト（オーナー・管理者にだけ返す）
  */
 async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, res: any) {
@@ -5739,19 +5741,29 @@ async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, re
   const [topo, envUrls, link] = await Promise.all([
     readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), loadEnvUrls(sb, ctx.id, ctx.repo), loadLink(sb, ctx.organizationId, ctx.repo),
   ]);
-  const current = Object.fromEntries(topo.parents.map(b => [b, placeOf(places, link, b)])) as EnvPlaces;
+  const before = Object.fromEntries(topo.parents.map(b => [b, placeOf(places, link, b)])) as EnvPlaces;
   const isOrgAdmin = caller.role === "owner" || caller.role === "admin";
   const [prod, readUrls, dbs, guess, sharedWith] = await Promise.all([
     prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { parents: topo.heads }),
     link ? vercelUrls(sb, link, topo.parents) : {}, link ? loadEnvDbs(sb, link) : null,
-    guessPlaces(f, topo.heads, topo.parents.filter(b => !current[b].place)),
+    // 人が未設定に戻した環境は調べない（自動ではセットしないため）
+    guessPlaces(f, topo.heads, topo.parents.filter(b => !before[b].place && !decidedByUser(places, b))),
     isOrgAdmin ? otherProjectsOf(sb, ctx) : [],
   ]);
-  const autoUrls = withoutElsewhere(readUrls, places);
+  // 候補が1つに決まった環境は、その場で保存する。Vercel の設定は変えず、デプロイもしない
+  const auto = Object.keys(guess.hints).length
+    ? await autoSetPlaces(sb, ctx.id, ctx.repo, topo.parents, link, guess.hints).catch(e => { console.error("[flow-places] auto", (e as Error)?.message); return null; })
+    : null;
+  for (const b of auto?.set ?? []) {
+    await writeLog(sb, ctx, caller, "update_env_place", 0, "ok", `${b}：未設定 → ${PLACE_LABEL[guess.hints[b].place]}（GitHub から読み取って自動でセット）`);
+  }
+  const after = auto?.places ?? places;
+  const current = Object.fromEntries(topo.parents.map(b => [b, placeOf(after, link, b)])) as EnvPlaces;
+  const autoUrls = withoutElsewhere(readUrls, after);
   const sqlTargets = link?.sqlFolder !== undefined ? (await listTargets(sb, link!)).filter(t => t.isProduction) : null;
   return res.status(200).json({
-    ready: true, repo: ctx.repo, parents: topo.parents, places: current, inherited: !places.saved && !!link?.beforePlaces,
-    hints: guess.hints, hintsDenied: guess.denied,
+    ready: true, repo: ctx.repo, parents: topo.parents, places: current, inherited: !after.saved && !!link?.beforePlaces,
+    hints: Object.fromEntries(Object.entries(guess.hints).filter(([b]) => !current[b]?.place)), hintsDenied: guess.denied,
     prod: { branch: prod.branch, help: null, live: prod.live, pending: prod.pending },
     urls: { ...prod.urls, ...autoUrls, ...envUrls }, envUrls,
     vercel: link && {
@@ -5805,8 +5817,13 @@ async function handleFlowPlace(sb: SupabaseClient, caller: Caller, req: any, res
     throw new HttpError(409, "ほかの人がこの環境の設定を変えました。画面を読み直してから、もう一度お試しください。");
   }
   // 1度も設定していなければ、今の見え方（前からある Vercel の結びつけ）をほかの環境の分も一緒に書く
-  const base = places.saved ?? Object.fromEntries(topo.parents.map(b => [b, placeOf(places, link, b)]).filter(([, v]) => (v as EnvPlaces[string]).place));
-  const next: EnvPlaces = { ...base, [branch]: { place, memo } };
+  const base = placesBase(places, link, topo.parents);
+  // 場所を変えたら「人が選んだ」印を付ける（未設定に戻したときも。次に開いたときに自動でセットし直さない。KAIZEN202612-059）。
+  // メモだけを変えたときは、自動でセットした印と根拠をそのまま残す
+  const next: EnvPlaces = {
+    ...base,
+    [branch]: now.place === place ? { ...base[branch], place, memo } : { place, memo, by: "user", at: new Date().toISOString() },
+  };
   const { error } = await sb.from("github_flow_repos").upsert(
     { project_id: ctx.id, repo: ctx.repo, env_places: next, changed_at: new Date().toISOString() }, { onConflict: "project_id,repo" });
   if (error) throw new Error(error.message);
