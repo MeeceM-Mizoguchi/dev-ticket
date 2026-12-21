@@ -64,6 +64,7 @@ import { claimRun, findSqlTarget, loadRuns, markRuns, saveSqlFolder, saveSqlProd
 import { scanSql } from "../_lib/sqlScan.js";
 import { PROJECTS_PATH, projectSettingsPath, withResult } from "../_lib/projectSettingsUrl.js";
 import { changeProdBranch, loadLink, prodPending, reconnectMessage, vercelProd, VercelError, vercelUrls, type VercelLink } from "../_lib/vercel.js";
+import { autoLinkVercel } from "../_lib/vercelAutoLink.js";
 
 const GITHUB_API = "https://api.github.com";
 const UA = "dev-ticket";
@@ -5733,6 +5734,7 @@ async function handleFlowUrl(sb: SupabaseClient, caller: Caller, req: any, res: 
  * 候補が1つに決まる環境は、開いたときに自動でセットして保存する（KAIZEN202612-059）。開いた人の権限は問わない。
  * 人が選んだ環境（未設定に戻した場合も含む）は、自動では上書きしない
  * sharedWith … 同じリポジトリを使うほかのプロジェクト（オーナー・管理者にだけ返す）
+ * vercelAuto … 結びつけが無いリポジトリで、GitHub のデプロイの記録から Vercel のプロジェクトを探した結果（KAIZEN202612-068）
  * db         … インフラの「データベース」。環境ごとの SQL を流す DB・自動で流す、登録した接続先、SQL のフォルダ（KAIZEN202612-060）。
  *              Vercel に接続していなくても返す。SQL（add_db_settings_KAIZEN202612-060.sql）を当てる前は null
  */
@@ -5743,9 +5745,18 @@ async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, re
   const token = await installationToken(await getInstallationId(sb, ctx.organizationId, ctx.repo));
   const f = repoGh(token, ctx.repo);
   const defaultBranch = await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
-  const [topo, envUrls, link] = await Promise.all([
+  const [topo, envUrls, loaded] = await Promise.all([
     readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), loadEnvUrls(sb, ctx.id, ctx.repo), loadLink(sb, ctx.organizationId, ctx.repo),
   ]);
+  let link = loaded;
+  // 結びつけが無いときは、GitHub のデプロイの記録から Vercel のプロジェクトを探し、1つに決まれば結びつけて保存する（KAIZEN202612-068）。
+  // 人が外したリポジトリでは動かない。Vercel の設定は変えず、デプロイもしない
+  const vercelAuto = link ? null
+    : await autoLinkVercel(sb, f, ctx.organizationId, ctx.repo, caller.name).catch(e => { console.error("[flow-places] vercel auto", (e as Error)?.message); return null; });
+  if (vercelAuto?.state === "linked") {
+    link = await loadLink(sb, ctx.organizationId, ctx.repo);
+    if (link) await writeLog(sb, ctx, caller, "link_vercel", 0, "ok", `Vercel の「${link.projectName}」に結びつけ（GitHub から読み取って自動で結びつけ）`);
+  }
   const before = Object.fromEntries(topo.parents.map(b => [b, placeOf(places, link, b)])) as EnvPlaces;
   const isOrgAdmin = caller.role === "owner" || caller.role === "admin";
   const [prod, readUrls, dbs, guess, sharedWith] = await Promise.all([
@@ -5788,6 +5799,8 @@ async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, re
       },
     },
     sharedWith,
+    // 自動の結びつけの結果（KAIZEN202612-068）。linked は今回結びつけたとき、many・none・mismatch は結びつけられなかったときの案内
+    vercelAuto: vercelAuto && (vercelAuto.state !== "linked" || link) ? vercelAuto : null,
   });
 }
 

@@ -106,6 +106,8 @@ export function WbsPage() {
   const [unlockOpen, setUnlockOpen] = useState(false);
   // BUG-05 ロックの付け外しは await を含むので ref で二重起動を止める
   const lockingRef = useRef(false);
+  /** KAIZEN202612-069 設定のモーダルから選んだロック・段数の変更を保存している間の文言 */
+  const [settingsSaving, setSettingsSaving] = useState<string | null>(null);
   const [visibilityOpen, setVisibilityOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   // KAIZEN2611-013 「AIで更新」の手順書
@@ -526,6 +528,7 @@ export function WbsPage() {
   const handleSetLock = async (isLocked: boolean) => {
     if (!current || lockingRef.current) return;
     lockingRef.current = true;
+    setSettingsSaving(isLocked ? "ロックしています" : "ロックを解除しています");
     try {
       const ok = await updateWbsSheet(current.id, { isLocked });
       if (!ok) { toast(wbsWriteFailMessage(isLocked ? "ロックできませんでした" : "ロックを解除できませんでした"), "error"); return; }
@@ -535,12 +538,14 @@ export function WbsPage() {
         : `「${current.name}」のロックを解除しました`);
     } finally {
       lockingRef.current = false;
+      setSettingsSaving(null);
     }
   };
 
   const handleChangeLevels = async (levels: WbsLevels) => {
     if (!current || levels === current.levels || levelChangingRef.current) return;
     levelChangingRef.current = true;
+    setSettingsSaving("段数を変更しています");
     try {
       if (levels < current.levels) {
         // 減らす段に行が1つでもあれば減らせない。理由と件数を伝える
@@ -559,6 +564,7 @@ export function WbsPage() {
       setSheets(prev => prev.map(s => (s.id === current.id ? { ...s, levels } : s)));
     } finally {
       levelChangingRef.current = false;
+      setSettingsSaving(null);
     }
   };
 
@@ -629,6 +635,7 @@ export function WbsPage() {
               // KAIZEN2611-021 名前変更・段数・公開設定・ステータス設定・休日設定・ロック・アーカイブ・削除は「設定」から。
               // 閲覧のみの人には出さない（使える項目が無いため）
               onOpenSettings={canEdit && !currentAway ? () => setSettingsOpen(true) : undefined}
+              settingsSaving={settingsSaving}
               snapshots={snapshots} snapshotId={viewing?.meta.id ?? ""} snapshotLoadingId={viewLoadingId}
               onSelectSnapshot={backupOn ? (id => { void handleSelectSnapshot(id); }) : undefined}
               // KAIZEN2611-013 API の更新は版の番号（バックアップの仕組み）を使うので、その仕組みがある環境だけで出す

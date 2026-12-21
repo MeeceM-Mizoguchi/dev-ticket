@@ -15,7 +15,7 @@ import { DialogShell } from "@/app/components/shared/DialogShell";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { NotFoundView, projectAccessView } from "@/app/components/shared/NotFoundView";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
-import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { RichEditor } from "@/app/components/shared/RichEditor";
 import { ImageAttachments } from "@/app/components/shared/ImageAttachments";
@@ -268,6 +268,9 @@ function BacklogRowContent({
   const isConverted = item.status === "converted" && !!(item.convertedTicketWbs || item.convertedTicketId);
   const isDone = item.status === "converted" || item.status === "archived";
 
+  // KAIZEN202612-069 WBS を DB に聞いてから開くときは、待つ間ボタンにぐるぐるを出し、二重に押させない
+  const [opening, setOpening] = useState(false);
+  const openingRef = useRef(false);
   const handleOpenTicket = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (item.convertedTicketWbs) {
@@ -275,8 +278,16 @@ function BacklogRowContent({
       return;
     }
     if (item.convertedTicketId && isSupabaseEnabled) {
-      const { data } = await supabase!.from("sprint_tickets").select("wbs").eq("id", item.convertedTicketId).maybeSingle();
-      if (data?.wbs) navigate(`/${projectSlug}/${data.wbs}`);
+      if (openingRef.current) return;
+      openingRef.current = true;
+      setOpening(true);
+      try {
+        const { data } = await supabase!.from("sprint_tickets").select("wbs").eq("id", item.convertedTicketId).maybeSingle();
+        if (data?.wbs) navigate(`/${projectSlug}/${data.wbs}`);
+      } finally {
+        openingRef.current = false;
+        setOpening(false);
+      }
     }
   };
 
@@ -295,10 +306,10 @@ function BacklogRowContent({
         )}
         {isConverted && (
           <button
-            onClick={handleOpenTicket}
+            onClick={handleOpenTicket} disabled={opening}
             title={`チケット ${item.convertedTicketWbs ?? ""} を開く`}
             style={{ display: "inline-flex", alignItems: "center", gap: 2, padding: "1px 5px", fontSize: 9, fontWeight: 700, borderRadius: 8, background: "#F5F3FF", color: "#6D28D9", border: "none", cursor: "pointer" }}>
-            <Ticket style={{ width: 9, height: 9 }} />{item.convertedTicketWbs ?? "開く"}
+            {opening ? <BtnSpinner size={9} inFlex /> : <Ticket style={{ width: 9, height: 9 }} />}{item.convertedTicketWbs ?? "開く"}
           </button>
         )}
       </div>
@@ -701,7 +712,23 @@ export function BacklogPage() {
   }, [orderedItems, sidebarSearch]);
 
   // parentItem を渡すと、その項目の子の項目として作る（フォルダは親と同じにする）
-  const handleAddItem = async (parentId: string | null = null, parentItem: BacklogItem | null = null) => {
+  // KAIZEN202612-069 新規追加・新しいフォルダ・子を足すを待つ間、押したボタンにぐるぐるを出し、二重に作らない（BUG-05）
+  // キーは "item:<フォルダID か root>"・"child:<親の項目ID>"・"folder:<フォルダID か root>"
+  const [creating, setCreating] = useState<string | null>(null);
+  const creatingRef = useRef(false);
+  const withCreating = async (key: string, fn: () => Promise<void>) => {
+    if (creatingRef.current) return;
+    creatingRef.current = true;
+    setCreating(key);
+    try { await fn(); } finally {
+      creatingRef.current = false;
+      setCreating(null);
+    }
+  };
+
+  const handleAddItem = (parentId: string | null = null, parentItem: BacklogItem | null = null) =>
+    withCreating(parentItem ? `child:${parentItem.id}` : `item:${parentId ?? "root"}`, () => addItemNow(parentId, parentItem));
+  const addItemNow = async (parentId: string | null, parentItem: BacklogItem | null) => {
     if (!project) return;
     const [id] = await reserveBacklogIds(project.id, 1);
     const { error } = await supabase!.from("backlog_items").insert({
@@ -719,7 +746,9 @@ export function BacklogPage() {
   };
 
   // ── フォルダ（Wikiと同仕様） ─────────────────────────────────
-  const handleAddFolder = async (parentId: string | null = null) => {
+  const handleAddFolder = (parentId: string | null = null) =>
+    withCreating(`folder:${parentId ?? "root"}`, () => addFolderNow(parentId));
+  const addFolderNow = async (parentId: string | null) => {
     if (!project) return;
     let id: string;
     try {
@@ -934,20 +963,23 @@ export function BacklogPage() {
           {canEdit && (
             <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
               {canCreate && (
-                <button onClick={() => handleAddItem(null)}
+                <button onClick={() => handleAddItem(null)} disabled={creating !== null}
                   style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 5, padding: "7px 8px", background: "#ECFDF5", color: "#059669", border: "1.5px solid #A7F3D0", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
-                  <Plus style={{ width: 12, height: 12 }} />新規追加
+                  <Plus style={{ width: 12, height: 12 }} />新規追加{creating === "item:root" && <BtnSpinner inFlex />}
                 </button>
               )}
-              <button onClick={() => handleAddFolder(null)}
+              <button onClick={() => handleAddFolder(null)} disabled={creating !== null}
                 title="新規フォルダ"
                 style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 4, padding: "7px 10px", background: "#FFFBEB", color: "#D97706", border: "1.5px solid #FDE68A", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: "pointer", flex: canCreate ? "0 0 auto" : 1 }}>
-                <FolderPlus style={{ width: 13, height: 13 }} />
+                {creating === "folder:root" ? <BtnSpinner size={13} inFlex /> : <FolderPlus style={{ width: 13, height: 13 }} />}
               </button>
             </div>
           )}
 
-          {items.length === 0 ? (
+          {loading ? (
+            // 読み終わるまで「バックログ項目がありません」を出さない（load は一度読んだら loading を戻さない＝BUG-02/03）
+            <div data-backlog-loading="" style={{ padding: "24px 8px", textAlign: "center", fontSize: 12, color: "#6B6458" }}><InlineLoading label="読み込んでいます" /></div>
+          ) : items.length === 0 ? (
             <div style={{ padding: "24px 8px", textAlign: "center" }}>
               <ClipboardList style={{ width: 24, height: 24, color: "#D4CEC8", margin: "0 auto 8px" }} />
               <p style={{ fontSize: 11, color: "#B0A9A4", margin: 0 }}>バックログ項目がありません</p>
@@ -1017,9 +1049,9 @@ export function BacklogPage() {
                   <Link2 style={{ width: 13, height: 13 }} />リンクをコピー
                 </button>
                 {canEdit && canCreate && (
-                  <button onClick={() => handleAddItem(selectedItem.id)}
+                  <button onClick={() => handleAddItem(selectedItem.id)} disabled={creating !== null}
                     style={{ display: "flex", alignItems: "center", gap: 5, padding: "7px 12px", background: "#FFFFFF", color: "#6B6458", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
-                    <Plus style={{ width: 13, height: 13 }} />このフォルダに項目を追加
+                    <Plus style={{ width: 13, height: 13 }} />このフォルダに項目を追加{creating === `item:${selectedItem.id}` && <BtnSpinner inFlex />}
                   </button>
                 )}
               </div>
@@ -1150,9 +1182,9 @@ export function BacklogPage() {
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
                       <p style={{ fontSize: 10, fontWeight: 700, color: "#9E9690", margin: 0 }}>子の項目（{selectedChildItems.length}）</p>
                       {canEdit && canCreate && (
-                        <button type="button" onClick={() => handleAddItem(null, selectedItem)}
+                        <button type="button" onClick={() => handleAddItem(null, selectedItem)} disabled={creating !== null}
                           style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "3px 8px", fontSize: 11, fontWeight: 600, color: "#059669", background: "#ECFDF5", border: "1px solid #A7F3D0", borderRadius: 7, cursor: "pointer" }}>
-                          <Plus style={{ width: 11, height: 11 }} />子の項目を追加
+                          <Plus style={{ width: 11, height: 11 }} />子の項目を追加{creating === `child:${selectedItem.id}` && <BtnSpinner size={11} inFlex />}
                         </button>
                       )}
                     </div>

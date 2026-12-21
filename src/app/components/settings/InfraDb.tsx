@@ -1,8 +1,10 @@
 // プロジェクトの設定の「インフラ」の、環境ごとの「データベース」の欄（KAIZEN202612-060）。
 // 動いている場所が何でも、Vercel に接続していなくても出す。SQL を流す DB を選び、どの SQL まで実行済みかを確かめ、
 // 「マージのときに SQL を自動で流す」をオンにする、を上から順に進める。接続文字列は画面に出さない（サーバーが返さない）。
+// 保存している間は、操作した欄の横にぐるぐると「保存しています」を出し、欄を薄くする（KAIZEN202612-064）。
 import { useRef, useState } from "react";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { Chip, SmallBtn } from "@/app/components/branches/parts";
 import { dayTime } from "@/app/components/branches/SqlDoneDialog";
 import { useToast } from "@/app/contexts/ToastContext";
@@ -15,6 +17,7 @@ const NONE = "none";
 const label = { display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 6 } as const;
 const note = { fontSize: 11.5, color: "#6B6458", lineHeight: 1.7 } as const;
 const warn = { fontSize: 11.5, color: "#92400E", lineHeight: 1.7 } as const;
+const savingStyle = { fontSize: 12, color: "#6B6458" } as const;
 
 export function InfraDbSection({ projectId, repo, branch, isProd, db, canEdit, onRegister, onManage, onConfirm, onReload }: {
   projectId: string; repo: string; branch: string; isProd: boolean; db: InfraDb; canEdit: boolean;
@@ -36,13 +39,15 @@ export function InfraDbSection({ projectId, repo, branch, isProd, db, canEdit, o
   const usable = !!target && target.registered && target.confirmed;
   const auto = env.auto ?? false;
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  /** 保存している欄（SQL を流す DB・自動で流す）。保存と読み直しが終わるまで */
+  const [saving, setSaving] = useState<"target" | "auto" | null>(null);
+  const busy = saving !== null;
   const busyRef = useRef(false); // BUG-05
 
   const save = async (patch: { targetId?: string | null; auto?: boolean }, done: string) => {
     if (busyRef.current) return;
     busyRef.current = true;
-    setBusy(true);
+    setSaving(patch.auto !== undefined ? "auto" : "target");
     setError("");
     try {
       // Vercel の「つなぐ DB」に流す環境は、その DB を、この環境の SQL を流す DB としても残す
@@ -56,7 +61,7 @@ export function InfraDbSection({ projectId, repo, branch, isProd, db, canEdit, o
       setError(message(e));
     } finally {
       busyRef.current = false;
-      setBusy(false);
+      setSaving(null);
     }
   };
   const pick = (v: string) => {
@@ -92,6 +97,7 @@ export function InfraDbSection({ projectId, repo, branch, isProd, db, canEdit, o
             </div>
             <SmallBtn onClick={onRegister} disabled={busy}>DB を登録する</SmallBtn>
             {db.targets.length > 0 && <SmallBtn onClick={onManage} disabled={busy}>登録した DB を編集</SmallBtn>}
+            {saving === "target" && <span data-infra-db-saving="target" style={savingStyle}><InlineLoading label="保存しています" size={12} /></span>}
           </div>
         ) : (
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
@@ -133,12 +139,15 @@ export function InfraDbSection({ projectId, repo, branch, isProd, db, canEdit, o
         {/* ③ マージのときに SQL を自動で流す */}
         {(target || env.saved) && (
           <div data-infra-db-auto={branch} style={{ marginTop: 4 }}>
-            <label style={{ display: "flex", alignItems: "center", gap: 8, width: "fit-content", fontSize: 12.5, fontWeight: 600, color: "#1A1714", cursor: canEdit && usable ? "pointer" : "not-allowed", opacity: usable || auto ? 1 : 0.55 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, width: "fit-content", fontSize: 12.5, fontWeight: 600, color: "#1A1714", cursor: busy ? "progress" : canEdit && usable ? "pointer" : "not-allowed", opacity: busy || !(usable || auto) ? 0.55 : 1 }}>
               <input type="checkbox" checked={auto && usable} disabled={!canEdit || busy || (!usable && !auto)}
                 onChange={e => void save({ auto: e.target.checked }, e.target.checked ? `${branch} は、マージのときに SQL を自動で流します` : `${branch} は、マージのときに SQL を流さないようにしました`)}
                 style={{ width: 15, height: 15, accentColor: "#15803D", cursor: "inherit" }} />
               マージのときに SQL を自動で流す
             </label>
+            {saving === "auto" && <span data-infra-db-saving="auto" style={savingStyle}><InlineLoading label="保存しています" size={12} /></span>}
+            </div>
             <p style={{ ...note, marginTop: 2 }}>
               {!target ? "SQL を流す DB を選ぶと、オンにできます。"
                 : !usable ? "どの SQL まで実行済みかを確かめると、オンにできます。"

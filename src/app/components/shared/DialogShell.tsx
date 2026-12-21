@@ -13,6 +13,9 @@ const sizeConfig: Record<DialogSize, { maxWidth: number; minHeight?: number }> =
   xxl: { maxWidth: 1080 },
 };
 
+/** flush の本文の高さ。中身の長さに関係なくこの高さに固定し、タブを切り替えても大きさが変わらないようにする（KAIZEN202612-066） */
+const FLUSH_HEIGHT = "min(680px, calc(100vh - 190px))";
+
 export function DialogShell({ title, onClose, children, footer, size = "md", zIndex = 300, minHeight: minHeightProp, busy = false, confirmClose = false, flush = false }: { title: string; onClose: () => void; children: ReactNode; footer: ReactNode; size?: DialogSize; zIndex?: number;
   /** サイズ既定の最低高さを上書きする。中身が短いのに縦に間延びさせたくないダイアログで 0 を渡す */
   minHeight?: number;
@@ -32,7 +35,10 @@ export function DialogShell({ title, onClose, children, footer, size = "md", zIn
    * フッターの「キャンセル」等は自分で押した操作なので対象外（呼び出し側の onClose がそのまま走る）。
    */
   confirmClose?: boolean;
-  /** 本文の余白とスクロールを付けず、決まった高さの枠だけを渡す（左メニューつきの設定など、中で分けてスクロールするもの） */
+  /**
+   * 本文の余白とスクロールを付けず、枠だけを渡す（左メニューつきの設定など、中で分けてスクロールするもの）。
+   * 枠は縦の flex で、高さは FLUSH_HEIGHT に固定する。中身は flex: 1 と minHeight: 0 で受け、中でスクロールする
+   */
   flush?: boolean }) {
   const { maxWidth } = sizeConfig[size];
   const minHeight = minHeightProp ?? sizeConfig[size].minHeight;
@@ -92,7 +98,7 @@ export function DialogShell({ title, onClose, children, footer, size = "md", zIn
           </div>
         </div>
         <div style={flush
-          ? { height: "min(680px, calc(100vh - 190px))", overflow: "hidden" }
+          ? { height: FLUSH_HEIGHT, display: "flex", flexDirection: "column", overflow: "hidden" }
           : { padding: "24px 24px 20px", display: "flex", flexDirection: "column", gap: 14, maxHeight: "80vh", ...(minHeight ? { minHeight } : {}), overflowY: "auto" }}>{children}</div>
         <div style={{ padding: "14px 24px 20px", display: "flex", justifyContent: "flex-end", gap: 8, borderTop: "1px solid rgba(26,23,20,0.07)", borderRadius: "0 0 20px 20px", background: "#FFFFFF" }}>{footer}</div>
       </div>

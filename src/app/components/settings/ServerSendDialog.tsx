@@ -73,6 +73,7 @@ export function ServerSendDialog({ env, resume, isProd: isProdEnv, onClose, onCh
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false); // BUG-05
   const [stopping, setStopping] = useState(false);
+  const stoppingRef = useRef(false); // BUG-05
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
@@ -137,14 +138,16 @@ export function ServerSendDialog({ env, resume, isProd: isProdEnv, onClose, onCh
       if (alive.current) setError(message(e));
     } finally {
       busyRef.current = false;
+      stoppingRef.current = false;
       if (alive.current) { setBusy(false); setStopping(false); }
       onChanged();
     }
   };
   const stop = async () => {
-    if (!send || stopping) return;
+    if (!send || stoppingRef.current) return;
+    stoppingRef.current = true;
     setStopping(true);
-    try { await stopServerSend(env, send.id); } catch (e) { setError(message(e)); setStopping(false); }
+    try { await stopServerSend(env, send.id); } catch (e) { setError(message(e)); stoppingRef.current = false; setStopping(false); }
   };
 
   const isProd = plan?.isProd ?? isProdEnv;
@@ -165,7 +168,7 @@ export function ServerSendDialog({ env, resume, isProd: isProdEnv, onClose, onCh
     return (
       <DialogShell title={title} onClose={onClose} busy={busy} zIndex={320} minHeight={0}
         footer={<>
-          {running ? <BtnSecondary onClick={() => void stop()} disabled={stopping}>{stopping ? "止めています" : "止める"}</BtnSecondary>
+          {running ? <BtnSecondary onClick={() => void stop()} loading={stopping}>{stopping ? "止めています" : "止める"}</BtnSecondary>
             : <BtnSecondary onClick={onClose} disabled={busy}>閉じる</BtnSecondary>}
           {!running && !ok && <PrimaryBtn onClick={() => void go(resumeFrom)} loading={busy} disabled={isProd && !confirmed}>残りを送る</PrimaryBtn>}
         </>}>

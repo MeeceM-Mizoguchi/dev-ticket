@@ -53,7 +53,12 @@ export function ManyUnfinished({ parts, finish, onFinish }: { parts: ManyPart[];
 }
 
 /** 止まったときの、ブランチごとの「マージ済み・止まった・まだ」 */
-export function ManyStatus({ links, via, busy, onFix }: { links: ManyLink[]; via: boolean; busy: boolean; onFix: (l: ManyLink) => void }) {
+export function ManyStatus({ links, via, busy, fixingNumber = null, onFix }: {
+  links: ManyLink[]; via: boolean; busy: boolean;
+  /** KAIZEN202612-069 いま［AI で直す］を待っている PR 番号。そのボタンにぐるぐるを出す */
+  fixingNumber?: number | null;
+  onFix: (l: ManyLink) => void;
+}) {
   return (
     <div data-many-status="" style={box}>
       {links.map((l, i) => (
@@ -68,7 +73,7 @@ export function ManyStatus({ links, via, busy, onFix }: { links: ManyLink[]; via
             </div>
             {l.stop && <p style={{ fontSize: 12, color: C.red, wordBreak: "break-word" }}>{l.stop.text}</p>}
           </div>
-          {l.stop?.fix && l.number && <SmallBtn onClick={() => onFix(l)} disabled={busy}>AI で直す</SmallBtn>}
+          {l.stop?.fix && l.number && <SmallBtn onClick={() => onFix(l)} disabled={busy} loading={fixingNumber === l.number}>AI で直す</SmallBtn>}
         </div>
       ))}
     </div>

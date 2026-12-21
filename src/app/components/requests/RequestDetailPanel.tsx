@@ -175,14 +175,19 @@ export function RequestDetailPanel({
 
   const [ticketPanel, setTicketPanel] = useState<TicketPanelState | null>(null);
   const ticketRunRef = useRef(0);
+  /** #WBS のリンクを押して、チケットを読み込んでいる間（KAIZEN202612-069）。上の帯にぐるぐるを出す */
+  const [openingTicket, setOpeningTicket] = useState<string | null>(null);
   const openTicket = useCallback(async (wbs: string) => {
     const r = ++ticketRunRef.current;
     const fail = () => toast("このチケットは開けません", "error");
     // リンクは対象プロジェクトのものだけ貼れる。ほかのプロジェクトの同じ WBS を開かないよう、対象プロジェクトの中で探す
     if (!wbs || !request.projectId || !isSupabaseEnabled) { fail(); return; }
+    setOpeningTicket(wbs);
     const { data } = await supabase!.from("sprint_tickets").select("*, sprints!inner(project_id)")
       .eq("wbs", wbs).eq("sprints.project_id", request.projectId)
-      .order("created_at", { ascending: true }).order("id", { ascending: true }).limit(1).maybeSingle();
+      .order("created_at", { ascending: true }).order("id", { ascending: true }).limit(1).maybeSingle()
+      .then(res => res, () => ({ data: null }))
+      .finally(() => { if (r === ticketRunRef.current) setOpeningTicket(null); });
     if (r !== ticketRunRef.current) return;
     if (!data) { fail(); return; }
     setTicketPanel({ ticket: mapSprintTicket(data), projectId: request.projectId, sprintId: data.sprint_id ?? "", projectSlug: project?.slug ?? "" });
@@ -221,10 +226,13 @@ export function RequestDetailPanel({
   // ── 操作（連打は ref で止める） ──
   const busyRef = useRef(false);
   const [busy, setBusy] = useState(false);
-  const run = async (fn: () => Promise<unknown>, done?: string): Promise<boolean> => {
+  /** 押して待っている操作（"hold"・"send:request:" など）。押したボタンにぐるぐるを出す（KAIZEN202612-069） */
+  const [busyWhat, setBusyWhat] = useState<string | null>(null);
+  const run = async (fn: () => Promise<unknown>, done?: string, what?: string): Promise<boolean> => {
     if (busyRef.current) return false;
     busyRef.current = true;
     setBusy(true);
+    setBusyWhat(what ?? null);
     try {
       await fn();
       if (done) toast(done);
@@ -238,6 +246,7 @@ export function RequestDetailPanel({
     } finally {
       busyRef.current = false;
       setBusy(false);
+      setBusyWhat(null);
     }
   };
 
@@ -251,11 +260,11 @@ export function RequestDetailPanel({
   };
   const toggleHold = () => {
     const action: StatusAction = status === "on-hold" ? "unhold" : "hold";
-    void run(() => changeRequestStatus(id, action), action === "hold" ? "保留にしました" : "保留を解除しました");
+    void run(() => changeRequestStatus(id, action), action === "hold" ? "保留にしました" : "保留を解除しました", action);
   };
   const [confirm, setConfirm] = useState<"withdraw" | "delete" | null>(null);
   const onWithdrawClick = () => {
-    if (status === "withdrawn") void run(() => changeRequestStatus(id, "unwithdraw"), "取り下げを取り消しました");
+    if (status === "withdrawn") void run(() => changeRequestStatus(id, "unwithdraw"), "取り下げを取り消しました", "unwithdraw");
     else setConfirm("withdraw");
   };
   const doWithdraw = async () => { await run(() => changeRequestStatus(id, "withdraw"), "取り下げました"); };
@@ -305,7 +314,7 @@ export function RequestDetailPanel({
   };
   const sendNow = async (kind: ScheduleKind, logId?: string) => {
     // 送れなかったときは、理由がトーストに出る（予約は残り、「送信できませんでした」になる）
-    if (await run(() => sendScheduleNow(kind, id, logId), `${SCHEDULE_KIND_LABEL[kind]}を送りました`)) {
+    if (await run(() => sendScheduleNow(kind, id, logId), `${SCHEDULE_KIND_LABEL[kind]}を送りました`, `send:${kind}:${logId ?? ""}`)) {
       scrollToEndRef.current = true;
     }
     await reloadLogs();
@@ -570,6 +579,7 @@ export function RequestDetailPanel({
               <span data-request-project="" style={{ color: "#6B6458", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{projectName}</span>
             </div>
             <div data-request-actions="" style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              {openingTicket && <span data-opening-ticket={openingTicket} style={{ fontSize: 12, color: "#6B6458", marginRight: 6 }}><InlineLoading label={`${openingTicket} を開いています`} size={12} /></span>}
               {showReopen && (
                 <IconButton action="reopen" title="FB を書いて再依頼する" label="再依頼" hover={["#ECFDF5", "#059669"]} onClick={() => setReopenOpen(true)} disabled={busy}><Repeat2 style={ICON} /></IconButton>
               )}
@@ -577,10 +587,10 @@ export function RequestDetailPanel({
                 <IconButton action="edit" title="依頼を編集" hover={["#ECFDF5", "#059669"]} onClick={startEdit} disabled={busy}><Pencil style={ICON} /></IconButton>
               )}
               {showHold && (status === "on-hold"
-                ? <IconButton action="unhold" title="保留を解除する" hover={["#FFFBEB", "#D97706"]} onClick={toggleHold} disabled={busy}><PlayCircle style={ICON} /></IconButton>
-                : <IconButton action="hold" title="保留にする" hover={["#FFFBEB", "#D97706"]} onClick={toggleHold} disabled={busy}><PauseCircle style={ICON} /></IconButton>)}
+                ? <IconButton action="unhold" title="保留を解除する" hover={["#FFFBEB", "#D97706"]} onClick={toggleHold} disabled={busy} loading={busyWhat === "unhold"}><PlayCircle style={ICON} /></IconButton>
+                : <IconButton action="hold" title="保留にする" hover={["#FFFBEB", "#D97706"]} onClick={toggleHold} disabled={busy} loading={busyWhat === "hold"}><PauseCircle style={ICON} /></IconButton>)}
               {showWithdraw && (status === "withdrawn"
-                ? <IconButton action="unwithdraw" title="取り下げを取り消す" hover={["#F1F5F9", "#475569"]} onClick={onWithdrawClick} disabled={busy}><RotateCcw style={ICON} /></IconButton>
+                ? <IconButton action="unwithdraw" title="取り下げを取り消す" hover={["#F1F5F9", "#475569"]} onClick={onWithdrawClick} disabled={busy} loading={busyWhat === "unwithdraw"}><RotateCcw style={ICON} /></IconButton>
                 : <IconButton action="withdraw" title="依頼を取り下げる" hover={["#F1F5F9", "#475569"]} onClick={onWithdrawClick} disabled={busy}><Ban style={ICON} /></IconButton>)}
               <IconButton action="copy" title="依頼の内容をコピー" hover={["#ECFDF5", "#059669"]} onClick={copyContent} bubble={copied === "content"}><Copy style={ICON} /></IconButton>
               <IconButton action="link" title="依頼のリンクをコピー" hover={["#F0F9FF", "#0284C7"]} onClick={copyLink} bubble={copied === "link"}><LinkIcon style={ICON} /></IconButton>
@@ -622,7 +632,7 @@ export function RequestDetailPanel({
                 ? <><b>送信できませんでした：{request.sendError}</b> 直してから「今すぐ送る」か、取り消してください。</>
                 : <><b>{scheduleLabel(request.scheduledAt)} に送ります。</b>それまでは、あなたのほかには見えず、ベル・Slack も届きません。</>}
             </span>
-            <ScheduleActions busy={busy}
+            <ScheduleActions busy={busy} sending={busyWhat === "send:request:"}
               onReschedule={() => setRescheduling({ kind: "request", at: request.scheduledAt!, due: request.dueDate })}
               onSendNow={() => void sendNow("request")} onCancel={() => setCancelling({ kind: "request" })} />
           </div>
@@ -731,9 +741,9 @@ export function RequestDetailPanel({
                     onStartEdit={() => startLogEdit(l)} onCancel={cancelLogEdit} onSave={() => void saveLogEdit(l)}
                     onAskDelete={() => { setEditingLogId(null); setConfirmLogId(l.id); }} onDelete={() => void removeLog(l)}
                     onReschedule={() => l.scheduledAt && setRescheduling({ kind: "log", logId: l.id, at: l.scheduledAt, due: null })}
-                    onSendNow={() => void sendNow("log", l.id)} />))}
+                    onSendNow={() => void sendNow("log", l.id)} sending={busyWhat === `send:log:${l.id}`} />))}
                 {request.reopenSchedule && (
-                  <ReopenScheduleLog schedule={request.reopenSchedule} authorName={request.requesterName} busy={busy} linkHandlers={linkHandlers}
+                  <ReopenScheduleLog schedule={request.reopenSchedule} authorName={request.requesterName} busy={busy} sending={busyWhat === "send:reopen:"} linkHandlers={linkHandlers}
                     onEdit={() => setReopenEditing(true)}
                     onReschedule={() => setRescheduling({ kind: "reopen", at: request.reopenSchedule!.scheduledAt, due: request.reopenSchedule!.dueDate })}
                     onSendNow={() => void sendNow("reopen")} onCancel={() => setCancelling({ kind: "reopen" })} />
@@ -820,8 +830,10 @@ export function RequestDetailPanel({
 }
 
 /** 見出しのアイコン（チケット詳細と同じ形と色）。説明はマウスを乗せると出る */
-function IconButton({ action, title, hover, onClick, disabled, bubble, label, children }: {
+function IconButton({ action, title, hover, onClick, disabled, loading = false, bubble, label, children }: {
   action: string; title: string; hover: [string, string]; onClick: () => void; disabled?: boolean; bubble?: boolean;
+  /** 押したあと待っている間。アイコンの代わりにぐるぐるを出す（KAIZEN202612-069） */
+  loading?: boolean;
   /** アイコンの横に出す文字（再依頼のように、押すと何が起きるかを見て分かるようにしたいとき） */
   label?: string;
   children: ReactNode;
@@ -835,11 +847,11 @@ function IconButton({ action, title, hover, onClick, disabled, bubble, label, ch
           <div style={{ position: "absolute", bottom: "100%", left: "50%", transform: "translateX(-50%)", border: "5px solid transparent", borderBottomColor: "#1E293B" }} />
         </div>
       )}
-      <button type="button" onClick={onClick} disabled={disabled} title={title} aria-label={title} data-action={action}
-        style={{ display: "flex", alignItems: "center", gap: 4, padding: label ? "7px 10px 7px 8px" : 7, borderRadius: 9, border: "none", background: "transparent", cursor: disabled ? "not-allowed" : "pointer", color: rest, opacity: disabled ? 0.5 : 1, fontSize: 12, fontWeight: 700, fontFamily: "inherit" }}
+      <button type="button" onClick={onClick} disabled={disabled || loading} title={title} aria-label={title} aria-busy={loading || undefined} data-action={action}
+        style={{ display: "flex", alignItems: "center", gap: 4, padding: label ? "7px 10px 7px 8px" : 7, borderRadius: 9, border: "none", background: "transparent", cursor: loading ? "progress" : disabled ? "not-allowed" : "pointer", color: rest, opacity: disabled && !loading ? 0.5 : 1, fontSize: 12, fontWeight: 700, fontFamily: "inherit" }}
         onMouseEnter={e => { if (disabled) return; e.currentTarget.style.background = hover[0]; e.currentTarget.style.color = hover[1]; }}
         onMouseLeave={e => { e.currentTarget.style.background = "transparent"; e.currentTarget.style.color = rest; }}>
-        {children}{label}
+        {loading ? <BtnSpinner size={15} inFlex /> : children}{label}
       </button>
     </div>
   );
@@ -952,11 +964,13 @@ const LOG_SMALL_BTN: CSSProperties = {
  */
 function CommentLog({
   log, linkHandlers, mine, editing, confirming, busy, editText, onEditText, mentionPeople, suggestions,
-  onStartEdit, onCancel, onSave, onAskDelete, onDelete, onReschedule, onSendNow,
+  onStartEdit, onCancel, onSave, onAskDelete, onDelete, onReschedule, onSendNow, sending = false,
 }: {
   /** KAIZEN202612-039 予約中のログ（自分のものだけ見える）の、送信日時の変更・今すぐ送る */
   onReschedule: () => void;
   onSendNow: () => void;
+  /** ［今すぐ送る］を押して待っている（KAIZEN202612-069） */
+  sending?: boolean;
   log: RequestLog;
   linkHandlers: LinkHandlers;
   mine: boolean;
@@ -1000,7 +1014,7 @@ function CommentLog({
               {scheduledAt && (
                 <>
                   <button type="button" onClick={onReschedule} disabled={busy} data-log-action="reschedule" style={LOG_LINK_BTN}>日時を変更</button>
-                  <button type="button" onClick={onSendNow} disabled={busy} data-log-action="send-now" style={{ ...LOG_LINK_BTN, color: "#059669" }}>今すぐ送る</button>
+                  <button type="button" onClick={onSendNow} disabled={busy} aria-busy={sending || undefined} data-log-action="send-now" style={{ ...LOG_LINK_BTN, color: "#059669", ...(sending ? { opacity: 1, cursor: "progress" } : {}) }}>今すぐ送る{sending && <BtnSpinner size={11} />}</button>
                 </>
               )}
               <button type="button" onClick={onAskDelete} disabled={busy} data-log-action="delete" style={{ ...LOG_LINK_BTN, color: "#DC2626" }}>
@@ -1054,8 +1068,10 @@ const SCHEDULED_LOG_BOX: CSSProperties = { background: "#FAF8FF", border: "1px d
 const jstDateOf = (iso: string) => jstParts(iso).date;
 
 /** 予約中の依頼の帯の、送信日時の変更・今すぐ送る・取り消し */
-function ScheduleActions({ busy, onReschedule, onSendNow, onCancel }: {
+function ScheduleActions({ busy, sending = false, onReschedule, onSendNow, onCancel }: {
   busy: boolean; onReschedule: () => void; onSendNow: () => void; onCancel: () => void;
+  /** ［今すぐ送る］を押して待っている */
+  sending?: boolean;
 }) {
   const btn = (color: string): CSSProperties => ({
     display: "inline-flex", alignItems: "center", gap: 4, height: 26, padding: "0 10px", fontSize: 11.5, fontWeight: 700,
@@ -1067,8 +1083,8 @@ function ScheduleActions({ busy, onReschedule, onSendNow, onCancel }: {
       <button type="button" onClick={onReschedule} disabled={busy} data-schedule-action="reschedule" style={btn("#3F3A33")}>
         <Clock style={{ width: 12, height: 12 }} />日時を変更
       </button>
-      <button type="button" onClick={onSendNow} disabled={busy} data-schedule-action="send-now" style={btn("#059669")}>
-        <Send style={{ width: 12, height: 12 }} />今すぐ送る
+      <button type="button" onClick={onSendNow} disabled={busy} aria-busy={sending || undefined} data-schedule-action="send-now" style={{ ...btn("#059669"), ...(sending ? { opacity: 1, cursor: "progress" } : {}) }}>
+        <Send style={{ width: 12, height: 12 }} />今すぐ送る{sending && <BtnSpinner size={12} inFlex />}
       </button>
       <button type="button" onClick={onCancel} disabled={busy} data-schedule-action="cancel" style={btn("#DC2626")}>取り消し</button>
     </span>
@@ -1076,10 +1092,12 @@ function ScheduleActions({ busy, onReschedule, onSendNow, onCancel }: {
 }
 
 /** 予約中の再依頼（見えるのは依頼者だけ）。ログの欄のいちばん下に出す */
-function ReopenScheduleLog({ schedule, authorName, busy, linkHandlers, onEdit, onReschedule, onSendNow, onCancel }: {
+function ReopenScheduleLog({ schedule, authorName, busy, sending = false, linkHandlers, onEdit, onReschedule, onSendNow, onCancel }: {
   schedule: ReopenSchedule;
   authorName: string;
   busy: boolean;
+  /** ［今すぐ送る］を押して待っている（KAIZEN202612-069） */
+  sending?: boolean;
   linkHandlers: LinkHandlers;
   onEdit: () => void;
   onReschedule: () => void;
@@ -1097,7 +1115,7 @@ function ReopenScheduleLog({ schedule, authorName, busy, linkHandlers, onEdit, o
           <div style={{ flex: 1 }} />
           <button type="button" onClick={onEdit} disabled={busy} data-log-action="edit" style={LOG_LINK_BTN}>編集</button>
           <button type="button" onClick={onReschedule} disabled={busy} data-log-action="reschedule" style={LOG_LINK_BTN}>日時を変更</button>
-          <button type="button" onClick={onSendNow} disabled={busy} data-log-action="send-now" style={{ ...LOG_LINK_BTN, color: "#059669" }}>今すぐ送る</button>
+          <button type="button" onClick={onSendNow} disabled={busy} aria-busy={sending || undefined} data-log-action="send-now" style={{ ...LOG_LINK_BTN, color: "#059669", ...(sending ? { opacity: 1, cursor: "progress" } : {}) }}>今すぐ送る{sending && <BtnSpinner size={11} />}</button>
           <button type="button" onClick={onCancel} disabled={busy} data-log-action="delete" style={{ ...LOG_LINK_BTN, color: "#DC2626" }}>取り消し</button>
         </div>
         {schedule.sendError && (

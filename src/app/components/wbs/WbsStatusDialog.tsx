@@ -9,6 +9,7 @@ import { useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Lock, Plus, Trash2 } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { PickerCell } from "@/app/components/shared/PickerCell";
 import { WBS_SORT_GAP, createWbsStatus, deleteWbsStatus, reorderWbsStatuses, updateWbsStatus, wbsWriteFailMessage } from "@/app/lib/wbsService";
@@ -25,8 +26,10 @@ const colorInput = { width: 32, height: 32, padding: 2, background: "#FFFFFF", b
 const iconBtn = { width: 28, height: 28, display: "flex", alignItems: "center", justifyContent: "center", background: "transparent", border: "none", borderRadius: 6, cursor: "pointer", color: "#6B6458", flexShrink: 0 } as const;
 
 /** 1行ぶん。名前と色は手元に下書きを持ち、欄を抜けたときに保存する */
-function StatusRow({ status, usedCount, isFirst, isLast, isOnly, busy, onRename, onRecolor, onMove, onAskDelete }: {
+function StatusRow({ status, usedCount, isFirst, isLast, isOnly, busy, saving = false, onRename, onRecolor, onMove, onAskDelete }: {
   status: WbsStatus; usedCount: number; isFirst: boolean; isLast: boolean; isOnly: boolean; busy: boolean;
+  /** この行の名前・色・並び順を保存している間。行の横にぐるぐると「保存しています」を出す（KAIZEN202612-069） */
+  saving?: boolean;
   /** 保存できなかった理由を返す（保存できたら null） */
   onRename: (name: string) => Promise<string | null>;
   onRecolor: (color: string) => void;
@@ -82,6 +85,7 @@ function StatusRow({ status, usedCount, isFirst, isLast, isOnly, busy, onRename,
           <Trash2 style={{ width: 14, height: 14 }} />
         </button>
       </div>
+      {saving && <p data-wbs-status-saving={status.id} style={{ fontSize: 11, color: "#6B6458", margin: "4px 0 0 100px" }}><InlineLoading label="保存しています" size={11} /></p>}
       {error && <p style={{ fontSize: 11, color: "#DC2626", margin: "4px 0 0 100px" }}>{error}</p>}
     </div>
   );
@@ -100,6 +104,8 @@ export function WbsStatusDialog({ sheetId, statuses, items, onChanged, onClose }
   const [newColor, setNewColor] = useState(NEW_STATUS_COLOR);
   const [addError, setAddError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** 押して待っている操作（"add"・"delete"・"row:ステータスのID"） */
+  const [working, setWorking] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<{ id: string; moveToId: string } | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   // 追加・削除・並べ替えの連打で二重に走らせないためのガード
@@ -117,10 +123,11 @@ export function WbsStatusDialog({ sheetId, statuses, items, onChanged, onClose }
     return null;
   };
 
-  const run = async (fn: () => Promise<boolean>, failMessage: string) => {
+  const run = async (fn: () => Promise<boolean>, failMessage: string, what: string | null = null) => {
     if (busyRef.current) return false;
     busyRef.current = true;
     setBusy(true);
+    setWorking(what);
     setFailed(null);
     try {
       const ok = await fn();
@@ -130,6 +137,7 @@ export function WbsStatusDialog({ sheetId, statuses, items, onChanged, onClose }
     } finally {
       busyRef.current = false;
       setBusy(false);
+      setWorking(null);
     }
   };
 
@@ -138,7 +146,7 @@ export function WbsStatusDialog({ sheetId, statuses, items, onChanged, onClose }
     const err = validateName(name);
     if (err) { setAddError(err); return; }
     const sortOrder = statuses.length ? statuses[statuses.length - 1].sortOrder + WBS_SORT_GAP : 0;
-    const ok = await run(async () => !!(await createWbsStatus({ sheetId, name, color: newColor, sortOrder })), "ステータスを追加できませんでした。");
+    const ok = await run(async () => !!(await createWbsStatus({ sheetId, name, color: newColor, sortOrder })), "ステータスを追加できませんでした。", "add");
     if (ok) { setNewName(""); setAddError(null); }
   };
 
@@ -146,7 +154,7 @@ export function WbsStatusDialog({ sheetId, statuses, items, onChanged, onClose }
     if (isWbsDefaultStatusName(status.name)) return "既定のステータスは名前を変更できません。";
     const err = validateName(name, status.id);
     if (err) return err;
-    const ok = await run(() => updateWbsStatus(status.id, { name }), "名前を変更できませんでした。");
+    const ok = await run(() => updateWbsStatus(status.id, { name }), "名前を変更できませんでした。", `row:${status.id}`);
     return ok ? null : "名前を変更できませんでした。";
   };
 
@@ -155,7 +163,7 @@ export function WbsStatusDialog({ sheetId, statuses, items, onChanged, onClose }
     const to = index + dir;
     if (to < 0 || to >= ids.length) return;
     [ids[index], ids[to]] = [ids[to], ids[index]];
-    run(() => reorderWbsStatuses(ids), "並び順を変更できませんでした。");
+    run(() => reorderWbsStatuses(ids), "並び順を変更できませんでした。", `row:${statuses[index].id}`);
   };
 
   const askDelete = (status: WbsStatus) => {
@@ -173,7 +181,7 @@ export function WbsStatusDialog({ sheetId, statuses, items, onChanged, onClose }
       sheetId, statusId: deleting.id,
       moveToId: deletingUsed > 0 ? deleting.moveToId : null,
       includeUnset: deleting.id === firstId,
-    }), "ステータスを削除できませんでした。");
+    }), "ステータスを削除できませんでした。", "delete");
     if (ok) setDeleting(null);
   };
 
@@ -191,9 +199,9 @@ export function WbsStatusDialog({ sheetId, statuses, items, onChanged, onClose }
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         {statuses.map((s, i) => (
           <StatusRow key={s.id} status={s} usedCount={usedCount(s.id)}
-            isFirst={i === 0} isLast={i === statuses.length - 1} isOnly={statuses.length <= 1} busy={busy}
+            isFirst={i === 0} isLast={i === statuses.length - 1} isOnly={statuses.length <= 1} busy={busy} saving={working === `row:${s.id}`}
             onRename={name => handleRename(s, name)}
-            onRecolor={color => { run(() => updateWbsStatus(s.id, { color }), "色を変更できませんでした。"); }}
+            onRecolor={color => { run(() => updateWbsStatus(s.id, { color }), "色を変更できませんでした。", `row:${s.id}`); }}
             onMove={dir => handleMove(i, dir)}
             onAskDelete={() => askDelete(s)} />
         ))}
@@ -219,7 +227,7 @@ export function WbsStatusDialog({ sheetId, statuses, items, onChanged, onClose }
             <BtnSecondary onClick={() => setDeleting(null)} disabled={busy}>やめる</BtnSecondary>
             <button type="button" onClick={confirmDelete} disabled={busy}
               style={{ padding: "9px 20px", background: busy ? "#9CA3AF" : "#DC2626", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: busy ? "not-allowed" : "pointer" }}>
-              {deletingUsed > 0 ? "移して削除する" : "削除する"}
+              {deletingUsed > 0 ? "移して削除する" : "削除する"}{working === "delete" && <BtnSpinner />}
             </button>
           </div>
         </div>
@@ -234,7 +242,7 @@ export function WbsStatusDialog({ sheetId, statuses, items, onChanged, onClose }
             style={{ ...nameInput, borderColor: addError ? "#DC2626" : "rgba(26,23,20,0.14)" }} />
           <button type="button" onClick={handleAdd} disabled={busy}
             style={{ display: "inline-flex", alignItems: "center", gap: 4, height: 32, padding: "0 14px", fontSize: 13, fontWeight: 700, color: "#FFFFFF", background: busy ? "#9CA3AF" : "#059669", border: "none", borderRadius: 8, cursor: busy ? "not-allowed" : "pointer", flexShrink: 0 }}>
-            <Plus style={{ width: 13, height: 13 }} />追加
+            <Plus style={{ width: 13, height: 13 }} />追加{working === "add" && <BtnSpinner inFlex />}
           </button>
         </div>
         {addError && <p style={{ fontSize: 11, color: "#DC2626", marginTop: 4 }}>{addError}</p>}

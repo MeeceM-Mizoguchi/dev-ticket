@@ -1,8 +1,9 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Pencil, Trash2, Info, AlertTriangle } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import type { SortCol } from "@/app/types";
 
@@ -110,9 +111,14 @@ export function MyFilterModal({ onClose, sprintId, userId, cols, getColOptions, 
   const [editTouched, setEditTouched] = useState(false);
   const [editFilters, setEditFilters] = useState<Record<string, string[]>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  // 開いたときの読み込みと、押して待っている操作（KAIZEN202612-069）。BUG-05 は ref で止める
+  const [loaded, setLoaded] = useState(false);
+  const [busy, setBusy] = useState<"save" | `delete:${string}` | null>(null);
+  const busyRef = useRef(false);
 
   useEffect(() => {
-    if (!isSupabaseEnabled || !supabase) { setSavedFilters([]); return; }
+    if (!isSupabaseEnabled || !supabase) { setSavedFilters([]); setLoaded(true); return; }
+    setLoaded(false);
     supabase
       .from("my_filters")
       .select("*")
@@ -121,7 +127,8 @@ export function MyFilterModal({ onClose, sprintId, userId, cols, getColOptions, 
       .order("created_at")
       .then(({ data }) => {
         setSavedFilters(data?.map(row => mapRow(row as Record<string, unknown>)) ?? []);
-      });
+        setLoaded(true);
+      }, () => setLoaded(true));
   }, [sprintId, userId]);
 
   const getStaleValues = (filter: SavedFilter): Array<{ colLabel: string; value: string }> => {
@@ -168,13 +175,18 @@ export function MyFilterModal({ onClose, sprintId, userId, cols, getColOptions, 
 
   const handleSaveEdit = async () => {
     if (!editingId || editTitle.trim() === "") { setEditTouched(true); return; }
-    if (isSupabaseEnabled && supabase) {
-      await supabase
-        .from("my_filters")
-        .update({ title: editTitle.trim(), filters: editFilters })
-        .eq("id", editingId)
-        .eq("member_id", userId);
-    }
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy("save");
+    try {
+      if (isSupabaseEnabled && supabase) {
+        await supabase
+          .from("my_filters")
+          .update({ title: editTitle.trim(), filters: editFilters })
+          .eq("id", editingId)
+          .eq("member_id", userId);
+      }
+    } finally { busyRef.current = false; setBusy(null); }
     setSavedFilters(savedFilters.map(f =>
       f.id === editingId ? { ...f, title: editTitle.trim(), filters: editFilters } : f
     ));
@@ -182,9 +194,14 @@ export function MyFilterModal({ onClose, sprintId, userId, cols, getColOptions, 
   };
 
   const handleDelete = async (id: string) => {
-    if (isSupabaseEnabled && supabase) {
-      await supabase.from("my_filters").delete().eq("id", id).eq("member_id", userId);
-    }
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(`delete:${id}`);
+    try {
+      if (isSupabaseEnabled && supabase) {
+        await supabase.from("my_filters").delete().eq("id", id).eq("member_id", userId);
+      }
+    } finally { busyRef.current = false; setBusy(null); }
     setSavedFilters(savedFilters.filter(f => f.id !== id));
     if (selectedId === id) setSelectedId(null);
     setConfirmDeleteId(null);
@@ -218,8 +235,8 @@ export function MyFilterModal({ onClose, sprintId, userId, cols, getColOptions, 
         size="lg"
         footer={
           <>
-            <BtnSecondary onClick={() => setEditingId(null)}>キャンセル</BtnSecondary>
-            <BtnPrimary onClick={handleSaveEdit} disabled={editTitleEmpty}>保存</BtnPrimary>
+            <BtnSecondary onClick={() => setEditingId(null)} disabled={busy === "save"}>キャンセル</BtnSecondary>
+            <BtnPrimary onClick={handleSaveEdit} disabled={editTitleEmpty} loading={busy === "save"}>保存</BtnPrimary>
           </>
         }
       >
@@ -299,7 +316,9 @@ export function MyFilterModal({ onClose, sprintId, userId, cols, getColOptions, 
         </>
       }
     >
-      {savedFilters.length === 0 ? (
+      {!loaded ? (
+        <div style={{ padding: "32px 0", textAlign: "center", fontSize: 12, color: "#6B6458" }}><InlineLoading /></div>
+      ) : savedFilters.length === 0 ? (
         <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10, padding: "32px 0", color: "#C9C4BB" }}>
           <Info style={{ width: 28, height: 28 }} />
           <p style={{ fontSize: 13, fontWeight: 600 }}>保存されたフィルタがありません</p>
@@ -330,9 +349,9 @@ export function MyFilterModal({ onClose, sprintId, userId, cols, getColOptions, 
                       style={{ fontSize: 11, padding: "4px 10px", borderRadius: 7, border: "1px solid rgba(26,23,20,0.15)", background: "transparent", cursor: "pointer", color: "#6B6458" }}>
                       キャンセル
                     </button>
-                    <button onClick={e => { e.stopPropagation(); handleDelete(filter.id); }}
-                      style={{ fontSize: 11, padding: "4px 10px", borderRadius: 7, border: "none", background: "#DC2626", color: "#fff", cursor: "pointer", fontWeight: 600 }}>
-                      削除
+                    <button onClick={e => { e.stopPropagation(); void handleDelete(filter.id); }} disabled={busy === `delete:${filter.id}`}
+                      style={{ fontSize: 11, padding: "4px 10px", borderRadius: 7, border: "none", background: "#DC2626", color: "#fff", cursor: busy === `delete:${filter.id}` ? "progress" : "pointer", fontWeight: 600, display: "inline-flex", alignItems: "center" }}>
+                      削除{busy === `delete:${filter.id}` && <BtnSpinner size={11} />}
                     </button>
                   </div>
                 ) : (

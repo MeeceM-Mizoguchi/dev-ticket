@@ -147,7 +147,8 @@ export function ProjectSettingsDialog({ project, initialItem = "basic", notice: 
     <>
       <DialogShell title={`設定：${project.name}`} size="xxl" flush onClose={() => requestLeave()}
         footer={<BtnSecondary onClick={() => requestLeave()}>閉じる</BtnSecondary>}>
-        <div data-project-settings="" style={{ display: "flex", flexDirection: narrow ? "column" : "row", height: "100%", minHeight: 0 }}>
+        {/* 高さは DialogShell の flush で固定（どのタブでも同じ大きさ）。入らないときは右の本文だけがスクロールする（KAIZEN202612-066） */}
+        <div data-project-settings="" style={{ display: "flex", flexDirection: narrow ? "column" : "row", flex: "1 1 auto", minHeight: 0 }}>
           <nav aria-label="設定の項目" style={narrow
             ? { display: "flex", flexWrap: "wrap", gap: 4, padding: "10px 12px", borderBottom: "1px solid rgba(26,23,20,0.08)", background: "#F9F8F6", flexShrink: 0 }
             : { width: 184, flexShrink: 0, display: "flex", flexDirection: "column", gap: 2, padding: "16px 10px", borderRight: "1px solid rgba(26,23,20,0.08)", background: "#F9F8F6", overflowY: "auto" }}>
@@ -163,10 +164,10 @@ export function ProjectSettingsDialog({ project, initialItem = "basic", notice: 
             })}
           </nav>
 
-          <div style={{ flex: 1, minWidth: 0, minHeight: 0, position: "relative" }}>
+          <div data-settings-body="" style={{ flex: 1, minWidth: 0, minHeight: 0, overflowY: "auto" }}>
             {items.filter(m => opened.includes(m.id)).map(m => (
               <section key={m.id} data-settings-item={m.id} aria-label={m.label}
-                style={{ display: m.id === item ? "block" : "none", height: "100%", overflowY: "auto", padding: narrow ? "16px 14px" : "20px 24px" }}>
+                style={{ display: m.id === item ? "block" : "none", padding: narrow ? "16px 14px" : "20px 24px" }}>
                 {notice && m.id === initialItem && (
                   <div role="status" style={{ marginBottom: 14, padding: "10px 14px", borderRadius: 8, fontSize: 13, display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, lineHeight: 1.6,
                     background: notice.type === "success" ? "#ECFDF5" : "#FEF2F2", color: notice.type === "success" ? "#047857" : "#B91C1C",

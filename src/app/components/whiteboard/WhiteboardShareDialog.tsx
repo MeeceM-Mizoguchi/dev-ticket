@@ -8,11 +8,12 @@
 //
 // 「外す」側だけ重い処理になる（秘密トークンの作り直し＋開いている人の追い出し）ので、
 // 実行中は busy でダイアログを閉じられないようにしている。
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Check, Info, Trash2, TriangleAlert, UserPlus, Users } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { MemberListSkeleton } from "@/app/components/shared/MemberListSkeleton";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 import type { ShareCandidate } from "@/app/lib/whiteboardService";
 import type { Whiteboard, WhiteboardShareMember } from "@/app/types";
 
@@ -44,9 +45,19 @@ export function WhiteboardShareDialog({ board, candidates, loadingCandidates, on
     return candidates.filter((c) => !taken.has(c.id));
   }, [candidates, shares]);
 
-  const run = async (fn: () => Promise<void>) => {
+  // KAIZEN202612-069 押して待っている操作（"add"・"remove:ID"）。押したボタンにぐるぐるを出し、ref で二重に送らない（BUG-05）
+  const [working, setWorking] = useState<string | null>(null);
+  const busyRef = useRef(false);
+  const run = async (fn: () => Promise<void>, what: string | null = null) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
-    try { await fn(); } finally { setBusy(false); }
+    setWorking(what);
+    try { await fn(); } finally {
+      busyRef.current = false;
+      setBusy(false);
+      setWorking(null);
+    }
   };
 
   const toggle = (id: string) => {
@@ -55,7 +66,7 @@ export function WhiteboardShareDialog({ board, candidates, loadingCandidates, on
 
   const handleAdd = () => {
     if (picked.length === 0) return;
-    void run(async () => { await onAdd(picked); setPicked([]); });
+    void run(async () => { await onAdd(picked); setPicked([]); }, "add");
   };
 
   return (
@@ -107,11 +118,11 @@ export function WhiteboardShareDialog({ board, candidates, loadingCandidates, on
                 </span>
                 {!readOnly && (
                   <button type="button" title="共有を解除する" disabled={busy}
-                    onClick={() => void run(() => onRemove(s))}
+                    onClick={() => void run(() => onRemove(s), `remove:${s.id}`)}
                     style={{ border: "none", background: "transparent", padding: 4, cursor: busy ? "default" : "pointer", display: "flex", color: "#C9C4BB", flexShrink: 0 }}
                     onMouseEnter={(e) => { if (!busy) (e.currentTarget as HTMLElement).style.color = "#DC2626"; }}
                     onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.color = "#C9C4BB"; }}>
-                    <Trash2 style={{ width: 13, height: 13 }} />
+                    {working === `remove:${s.id}` ? <BtnSpinner size={13} inFlex /> : <Trash2 style={{ width: 13, height: 13 }} />}
                   </button>
                 )}
               </div>
@@ -175,7 +186,7 @@ export function WhiteboardShareDialog({ board, candidates, loadingCandidates, on
                 cursor: picked.length === 0 || busy ? "not-allowed" : "pointer",
               }}>
               <UserPlus style={{ width: 13, height: 13 }} />
-              共有する{picked.length > 1 ? `（${picked.length}人）` : ""}
+              共有する{picked.length > 1 ? `（${picked.length}人）` : ""}{working === "add" && <BtnSpinner inFlex />}
             </button>
           </>
         )}

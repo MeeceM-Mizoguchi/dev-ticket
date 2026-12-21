@@ -5,10 +5,9 @@
 // 環境ではないブランチ・SQL を流す DB を選んでいない環境では何も出さず、手順書も今までと同じ。
 // チェックは、環境の「マージのときに SQL を自動で流す」がオンならオンから始める（KAIZEN202612-060）。
 import { useEffect, useState } from "react";
-import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { fetchSqlPlans, type SqlPlan } from "@/app/lib/githubFlow";
 import type { ImplementSql } from "@/app/lib/apiImplementPrompt";
-import { C, LinkBtn, Notice, radioLabel } from "./parts";
+import { C, LinkBtn, LoadingField, Notice, radioLabel, useFieldHeight } from "./parts";
 
 /** base … 入れ先のブランチ。enabled … 「マージ」を選んでいるか。外したら、チェックもオフに戻る */
 export function useAiSql({ projectId, repo, base, enabled }: { projectId: string; repo: string | null; base: string | null; enabled: boolean }) {
@@ -37,20 +36,25 @@ export function useAiSql({ projectId, repo, base, enabled }: { projectId: string
   const plan = now?.plan ?? null;
   const checked = on && !!plan && !plan.reason;
   const sql: ImplementSql | null = checked ? { database: plan!.target!.name, productionDb: plan!.sqlFirst } : null;
-  return { loading: !!key && !now, error: now?.error ?? null, plan, checked, setOn, reload: () => { setLoaded(null); setRound(n => n + 1); }, sql };
+  return { loading: !!key && !now, error: now?.error ?? null, plan, checked, setOn, reload: () => { setLoaded(null); setRound(n => n + 1); }, sql, key };
 }
 export type AiSqlState = ReturnType<typeof useAiSql>;
 
+/** 欄の高さを覚えるキー（リポジトリごと）。入れ先を読み込んでいる間に、同じ高さで場所を取るのにも使う */
+export const aiSqlHeightKey = (repo: string) => `ai-sql|${repo}`;
+
 export function AiSqlOption({ s }: { s: AiSqlState }) {
   const { plan } = s;
-  if (s.loading) return <span style={{ fontSize: 11, color: C.sub }}><InlineLoading label="SQL の実行先を調べています" /></span>;
+  // 調べている間は、前に調べ終わったときと同じ高さのスケルトンで場所を取る（KAIZEN202612-065）
+  const box = useFieldHeight(s.key ? aiSqlHeightKey(s.key.slice(0, s.key.lastIndexOf("|"))) : null, !!plan);
+  if (s.loading) return <LoadingField label="SQL の実行先を調べています" height={box.height(64)} />;
   if (s.error) {
     return <p style={{ fontSize: 11, color: C.amber, lineHeight: 1.7 }}>SQL の実行先を調べられませんでした（{s.error}）。このままコピーすると、SQL は自動では流れません。 <LinkBtn onClick={s.reload}>もう一度調べる</LinkBtn></p>;
   }
   if (!plan) return null;
   const usable = !plan.reason;
   return (
-    <div data-ai-sql="" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+    <div data-ai-sql="" ref={box.ref} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       <label style={{ ...radioLabel, display: "flex", width: "fit-content", alignItems: "flex-start", gap: 8, fontSize: 12.5, fontWeight: 700, color: C.text, opacity: usable ? 1 : 0.55, cursor: usable ? "pointer" : "not-allowed" }}>
         <input type="checkbox" checked={s.checked} disabled={!usable} onChange={e => s.setOn(e.target.checked)}
           style={{ width: 15, height: 15, marginTop: 3, flexShrink: 0, accentColor: C.green, cursor: usable ? "pointer" : "not-allowed" }} />

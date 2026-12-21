@@ -10,11 +10,12 @@
 // 誰に共有されているかを読み取り専用で見せる。
 //
 // 操作感はホワイトボードの共有ダイアログ（WhiteboardShareDialog）に合わせてある。
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Check, Info, Lock, Trash2, UserPlus, Users } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { MemberListSkeleton } from "@/app/components/shared/MemberListSkeleton";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 import { PRIVATE_BG, PRIVATE_BORDER, PRIVATE_COLOR } from "@/app/components/whiteboard/PrivateBadge";
 import { isGoogleFile } from "@/app/lib/projectFiles";
 import type { FileShareMember, ProjectFile } from "@/app/types";
@@ -53,9 +54,20 @@ export function FileShareDialog({
     return candidates.filter(c => !taken.has(c.id));
   }, [candidates, shares]);
 
-  const run = async (fn: () => Promise<void>) => {
+  // KAIZEN202612-069 押して待っている操作（"private"・"add"・"remove:ID"・"public"）。押したボタンにぐるぐるを出す。
+  // 二重に送らないよう ref でも止める（BUG-05）
+  const [working, setWorking] = useState<string | null>(null);
+  const busyRef = useRef(false);
+  const run = async (fn: () => Promise<void>, what: string | null = null) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
-    try { await fn(); } finally { setBusy(false); }
+    setWorking(what);
+    try { await fn(); } finally {
+      busyRef.current = false;
+      setBusy(false);
+      setWorking(null);
+    }
   };
 
   const toggle = (id: string) => {
@@ -64,7 +76,7 @@ export function FileShareDialog({
 
   const handleAdd = () => {
     if (picked.length === 0) return;
-    void run(async () => { await onAdd(picked); setPicked([]); });
+    void run(async () => { await onAdd(picked); setPicked([]); }, "add");
   };
 
   const primaryBtn = (disabled: boolean) => ({
@@ -99,9 +111,9 @@ export function FileShareDialog({
             </span>
           </p>
           <div>
-            <button type="button" disabled={busy} onClick={() => void run(onMakePrivate)} style={primaryBtn(busy)}>
+            <button type="button" disabled={busy} onClick={() => void run(onMakePrivate, "private")} style={primaryBtn(busy)}>
               <Lock style={{ width: 13, height: 13 }} />
-              限定公開にする
+              限定公開にする{working === "private" && <BtnSpinner inFlex />}
             </button>
           </div>
         </>
@@ -142,9 +154,9 @@ export function FileShareDialog({
                     </span>
                     {canManage && (
                       <button type="button" title="共有を解除する" disabled={busy}
-                        onClick={() => void run(() => onRemove(s))}
+                        onClick={() => void run(() => onRemove(s), `remove:${s.id}`)}
                         style={{ border: "none", background: "transparent", padding: 4, cursor: busy ? "default" : "pointer", display: "flex", color: "#C9C4BB", flexShrink: 0 }}>
-                        <Trash2 style={{ width: 13, height: 13 }} />
+                        {working === `remove:${s.id}` ? <BtnSpinner size={13} inFlex /> : <Trash2 style={{ width: 13, height: 13 }} />}
                       </button>
                     )}
                   </div>
@@ -194,7 +206,7 @@ export function FileShareDialog({
                   <button type="button" onClick={handleAdd} disabled={picked.length === 0 || busy}
                     style={{ ...primaryBtn(picked.length === 0 || busy), marginTop: 10 }}>
                     <UserPlus style={{ width: 13, height: 13 }} />
-                    共有する{picked.length > 1 ? `（${picked.length}人）` : ""}
+                    共有する{picked.length > 1 ? `（${picked.length}人）` : ""}{working === "add" && <BtnSpinner inFlex />}
                   </button>
                 </>
               )}
@@ -216,9 +228,9 @@ export function FileShareDialog({
                   </p>
                   <div style={{ display: "flex", gap: 8 }}>
                     <button type="button" disabled={busy}
-                      onClick={() => void run(async () => { await onMakePublic(); setConfirmPublic(false); })}
-                      style={{ padding: "7px 14px", fontSize: 12, fontWeight: 700, borderRadius: 8, border: "none", color: "#FFF", background: busy ? "#9CA3AF" : "#D97706", cursor: busy ? "not-allowed" : "pointer" }}>
-                      全員に公開する
+                      onClick={() => void run(async () => { await onMakePublic(); setConfirmPublic(false); }, "public")}
+                      style={{ display: "inline-flex", alignItems: "center", padding: "7px 14px", fontSize: 12, fontWeight: 700, borderRadius: 8, border: "none", color: "#FFF", background: busy ? "#9CA3AF" : "#D97706", cursor: busy ? "not-allowed" : "pointer" }}>
+                      全員に公開する{working === "public" && <BtnSpinner />}
                     </button>
                     <button type="button" disabled={busy} onClick={() => setConfirmPublic(false)}
                       style={{ padding: "7px 14px", fontSize: 12, fontWeight: 600, borderRadius: 8, border: "none", color: "#1A1714", background: "#F4F5F6", cursor: busy ? "not-allowed" : "pointer" }}>

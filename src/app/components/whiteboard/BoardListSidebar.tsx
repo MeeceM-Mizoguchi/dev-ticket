@@ -8,6 +8,7 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/app/components/ui/dropdown-menu";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 interface Props {
   boards: Whiteboard[];
@@ -31,9 +32,14 @@ interface Props {
   /** プライベートボードの共有先ダイアログを開く（作成者のみ） */
   onOpenShare: (id: string) => void;
   onCollapse: () => void;
+  /**
+   * KAIZEN202612-069 待っている操作。id が null なら新規ボードの作成（ボタンにぐるぐる）、
+   * それ以外はそのボードの行に label とぐるぐるを出す（メニューは押すと閉じるため）
+   */
+  pending?: { id: string | null; label: string } | null;
 }
 
-export function BoardListSidebar({ boards, selectedId, canEdit, loading, userId, isPlatformOwner = false, onSelect, onCreate, onRename, onDelete, onTogglePrivate, onToggleArchive, onOpenShare, onCollapse }: Props) {
+export function BoardListSidebar({ boards, selectedId, canEdit, loading, userId, isPlatformOwner = false, onSelect, onCreate, onRename, onDelete, onTogglePrivate, onToggleArchive, onOpenShare, onCollapse, pending = null }: Props) {
   const [search, setSearch] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -118,6 +124,9 @@ export function BoardListSidebar({ boards, selectedId, canEdit, loading, userId,
           <>
             <TruncatedText text={b.title}
               style={{ flex: 1, minWidth: 0, fontSize: 12, fontWeight: active ? 600 : 500, color: isArchived ? "#6B6560" : "#1A1714" }} />
+            {pending && pending.id === b.id && (
+              <span data-board-pending="" style={{ fontSize: 10.5, color: "#6B6458", flexShrink: 0, whiteSpace: "nowrap" }}><InlineLoading label={pending.label} size={10} /></span>
+            )}
             {isPrivate && (
               <span title={privateHint}
                 style={{ flexShrink: 0, fontSize: 9, fontWeight: 700, lineHeight: 1, padding: "3px 5px", borderRadius: 4, color: PRIVATE_COLOR, background: PRIVATE_BG, border: `1px solid ${PRIVATE_BORDER}` }}>
@@ -207,9 +216,9 @@ export function BoardListSidebar({ boards, selectedId, canEdit, loading, userId,
       </div>
 
       {canEdit && (
-        <button onClick={onCreate}
+        <button onClick={onCreate} disabled={!!pending && pending.id === null}
           style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 5, padding: "7px 10px", marginBottom: 8, fontSize: 11, fontWeight: 600, color: "#fff", background: "#059669", border: "none", borderRadius: 7, cursor: "pointer" }}>
-          <Plus style={{ width: 12, height: 12 }} />新規ボード
+          <Plus style={{ width: 12, height: 12 }} />新規ボード{pending && pending.id === null && <BtnSpinner size={11} inFlex />}
         </button>
       )}
 

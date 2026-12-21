@@ -1,4 +1,4 @@
-import { useState, useEffect, type ElementType } from "react";
+import { useState, useEffect, useRef, type ElementType } from "react";
 import { LayoutDashboard, FolderKanban, Building2, Users, LogOut, CalendarRange, Ticket, UserCog, ClipboardList, Send, FileText, Globe, Megaphone, FileBarChart2 } from "lucide-react";
 import { useLocation, useNavigate } from "react-router";
 import type { Page, Role, UserPermissions } from "@/app/types";
@@ -6,6 +6,7 @@ import { useAuth } from "@/app/contexts/AuthContext";
 
 import { useTabs } from "@/app/contexts/TabContext";
 import { escStack } from "@/app/lib/escStack";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const NAV_ITEMS: { id: Page; label: string; icon: ElementType; roles?: Role[]; permission?: keyof UserPermissions }[] = [
   { id: "dashboard",  label: "ダッシュ",    icon: LayoutDashboard },
@@ -34,6 +35,22 @@ export function Sidebar() {
   const tabs = useTabs();
   const [hoveredNav, setHoveredNav] = useState<string | null>(null);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
+  // KAIZEN202612-069 ログアウトを待つ間、ボタンにぐるぐるを出し、二重に押させない（BUG-05）
+  const [loggingOut, setLoggingOut] = useState(false);
+  const loggingOutRef = useRef(false);
+  const handleLogout = async () => {
+    if (loggingOutRef.current) return;
+    loggingOutRef.current = true;
+    setLoggingOut(true);
+    try {
+      await logout();
+      window.location.href = "/login";
+    } catch {
+      // 失敗したら押し直せるように戻す（成功したときは画面ごと移るので戻さない）
+      loggingOutRef.current = false;
+      setLoggingOut(false);
+    }
+  };
 
   useEffect(() => {
     if (!showLogoutConfirm) return;
@@ -168,17 +185,17 @@ export function Sidebar() {
               <p style={{ fontSize: 16, fontWeight: 700, color: "#1A1714", textAlign: "center" as const, marginBottom: 8 }}>ログアウト</p>
               <p style={{ fontSize: 13, color: "#A09790", textAlign: "center" as const, marginBottom: 24, lineHeight: 1.5 }}>本当にログアウトしますか？<br />ログイン画面に戻ります。</p>
               <div style={{ display: "flex", gap: 10 }}>
-                <button onClick={() => setShowLogoutConfirm(false)}
+                <button onClick={() => setShowLogoutConfirm(false)} disabled={loggingOut}
                   style={{ flex: 1, padding: "11px 0", fontSize: 13, fontWeight: 600, borderRadius: 10, border: "1px solid rgba(26,23,20,0.12)", background: "transparent", cursor: "pointer", color: "#6B6458", transition: "background 0.15s" }}
                   onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#F4F5F6"; }}
                   onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}>
                   キャンセル
                 </button>
-                <button onClick={async () => { await logout(); window.location.href = "/login"; }}
-                  style={{ flex: 1, padding: "11px 0", fontSize: 13, fontWeight: 600, borderRadius: 10, border: "none", background: "#DC2626", color: "#fff", cursor: "pointer", transition: "background 0.15s" }}
+                <button onClick={() => { void handleLogout(); }} disabled={loggingOut}
+                  style={{ flex: 1, display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "11px 0", fontSize: 13, fontWeight: 600, borderRadius: 10, border: "none", background: "#DC2626", color: "#fff", cursor: "pointer", transition: "background 0.15s" }}
                   onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#B91C1C"; }}
                   onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "#DC2626"; }}>
-                  ログアウト
+                  ログアウト{loggingOut && <BtnSpinner />}
                 </button>
               </div>
             </div>

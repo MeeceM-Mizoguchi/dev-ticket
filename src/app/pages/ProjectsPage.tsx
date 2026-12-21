@@ -231,9 +231,14 @@ export function ProjectsPage() {
 
   // BRU25-012 アーカイブする／戻す。ステータス（status）は変えない。
   // 送るのは archived_at / archived_by だけ（新規作成の insert には含めない）。
+  /** KAIZEN202612-069 カードのメニューから選んで待っている操作。そのカードにぐるぐると文言を出す */
+  const [cardBusy, setCardBusy] = useState<{ id: string; label: string } | null>(null);
+  const downloadingRef = useRef(false); // BUG-05
+
   const setArchived = async (project: Project, archive: boolean) => {
     if (archivingRef.current) return;
     archivingRef.current = true;
+    if (!archive) setCardBusy({ id: project.id, label: "アーカイブから戻しています" });
     try {
       const archivedAt = archive ? new Date().toISOString() : null;
       const archivedBy = archive ? (userName || null) : null;
@@ -251,18 +256,26 @@ export function ProjectsPage() {
       toast(archive ? `「${project.name}」をアーカイブしました` : `「${project.name}」をアーカイブから戻しました`);
     } finally {
       archivingRef.current = false;
+      if (!archive) setCardBusy(null);
     }
   };
 
   const handleDownloadProject = async (project: Project) => {
-    if (!isSupabaseEnabled) return;
-    const [{ data: sprintData }, { data: categoryData }] = await Promise.all([
-      supabase!.from("sprints").select("*, sprint_tickets(*)").eq("project_id", project.id).order("id"),
-      supabase!.from("ticket_categories").select("id, name").eq("project_id", project.id),
-    ]);
-    const sprints = (sprintData ?? []).map(mapSprint);
-    const categories = (categoryData ?? []) as Array<{ id: string; name: string }>;
-    await downloadProjectCsv(project.name, sprints, categories);
+    if (!isSupabaseEnabled || downloadingRef.current) return;
+    downloadingRef.current = true;
+    setCardBusy({ id: project.id, label: "CSV を作っています" });
+    try {
+      const [{ data: sprintData }, { data: categoryData }] = await Promise.all([
+        supabase!.from("sprints").select("*, sprint_tickets(*)").eq("project_id", project.id).order("id"),
+        supabase!.from("ticket_categories").select("id, name").eq("project_id", project.id),
+      ]);
+      const sprints = (sprintData ?? []).map(mapSprint);
+      const categories = (categoryData ?? []) as Array<{ id: string; name: string }>;
+      await downloadProjectCsv(project.name, sprints, categories);
+    } finally {
+      downloadingRef.current = false;
+      setCardBusy(null);
+    }
   };
 
   const visibleProjects = isOwner
@@ -495,7 +508,7 @@ export function ProjectsPage() {
       ) : (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))", gap: 16 }}>
           {filtered.map(p => (
-            <ProjectCard key={p.id} project={p} highlight={p.id === highlightId}
+            <ProjectCard key={p.id} project={p} highlight={p.id === highlightId} busyLabel={cardBusy?.id === p.id ? cardBusy.label : null}
               onNavigate={() => navigate(p.slug ? `/${p.slug}` : `/${p.id}`)}
               onOpenNewTab={isTabMode ? () => openNewTab(p.slug ? `/${p.slug}` : `/${p.id}`) : undefined}
               onEdit={canManage ? () => setEditTarget(p) : undefined}
