@@ -794,9 +794,6 @@ export function buildFlowView(rows: FlowRows, topo: FlowTopo, edges: FlowEdge[],
   const kindOf = new Map(rows.branches.map(b => [b.name, b.kind]));
   const latest = (source: string, target: string) =>
     [...edges].reverse().find(e => e.source === source && e.target === target) ?? null;
-  // main（環境の先の親）の木には、main に入ったチケットだけを並べ、数える（KAIZEN202612-074）。
-  // main にマージしたあとで開発ブランチに積まれたチケットまで、main の下に出さないため
-  const enteredBase = (id: string) => !!entriesOf.get(id)?.entries.has(topo.base);
   // PR を作ったチケットだけを、ブランチに入っているものとして出す。手順をコピーしただけのもの
   // （flow-reserve の記録）は、ブランチの下・件数・チケット詳細に出さない（KAIZEN202612-072）
   const made = rows.tickets.filter(t => t.implemented_at);
@@ -829,6 +826,10 @@ export function buildFlowView(rows: FlowRows, topo: FlowTopo, edges: FlowEdge[],
       direct: d ? { into: d.target, number: d.number, url: d.url, branch: b.name, deleted: !!b.deleted_at } : null,
     };
   }
+
+  // main（環境の先の親）の木には、main に入ったチケットだけを並べ、数える（KAIZEN202612-074）。
+  // main にマージしたあとで開発ブランチに積まれたチケットまで、main の下に出さないため
+  const enteredBase = (id: string) => !!entriesOf.get(id)?.entries.has(topo.base);
 
   const branchNode = (name: string, into: string, onlyBase = false): FlowBranchNode => {
     const e = latest(name, into);
