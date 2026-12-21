@@ -12,7 +12,7 @@ import { loadEnvPlaces, placeOf } from "./envPlaces.js";
 import { flowReady, prodBranchFor, readTopo, type FlowGh, type FlowTopo } from "./githubFlow.js";
 import type { VercelLink } from "./vercel.js";
 import { loadDbHome, type DbHome } from "./dbSettings.js";
-import { findTarget, loadEnvDbs, refreshEnvDb, sqlReady, type EnvDb } from "./vercelDb.js";
+import { findTarget, loadEnvDbs, refreshEnvDb, relayUnfinished, sqlReady, type EnvDb } from "./vercelDb.js";
 import { addedInfo, inAddedOrder, listSqlFiles, readSqlTexts, type AddedInfo, type Gql, type SqlTree } from "./sqlFiles.js";
 import { isDone, loadRuns, type SqlRun } from "./sqlRuns.js";
 import { scanSql } from "./sqlScan.js";
@@ -103,6 +103,9 @@ export async function sqlEnvOf(r: SqlRepo, base: string): Promise<SqlEnv | null>
   }
   const t = await findTarget(r.sb, r.home.place, id);
   if (!t.sql_cipher) return no("noUrl", `「${t.name}」に、SQLを流すための接続文字列がありません。${where}で、接続先を編集して登録すると、使えます。`, t);
+  // 中継役の設定が途中（KAIZEN202612-061）
+  const unfinished = relayUnfinished(t);
+  if (unfinished) return no("noUrl", unfinished, t);
   if (!t.sql_checked_at) return no("unconfirmed", `「${t.name}」は、どの SQL まで実行済みかを、まだ確かめていません。${where}の「確かめる」から確かめると、使えます。`, t);
   if (auto === false) return no("off", `${base} は「マージのときに SQL を自動で流す」がオフなので、SQL は流しません。${where}で、オンにできます。`, t);
   return { base, isProd, sqlFirst: isProd || !!t.is_production, target: t, reason: null, auto };
@@ -150,7 +153,7 @@ export interface SqlDiff {
 }
 
 const unready = (t: any): string | null => (!t.sql_cipher ? `「${t.name}」に、SQLを流すための接続文字列が登録されていません。`
-  : !t.sql_checked_at ? `「${t.name}」は、どの SQL まで実行済みかを、まだ確かめていません。` : null);
+  : relayUnfinished(t) ?? (!t.sql_checked_at ? `「${t.name}」は、どの SQL まで実行済みかを、まだ確かめていません。` : null));
 
 /**
  * 環境 base がつなぐ DB を targetId（空なら Vercel の設定のまま）に変えるときの差。同じ DB のままなら null。

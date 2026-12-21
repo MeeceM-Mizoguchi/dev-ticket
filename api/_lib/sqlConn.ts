@@ -6,6 +6,7 @@
 // ・社内のアドレスや自分自身にはつながない（serverConn.ts と同じ確かめ方。確かめた IP にそのままつなぐ）
 // ・TLS だけを使い、サーバーの証明書を確かめる。Supabase は独自の発行元なので、公開されている発行元の証明書を持っておく
 // ・AWS の RDS・Aurora も独自の発行元なので、ホスト名が RDS のときだけ、AWS が配っている発行元の証明書を足す（rdsCa.ts。KAIZEN202612-060）
+// ・外からつなげない DB には、AWS の中の中継役を通して流す（sqlRelay.ts。KAIZEN202612-061）。中継役の結果も、ここの文と判定で出す
 // ============================================================
 import crypto from "crypto";
 import net from "net";
@@ -15,9 +16,9 @@ import { ConnError, hostError, publicAddress } from "./serverConn.js";
 
 /**
  * format … 形がおかしい／address … つないではいけない／connect … つながらない／closed … 外からの接続を断っている見込み（KAIZEN202612-060）／
- * cert … 証明書／login／database … DB が無い／permission … テーブルを変えられない
+ * cert … 証明書／login／database … DB が無い／permission … テーブルを変えられない／relay … 中継役に届かない・断られた（KAIZEN202612-061）
  */
-export type SqlConnErrorKind = "format" | "address" | "connect" | "closed" | "cert" | "login" | "database" | "permission";
+export type SqlConnErrorKind = "format" | "address" | "connect" | "closed" | "cert" | "login" | "database" | "permission" | "relay";
 export class SqlConnError extends Error {
   constructor(readonly kind: SqlConnErrorKind, message: string) { super(message); }
 }
@@ -131,12 +132,22 @@ const POOLER = "Supabase では、「Connect」の「Session pooler」の接続�
 const CLOSED = "DB のサーバーに届きませんでした。DB の側（AWS ではセキュリティグループ・ネットワーク ACL など）で、外からの接続を断っている（閉じている）見込みです。Dev Ticket の接続元の IP アドレスは決まっていないので、IP アドレスで許可する方法では、つながらないことがあります。";
 const PRIVATE_RDS = "この DB のホスト名は、AWS の中だけで使うアドレスを指しています（DB の「パブリックアクセス」が「なし」の見込みです）。外からつなげない DB なので、Dev Ticket からは直接つなげません。";
 const isTimeout = (code: string, text: string) => code === "ETIMEDOUT" || code === "ENETUNREACH" || code === "EHOSTUNREACH" || /timeout|timed out/i.test(text);
+/** 中継役から DB に届かないとき（KAIZEN202612-061） */
+const RELAY_CLOSED = "中継役から DB に届きませんでした。DB のセキュリティグループに、中継役からの接続を許す設定（設定ファイルで足したもの）が残っているか、選んだサブネットが DB と同じ VPC にあり、DB に届くかを確かめてください。";
 
-/** つなぐときの失敗を、決めた文にする。元の文には接続先の情報が入ることがあるので、使わない */
-function connectError(e: any, t: PgTarget): SqlConnError {
+/**
+ * つなぐときの失敗を、決めた文にする。元の文には接続先の情報が入ることがあるので、使わない。
+ * relay … 中継役（AWS の中）からつないだときの失敗（KAIZEN202612-061）
+ */
+export function connectError(e: any, t: PgTarget, relay = false): SqlConnError {
   if (e instanceof SqlConnError) return e;
   const code = String(e?.code ?? ""), text = String(e?.message ?? "");
   const rds = isRdsHost(t.host);
+  if (relay) {
+    if (code === "ENOTFOUND" || code === "EAI_AGAIN") return new SqlConnError("connect", "中継役から、DB のホスト名が見つかりませんでした。RDS の画面の「接続とセキュリティ」の「エンドポイント」と、入力したホスト名が同じかを確かめてください。");
+    if (isTimeout(code, text)) return new SqlConnError("closed", RELAY_CLOSED);
+    if (code === "AUTH") return new SqlConnError("login", "この DB のログインの方式には対応していません（パスワードでのログイン（SCRAM-SHA-256・md5）だけに対応しています）。");
+  }
   if (e instanceof ConnError) {
     if (e.kind === "address") return rds ? new SqlConnError("closed", PRIVATE_RDS) : new SqlConnError("address", e.message);
     return new SqlConnError("connect", `DB のサーバーが見つかりません。接続文字列のホスト名を確かめてください。${t.supabaseRef ? POOLER : rds ? "RDS の画面の「接続とセキュリティ」の「エンドポイント」を、そのまま使ってください。" : ""}`);
@@ -153,6 +164,7 @@ function connectError(e: any, t: PgTarget): SqlConnError {
     return new SqlConnError("cert", `DB のサーバーの証明書を確かめられないため、つなぎませんでした。ホスト名が正しいかを確かめてください。${rds ? "RDS では、エンドポイントのホスト名をそのまま使ってください（独自のドメイン名や IP アドレスでは、証明書を確かめられません）。" : ""}`);
   }
   if (code === "ECONNREFUSED") return new SqlConnError("connect", "DB のサーバーには届きましたが、接続を断られました。ポートの番号（PostgreSQL は通常 5432）を確かめてください。");
+  if (relay) return new SqlConnError("connect", `DB につながりませんでした。${RELAY_CLOSED}`);
   if (isTimeout(code, text) && !t.supabaseRef) return new SqlConnError("closed", CLOSED);
   return new SqlConnError("connect", `DB につながりませんでした。ホスト名とポートを確かめてください。${t.supabaseRef ? POOLER : "DB 側で接続元の IP アドレスを制限していると、つながりません。"}`);
 }
@@ -196,11 +208,18 @@ export const SQL_RUN_MAX_MS = 42_000;
 /** busy … 同じ DB に、ほかの実行がある（何もしていない） */
 export type SqlOutcome = { state: "success" | "busy" } | { state: "failed" | "unknown"; error: string };
 
-const TIMEOUT = (ms: number) => `${Math.round(ms / 1000)}秒で終わらなかったので、取り消しました。DB は変わっていません。時間のかかる SQL は、手で実行して「実行済み」の印を付けてください。`;
+export const TIMEOUT = (ms: number) => `${Math.round(ms / 1000)}秒で終わらなかったので、取り消しました。DB は変わっていません。時間のかかる SQL は、手で実行して「実行済み」の印を付けてください。`;
 const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
+/** 実行の結果の文（中継役の結果にも使う。KAIZEN202612-061） */
+export const RUN_TEXT = {
+  txid: "SQL の中でトランザクションが終わっていたため、どこまで流れたかが分かりません。DB を見て、確かめてください。",
+  rollback: "DB が確定を断ったため、取り消されました。DB は変わっていません。",
+  commit: "SQL は最後まで流れましたが、確定の返事が来る前に、DB との接続が切れました。DB を見て、変わっているかを確かめてください。",
+};
+
 /** DB が返した失敗の文。何行目かを付ける */
-function sqlErrorText(e: any, text: string, ms: number): string {
+export function sqlErrorText(e: any, text: string, ms: number): string {
   // 番号（SQLSTATE）の無い失敗は、DB ではなく通信の失敗
   if (!e?.severity || /^(57P|08)/.test(String(e.code))) return "途中で DB との接続が切れました。この SQL は取り消されていて、DB は変わっていません。";
   if (e.code === "57014") return TIMEOUT(ms);
@@ -236,16 +255,16 @@ export async function runSqlText(url: string, raw: string, maxMs = SQL_RUN_MAX_M
         clearTimeout(timer);
         // 見落としで、SQL の中でトランザクションが終わっていた
         if ((await row("select pg_catalog.txid_current()::pg_catalog.text as id")).id !== before) {
-          return { state: "unknown", error: "SQL の中でトランザクションが終わっていたため、どこまで流れたかが分かりません。DB を見て、確かめてください。" };
+          return { state: "unknown", error: RUN_TEXT.txid };
         }
         committing = true;
         const done = await db.query("commit");
-        if (done.command !== "COMMIT") return { state: "failed", error: "DB が確定を断ったため、取り消されました。DB は変わっていません。" };
+        if (done.command !== "COMMIT") return { state: "failed", error: RUN_TEXT.rollback };
         return { state: "success" };
       } catch (e: any) {
         // 確定の途中で切れた。DB を止めたとき（57P・08）も、確定したかどうかは分からない
         if (committing && (!e?.severity || /^(57P|08)/.test(String(e.code)))) {
-          return { state: "unknown", error: "SQL は最後まで流れましたが、確定の返事が来る前に、DB との接続が切れました。DB を見て、変わっているかを確かめてください。" };
+          return { state: "unknown", error: RUN_TEXT.commit };
         }
         return { state: "failed", error: late ? TIMEOUT(maxMs) : sqlErrorText(e, text, maxMs) };
       } finally {
@@ -277,12 +296,19 @@ export async function checkSqlUrl(url: string): Promise<{ notOwned: number }> {
                   and not pg_has_role(c.relowner, 'USAGE')) as not_owned`)).rows[0];
       await db.query("rollback");
     } catch {
-      throw new SqlConnError("connect", "DB にはつながりましたが、途中で切れたか、確かめる処理が終わりませんでした。時間をおいて、もう一度お試しください。");
+      throw new SqlConnError("connect", CHECK_BROKEN);
     }
-    if (row.replica) throw new SqlConnError("permission", "読み取り専用の DB（レプリカ）です。書き込める DB の接続文字列を使ってください。");
-    if (!row.can_create || (row.tables > 0 && row.not_owned === row.tables)) {
-      throw new SqlConnError("permission", "DB にはつながりましたが、このユーザーではテーブルを作ったり変えたりできません。テーブルの持ち主のユーザー（Supabase では postgres）の接続文字列を使ってください。");
-    }
-    return { notOwned: Number(row.not_owned) };
+    return judgeCheck({ replica: !!row.replica, canCreate: !!row.can_create, tables: Number(row.tables), notOwned: Number(row.not_owned) });
   });
+}
+
+export const CHECK_BROKEN = "DB にはつながりましたが、途中で切れたか、確かめる処理が終わりませんでした。時間をおいて、もう一度お試しください。";
+
+/** 確かめた結果から、SQL を流せるユーザーかを決める（中継役の結果にも使う。KAIZEN202612-061） */
+export function judgeCheck(row: { replica: boolean; canCreate: boolean; tables: number; notOwned: number }): { notOwned: number } {
+  if (row.replica) throw new SqlConnError("permission", "読み取り専用の DB（レプリカ）です。書き込める DB の接続文字列を使ってください。");
+  if (!row.canCreate || (row.tables > 0 && row.notOwned === row.tables)) {
+    throw new SqlConnError("permission", "DB にはつながりましたが、このユーザーではテーブルを作ったり変えたりできません。テーブルの持ち主のユーザー（Supabase では postgres）の接続文字列を使ってください。");
+  }
+  return { notOwned: Number(row.notOwned) };
 }
