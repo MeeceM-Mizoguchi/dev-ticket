@@ -147,7 +147,7 @@ export function ProjectSettingsDialog({ project, initialItem = "basic", notice: 
     <>
       <DialogShell title={`設定：${project.name}`} size="xxl" flush onClose={() => requestLeave()}
         footer={<BtnSecondary onClick={() => requestLeave()}>閉じる</BtnSecondary>}>
-        {/* 高さは中身に合わせる（上限は DialogShell の flush）。入らないときは右の本文だけがスクロールする（KAIZEN202612-066） */}
+        {/* 高さは DialogShell の flush で固定（どのタブでも同じ大きさ）。入らないときは右の本文だけがスクロールする（KAIZEN202612-066） */}
         <div data-project-settings="" style={{ display: "flex", flexDirection: narrow ? "column" : "row", flex: "1 1 auto", minHeight: 0 }}>
           <nav aria-label="設定の項目" style={narrow
             ? { display: "flex", flexWrap: "wrap", gap: 4, padding: "10px 12px", borderBottom: "1px solid rgba(26,23,20,0.08)", background: "#F9F8F6", flexShrink: 0 }
