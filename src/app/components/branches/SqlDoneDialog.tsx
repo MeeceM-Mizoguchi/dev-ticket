@@ -1,9 +1,11 @@
 // 接続先の DB に、どの SQL のファイルまで流したかを確かめる・直すモーダル（KAIZEN202612-054）。オーナー・管理者だけが開ける。
 // 接続文字列を登録した直後は「確かめ」として開く。保存するまで、その DB には自動で SQL を流さない。
+// 読み込み中は、読み終わったあとと同じ並びのスケルトンを出す（KAIZEN202612-063）。
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { DialogShell } from "@/app/components/shared/DialogShell";
+import { MemberListSkeleton } from "@/app/components/shared/MemberListSkeleton";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { fetchSqlFiles, markSqlDone, type FlowDbTarget, type SqlFileList, type SqlFileRow } from "@/app/lib/githubFlow";
 import { inputCls } from "@/app/lib/helpers";
@@ -79,7 +81,7 @@ export function SqlDoneDialog({ projectId, repo, targetId, name, onClose, onSave
         <BtnPrimary onClick={() => void save()} disabled={!list || (!first && !marks.length)} loading={saving}>保存する</BtnPrimary>
       </>}>
       <div style={{ display: "flex", flexDirection: "column", gap: 10, fontSize: 12.5, color: C.text, lineHeight: 1.7 }}>
-        {loadError ? <Notice tone="red">{loadError}</Notice> : !list ? <InlineLoading label="GitHub から SQL のファイルを読み込んでいます" /> : <>
+        {loadError ? <Notice tone="red">{loadError}</Notice> : !list ? <LoadingSkeleton /> : <>
           <p>
             {first
               ? <>「<b>{name}</b>」の DB に、もう流してある SQL に印を付けます。<b>まだ流していないものだけ、印を外して保存してください。</b>印の無いものが、次から自動で流れます。保存するまでは、自動では流れません。</>
@@ -152,6 +154,28 @@ function Row({ f, top, checked, isReset, first, used, disabled, onCheck, onReset
           {isReset && <span style={{ marginLeft: 8, fontSize: 11.5 }}>保存すると、次に自動で流れます</span>}
         </div>
       )}
+    </div>
+  );
+}
+
+/** 読み込み中。説明の文・絞り込みの欄・一覧の枠を、読み終わったあとと同じ並びで出す（KAIZEN202612-063） */
+function LoadingSkeleton() {
+  const bar = (width: number | string, height: number, radius = 5) => <div className="skeleton-shimmer" style={{ width, height, borderRadius: radius, flexShrink: 0 }} />;
+  return (
+    <div data-sql-loading="" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <InlineLoading label="GitHub から SQL のファイルを読み込んでいます" />
+      <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "4px 0" }}>{bar("94%", 12)}{bar("70%", 12)}</div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+        <div style={{ flex: "1 1 200px", minWidth: 0 }}>{bar("100%", 38, 10)}</div>
+        <div style={{ display: "flex", gap: 4 }}>{bar(64, 28, 7)}{bar(76, 28, 7)}{bar(58, 28, 7)}</div>
+      </div>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <div style={{ flex: 1, minWidth: 120 }}>{bar(180, 11)}</div>{bar(150, 26, 7)}{bar(132, 26, 7)}
+      </div>
+      <div style={{ maxHeight: "min(420px, 42vh)", overflow: "hidden" }}>
+        <MemberListSkeleton framed rows={7} rowPadding="8px 12px" boxSize={13} gap={10} lineHeight={36} />
+      </div>
+      {bar(280, 11)}
     </div>
   );
 }
