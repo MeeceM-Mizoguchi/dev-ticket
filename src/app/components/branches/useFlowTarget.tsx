@@ -12,6 +12,7 @@ import { branchNameError } from "@/app/components/github/CreateBranchDialog";
 import { fetchFlowState, reachesProd, reserveFlowBranch, type FlowState } from "@/app/lib/githubFlow";
 import { hotfixBranchOf, type ImplementFlow } from "@/app/lib/apiImplementPrompt";
 import { submitOnEnter } from "@/app/lib/submitKey";
+import { HelpPopover } from "@/app/components/shared/HelpPopover";
 import { C, LoadingField, MONO, SmallBtn, radioLabel, useFieldHeight } from "./parts";
 
 interface Choice { name: string; label: string }
@@ -120,8 +121,111 @@ const hint = { fontSize: 10.5, color: "#9E9690", lineHeight: 1.6 } as const;
 /** 初めて読み込むときのスケルトンの高さ（入れ先と開発ブランチを選ぶ形の高さ） */
 const FLOW_FIELD_HEIGHT = 219;
 
-/** 「ブランチ作成」の下に出す欄 */
-export function FlowTargetField({ s }: { s: FlowTargetState }) {
+/**
+ * 「ブランチ作成」の下に出す欄。
+ * compact … 「AIで実装」のモーダルの右の列に出すとき。説明の文は「？」に移し、選ぶものだけを並べる（KAIZEN202612-065）
+ */
+export function FlowTargetField({ s, compact = false }: { s: FlowTargetState; compact?: boolean }) {
+  if (compact) return <CompactFlowTargetField s={s} />;
+  return <FullFlowTargetField s={s} />;
+}
+
+/** 説明の文を「？」に移した形。見出しと入れ先・開発ブランチの欄だけを並べる（KAIZEN202612-065） */
+function CompactFlowTargetField({ s }: { s: FlowTargetState }) {
+  const box = useFieldHeight(s.repo ? `flow-target-compact|${s.repo}` : null, !!s.flow && !!s.parent);
+  if (s.loading && !s.flow) return <LoadingField label="ブランチを読み込んでいます" height={box.height(118)} />;
+  if (s.error) {
+    return (
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 11.5, color: C.amber, lineHeight: 1.6 }}>
+        <span>入れ先のブランチを読み込めませんでした</span>
+        <HelpPopover title="入れ先のブランチを読み込めませんでした">
+          <p>{s.error}</p>
+          <p style={{ marginTop: 6 }}>このままコピーすると、既定ブランチから作って既定ブランチへ入れる手順になります。</p>
+        </HelpPopover>
+        <SmallBtn onClick={() => void s.load()}><RefreshCw style={{ width: 11, height: 11 }} />読み直す</SmallBtn>
+      </div>
+    );
+  }
+  if (!s.flow || !s.parent) return null;
+  const { flow, parent, wbsList } = s;
+  const many = wbsList.length > 1;
+  const rowHead = { ...heading, display: "flex", alignItems: "center", gap: 4 } as const;
+
+  return (
+    <div data-flow-target="" ref={box.ref}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <p style={{ ...rowHead, marginBottom: 0, flexShrink: 0, width: 92, whiteSpace: "nowrap" }}>
+          入れ先
+          <HelpPopover title="入れ先">
+            {!s.multi ? (
+              <p><code style={{ fontFamily: MONO }}>{parent}</code> の最新から、チケット番号入りのブランチを作り、{parent} へ入れます。</p>
+            ) : s.direct ? (
+              <>
+                <p>
+                  <code style={{ fontFamily: MONO }}>{many ? "hotfix/〈チケット番号〉" : hotfixBranchOf(wbsList[0] ?? "")}</code>
+                  {many ? `（${wbsList.length} 件それぞれに1本ずつ）` : ""} を {parent} の最新から一時的に作って実装し、PR で {parent} にマージしたあと消します。
+                </p>
+                <p style={{ marginTop: 6 }}>{parent} には子ブランチを作りません。PR は残るので、あとから変更を追えます。</p>
+              </>
+            ) : (
+              <p>入れ先を選び、そこへ入れるためのブランチを作ります（既にある開発ブランチに入れることもできます）。</p>
+            )}
+          </HelpPopover>
+        </p>
+        <div style={{ flex: 1, minWidth: 0, maxWidth: 280 }}>
+          <CustomSelect value={parent} onChange={s.setParent}
+            options={s.parents.map(b => ({ value: b, label: b === flow.prod.branch ? `${b}（本番）` : b }))} />
+        </div>
+      </div>
+
+      {s.multi && s.direct && (
+        <p style={{ fontSize: 11.5, color: C.text, lineHeight: 1.6, marginTop: 8 }}>
+          ブランチ：<code style={codeStyle}>{many ? "hotfix/〈チケット番号〉" : hotfixBranchOf(wbsList[0] ?? "")}</code>（一時的に作り、マージしたら消します）
+        </p>
+      )}
+
+      {s.multi && !s.direct && (
+        <div style={{ marginTop: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <p style={{ ...rowHead, marginBottom: 0, flexShrink: 0, width: 92, whiteSpace: "nowrap" }}>
+              開発ブランチ
+              <HelpPopover title="開発ブランチ">
+                <p>新しく作るときは、{flow.defaultBranch} の最新から作ります。</p>
+                <p style={{ marginTop: 6 }}>
+                  {many ? `選んだ ${wbsList.length} 件を、この開発ブランチで実装します。` : "このチケットを、この開発ブランチで実装します。"}
+                  開発ブランチは機能ごとに1本で、中に複数のチケットを入れられます。
+                </p>
+              </HelpPopover>
+            </p>
+            <label style={radioLabel}>
+              <input type="radio" checked={s.mode === "new"} onChange={() => s.setMode("new")} style={{ accentColor: C.green }} />
+              新しく作る
+            </label>
+            <label style={radioLabel}>
+              <input type="radio" checked={s.mode === "existing"} onChange={() => s.setMode("existing")} style={{ accentColor: C.green }} />
+              既にあるブランチに入れる
+            </label>
+          </div>
+          {/* 新しく作る／既にある、のどちらでも同じ高さの1行にする（切り替えで下の欄が動かないように） */}
+          <div style={{ marginTop: 6, marginLeft: 102, maxWidth: 300 }}>
+            {s.mode === "new" ? (
+              <input value={s.name} onChange={e => s.setName(e.target.value)} placeholder="例：feature/mypage-renewal" aria-label="新しい開発ブランチの名前"
+                onKeyDown={submitOnEnter<HTMLInputElement>(() => (document.activeElement as HTMLElement | null)?.blur())}
+                style={{ width: "100%", height: 38, fontSize: 12.5, fontFamily: MONO, padding: "0 10px", borderRadius: 8, border: `1px solid ${s.nameError ? C.red : "rgba(26,23,20,0.15)"}`, background: "#FFFFFF", color: C.text }} />
+            ) : (
+              <CustomSelect value={s.existing} onChange={s.setExisting} placeholder="開発ブランチがありません"
+                options={s.choices.map(x => ({ value: x.name, label: x.label }))} />
+            )}
+            {s.mode === "new" && s.nameError && <p style={{ fontSize: 10.5, color: C.red, marginTop: 3, lineHeight: 1.5 }}>{s.nameError}</p>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 今までの形（API連携のタブの中など、1列で出すとき） */
+function FullFlowTargetField({ s }: { s: FlowTargetState }) {
   // 読み込み中は、前に読み終わったときと同じ高さのスケルトンで場所を取る（KAIZEN202612-065）
   const box = useFieldHeight(s.repo ? `flow-target|${s.repo}` : null, !!s.flow && !!s.parent);
   if (s.loading && !s.flow) return <LoadingField label="ブランチを読み込んでいます" height={box.height(FLOW_FIELD_HEIGHT)} />;
