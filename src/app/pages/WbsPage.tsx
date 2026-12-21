@@ -721,7 +721,7 @@ export function WbsPage() {
 
           {/* KAIZEN2611-015 案を開いているときは、表の代わりに比べる画面を出す */}
           {!currentAway && !viewing && proposalId && current && (
-            <WbsProposalPanel key={proposalId} sheet={current} proposalId={proposalId} userId={userId} canEdit={canEdit}
+            <WbsProposalPanel key={proposalId} sheet={current} proposalId={proposalId} projectSlug={project?.slug || projectSlug || ""} userId={userId} canEdit={canEdit}
               tickets={tickets} members={project?.members ?? []} onDecided={handleProposalDecided} onChanged={reloadProposalsQuietly} onClose={closeProposal} />
           )}
 
