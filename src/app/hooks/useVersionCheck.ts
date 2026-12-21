@@ -512,6 +512,8 @@ async function runCheck(manual: boolean, fresh: boolean): Promise<UpdateCheckRes
  */
 export function checkForUpdate(opts: { manual?: boolean; fresh?: boolean } = {}): Promise<UpdateCheckResult> {
   if (state.phase !== "idle") return Promise.resolve("updating");
+  // デプロイの進み具合のモーダルが、この画面の更新まで受け持っている間は止める（二重に出さない）
+  if (updateHold && !opts.manual) return Promise.resolve("unknown");
   if (!APP_BUILD_TIME) return Promise.resolve("unknown"); // ビルド時刻が焼き込まれていない環境
   const manual = !!opts.manual;
   const fresh = manual || !!opts.fresh;
@@ -525,6 +527,17 @@ export function checkForUpdate(opts: { manual?: boolean; fresh?: boolean } = {})
   inFlightFresh = fresh;
   inFlight = runCheck(manual, fresh).finally(() => { inFlight = null; });
   return inFlight;
+}
+
+let updateHold = false;
+
+/**
+ * 本番へマージした人の画面で、デプロイの進み具合のモーダルを出している間だけ true にする（KAIZEN202612-058）。
+ * その間は定期・操作のたびの確認で更新のモーダルを出さず、公開が終わったらモーダルの側から
+ * checkForUpdate({ manual: true }) で今の再読み込みの処理へ渡す。
+ */
+export function setUpdateHold(hold: boolean): void {
+  updateHold = hold;
 }
 
 // クリックで確認するのはボタン・リンク類だけ。入力欄・エディタの中は、打っている最中に

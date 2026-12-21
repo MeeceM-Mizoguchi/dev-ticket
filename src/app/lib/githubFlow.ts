@@ -1,6 +1,7 @@
 // dev・stg・main・production のブランチの流れ（ENHA2-061）のフロント側クライアント。
 // 計算はすべてサーバー（api/_lib/githubFlow.ts）で行い、ここは型と呼び出しだけを持つ。
 import { callGithub, type MergeSqlOpts } from "@/app/lib/github";
+import { trackDeploy, type GithubDeployTrack } from "@/app/lib/deployTracker";
 import type { Place } from "@/app/lib/infra";
 import type { VercelState } from "@/app/lib/vercel";
 
@@ -336,7 +337,12 @@ export function prepareFlowPull(p: FlowAt & { source: string; target: string; pu
 
 /** 用意したPR・止まっていたPRをマージする。コンフリクトなら ok: false で、直すPRが返る */
 export function mergeFlowPull(p: FlowAt & { number: number; reason?: string } & MergeSqlOpts) {
-  return callGithub<{ ok: true; number: number; checked?: boolean; already?: boolean; tickets?: FlowAdvanced[] } | ({ ok: false; conflict: true } & FlowConflict)>("flow-merge", { body: p });
+  return callGithub<{ ok: true; number: number; checked?: boolean; already?: boolean; tickets?: FlowAdvanced[]; deploy?: GithubDeployTrack } | ({ ok: false; conflict: true } & FlowConflict)>("flow-merge", { body: p })
+    .then(r => {
+      // 本番のブランチへのマージだけ、サーバーが deploy を添える（KAIZEN202612-058）
+      if (r.ok && r.deploy) trackDeploy({ projectId: p.projectId, ...r.deploy, label: `${r.deploy.branch} へのマージ（PR #${p.number}）` });
+      return r;
+    });
 }
 
 /** 止まっているPRを AI で直すための準備をする。もう直っていれば conflict: false */

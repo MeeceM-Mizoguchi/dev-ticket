@@ -2177,6 +2177,135 @@ async function handleDeployCheck(sb: SupabaseClient, caller: Caller, req: any, r
   return res.status(200).json({ deploy: mapDeployRow(stored ? row : evalToRow(ev), await withProdBranch(sb, project)), level: ctx.level });
 }
 
+// ── 本番へマージしたあとのデプロイの進み具合（KAIZEN202612-058） ─────────────
+//
+// マージした人の画面にだけ出すモーダルが、出している間だけ5秒おきに呼ぶ。
+// 見るのは GitHub に届いたデプロイの記録（Vercel などが書く Deployments）だけで、
+// ％は返さない（Vercel からは届かない）。画面は、開始の時刻と目安の秒数から％の目安を作る。
+
+/** 過去の記録が無いときの目安の秒数 */
+const DEPLOY_EXPECT_DEFAULT_SEC = 120;
+/** 目安の秒数は、同じリポジトリ・環境なら10分使い回す（モーダルを開くたびに GitHub へ何度も聞かない） */
+const DEPLOY_EXPECT_TTL_MS = 10 * 60_000;
+const deployExpectCache = new Map<string, { sec: number; at: number }>();
+
+/** Dev Ticket 自身のリポジトリ（Vercel が渡すときだけ分かる）。分からなければ null */
+function selfRepo(): string | null {
+  const owner = (process.env.VERCEL_GIT_REPO_OWNER || "").trim();
+  const slug = (process.env.VERCEL_GIT_REPO_SLUG || "").trim();
+  return owner && slug ? `${owner}/${slug}`.toLowerCase() : null;
+}
+
+/** そのコミットのデプロイの記録のうち、追うもの。本番の環境を優先し、無ければ一番新しいもの */
+function pickDeployment(list: any[]): any | null {
+  if (!list.length) return null;
+  return list.find(d => /prod/i.test(String(d?.environment ?? ""))) ?? list[0];
+}
+
+interface DeployProgressView {
+  /** running … 開始前・組み立て中／success … 公開完了／failure … 失敗／canceled … 取り消された */
+  state: "running" | "success" | "failure" | "canceled";
+  environment: string;
+  /** デプロイの記録ができた時刻（組み立ての工程の始まり） */
+  createdAt: string | null;
+  finishedAt: string | null;
+  /** デプロイの記録（ログ）を開く URL */
+  logUrl: string | null;
+  description: string;
+}
+
+async function deploymentView(token: string, repo: string, d: any): Promise<DeployProgressView> {
+  const sts = await gh(token, `/repos/${repo}/deployments/${d?.id}/statuses?per_page=10`).catch(() => null);
+  const list = (Array.isArray(sts) ? sts : []) as any[];
+  const latest = list[0] ?? null;
+  const raw = String(latest?.state ?? "");
+  const description = String(latest?.description ?? "").slice(0, 200);
+  let state: DeployProgressView["state"];
+  if (!latest || raw === "queued" || raw === "pending" || raw === "in_progress") state = "running";
+  else if (raw === "success") state = "success";
+  // inactive … あとのデプロイに置き換わった。成功してから置き換わったのか、途中で止められたのかを分ける
+  else if (raw === "inactive") state = list.some(s => s?.state === "success") ? "success" : "canceled";
+  // 続けてマージしたときは、前のデプロイが途中で取り消される。失敗とは分ける
+  else state = /cancel/i.test(description) ? "canceled" : "failure";
+  return {
+    state,
+    environment: String(d?.environment ?? ""),
+    createdAt: (d?.created_at as string) ?? null,
+    finishedAt: state === "running" ? null : (latest?.created_at as string) ?? null,
+    logUrl: (latest?.log_url as string) || (latest?.target_url as string) || null,
+    description,
+  };
+}
+
+/** 直近の成功した本番デプロイの所要時間（秒）の中央値。記録が無ければ 120 秒 */
+async function expectedDeploySec(token: string, repo: string, environment: string): Promise<number> {
+  const key = `${repo.toLowerCase()}|${environment}`;
+  const hit = deployExpectCache.get(key);
+  if (hit && Date.now() - hit.at < DEPLOY_EXPECT_TTL_MS) return hit.sec;
+  const env = environment ? `&environment=${encodeURIComponent(environment)}` : "";
+  const ds = await gh(token, `/repos/${repo}/deployments?per_page=10${env}`).catch(() => null);
+  const list = (Array.isArray(ds) ? ds : []) as any[];
+  const secs = (await Promise.all(list.slice(0, 8).map(async d => {
+    const sts = await gh(token, `/repos/${repo}/deployments/${d?.id}/statuses?per_page=10`).catch(() => null);
+    const ok = (Array.isArray(sts) ? sts : []).find((s: any) => s?.state === "success");
+    if (!ok?.created_at || !d?.created_at) return null;
+    const sec = (new Date(ok.created_at).getTime() - new Date(d.created_at).getTime()) / 1000;
+    return sec >= 10 && sec <= 1800 ? sec : null;
+  }))).filter((s): s is number => s != null).sort((a, b) => a - b);
+  const sec = secs.length ? Math.round(secs[Math.floor(secs.length / 2)]) : DEPLOY_EXPECT_DEFAULT_SEC;
+  deployExpectCache.set(key, { sec, at: Date.now() });
+  return sec;
+}
+
+async function handleDeployProgress(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const sha = String(req.query?.sha ?? "").trim();
+  if (!SHA_RE.test(sha)) throw new HttpError(400, "コミットの指定が不正です。");
+  const ctx = await projectContext(sb, caller, String(req.query?.projectId ?? ""), "view", { repo: req.query?.repo });
+  const self = selfRepo() ? selfRepo() === ctx.repo.toLowerCase() : null;
+  const wantEstimate = req.query?.estimate === "1" || req.query?.estimate === 1;
+  const token = await installationToken(ctx.installationId);
+
+  let list: any[];
+  try {
+    const json = await gh(token, `/repos/${ctx.repo}/deployments?sha=${sha}&per_page=10`);
+    list = Array.isArray(json) ? json : [];
+  } catch (e) {
+    // Deployments: Read の権限が無い。待ち続けずに、その旨を画面へ返す
+    if (e instanceof GithubError && e.status === 403 && !/rate limit/i.test(e.message)) {
+      return res.status(200).json({ permission: false, found: false, self });
+    }
+    throw e;
+  }
+
+  const pick = pickDeployment(list);
+  if (!pick) {
+    return res.status(200).json({
+      permission: true, found: false, self,
+      ...(wantEstimate ? { expectedSec: await expectedDeploySec(token, ctx.repo, "Production") } : {}),
+    });
+  }
+
+  let view = await deploymentView(token, ctx.repo, pick);
+  let followedSha: string | null = null;
+  if (view.state === "canceled") {
+    // 続けてマージして、このデプロイが取り消された。同じ環境のあとのデプロイを追う
+    const env = view.environment ? `&environment=${encodeURIComponent(view.environment)}` : "";
+    const later = await gh(token, `/repos/${ctx.repo}/deployments?per_page=5${env}`).catch(() => null);
+    const next = ((Array.isArray(later) ? later : []) as any[])
+      .find(d => String(d?.sha ?? "") !== sha && String(d?.created_at ?? "") > String(pick?.created_at ?? ""));
+    if (next) {
+      view = await deploymentView(token, ctx.repo, next);
+      followedSha = String(next.sha);
+    }
+  }
+
+  return res.status(200).json({
+    permission: true, found: true, self, ...view,
+    ...(followedSha ? { followedSha } : {}),
+    ...(wantEstimate ? { expectedSec: await expectedDeploySec(token, ctx.repo, view.environment) } : {}),
+  });
+}
+
 /**
  * プロジェクトの設定の「GitHub」に出す診断。「未保護」「反映確認 未設定」「遅延中」を見せる。
  * projectId を渡すと、そのプロジェクトだけを見る（渡さなければ組織のプロジェクトを横に並べる）。
@@ -2384,6 +2513,7 @@ export default async function handler(req: any, res: any) {
       case "ticket-branches": return await handleTicketBranches(sb, caller, req, res);
       case "deploy-status":   return await handleDeployStatus(sb, caller, req, res);
       case "deploy-check":    return await handleDeployCheck(sb, caller, req, res);
+      case "deploy-progress": return await handleDeployProgress(sb, caller, req, res);
       case "deploy-overview": return await handleDeployOverview(sb, caller, req, res);
       case "links":    return await handleLinks(sb, caller, req, res);
       // 取り消しの効かない3つだけは「実行中」を残す。閉じて開き直したときに
@@ -5210,6 +5340,20 @@ async function handleMerge(sb: SupabaseClient, caller: Caller, req: any, res: an
 }
 
 /**
+ * 本番のブランチへのマージなら、デプロイの進み具合を追うためのコミットを返す（KAIZEN202612-058）。
+ * 本番のブランチは、控えてある名前（ENHA2-061）か、無ければリポジトリの既定のブランチ。
+ * dev・stg などへのマージでは null（画面はモーダルを出さない）。
+ */
+async function deployTrackOf(
+  sb: SupabaseClient, ctx: ProjectCtx, base: string, sha: string | null,
+): Promise<{ sha: string; branch: string; repo: string } | null> {
+  if (!sha || !base) return null;
+  const saved = await savedProdBranches(sb, [ctx.id]).catch(() => new Map<string, string>());
+  const prod = saved.get(`${ctx.id}|${ctx.repo.toLowerCase()}`) ?? ctx.defaultBranch;
+  return prod && base === prod ? { sha, branch: base, repo: ctx.repo } : null;
+}
+
+/**
  * 1件のマージの本体。画面からの merge と、APIキーからの ticket-merge（BRU21-001）で共用する。
  * マージ前の確認（権限・衝突・CI・層A）で止めるときは HttpError を投げ、
  * GitHub 側の失敗は status と本文で返す（従来の handleMerge と同じ）。
@@ -5283,7 +5427,8 @@ async function mergePull(
     const tickets = await afterFlowMerges(sb, token, ctx, ctx.repo, [number], { actor: caller.name, closeInSimple: opts?.closeInSimple });
     // マージした直後に「リリース待ち → リリース済み」を反映する
     await syncReleasesNow(sb, ctx.id);
-    return { status: 200, body: { ok: true, sha: result?.sha ?? null, ...(tickets.length ? { tickets } : {}) } };
+    const deploy = await deployTrackOf(sb, ctx, String(p?.base?.ref ?? ""), result?.sha ?? null);
+    return { status: 200, body: { ok: true, sha: result?.sha ?? null, ...(tickets.length ? { tickets } : {}), ...(deploy ? { deploy } : {}) } };
   } catch (e) {
     const block = await explainForbidden(ctx.installationId, "merge", e);
     const m = jaMessage(e);
@@ -7427,6 +7572,8 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
   let blocked: PermissionBlock | null = null;
   /** 1件でも失敗したら以降は実行しない。中途半端に入る件数を増やさないため */
   let stopped = false;
+  /** 入ったマージのコミットとマージ先。最後の本番へのマージのデプロイを追う（KAIZEN202612-058） */
+  const mergedInto: { sha: string; base: string }[] = [];
 
   await reportProgress(sb, runId, { step: "merge", done: 0, total });
 
@@ -7473,6 +7620,7 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
         }));
       await writeLog(sb, ctx, caller, "merge", number, "ok", `bulk / ${way} / ${result?.sha ?? ""}`);
       results.push({ number, ok: true, title, sha: result?.sha ?? null });
+      if (result?.sha) mergedInto.push({ sha: String(result.sha), base: String(p?.base?.ref ?? "") });
       await reportProgress(sb, runId, {
         step: "merge", done: results.filter(r => r.ok).length, total, current: number,
       });
@@ -7495,7 +7643,13 @@ async function handleMergeBulk(sb: SupabaseClient, caller: Caller, req: any, res
   // まとめてマージしたぶんも、最後に1回だけ反映する
   if (results.some(r => r.ok)) await syncReleasesNow(sb, ctx.id);
 
+  let deploy: Awaited<ReturnType<typeof deployTrackOf>> = null;
+  for (let i = mergedInto.length - 1; i >= 0 && !deploy; i--) {
+    deploy = await deployTrackOf(sb, ctx, mergedInto[i].base, mergedInto[i].sha);
+  }
+
   return res.status(200).json({
+    ...(deploy ? { deploy } : {}),
     ok: true,
     merged: results.filter(r => r.ok).length,
     failed: results.filter(r => !r.ok).length,
