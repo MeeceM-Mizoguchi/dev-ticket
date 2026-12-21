@@ -8,8 +8,12 @@ export const PLACE_LABEL: Record<Place, string> = { vercel: "Vercel", aws: "AWS"
 export const PLACES = Object.keys(PLACE_LABEL) as Place[];
 export const MEMO_MAX = 1000;
 
-/** place が null なら未設定 */
-export interface EnvPlace { place: Place | null; memo: string }
+/**
+ * place が null なら未設定。
+ * by … auto は GitHub から読み取って自動でセットした、user は人が選んだ（未設定に戻した場合も含む）（KAIZEN202612-059）
+ * reason … 自動でセットした根拠（画面にそのまま出す文）
+ */
+export interface EnvPlace { place: Place | null; memo: string; by?: "auto" | "user"; reason?: string; at?: string }
 export type EnvPlaces = Record<string, EnvPlace>;
 
 export interface InfraState extends Pick<FlowState, "repo" | "parents" | "prod" | "urls" | "envUrls"> {
@@ -17,7 +21,7 @@ export interface InfraState extends Pick<FlowState, "repo" | "parents" | "prod" 
   places: EnvPlaces;
   /** まだ1度も選んでおらず、前からある Vercel の結びつけから「Vercel」としている */
   inherited: boolean;
-  /** まだ選んでいない環境の候補と根拠。保存はされていない */
+  /** 自動でセットできなかった環境の候補と根拠（保存はされていない。画面には出さない） */
   hints: Record<string, { place: Place; reason: string }>;
   /** GitHub の権限が無くて、候補を調べられなかった */
   hintsDenied: boolean;

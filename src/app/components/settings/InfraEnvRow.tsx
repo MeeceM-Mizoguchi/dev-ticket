@@ -26,7 +26,6 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
   const { repo } = infra;
   const now = infra.places[branch];
   const place = now.place;
-  const hint = place ? undefined : infra.hints[branch];
   const savedUrl = infra.envUrls?.[branch] ?? "";
   const [url, setUrl] = useState(savedUrl);
   const [memo, setMemo] = useState(now.memo);
@@ -124,13 +123,18 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
         </div>
       </div>
 
+      {/* GitHub から読み取って自動でセットした環境は、根拠を出す（KAIZEN202612-059） */}
+      {place && now.by === "auto" && (
+        <p data-infra-auto={branch} style={{ marginTop: 6, fontSize: 11.5, color: "#6B6458", lineHeight: 1.7 }}>
+          {now.reason || "GitHub から読み取って自動でセットしました"}。{canEdit && "違っていれば、選び直してください。"}
+        </p>
+      )}
       {!place && (
-        <div data-infra-hint={branch} style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 8, fontSize: 12, color: "#374151", lineHeight: 1.7 }}>
-          {hint ? <>
-            <span><b>{PLACE_LABEL[hint.place]}</b> のようです（{hint.reason}）。{canEdit && "合っていれば、選んでください。"}</span>
-            {canEdit && <SmallBtn onClick={() => void changePlace(hint.place)} disabled={busy}>「{PLACE_LABEL[hint.place]}」にする</SmallBtn>}
-          </> : <span style={{ color: "#6B6458" }}>{canEdit ? "動いている場所を選ぶと、合う設定が出ます。" : "動いている場所は、まだ選ばれていません。"}</span>}
-        </div>
+        <p data-infra-hint={branch} style={{ marginTop: 8, fontSize: 12, color: now.by === "user" ? "#6B6458" : "#92400E", lineHeight: 1.7 }}>
+          {now.by === "user"
+            ? (canEdit ? "未設定にしてあります。動いている場所を選ぶと、合う設定が出ます。" : "動いている場所は、未設定にしてあります。")
+            : (canEdit ? "動いている場所を GitHub から読み取れなかったので、選んでください。" : "動いている場所を GitHub から読み取れませんでした。オーナー・管理者が選ぶと、合う設定が出ます。")}
+        </p>
       )}
 
       {place && (
@@ -183,7 +187,19 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
               {canEdit && <SmallBtn onClick={onManageDbs} disabled={busy}>DB の接続先を登録・編集</SmallBtn>}
             </div>
           )}
-          {place === "vercel" && !infra.vercel && <p style={{ fontSize: 11.5, color: "#6B6458" }}>つなぐ DB は、下の「Vercel のつなぎ先」で結びつけると選べます。</p>}
+          {/* Vercel に接続しないと出ない設定。今の状態で次に何をすれば出るかを書く（KAIZEN202612-059） */}
+          {place === "vercel" && !infra.vercel && (
+            <p data-infra-vercel-next={branch} style={{ fontSize: 11.5, color: "#6B6458", lineHeight: 1.7 }}>
+              {isProd ? "SQLを流す本番DB" : "つなぐ DB"}は、Vercel に接続すると選べます。{canEdit
+                ? "この下の「Vercel のつなぎ先」で［Vercel に接続する］を押して Vercel のキーを貼り、このリポジトリの Vercel のプロジェクトを選んでください。"
+                : "オーナー・管理者に、この画面の「Vercel のつなぎ先」で Vercel に接続するよう依頼してください。"}
+            </p>
+          )}
+          {place === "vercel" && infra.vercel && infra.vercel.state !== "ok" && canEdit && (
+            <p data-infra-vercel-next={branch} style={{ fontSize: 11.5, color: "#92400E", lineHeight: 1.7 }}>
+              Vercel のキーが使えない状態のため、つなぐ DB を選べません。この下の「Vercel のつなぎ先」で、新しいキーを貼ってつなぎ直してください。
+            </p>
+          )}
         </div>
       )}
       {error && <ErrorNote>{error}</ErrorNote>}
