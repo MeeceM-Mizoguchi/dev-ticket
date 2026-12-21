@@ -216,7 +216,8 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const known = (ids: string[]) => ids.map(id => byId.get(id)).filter((t): t is SprintTicket => !!t);
   const wbsOf = (ids: string[]) => known(ids).map(t => t.wbs);
   const bundleIds = new Map(flow.bundles.map(b => [b.name, b.ticketIds]));
-  const idsOf = (n: FlowBranchNode) => (n.kind === "bundle" ? bundleIds.get(n.name) ?? n.ticketIds : n.ticketIds);
+  // main（flow.base）の木の中では、main に入ったチケットだけを数える。サーバーがそのチケットだけを返す（KAIZEN202612-074）
+  const idsOf = (n: FlowBranchNode, into?: string) => (n.kind === "bundle" && into !== flow.base ? bundleIds.get(n.name) ?? n.ticketIds : n.ticketIds);
 
   // 左の「まだ入っていない」に出すもの
   const placed = new Set(parents.flatMap(p => (flow.trees[p] ?? []).flatMap(n => (n.type === "branch" ? [n.name] : []))));
@@ -376,6 +377,10 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
           </span>
           {conflict && <Chip tone="amber">{conflict.target} へのマージが停止中</Chip>}
           {o.side === "left" && L !== NONE && o.ids.length > 0 && rule.ok && (done ? <Chip tone="gray">{R} に済</Chip> : <Chip tone="amber">{R} に未</Chip>)}
+          {/* KAIZEN202612-074 main にマージ済みなのに main に未のチケットがある … main へのマージのあとに、GitHub で直接積まれた */}
+          {o.side === "left" && L !== NONE && o.ids.length > 0 && rule.ok && !done && R === flow.base && o.kind === "dev" && flow.baseMerge?.[o.name]?.state === "merged" && (
+            <span style={{ fontSize: 10.5, color: C.amber, flexShrink: 0 }}>{R} へのマージのあとに積まれたコミットがあります</span>
+          )}
           {drag && dragMark}
         </div>
       </div>
@@ -391,7 +396,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
 
   /** into の木の中の1本。まとめのブランチなら中に開発ブランチ、開発ブランチなら中にチケット */
   const branchNode = (n: FlowBranchNode, into: string, side: Side, top: boolean, hideDone: boolean): ReactNode => {
-    const ids = idsOf(n);
+    const ids = idsOf(n, into);
     if (hideDone && allIn(ids)) return null;
     const count = known(ids).length;
     return branchOf(`${into}-${n.name}`,

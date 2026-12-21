@@ -5,6 +5,7 @@
 import { supabase } from "@/lib/supabase";
 import { rememberGithubReturn } from "@/app/lib/projectSettingsLink";
 import { trackDeploy, type GithubDeployTrack } from "@/app/lib/deployTracker";
+import type { AiBusyTicket } from "@/app/lib/githubFlow";
 import type {
   GithubStatus, GithubRepo, GithubPull, GithubIssue, GithubCommit, GithubBranch,
   TicketGithubLink, TicketGithubLinkCandidate, GithubMergeMethod, GithubAccessLevel,
@@ -22,11 +23,14 @@ export class GithubApiError extends Error {
    * 画面で確認したあとに状態が変わった場合に返るので、どのPRで止まったかをそのまま出す
    */
   precheck?: GithubMergePrecheckResult;
-  constructor(status: number, message: string, permission?: GithubPermissionBlock, precheck?: GithubMergePrecheckResult) {
+  /** ブランチ管理で main へのマージを、AIで実装中のチケットがあるために止めたときだけ入る（KAIZEN202612-074） */
+  aiBusy?: AiBusyTicket[];
+  constructor(status: number, message: string, permission?: GithubPermissionBlock, precheck?: GithubMergePrecheckResult, aiBusy?: AiBusyTicket[]) {
     super(message);
     this.status = status;
     this.permission = permission;
     this.precheck = precheck;
+    this.aiBusy = aiBusy;
   }
 }
 
@@ -47,7 +51,7 @@ async function call<T>(resource: string, opts?: { query?: Record<string, string 
   });
 
   const json = await res.json().catch(() => null) as any;
-  if (!res.ok) throw new GithubApiError(res.status, json?.error ?? "処理に失敗しました。", json?.permission, json?.precheck);
+  if (!res.ok) throw new GithubApiError(res.status, json?.error ?? "処理に失敗しました。", json?.permission, json?.precheck, Array.isArray(json?.aiBusy) ? json.aiBusy : undefined);
   return json as T;
 }
 
