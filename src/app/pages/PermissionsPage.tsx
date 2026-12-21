@@ -1110,11 +1110,11 @@ function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver,
           <div style={{ display: "flex", gap: 6 }}>
             <button onClick={() => onResolveConflict("remove-individual")} disabled={conflictBusy}
               style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", flex: 1, padding: "6px 10px", fontSize: 11, fontWeight: 600, borderRadius: 7, border: "1.5px solid rgba(217,119,6,0.40)", background: "#FEF3C7", color: "#92400E", cursor: "pointer" }}>
-              個別割り当てを解除してグループ適用{pending.has("conflict:remove-individual") && <BtnSpinner size={11} inFlex />}
+              個別割り当てを解除してグループ適用{pending.has("conflict:remove-individual") && <BtnSpinner size={11} />}
             </button>
             <button onClick={() => onResolveConflict("exclude-from-group")} disabled={conflictBusy}
               style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", flex: 1, padding: "6px 10px", fontSize: 11, fontWeight: 600, borderRadius: 7, border: "1.5px solid rgba(26,23,20,0.12)", background: "#FFF", color: "#6B6458", cursor: "pointer" }}>
-              グループから除外・個別を維持{pending.has("conflict:exclude-from-group") && <BtnSpinner size={11} inFlex />}
+              グループから除外・個別を維持{pending.has("conflict:exclude-from-group") && <BtnSpinner size={11} />}
             </button>
             <button onClick={onCancelConflict} disabled={conflictBusy}
               style={{ padding: "6px 10px", fontSize: 11, fontWeight: 600, borderRadius: 7, border: "none", background: "transparent", color: "#B0A9A4", cursor: "pointer" }}>

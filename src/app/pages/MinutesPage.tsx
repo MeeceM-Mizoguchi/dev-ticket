@@ -149,7 +149,7 @@ function ActionItemsPanel({
           <div style={{ width: 140 }}>
             <CustomSelect value={assignee} onChange={setAssignee} options={members.map(m => ({ value: m, label: m }))} />
           </div>
-          <button onClick={() => { void handleAdd(); }} disabled={busy !== null} style={{ display: "inline-flex", alignItems: "center", padding: "7px 14px", background: "#059669", color: "#fff", border: "none", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: busy !== null ? "not-allowed" : "pointer" }}>追加{busy === "add" && <BtnSpinner inFlex />}</button>
+          <button onClick={() => { void handleAdd(); }} disabled={busy !== null} style={{ display: "inline-flex", alignItems: "center", padding: "7px 14px", background: "#059669", color: "#fff", border: "none", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: busy !== null ? "not-allowed" : "pointer" }}>追加{busy === "add" && <BtnSpinner />}</button>
         </div>
       )}
     </div>

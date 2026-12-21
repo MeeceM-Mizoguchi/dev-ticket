@@ -5,6 +5,7 @@ import { NewTicketDialog } from "@/app/components/tickets/NewTicketDialog";
 import { TicketDetailPanel } from "@/app/components/tickets/TicketDetailPanel";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, AreaChart, Area, CartesianGrid, Legend } from "recharts";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useOrg } from "@/app/contexts/OrgContext";
@@ -619,13 +620,8 @@ export function Dashboard() {
                 onMouseEnter={e => { if (!isRefreshing) e.currentTarget.style.background = "#F4F5F6"; }}
                 onMouseLeave={e => { if (!isRefreshing) e.currentTarget.style.background = "#FFFFFF"; }}
               >
-                <RefreshCw
-                  style={{
-                    width: 14, height: 14,
-                    transition: "transform 0.5s ease",
-                    transform: isRefreshing ? "rotate(360deg)" : "none"
-                  }}
-                />
+                {/* KAIZEN202612-069 読み直している間はぐるぐるを出す（アイコンが1回まわるだけにしない） */}
+                {isRefreshing ? <BtnSpinner size={14} inFlex /> : <RefreshCw style={{ width: 14, height: 14 }} />}
               </button>
             </div>
           </div>
@@ -634,7 +630,10 @@ export function Dashboard() {
             {chartType === 'horizontal' && (
               isBarChartAllZero ? (
                 <div style={{ height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
-                  <span style={{ fontSize: 13, color: "#C9C4BB" }}>実績データがありません</span>
+                  {/* KAIZEN202612-069 読み終わるまで「実績データがありません」を出さない */}
+                  {loading
+                    ? <span style={{ fontSize: 13, color: "#6B6458" }}><InlineLoading label="読み込んでいます" /></span>
+                    : <span style={{ fontSize: 13, color: "#C9C4BB" }}>実績データがありません</span>}
                 </div>
               ) : (
                 <div style={{ height: horizontalContentHeight }}>
@@ -655,7 +654,10 @@ export function Dashboard() {
             {chartType === 'vertical' && (
               isBarChartAllZero ? (
                 <div style={{ height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
-                  <span style={{ fontSize: 13, color: "#C9C4BB" }}>実績データがありません</span>
+                  {/* KAIZEN202612-069 読み終わるまで「実績データがありません」を出さない */}
+                  {loading
+                    ? <span style={{ fontSize: 13, color: "#6B6458" }}><InlineLoading label="読み込んでいます" /></span>
+                    : <span style={{ fontSize: 13, color: "#C9C4BB" }}>実績データがありません</span>}
                 </div>
               ) : (
                 <ResponsiveContainer width="100%" height="100%">
@@ -674,7 +676,10 @@ export function Dashboard() {
             {chartType === 'line' && (
               (lineChartMode === 'project-progress' ? isProjectProgressAllZero : RectangleMatrix) ? (
                 <div style={{ height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
-                  <span style={{ fontSize: 13, color: "#C9C4BB" }}>実績データがありません</span>
+                  {/* KAIZEN202612-069 読み終わるまで「実績データがありません」を出さない */}
+                  {loading
+                    ? <span style={{ fontSize: 13, color: "#6B6458" }}><InlineLoading label="読み込んでいます" /></span>
+                    : <span style={{ fontSize: 13, color: "#C9C4BB" }}>実績データがありません</span>}
                 </div>
               ) : (
                 <ResponsiveContainer width="100%" height="100%">

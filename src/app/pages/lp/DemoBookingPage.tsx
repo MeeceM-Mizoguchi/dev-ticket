@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import {
   ArrowLeft, Building2, User, Mail, Phone, CheckCircle2, Check,
@@ -7,6 +7,7 @@ import {
 import { Calendar } from '@/app/components/ui/calendar';
 import { addDays, format, startOfDay } from 'date-fns';
 import { ja } from 'date-fns/locale';
+import { BtnSpinner } from '@/app/components/shared/PageLoader';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -132,6 +133,7 @@ export function DemoBookingPage() {
   const [selectedDates, setSelectedDates] = useState<Date[]>([]);
   const [timePrefs, setTimePrefs] = useState<Record<string, TimePreference>>({});
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false); // BUG-05 二重に申し込まない
   const [errors, setErrors] = useState<Record<string, string>>({});
 
   // 準備期間として、本日から1週間後以降のみ選択できる
@@ -180,6 +182,8 @@ export function DemoBookingPage() {
       setErrors(e => ({ ...e, calendar: '候補日を1日以上選択してください' }));
       return;
     }
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const candidates = sortedDates.map(d => {
@@ -194,6 +198,7 @@ export function DemoBookingPage() {
     } catch {
       // APIが未設定でも成功画面を表示する
     }
+    submittingRef.current = false;
     setSubmitting(false);
     setStep('success');
   };
@@ -531,8 +536,9 @@ export function DemoBookingPage() {
                       ? { background: '#cbd5e1' }
                       : { background: 'linear-gradient(135deg,#0d9488,#059669)', boxShadow: '0 14px 28px -12px rgba(5,150,105,0.7)' }}
                   >
-                    {submitting ? '送信中…' : '商談を申し込む'}
-                    {!submitting && <ChevronRight className="w-5 h-5" />}
+                    {/* KAIZEN202612-069 「…」の文字で処理中を表さず、ぐるぐるを出す */}
+                    商談を申し込む
+                    {submitting ? <BtnSpinner size={18} inFlex /> : <ChevronRight className="w-5 h-5" />}
                   </button>
                   {(errors.calendar || (!isTimeSelectionComplete && selectedDates.length > 0)) && (
                     <p className="flex items-center gap-1 text-[11px] font-bold text-amber-600">

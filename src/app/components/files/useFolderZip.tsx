@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { useToast } from "@/app/contexts/ToastContext";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { DialogShell } from "@/app/components/shared/DialogShell";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { downloadBlob } from "@/app/lib/articleExport/download";
 import { buildFolderZip, loadAllProjectFiles, planFolderZip, zipSafeName, type ZipFailure } from "@/app/lib/folderZip";
 import type { ProjectFile } from "@/app/types";
@@ -67,7 +68,8 @@ export function useFolderZip(): { start: (folder: ProjectFile) => Promise<void>;
         <div data-folder-zip="running">
           <p style={{ fontSize: 13, fontWeight: 700, color: "#1A1714", margin: 0, wordBreak: "break-word" }}>{state.name}</p>
           <p style={{ fontSize: 12, color: "#6B6458", margin: "8px 0 8px" }}>
-            {state.total > 0 ? `ファイルを集めています（${state.done} / ${state.total} 件）` : "フォルダの中を調べています"}
+            {/* KAIZEN202612-069 件数が分かるまでは進み具合の棒が 0% のままなので、ぐるぐるで動いていることを示す */}
+            {state.total > 0 ? `ファイルを集めています（${state.done} / ${state.total} 件）` : <InlineLoading label="フォルダの中を調べています" size={12} />}
           </p>
           <div role="progressbar" aria-label="フォルダのダウンロードの進み具合" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}
             style={{ height: 6, borderRadius: 3, background: "#EFEDE9", overflow: "hidden" }}>

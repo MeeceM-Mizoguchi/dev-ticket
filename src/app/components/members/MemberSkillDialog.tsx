@@ -394,7 +394,7 @@ export function MemberSkillDialog({ member, orgId, canRestore, onClose, onSaved 
                         style={{ flex: 1, padding: "6px 10px", fontSize: 12, borderRadius: 8, border: "1px solid rgba(5,150,105,0.4)", outline: "none", background: "#FFFFFF", color: "#1A1714" }} />
                       <button onClick={() => void addCustom(layer.key)} disabled={!customName.trim() || addingCustom}
                         style={{ display: "inline-flex", alignItems: "center", padding: "6px 12px", fontSize: 12, fontWeight: 600, borderRadius: 8, border: "none", background: customName.trim() ? "#059669" : "#D1D5DB", color: "#fff", cursor: customName.trim() ? "pointer" : "not-allowed" }}>
-                        追加{addingCustom && <BtnSpinner inFlex />}
+                        追加{addingCustom && <BtnSpinner />}
                       </button>
                       <button onClick={() => { setCustomLayer(null); setCustomName(""); }}
                         style={{ padding: "6px 9px", fontSize: 12, borderRadius: 8, border: "1px solid rgba(26,23,20,0.12)", background: "transparent", color: "#A09790", cursor: "pointer" }}>

@@ -55,7 +55,7 @@ import {
   collectDropEntries, collectInputEntries,
   MAX_UPLOAD_ENTRIES, type UploadEntry,
 } from "@/app/lib/folderUpload";
-import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 // Office文書に変換できる Googleファイルの種別と、変換先（スプレッドシート → Excel 等）
 const OFFICE_EXPORT_KIND: Partial<Record<FileKind, GoogleAppKind>> = {
@@ -873,14 +873,27 @@ export function FileBoxPage() {
   }, [breadcrumbs, goToFolder]);
 
   // ── 各アクション ────────────────────────────────────────────
+  // KAIZEN202612-069 行ごとに待っている操作（"dl:ID"・"link:ID"・"open:ID"）。その行のボタン・名前の横にぐるぐるを出す
+  const [rowPending, setRowPending] = useState<ReadonlySet<string>>(() => new Set());
+  const rowPendingRef = useRef(new Set<string>());
+  const markRow = useCallback((key: string, on: boolean) => {
+    if (on) rowPendingRef.current.add(key); else rowPendingRef.current.delete(key);
+    setRowPending(new Set(rowPendingRef.current));
+  }, []);
+
   const handleDownload = useCallback(async (file: ProjectFile) => {
+    const key = `dl:${file.id}`;
+    if (rowPendingRef.current.has(key)) return; // BUG-05
+    markRow(key, true);
     try {
       // 🌟 projectFiles.ts のデコード対応ダウンロード関数を呼び出す
       await downloadProjectFile(file.id, file.fileName);
     } catch (e) {
       toast(e instanceof Error ? e.message : "ダウンロードに失敗しました", "error");
+    } finally {
+      markRow(key, false);
     }
-  }, [toast]);
+  }, [toast, markRow]);
 
   const handleOpenInApp = useCallback(async (file: ProjectFile) => {
     try {
@@ -923,9 +936,13 @@ export function FileBoxPage() {
     // 未紐づけなら先に紐づけるかを尋ねる（BRU17-028）。「紐づけずに開く」を選んだときもここから開く
     guardGoogleOpen(() => {
       // 紐づけたGoogleアカウントに権限が無ければ、付けてから開く（後から紐づけた・後から参加した人向け）
-      void openGoogleFileEnsuringAccess(file, googleLinked).then(opened);
+      // KAIZEN202612-069 権限を付けている間は、その行の名前の横に「開いています」を出す
+      const key = `open:${file.id}`;
+      if (rowPendingRef.current.has(key)) return;
+      markRow(key, true);
+      void openGoogleFileEnsuringAccess(file, googleLinked).then(opened).finally(() => markRow(key, false));
     });
-  }, [toast, guardGoogleOpen, googleLinked]);
+  }, [toast, guardGoogleOpen, googleLinked, markRow]);
 
   // GoogleファイルをOffice形式で書き出す。
   // 閲覧者自身のGoogleログインで直接落とすので、サーバーを経由しない。
@@ -1013,6 +1030,7 @@ export function FileBoxPage() {
     // BUG-05 連打ガード。Drive への往復があるので state だけでは抜ける
     if (linkSharingRef.current) return;
     linkSharingRef.current = true;
+    markRow(`link:${file.id}`, true);
     const next = !file.linkShared;
     try {
       await setGoogleLinkShare(file.id, next);
@@ -1024,8 +1042,9 @@ export function FileBoxPage() {
       toast(e instanceof Error ? e.message : "リンク共有の変更に失敗しました", "error");
     } finally {
       linkSharingRef.current = false;
+      markRow(`link:${file.id}`, false);
     }
-  }, [toast, load]);
+  }, [toast, load, markRow]);
 
   // ── 公開範囲（限定公開） ─────────────────────────────────
   // 設定できるのは所有者（最初にアップロードした人）だけ。判定はサーバー側が行う。
@@ -1522,6 +1541,9 @@ export function FileBoxPage() {
                         </span>
                       )}
                       {/* Drive 側で消された行。DevTicket 側は消さずに、開けないことだけ伝える */}
+                      {rowPending.has(`open:${f.id}`) && (
+                        <span data-file-opening="" style={{ marginLeft: 6, fontSize: 11, fontWeight: 500, color: "#6B6458" }}><InlineLoading label="開いています" size={11} /></span>
+                      )}
                       {isMissing && (
                         <span title="Googleドライブ上で削除されているため開けません"
                           style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, padding: "1px 6px", borderRadius: 10, background: "#FEF2F2", color: "#DC2626" }}>
@@ -1555,10 +1577,10 @@ export function FileBoxPage() {
                   )}
                   {/* 元ファイルのまま追加したものの共有は、Googleドライブ側の持ち主が決める */}
                   {isGoogle && !f.externalLinked && (
-                    <button onClick={e => { e.stopPropagation(); handleToggleLinkShare(f); }}
+                    <button onClick={e => { e.stopPropagation(); handleToggleLinkShare(f); }} disabled={rowPending.has(`link:${f.id}`)}
                       title={f.linkShared ? "リンク共有を解除する" : "リンクを知っている全員が編集できるようにする"}
                       style={{ background: "none", border: "none", cursor: "pointer", color: f.linkShared ? "#D97706" : "#C9C4BB", padding: 5, display: "flex", alignItems: "center", flexShrink: 0 }}>
-                      <Globe style={{ width: 13, height: 13 }} />
+                      {rowPending.has(`link:${f.id}`) ? <BtnSpinner size={13} inFlex /> : <Globe style={{ width: 13, height: 13 }} />}
                     </button>
                   )}
                   {/* Excel / Word / PowerPoint を Google形式にコピーして開く。
@@ -1591,11 +1613,11 @@ export function FileBoxPage() {
                       Google形式だけは元の形式が無いため Office形式へ書き出す。
                       Googleドライブのフォルダはファイルとして落とせないので出さない（KAIZEN2611-007） */}
                   {kind !== "gfolder" && (
-                    <button onClick={e => { e.stopPropagation(); isGoogle ? handleExportGoogle(f) : handleDownload(f); }}
+                    <button onClick={e => { e.stopPropagation(); isGoogle ? handleExportGoogle(f) : handleDownload(f); }} disabled={rowPending.has(`dl:${f.id}`)}
                       title={kind === "gsheet" || kind === "gdoc" || kind === "gslide"
                         ? "Office形式でダウンロード" : "ダウンロード"}
                       style={{ background: "none", border: "none", cursor: "pointer", color: "#C9C4BB", padding: 5, display: "flex", alignItems: "center", flexShrink: 0 }}>
-                      <Download style={{ width: 13, height: 13 }} />
+                      {rowPending.has(`dl:${f.id}`) ? <BtnSpinner size={13} inFlex /> : <Download style={{ width: 13, height: 13 }} />}
                     </button>
                   )}
                   {/* ドラッグせずに、移動先のフォルダを選んで移す（BRU22-001） */}

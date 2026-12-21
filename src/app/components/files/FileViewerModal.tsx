@@ -93,8 +93,9 @@ function TextViewer({ url }: { url: string }) {
 interface Props {
   file: ProjectFile;
   onClose: () => void;
-  onDownload: (file: ProjectFile) => void;
-  onOpenInApp: (file: ProjectFile) => void;
+  /** Promise を返せば、終わるまで押したボタンにぐるぐるを出す（KAIZEN202612-069） */
+  onDownload: (file: ProjectFile) => void | Promise<void>;
+  onOpenInApp: (file: ProjectFile) => void | Promise<void>;
   onSaved?: () => void;
   /** コメントへのリンク（?comment=&reply=）から開かれた場合の着地先（BRU12-025） */
   focusCommentId?: string | null;
@@ -179,10 +180,34 @@ export function FileViewerModal({ file, onClose, onDownload, onOpenInApp, onSave
   };
   const attemptClose = () => attemptCloseRef.current();
   const closeWithoutSave = () => { setCloseConfirm(false); onClose(); };
+  // KAIZEN202612-069 「保存して閉じる」は、保存が終わるまでこのボタンにぐるぐるを出し、二重に保存しない
+  const [savingClose, setSavingClose] = useState(false);
+  const savingCloseRef = useRef(false);
   const saveAndClose = async () => {
-    const ok = await editorRef.current?.save();
-    setCloseConfirm(false);
-    if (ok) onClose();
+    if (savingCloseRef.current) return;
+    savingCloseRef.current = true;
+    setSavingClose(true);
+    try {
+      const ok = await editorRef.current?.save();
+      setCloseConfirm(false);
+      if (ok) onClose();
+    } finally {
+      savingCloseRef.current = false;
+      setSavingClose(false);
+    }
+  };
+
+  // KAIZEN202612-069 ダウンロード・アプリで開くを待つ間の操作（"open"・"dl:版のID"）。押したボタンにぐるぐるを出す
+  const [actionBusy, setActionBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const actionBusyRef = useRef(new Set<string>());
+  const runAction = async (key: string, fn: () => void | Promise<void>) => {
+    if (actionBusyRef.current.has(key)) return;
+    actionBusyRef.current.add(key);
+    setActionBusy(new Set(actionBusyRef.current));
+    try { await fn(); } finally {
+      actionBusyRef.current.delete(key);
+      setActionBusy(new Set(actionBusyRef.current));
+    }
   };
 
   useEffect(() => {
@@ -299,14 +324,14 @@ export function FileViewerModal({ file, onClose, onDownload, onOpenInApp, onSave
           )}
           {/* Office系は本物のアプリで開いて編集できるようにする（保存は再アップロード運用） */}
           {isOfficeFile(file.fileName) && (
-            <button onClick={() => onOpenInApp(file)} title="デスクトップのOfficeで最新版を開きます（保存すると新しいバージョンとして反映されます）"
+            <button onClick={() => { void runAction("open", () => onOpenInApp(file)); }} disabled={actionBusy.has("open")} title="デスクトップのOfficeで最新版を開きます（保存すると新しいバージョンとして反映されます）"
               style={{ display: "flex", alignItems: "center", gap: 5, padding: "6px 12px", background: "#EFF6FF", color: "#2563EB", border: "1.5px solid #BFDBFE", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
-              <MonitorCog style={{ width: 12, height: 12 }} />アプリで開く
+              {actionBusy.has("open") ? <BtnSpinner size={12} inFlex /> : <MonitorCog style={{ width: 12, height: 12 }} />}アプリで開く
             </button>
           )}
-          <button onClick={() => onDownload(shown)} title={isOldVersion ? `v${shown.version} をダウンロード` : "ダウンロード"}
+          <button onClick={() => { void runAction(`dl:${shown.id}`, () => onDownload(shown)); }} disabled={actionBusy.has(`dl:${shown.id}`)} title={isOldVersion ? `v${shown.version} をダウンロード` : "ダウンロード"}
             style={{ display: "flex", alignItems: "center", gap: 5, padding: "6px 12px", background: "#ECFDF5", color: "#059669", border: "1.5px solid #A7F3D0", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
-            <Download style={{ width: 12, height: 12 }} />ダウンロード
+            {actionBusy.has(`dl:${shown.id}`) ? <BtnSpinner size={12} inFlex /> : <Download style={{ width: 12, height: 12 }} />}ダウンロード
           </button>
           <button onClick={attemptClose} title="閉じる"
             style={{ width: 30, height: 30, borderRadius: 8, background: "transparent", border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", color: "#6B6458" }}>
@@ -371,9 +396,9 @@ export function FileViewerModal({ file, onClose, onDownload, onOpenInApp, onSave
                     </div>
                     <div style={{ fontSize: 11, color: "#6B6458", marginTop: 2 }}>{formatDateTime(v.createdAt)} · {v.uploadedBy}</div>
                     <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
-                      <button onClick={e => { e.stopPropagation(); onDownload(v); }} title={`v${v.version} をダウンロード`}
+                      <button onClick={e => { e.stopPropagation(); void runAction(`dl:${v.id}`, () => onDownload(v)); }} disabled={actionBusy.has(`dl:${v.id}`)} title={`v${v.version} をダウンロード`}
                         style={{ display: "flex", alignItems: "center", gap: 3, padding: "3px 8px", background: "#fff", color: "#059669", border: "1px solid #A7F3D0", borderRadius: 6, fontSize: 11, fontWeight: 600, cursor: "pointer" }}>
-                        <Download style={{ width: 11, height: 11 }} />DL
+                        {actionBusy.has(`dl:${v.id}`) ? <BtnSpinner size={11} inFlex /> : <Download style={{ width: 11, height: 11 }} />}DL
                       </button>
                       {!isLatest && (
                         <button onClick={e => { e.stopPropagation(); setRestoreError(""); setRestoreTarget(v); }}
@@ -426,11 +451,11 @@ export function FileViewerModal({ file, onClose, onDownload, onOpenInApp, onSave
             <p style={{ margin: "0 0 6px", fontSize: 15, fontWeight: 700, color: "#1A1714" }}>保存されていない変更があります</p>
             <p style={{ margin: "0 0 18px", fontSize: 13, color: "#6B6458", lineHeight: 1.6 }}>編集内容を保存してから閉じますか？</p>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <button onClick={saveAndClose}
-                style={{ padding: "10px 14px", background: "#059669", color: "#fff", border: "none", borderRadius: 9, fontSize: 13, fontWeight: 700, cursor: "pointer" }}>
-                保存して閉じる
+              <button onClick={() => { void saveAndClose(); }} disabled={savingClose}
+                style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "10px 14px", background: "#059669", color: "#fff", border: "none", borderRadius: 9, fontSize: 13, fontWeight: 700, cursor: "pointer" }}>
+                保存して閉じる{savingClose && <BtnSpinner />}
               </button>
-              <button onClick={closeWithoutSave}
+              <button onClick={closeWithoutSave} disabled={savingClose}
                 style={{ padding: "10px 14px", background: "#FEF2F2", color: "#DC2626", border: "1.5px solid #FECACA", borderRadius: 9, fontSize: 13, fontWeight: 700, cursor: "pointer" }}>
                 保存せずに閉じる
               </button>

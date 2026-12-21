@@ -346,9 +346,28 @@ export function Topbar() {
     }
   };
 
+  // KAIZEN202612-069 待っている操作。通知を押した（既読にしてから移る）・アクションに足す・すべて既読
+  const [notifOpening, setNotifOpening] = useState(false);
+  const [addingActionId, setAddingActionId] = useState<string | null>(null);
+  const addingActionRef = useRef(false);
+  const [markingAll, setMarkingAll] = useState(false);
+  const markingAllRef = useRef(false);
+
   const handleAddToActionList = async (e: React.MouseEvent, notif: AppNotification) => {
     e.stopPropagation();
     if (existingActionNotifIds.has(notif.id)) return;
+    // BUG-05 同じ通知を二重にアクションへ足さない
+    if (addingActionRef.current) return;
+    addingActionRef.current = true;
+    setAddingActionId(notif.id);
+    try {
+      await addToActionListNow(notif);
+    } finally {
+      addingActionRef.current = false;
+      setAddingActionId(null);
+    }
+  };
+  const addToActionListNow = async (notif: AppNotification) => {
     const category = notifTypeToCategory(notif.type);
     if (isSupabaseEnabled && userName) {
       const { error } = await supabase!.from("action_memos").insert({
@@ -375,7 +394,13 @@ export function Topbar() {
   const handleNotifClick = async (notif: AppNotification) => {
     setShowNotif(false);
     if (!notif.isRead && isSupabaseEnabled) {
-      await supabase!.from("notifications").update({ is_read: true }).eq("id", notif.id);
+      // 吹き出しは先に閉じるので、既読にしている間はベルのボタンにぐるぐるを出す
+      setNotifOpening(true);
+      try {
+        await supabase!.from("notifications").update({ is_read: true }).eq("id", notif.id);
+      } finally {
+        setNotifOpening(false);
+      }
       setNotifications(prev => prev.map(n => n.id === notif.id ? { ...n, isRead: true } : n));
     }
     // 依頼リスト宛て（ENHA2-060）。「その他」の依頼は projectSlug が空なので、先に判定する。
@@ -649,7 +674,9 @@ export function Topbar() {
             style={{ position: "relative", width: 34, height: 34, borderRadius: 9, border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", background: showNotif ? "#F4F5F6" : hasNewSinceLastView ? "rgba(5,150,105,0.06)" : "transparent", animation: hasNewSinceLastView ? "bellGlow 1.8s ease-in-out infinite" : "none", transition: "background 0.15s" }}
             onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#F4F5F6"; }}
             onMouseLeave={e => { if (!showNotif) (e.currentTarget as HTMLElement).style.background = hasNewSinceLastView ? "rgba(5,150,105,0.06)" : "transparent"; }}>
-            <Bell style={{ width: 15, height: 15, color: hasNewSinceLastView ? "#059669" : "#9E9690", transition: "color 0.15s" }} />
+            {notifOpening
+              ? <span aria-label="通知を開いています" style={{ display: "flex", color: "#6B6458" }}><BtnSpinner size={15} inFlex /></span>
+              : <Bell style={{ width: 15, height: 15, color: hasNewSinceLastView ? "#059669" : "#9E9690", transition: "color 0.15s" }} />}
             {unreadCount > 0 && (
               <span style={{ position: "absolute", top: 4, right: 4, minWidth: 14, height: 14, borderRadius: 7, background: "#059669", border: "1.5px solid #FFFFFF", fontSize: 8, color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 700, padding: "0 2px" }}>
                 {unreadCount}
@@ -714,7 +741,7 @@ export function Topbar() {
                                   display: "block",
                                 }}
                               >
-                                {isAlreadyAdded ? <Check style={{ width: 13, height: 13 }} /> : <ClipboardList style={{ width: 13, height: 13 }} />}
+                                {addingActionId === notif.id ? <BtnSpinner size={13} inFlex /> : isAlreadyAdded ? <Check style={{ width: 13, height: 13 }} /> : <ClipboardList style={{ width: 13, height: 13 }} />}
                               </button>
 
                               {isAlreadyAdded && !isJustAdded && isActionBtnHovered && (
@@ -767,12 +794,20 @@ export function Topbar() {
                 <div style={{ padding: "10px 16px", borderTop: "1px solid rgba(26,23,20,0.06)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <button
                     onClick={async () => {
-                      if (!isSupabaseEnabled || !userName) return;
-                      await supabase!.from("notifications").update({ is_read: true }).eq("user_name", userName).eq("is_read", false);
-                      setNotifications(prev => prev.map(n => ({ ...n, isRead: true })));
+                      if (!isSupabaseEnabled || !userName || markingAllRef.current) return;
+                      markingAllRef.current = true;
+                      setMarkingAll(true);
+                      try {
+                        await supabase!.from("notifications").update({ is_read: true }).eq("user_name", userName).eq("is_read", false);
+                        setNotifications(prev => prev.map(n => ({ ...n, isRead: true })));
+                      } finally {
+                        markingAllRef.current = false;
+                        setMarkingAll(false);
+                      }
                     }}
-                    style={{ fontSize: 12, color: "#059669", fontWeight: 600, background: "none", border: "none", cursor: "pointer" }}>
-                    すべて既読にする
+                    disabled={markingAll}
+                    style={{ display: "inline-flex", alignItems: "center", fontSize: 12, color: "#059669", fontWeight: 600, background: "none", border: "none", cursor: markingAll ? "progress" : "pointer" }}>
+                    すべて既読にする{markingAll && <BtnSpinner size={11} />}
                   </button>
                   <button
                     onClick={async () => {
