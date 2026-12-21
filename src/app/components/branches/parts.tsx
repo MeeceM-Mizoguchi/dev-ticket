@@ -1,6 +1,6 @@
 // ブランチ管理（ENHA2-061）の画面・モーダルで共用する色と小さな部品。
-import type { CSSProperties, ReactNode } from "react";
-import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { useLayoutEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 export const MONO = "var(--font-mono)";
 export const C = {
@@ -41,6 +41,45 @@ export function PrimaryBtn({ onClick, disabled = false, loading = false, childre
       {children}{loading && <BtnSpinner />}
     </button>
   );
+}
+
+/**
+ * 読み込みが終わってから出る欄の、読み込み中のスケルトン（KAIZEN202612-065）。
+ * 前に読み終わったときの欄の高さで場所を取り、読み終わっても下の欄（チェックボックスなど）の位置を動かさない
+ */
+export function LoadingField({ label, height }: { label: string; height: number }) {
+  return (
+    <div data-loading-field="" aria-busy="true" style={{ height, overflow: "hidden", display: "flex", flexDirection: "column", gap: 7 }}>
+      <span style={{ fontSize: 11, color: C.sub }}><InlineLoading label={label} size={12} /></span>
+      {skeletonBars(height - 24).map((b, i) => (
+        <div key={i} className="skeleton-shimmer" style={{ width: b.w, maxWidth: "100%", height: b.h, borderRadius: b.h > 20 ? 8 : 5, flexShrink: 0 }} />
+      ))}
+    </div>
+  );
+}
+
+/** 欄の形（選ぶ欄・説明の行・入力欄）に似せた帯を、空きができないよう高さいっぱいまで並べる */
+const BAR_PATTERN: { h: number; w: number | string }[] = [
+  { h: 34, w: 280 }, { h: 10, w: "38%" }, { h: 30, w: 260 }, { h: 10, w: "62%" }, { h: 10, w: "48%" },
+];
+function skeletonBars(space: number) {
+  const bars: { h: number; w: number | string }[] = [];
+  for (let used = 0, i = 0; ; i++) {
+    const b = BAR_PATTERN[i % BAR_PATTERN.length];
+    if (bars.length > 0 && used + 7 + b.h > space) break;
+    bars.push(b); used += (bars.length > 1 ? 7 : 0) + b.h;
+  }
+  return bars;
+}
+
+/** 読み終わった欄の高さ（欄の種類とリポジトリなどごと）。次に読み込むときの LoadingField の高さに使う */
+const fieldHeights = new Map<string, number>();
+/** 欄の高さを覚える。ref を読み終わった欄に付ける。height(初めの値) で、覚えた高さ（無ければ初めの値）を返す */
+export const knownFieldHeight = (key: string) => fieldHeights.get(key) ?? null;
+export function useFieldHeight(key: string | null, ready: boolean) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => { if (key && ready && ref.current) fieldHeights.set(key, ref.current.offsetHeight); });
+  return { ref, height: (fallback: number) => (key ? fieldHeights.get(key) : undefined) ?? fallback };
 }
 
 /** 文の中に置くリンクの見た目のボタン */

@@ -6,13 +6,13 @@
 // 親のブランチが1本だけ（main だけ など）のリポジトリでは、入れ先はその1本だけで、手順書も今までと同じ。
 // 選んだ組み合わせは、手順をコピーするときに reserve で記録する（番号の無いブランチ名でもチケットが分かるように）。
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, RefreshCw } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { branchNameError } from "@/app/components/github/CreateBranchDialog";
 import { fetchFlowState, reachesProd, reserveFlowBranch, type FlowState } from "@/app/lib/githubFlow";
 import { hotfixBranchOf, type ImplementFlow } from "@/app/lib/apiImplementPrompt";
 import { submitOnEnter } from "@/app/lib/submitKey";
-import { C, MONO, SmallBtn, radioLabel } from "./parts";
+import { C, LoadingField, MONO, SmallBtn, radioLabel, useFieldHeight } from "./parts";
 
 interface Choice { name: string; label: string }
 
@@ -108,7 +108,7 @@ export function useFlowTarget({ projectId, repo, wbsList, initialTarget = "" }: 
 
   return {
     flow, loading, error, load, multi, parents, parent, direct, choices, existing, mode, name, nameError: name.trim() ? nameError : null,
-    setParent: setParentSel, setMode, setName, setExisting: setExistingSel, promptFlow, problem, reserve, wbsList,
+    setParent: setParentSel, setMode, setName, setExisting: setExistingSel, promptFlow, problem, reserve, wbsList, repo,
   };
 }
 
@@ -117,16 +117,14 @@ export type FlowTargetState = ReturnType<typeof useFlowTarget>;
 const codeStyle = { fontFamily: MONO, fontWeight: 700, color: C.green } as const;
 const heading = { fontSize: 11, fontWeight: 700, color: "#4B4640", marginBottom: 5 } as const;
 const hint = { fontSize: 10.5, color: "#9E9690", lineHeight: 1.6 } as const;
+/** 初めて読み込むときのスケルトンの高さ（入れ先と開発ブランチを選ぶ形の高さ） */
+const FLOW_FIELD_HEIGHT = 219;
 
 /** 「ブランチ作成」の下に出す欄 */
 export function FlowTargetField({ s }: { s: FlowTargetState }) {
-  if (s.loading && !s.flow) {
-    return (
-      <p style={{ ...hint, display: "flex", alignItems: "center", gap: 6 }}>
-        <Loader2 className="animate-spin" style={{ width: 12, height: 12 }} />ブランチを読み込んでいます
-      </p>
-    );
-  }
+  // 読み込み中は、前に読み終わったときと同じ高さのスケルトンで場所を取る（KAIZEN202612-065）
+  const box = useFieldHeight(s.repo ? `flow-target|${s.repo}` : null, !!s.flow && !!s.parent);
+  if (s.loading && !s.flow) return <LoadingField label="ブランチを読み込んでいます" height={box.height(FLOW_FIELD_HEIGHT)} />;
   if (s.error) {
     return (
       <div style={{ fontSize: 11, color: C.amber, lineHeight: 1.7 }}>
@@ -140,7 +138,7 @@ export function FlowTargetField({ s }: { s: FlowTargetState }) {
   const many = wbsList.length > 1;
 
   return (
-    <div data-flow-target="">
+    <div data-flow-target="" ref={box.ref}>
       <p style={heading}>入れ先</p>
       <div style={{ maxWidth: 280 }}>
         <CustomSelect value={parent} onChange={s.setParent}
@@ -202,7 +200,8 @@ export function FlowTargetField({ s }: { s: FlowTargetState }) {
 /** 「マージ」の段に出す、どこへ入るかの説明 */
 export function FlowMergeNote({ s }: { s: FlowTargetState }) {
   const f = s.promptFlow;
-  if (!f) return null;
+  // 入れ先を読み込んでいる間は、読み終わったあとの1行と同じ高さの帯で場所を取る（KAIZEN202612-065）
+  if (!f) return s.loading && !s.flow ? <div className="skeleton-shimmer" style={{ width: "55%", height: 10, borderRadius: 5, margin: "4px 0" }} /> : null;
   const into = <code style={{ fontFamily: MONO }}>{f.target}</code>;
   return (
     <p style={{ fontSize: 11, color: "#9E9690", lineHeight: 1.65 }}>
