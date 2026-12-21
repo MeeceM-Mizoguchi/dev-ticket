@@ -11,6 +11,7 @@ import { usePlan } from "@/app/contexts/PlanContext";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { RichEditor, clipboardHasTable } from "@/app/components/shared/RichEditor";
+import { UploadingNote } from "@/app/components/shared/PageLoader";
 import { DatePicker } from "@/app/components/shared/DatePicker";
 import { fireSlackNotify, slackTicketLink } from "@/app/utils/slackNotify";
 // CustomSelect コンポーネントをインポート
@@ -38,6 +39,31 @@ const PRIORITY_OPTIONS: SelectOption[] = [
 
 const CACHE_KEY_PREFIX = "new_ticket_draft_";
 
+
+/**
+ * 横長の2列（KAIZEN202612-065）。左に本文、右に項目。2列の高さは中身に合わせ、本文全体を1つのスクロールにする。
+ * 幅の狭い画面では列の箱を外し（display: contents）、今までと同じ順の1列に並べる
+ */
+const NT_SPLIT_CSS = `
+.nt-split { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 16px 28px; align-items: stretch; align-content: start; }
+.nt-col, .nt-body, .nt-fields, .nt-attach { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.nt-sel:empty { display: none; }
+.nt-body, .nt-detail { flex: 1 1 auto; }
+.nt-detail { display: flex; flex-direction: column; }
+/* 伸ばしたエディタの下のほうを押しても書けるよう、書く欄（.tiptap）を枠いっぱいに広げる */
+.nt-detail div:has(> div > .tiptap) { display: flex; flex-direction: column; }
+.nt-detail div:has(> .tiptap) { flex: 1 0 auto; display: flex; flex-direction: column; }
+@media (max-width: 900px) {
+  .nt-split { display: flex; flex-direction: column; align-items: stretch; gap: 16px; }
+  .nt-body, .nt-detail { flex: none; }
+  .nt-col { display: contents; }
+  .nt-sel { order: 0; } .nt-title { order: 1; } .nt-fields { order: 2; } .nt-body { order: 3; } .nt-attach { order: 4; }
+}`;
+/**
+ * 詳細のエディタ。横長の2列では、左の列の残りいっぱいまで伸ばし、右の列（項目と添付）と高さを揃える。
+ * 書く欄は 300px より低くせず、長く書いたときは画面の高さまでで止めて、エディタの中をスクロールする
+ */
+const EDITOR_MAX_HEIGHT = "max(300px, calc(100vh - 382px))";
 
 export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onCreated, sprintStartDate, sprintEndDate, parentTicketId, parentWbs, zIndexBase = 300, currentTicketCount }: {
   sprintId?: string; projectId?: string; projectSlug?: string; onClose: () => void; onCreated?: (wbs?: string) => void;
@@ -380,17 +406,22 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
     }
   };
 
+  /** アップロードしている画像の数。置く場所に「アップロードしています」を出す（KAIZEN202612-069） */
+  const [uploadingImages, setUploadingImages] = useState(0);
   const addImages = useCallback(async (files: FileList | File[]) => {
     for (const f of Array.from(files)) {
       if (!f.type.startsWith("image/")) continue;
       if (isSupabaseEnabled) {
-        const extMap: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp' };
-        const ext = extMap[f.type] ?? 'png';
-        const path = `tickets/${ticketId.current}/detail/${Date.now()}_${Math.random().toString(36).slice(2, 6)}.${ext}`;
-        const { data, error } = await supabase!.storage.from("ticket-images").upload(path, f, { upsert: false });
-        if (error || !data) { console.error("[image upload] failed:", error); continue; }
-        const { data: { publicUrl } } = supabase!.storage.from("ticket-images").getPublicUrl(path);
-        setImages(prev => [...prev, publicUrl]);
+        setUploadingImages(n => n + 1);
+        try {
+          const extMap: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp' };
+          const ext = extMap[f.type] ?? 'png';
+          const path = `tickets/${ticketId.current}/detail/${Date.now()}_${Math.random().toString(36).slice(2, 6)}.${ext}`;
+          const { data, error } = await supabase!.storage.from("ticket-images").upload(path, f, { upsert: false });
+          if (error || !data) { console.error("[image upload] failed:", error); continue; }
+          const { data: { publicUrl } } = supabase!.storage.from("ticket-images").getPublicUrl(path);
+          setImages(prev => [...prev, publicUrl]);
+        } finally { setUploadingImages(n => n - 1); }
       } else {
         const reader = new FileReader();
         reader.onload = e => { if (e.target?.result) setImages(prev => [...prev, e.target!.result as string]); };
@@ -677,7 +708,7 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
     <>
       <style>{`@keyframes slideInPanel{from{transform:translateX(102%)}to{transform:translateX(0)}}`}</style>
       <div onClick={handleInterceptClose} style={{ position: "fixed", inset: 0, zIndex: zIndexBase, background: "rgba(10,14,12,0.30)", backdropFilter: "blur(3px)" }} />
-      <div style={{ position: "fixed", top: 0, right: 0, bottom: 0, width: "48%", minWidth: 440, background: "#FAFAF8", zIndex: zIndexBase + 1, boxShadow: "-16px 0 60px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column", animation: "slideInPanel 0.28s cubic-bezier(0.16,1,0.3,1)" }}>
+      <div style={{ position: "fixed", top: 0, right: 0, bottom: 0, width: "min(100vw, max(48vw, 1040px))", background: "#FAFAF8", zIndex: zIndexBase + 1, boxShadow: "-16px 0 60px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column", animation: "slideInPanel 0.28s cubic-bezier(0.16,1,0.3,1)" }}>
 
         <div style={{ padding: "22px 24px 18px", borderBottom: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", flexShrink: 0 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -704,383 +735,397 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
           </div>
         </div>
 
-        <div style={{ flex: 1, overflowY: "auto", padding: "20px 24px", display: "flex", flexDirection: "column", gap: 16 }}>
-
-          {/* プロジェクト・スプリント選択 */}
-          {needsSelection && (
-            <div style={{ background: "#F0FDF8", borderRadius: 12, border: "1px solid rgba(5,150,105,0.18)", padding: "14px 16px", display: "flex", flexDirection: "column", gap: 12 }}>
-              <p style={{ fontSize: 11, fontWeight: 700, color: "#059669", letterSpacing: "0.04em", textTransform: "uppercase" as const }}>追加先を選択</p>
+        {/* KAIZEN202612-065: 横長の2列。左に本文（チケット名・詳細）、右に項目（追加先・ステータスなど）と添付。
+            幅の狭い画面では、今までと同じ順（追加先 → チケット名 → 項目 → 詳細 → 添付）の1列に並べる（NT_SPLIT_CSS） */}
+        <style>{NT_SPLIT_CSS}</style>
+        <div className="nt-split" data-new-ticket-split="" style={{ flex: 1, overflowY: "auto", padding: "20px 24px" }}>
+          <div className="nt-col" data-new-ticket-main="">
+            <div className="nt-title">
               <div>
-                <label className={labelCls}>プロジェクト <span style={{ color: "#DC2626" }}>*</span></label>
-                <div style={projectError ? { outline: "2px solid #DC2626", outlineOffset: 1, borderRadius: 8 } : undefined}>
-                  <CustomSelect
-                    value={selectedProjectId}
-                    options={availableProjects.map(p => ({ value: p.id, label: p.name }))}
-                    onChange={v => { setSelectedProjectId(v); setProjectError(false); setSelectedSprintId(""); setSprintError(false); if (!saving) { savedSprintIdRef.current = ""; } }}
-                    placeholder="プロジェクトを選択してください"
-                  />
-                </div>
-                {projectError && <p style={{ fontSize: 11, color: "#DC2626", marginTop: 5 }}>プロジェクトを選択してください</p>}
-              </div>
-              <div>
-                <label className={labelCls}>スプリント <span style={{ color: "#DC2626" }}>*</span></label>
-                <div style={sprintError ? { outline: "2px solid #DC2626", outlineOffset: 1, borderRadius: 8 } : undefined}>
-                  <CustomSelect
-                    value={selectedSprintId}
-                    options={availableSprints.map(s => ({ value: s.id, label: s.name }))}
-                    onChange={v => { setSelectedSprintId(v); setSprintError(false); if (!saving) { savedSprintIdRef.current = v; } }}
-                    disabled={!selectedProjectId}
-                    placeholder={
-                      !selectedProjectId
-                        ? "先にプロジェクトを選択してください"
-                        : availableSprints.length === 0
-                          ? "スプリントがありません"
-                          : "スプリントを選択してください"
-                    }
-                  />
-                </div>
-                {sprintError && <p style={{ fontSize: 11, color: "#DC2626", marginTop: 5 }}>スプリントを選択してください</p>}
+                <label className={labelCls}>チケット名 <span style={{ color: "#DC2626" }}>*</span></label>
+                <input className={inputCls} placeholder="例: ログイン機能の修正" value={title}
+                  onChange={e => { setTitle(e.target.value); if (e.target.value.trim()) setTitleError(false); }}
+                  style={titleError ? { outline: "2px solid #DC2626", outlineOffset: 1 } : undefined} />
+                {titleError && <p style={{ fontSize: 11, color: "#DC2626", marginTop: 5 }}>チケット名を入力してください</p>}
               </div>
             </div>
-          )}
-
-          <div>
-            <label className={labelCls}>チケット名 <span style={{ color: "#DC2626" }}>*</span></label>
-            <input className={inputCls} placeholder="例: ログイン機能の修正" value={title}
-              onChange={e => { setTitle(e.target.value); if (e.target.value.trim()) setTitleError(false); }}
-              style={titleError ? { outline: "2px solid #DC2626", outlineOffset: 1 } : undefined} />
-            {titleError && <p style={{ fontSize: 11, color: "#DC2626", marginTop: 5 }}>チケット名を入力してください</p>}
-          </div>
-
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-            <div>
-              <label className={labelCls}>ステータス</label>
-              <CustomSelect
-                value={status}
-                options={isChildMode
-                  ? [
-                    { value: "todo", label: "未着手", color: "#6B7280", bg: "#F3F4F6" },
-                    { value: "in-progress", label: "進行中", color: "#D97706", bg: "#FFF7ED" },
-                    { value: "closed", label: "対応完了", color: "#059669", bg: "#ECFDF5" },
-                  ]
-                  : TICKET_STATUSES.map(s => ({ value: s.value, label: s.label, color: s.color, bg: s.bg }))}
-                onChange={v => setStatus(v as TicketStatus)}
-              />
-            </div>
-            <div>
-              <label className={labelCls}>優先度</label>
-              <CustomSelect
-                value={priority}
-                options={PRIORITY_OPTIONS}
-                onChange={v => setPriority(v as Priority)}
-              />
+            <div className="nt-body">
+              <div className="nt-detail">
+                <label className={labelCls}>詳細</label>
+                <RichEditor value={description} onChange={setDescription} onSubmit={submitByShortcut} placeholder="チケットの詳細説明、要件、受け入れ条件などを入力" minHeight={300} maxHeight={EDITOR_MAX_HEIGHT} style={{ flex: "1 1 auto" }} members={currentProjectMembers} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onBacklogClick={id => openPreview("backlog", id)} onWikiClick={id => openPreview("wiki", id)} onMinuteClick={id => openPreview("minute", id)} onFileClick={id => openPreview("file", id)} />
+              </div>
             </div>
           </div>
-
-          {/* 🌟 修正: 0件の初期状態でもインライン追加プルダウンが常に表示されるように条件分岐(categories.length > 0)を排除 */}
-          <div>
-            <label className={labelCls}>分類</label>
-            <CustomSelect
-              value={categoryId}
-              options={[
-                { value: "", label: "分類なし" },
-                ...categories.map(c => ({ value: c.id, label: c.name }))
-              ]}
-              onChange={v => setCategoryId(v)}
-              placeholder="分類なし"
-              // 🌟 追加: 新規追加ボタン押下時に「CAT-タイムスタンプ」フォーマットのIDを自作してインサートする処理
-              onAddOption={async (newLabel) => {
-                if (!isSupabaseEnabled || !effectiveProjectId) return null;
-
-                const correctIdFormat = `CAT-${Date.now()}`;
-
-                const { error } = await supabase!
-                  .from("ticket_categories")
-                  .insert({
-                    id: correctIdFormat,
-                    project_id: effectiveProjectId,
-                    name: newLabel.trim()
-                  });
-
-                if (error) {
-                  console.error("カテゴリーの追加に失敗しました:", error.message);
-                  return null;
-                }
-
-                // チケット作成モーダル内のカテゴリー一覧ステートを再取得
-                await refreshCategories();
-
-                // 作成したIDを返してプルダウンで自動選択
-                return correctIdFormat;
-              }}
-            />
-          </div>
-
-          {/* ラベル（プレフィックス）: 最大3つ。チケット詳細画面と同じ操作感 */}
-          <div>
-            <label className={labelCls}>ラベル（最大3つ）</label>
-            {(() => {
-              const PREFIX_COLORS = [
-                { color: "#4F46E5", bg: "#EEF2FF" },
-                { color: "#059669", bg: "#ECFDF5" },
-                { color: "#D97706", bg: "#FFFBEB" },
-              ];
-              const filteredSuggestions = allProjectPrefixLabels.filter(
-                l => l.toLowerCase().includes(prefixInputValue.toLowerCase())
-              );
-              const addPrefix = (v: string) => {
-                const trimmed = v.trim();
-                if (!trimmed || prefixes.length >= 3 || prefixes.includes(trimmed)) return;
-                const next = [...prefixes, trimmed];
-                setPrefixes(next);
-                if (!allProjectPrefixLabels.includes(trimmed)) {
-                  setAllProjectPrefixLabels(prev => [...prev, trimmed].sort());
-                }
-              };
-              return (
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  {prefixes.map((p, i) => {
-                    const { color, bg } = PREFIX_COLORS[i % PREFIX_COLORS.length];
-                    return (
-                      <span key={i} style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, fontWeight: 700, padding: "3px 10px", borderRadius: 20, background: bg, color, border: `1px solid ${color}22` }}>
-                        {p}
-                        <button
-                          type="button"
-                          onClick={() => setPrefixes(prefixes.filter((_, j) => j !== i))}
-                          style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 14, height: 14, borderRadius: "50%", border: "none", background: "transparent", cursor: "pointer", color, padding: 0, lineHeight: 1, fontSize: 13, fontWeight: 700 }}
-                          title="削除"
-                        >×</button>
-                      </span>
-                    );
-                  })}
-                  {showPrefixInput ? (() => {
-                    const trimmed = prefixInputValue.trim();
-                    const showDropdown = trimmed.length > 0;
-                    const exactExists = allProjectPrefixLabels.some(l => l.toLowerCase() === trimmed.toLowerCase());
-                    const alreadyAdded = prefixes.some(p => p.toLowerCase() === trimmed.toLowerCase());
-                    const canCreate = trimmed.length > 0 && !exactExists && !alreadyAdded;
-                    return (
-                      <div style={{ position: "relative" }}>
-                        <input
-                          ref={prefixInputRef}
-                          autoFocus
-                          value={prefixInputValue}
-                          onChange={e => setPrefixInputValue(e.target.value)}
-                          onKeyDown={e => {
-                            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                              e.preventDefault();
-                              const addable = filteredSuggestions.find(l => !prefixes.includes(l));
-                              if (addable && !trimmed) {
-                                addPrefix(addable);
-                              } else {
-                                addPrefix(prefixInputValue);
-                              }
-                              setShowPrefixInput(false);
-                              setPrefixInputValue("");
-                            } else if (e.key === "Escape") {
-                              setShowPrefixInput(false);
-                              setPrefixInputValue("");
-                            }
-                          }}
-                          onBlur={() => {
-                            setTimeout(() => {
-                              setShowPrefixInput(false);
-                              setPrefixInputValue("");
-                            }, 150);
-                          }}
-                          placeholder="ラベル名"
-                          style={{ fontSize: 11, fontWeight: 700, padding: "3px 8px", borderRadius: 20, border: "1px solid #4F46E5", outline: "none", background: "#EEF2FF", color: "#4F46E5", width: 96, fontFamily: "inherit" }}
-                        />
-                        {showDropdown && (() => {
-                          const rect = prefixInputRef.current?.getBoundingClientRect();
-                          if (filteredSuggestions.length === 0 && !canCreate) return null;
-                          return (
-                            <div style={{ position: "fixed", top: rect ? rect.bottom + 4 : 0, left: rect ? rect.left : 0, background: "#fff", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 10, boxShadow: "0 8px 24px rgba(0,0,0,0.14)", zIndex: zIndexBase + 10, minWidth: 168, maxHeight: 200, overflowY: "auto" }}>
-                              {filteredSuggestions.map(label => {
-                                const isUsed = prefixes.includes(label);
-                                return (
-                                  <button
-                                    type="button"
-                                    key={label}
-                                    onMouseDown={e => {
-                                      e.preventDefault();
-                                      if (!isUsed) {
-                                        addPrefix(label);
-                                        setShowPrefixInput(false);
-                                        setPrefixInputValue("");
-                                      }
-                                    }}
-                                    style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", textAlign: "left", padding: "7px 12px", fontSize: 12, fontWeight: 600, color: isUsed ? "#B0A9A4" : "#1A1714", background: "transparent", border: "none", cursor: isUsed ? "default" : "pointer", fontFamily: "inherit" }}
-                                    onMouseEnter={e => { if (!isUsed) (e.currentTarget as HTMLElement).style.background = "#F5F3F0"; }}
-                                    onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}
-                                  >
-                                    <span>{label}</span>
-                                    {isUsed && <Check style={{ width: 12, height: 12, color: "#059669", flexShrink: 0 }} />}
-                                  </button>
-                                );
-                              })}
-                              {canCreate && (
-                                <button
-                                  type="button"
-                                  onMouseDown={e => {
-                                    e.preventDefault();
-                                    addPrefix(trimmed);
-                                    setShowPrefixInput(false);
-                                    setPrefixInputValue("");
-                                  }}
-                                  style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", textAlign: "left", padding: "7px 12px", fontSize: 12, fontWeight: 600, color: "#4F46E5", background: "transparent", border: "none", borderTop: filteredSuggestions.length > 0 ? "1px solid rgba(26,23,20,0.08)" : "none", cursor: "pointer", fontFamily: "inherit" }}
-                                  onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#EEF2FF"; }}
-                                  onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}
-                                >
-                                  <Plus style={{ width: 11, height: 11, flexShrink: 0 }} />
-                                  「{trimmed}」を追加
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })()}
-                      </div>
-                    );
-                  })() : (prefixes.length < 3 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowPrefixInput(true)}
-                      title="ラベルを追加（最大3つ）"
-                      style={{
-                        display: "flex", alignItems: "center", gap: 3,
-                        padding: "3px 8px", fontSize: 10, fontWeight: 700, borderRadius: 20, cursor: "pointer",
-                        border: "1px dashed rgba(26,23,20,0.20)",
-                        background: "transparent", color: "#A09690", transition: "all 0.15s"
-                      }}
-                      onMouseEnter={e => { (e.currentTarget as HTMLElement).style.borderColor = "#4F46E5"; (e.currentTarget as HTMLElement).style.color = "#4F46E5"; }}
-                      onMouseLeave={e => { (e.currentTarget as HTMLElement).style.borderColor = "rgba(26,23,20,0.20)"; (e.currentTarget as HTMLElement).style.color = "#A09690"; }}
-                    >
-                      <Plus style={{ width: 10, height: 10 }} />
-                      ラベル
-                    </button>
-                  ))}
+          <div className="nt-col nt-side" data-new-ticket-side="">
+            <div className="nt-sel">
+              {/* プロジェクト・スプリント選択 */}
+              {needsSelection && (
+                <div style={{ background: "#F0FDF8", borderRadius: 12, border: "1px solid rgba(5,150,105,0.18)", padding: "14px 16px", display: "flex", flexDirection: "column", gap: 12 }}>
+                  <p style={{ fontSize: 11, fontWeight: 700, color: "#059669", letterSpacing: "0.04em", textTransform: "uppercase" as const }}>追加先を選択</p>
+                  <div>
+                    <label className={labelCls}>プロジェクト <span style={{ color: "#DC2626" }}>*</span></label>
+                    <div style={projectError ? { outline: "2px solid #DC2626", outlineOffset: 1, borderRadius: 8 } : undefined}>
+                      <CustomSelect
+                        value={selectedProjectId}
+                        options={availableProjects.map(p => ({ value: p.id, label: p.name }))}
+                        onChange={v => { setSelectedProjectId(v); setProjectError(false); setSelectedSprintId(""); setSprintError(false); if (!saving) { savedSprintIdRef.current = ""; } }}
+                        placeholder="プロジェクトを選択してください"
+                      />
+                    </div>
+                    {projectError && <p style={{ fontSize: 11, color: "#DC2626", marginTop: 5 }}>プロジェクトを選択してください</p>}
+                  </div>
+                  <div>
+                    <label className={labelCls}>スプリント <span style={{ color: "#DC2626" }}>*</span></label>
+                    <div style={sprintError ? { outline: "2px solid #DC2626", outlineOffset: 1, borderRadius: 8 } : undefined}>
+                      <CustomSelect
+                        value={selectedSprintId}
+                        options={availableSprints.map(s => ({ value: s.id, label: s.name }))}
+                        onChange={v => { setSelectedSprintId(v); setSprintError(false); if (!saving) { savedSprintIdRef.current = v; } }}
+                        disabled={!selectedProjectId}
+                        placeholder={
+                          !selectedProjectId
+                            ? "先にプロジェクトを選択してください"
+                            : availableSprints.length === 0
+                              ? "スプリントがありません"
+                              : "スプリントを選択してください"
+                        }
+                      />
+                    </div>
+                    {sprintError && <p style={{ fontSize: 11, color: "#DC2626", marginTop: 5 }}>スプリントを選択してください</p>}
+                  </div>
                 </div>
-              );
-            })()}
-          </div>
+              )}
+            </div>
+            <div className="nt-fields">
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                <div>
+                  <label className={labelCls}>ステータス</label>
+                  <CustomSelect
+                    value={status}
+                    options={isChildMode
+                      ? [
+                        { value: "todo", label: "未着手", color: "#6B7280", bg: "#F3F4F6" },
+                        { value: "in-progress", label: "進行中", color: "#D97706", bg: "#FFF7ED" },
+                        { value: "closed", label: "対応完了", color: "#059669", bg: "#ECFDF5" },
+                      ]
+                      : TICKET_STATUSES.map(s => ({ value: s.value, label: s.label, color: s.color, bg: s.bg }))}
+                    onChange={v => setStatus(v as TicketStatus)}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>優先度</label>
+                  <CustomSelect
+                    value={priority}
+                    options={PRIORITY_OPTIONS}
+                    onChange={v => setPriority(v as Priority)}
+                  />
+                </div>
+              </div>
 
-          {/* ENHA2-034: 担当者。右の「自動アサイン」ボタンでレコメンドのモーダルを開く。 */}
-          <div>
-            <label className={labelCls}>担当者</label>
-            <div style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
-              <div style={{ flex: 1, minWidth: 0 }}>
+              {/* 🌟 修正: 0件の初期状態でもインライン追加プルダウンが常に表示されるように条件分岐(categories.length > 0)を排除 */}
+              <div>
+                <label className={labelCls}>分類</label>
                 <CustomSelect
-                  value={assignee}
-                  options={assigneeList.map(m => ({ value: m.name, label: m.name }))}
-                  onChange={v => setAssignee(v)}
+                  value={categoryId}
+                  options={[
+                    { value: "", label: "分類なし" },
+                    ...categories.map(c => ({ value: c.id, label: c.name }))
+                  ]}
+                  onChange={v => setCategoryId(v)}
+                  placeholder="分類なし"
+                  // 🌟 追加: 新規追加ボタン押下時に「CAT-タイムスタンプ」フォーマットのIDを自作してインサートする処理
+                  onAddOption={async (newLabel) => {
+                    if (!isSupabaseEnabled || !effectiveProjectId) return null;
+
+                    const correctIdFormat = `CAT-${Date.now()}`;
+
+                    const { error } = await supabase!
+                      .from("ticket_categories")
+                      .insert({
+                        id: correctIdFormat,
+                        project_id: effectiveProjectId,
+                        name: newLabel.trim()
+                      });
+
+                    if (error) {
+                      console.error("カテゴリーの追加に失敗しました:", error.message);
+                      return null;
+                    }
+
+                    // チケット作成モーダル内のカテゴリー一覧ステートを再取得
+                    await refreshCategories();
+
+                    // 作成したIDを返してプルダウンで自動選択
+                    return correctIdFormat;
+                  }}
                 />
               </div>
-              {userOrgId && skills.length > 0 && (
-                <button type="button" onClick={() => setShowRecommend(true)}
-                  title="AIにおすすめ担当者を提案してもらう"
-                  style={{ flexShrink: 0, display: "flex", alignItems: "center", gap: 5, padding: "0 14px", fontSize: 12.5, fontWeight: 600, borderRadius: 10, border: "1px solid rgba(5,150,105,0.35)", background: "#ECFDF5", color: "#059669", cursor: "pointer", whiteSpace: "nowrap" }}
-                  onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#D1FAE5"; }}
-                  onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "#ECFDF5"; }}>
-                  <Sparkles style={{ width: 14, height: 14 }} />自動アサイン
-                </button>
-              )}
-            </div>
-          </div>
 
-          {showRecommend && userOrgId && (
-            <AssigneeRecommendModal
-              orgId={userOrgId}
-              skills={skills}
-              estimatedHours={estimatedHours}
-              priority={priority}
-              candidateNames={currentProjectMembers.length > 0 ? currentProjectMembers : undefined}
-              initialRequired={requiredSkills}
-              initialScale={devScale}
-              ticketTitle={title}
-              ticketDescription={description}
-              ticketPrefixes={prefixes}
-              ticketId={ticketId.current}
-              ticketStartDate={startDate}
-              ticketDueDate={dueDate}
-              onClose={() => setShowRecommend(false)}
-              onPick={(name, req, scale) => {
-                // 選んだ担当者をセットしつつ、モーダルで選んだ必要スキル・開発規模も
-                // チケットに反映する（②レコメンドの学習材料としてDBに保存される）。
-                setAssignee(name);
-                setRequiredSkills(req);
-                setDevScale(scale);
-              }}
-            />
-          )}
-
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-            <DatePicker label="開始日" value={startDate}
-              onChange={v => handleDateChange("start", v)}
-              min={effectiveSprintStart} max={effectiveSprintEnd} />
-            <DatePicker label="終了日" value={dueDate}
-              onChange={v => handleDateChange("due", v)}
-              min={startDate || effectiveSprintStart} max={effectiveSprintEnd} />
-          </div>
-
-          <div>
-            <label className={labelCls}>見積工数（開始・終了日から自動計算）</label>
-            <div style={{ background: "#F4F5F6", borderRadius: 10, padding: "10px 14px", fontSize: 13, color: "#6B6458" }}>
-              <span style={{ fontSize: 20, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)" }}>{estimatedHours}</span> h
-              {estimatedHours === 0 && <span style={{ fontSize: 11, color: "#C9C4BB", marginLeft: 8 }}>（開始日・終了日を入力すると自動計算されます）</span>}
-            </div>
-          </div>
-
-          <div>
-            <label className={labelCls}>詳細</label>
-            <RichEditor value={description} onChange={setDescription} onSubmit={submitByShortcut} placeholder="チケットの詳細説明、要件、受け入れ条件などを入力" minHeight={300} maxHeight={300} members={currentProjectMembers} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onBacklogClick={id => openPreview("backlog", id)} onWikiClick={id => openPreview("wiki", id)} onMinuteClick={id => openPreview("minute", id)} onFileClick={id => openPreview("file", id)} />
-          </div>
-
-          <div>
-            <label className={labelCls}>添付画像</label>
-            <div
-              onDragOver={e => { e.preventDefault(); setImageDragOver(true); }}
-              onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setImageDragOver(false); }}
-              onDrop={e => { e.preventDefault(); setImageDragOver(false); addImages(e.dataTransfer.files); }}
-              style={{ border: `2px dashed ${imageDragOver ? "rgba(5,150,105,0.5)" : "rgba(26,23,20,0.12)"}`, borderRadius: 10, padding: "14px", background: imageDragOver ? "rgba(5,150,105,0.04)" : "#FAFAF8", transition: "border-color 0.15s, background 0.15s" }}>
-              <label style={{ display: "flex", flexDirection: "column" as const, alignItems: "center", gap: 5, cursor: "pointer" }}>
-                <div style={{ width: 36, height: 36, background: imageDragOver ? "rgba(5,150,105,0.10)" : "#F4F5F6", borderRadius: 9, display: "flex", alignItems: "center", justifyContent: "center", transition: "background 0.15s" }}>
-                  <Plus style={{ width: 16, height: 16, color: imageDragOver ? "#059669" : "#B0A9A4" }} />
-                </div>
-                <span style={{ fontSize: 12, color: imageDragOver ? "#059669" : "#B0A9A4" }}>
-                  {imageDragOver ? "ドロップして追加" : "クリックして選択、Ctrl+V で貼り付け、またはドラッグ&ドロップ"}
-                </span>
-                <span style={{ fontSize: 10, color: "#C9C4BB" }}>PNG, JPG, GIF, WebP 対応</span>
-                <input type="file" accept="image/*" multiple style={{ display: "none" }}
-                  onChange={e => { addImages(e.target.files || []); e.target.value = ""; }} />
-              </label>
-              {images.length > 0 && (
-                <div style={{ display: "flex", flexWrap: "wrap" as const, gap: 8, marginTop: 10 }}>
-                  {images.map((url, i) => (
-                    <div key={i} style={{ position: "relative", width: 68, height: 68 }}>
-                      <img src={url} alt="" style={{ width: 68, height: 68, objectFit: "cover" as const, borderRadius: 7, border: "1px solid rgba(26,23,20,0.10)" }} />
-                      <button onClick={() => setImages(prev => prev.filter((_, j) => j !== i))}
-                        style={{ position: "absolute", top: -5, right: -5, width: 18, height: 18, borderRadius: "50%", background: "#1A1714", border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }}>
-                        <X style={{ width: 10, height: 10, color: "#fff" }} />
-                      </button>
+              {/* ラベル（プレフィックス）: 最大3つ。チケット詳細画面と同じ操作感 */}
+              <div>
+                <label className={labelCls}>ラベル（最大3つ）</label>
+                {(() => {
+                  const PREFIX_COLORS = [
+                    { color: "#4F46E5", bg: "#EEF2FF" },
+                    { color: "#059669", bg: "#ECFDF5" },
+                    { color: "#D97706", bg: "#FFFBEB" },
+                  ];
+                  const filteredSuggestions = allProjectPrefixLabels.filter(
+                    l => l.toLowerCase().includes(prefixInputValue.toLowerCase())
+                  );
+                  const addPrefix = (v: string) => {
+                    const trimmed = v.trim();
+                    if (!trimmed || prefixes.length >= 3 || prefixes.includes(trimmed)) return;
+                    const next = [...prefixes, trimmed];
+                    setPrefixes(next);
+                    if (!allProjectPrefixLabels.includes(trimmed)) {
+                      setAllProjectPrefixLabels(prev => [...prev, trimmed].sort());
+                    }
+                  };
+                  return (
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      {prefixes.map((p, i) => {
+                        const { color, bg } = PREFIX_COLORS[i % PREFIX_COLORS.length];
+                        return (
+                          <span key={i} style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, fontWeight: 700, padding: "3px 10px", borderRadius: 20, background: bg, color, border: `1px solid ${color}22` }}>
+                            {p}
+                            <button
+                              type="button"
+                              onClick={() => setPrefixes(prefixes.filter((_, j) => j !== i))}
+                              style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 14, height: 14, borderRadius: "50%", border: "none", background: "transparent", cursor: "pointer", color, padding: 0, lineHeight: 1, fontSize: 13, fontWeight: 700 }}
+                              title="削除"
+                            >×</button>
+                          </span>
+                        );
+                      })}
+                      {showPrefixInput ? (() => {
+                        const trimmed = prefixInputValue.trim();
+                        const showDropdown = trimmed.length > 0;
+                        const exactExists = allProjectPrefixLabels.some(l => l.toLowerCase() === trimmed.toLowerCase());
+                        const alreadyAdded = prefixes.some(p => p.toLowerCase() === trimmed.toLowerCase());
+                        const canCreate = trimmed.length > 0 && !exactExists && !alreadyAdded;
+                        return (
+                          <div style={{ position: "relative" }}>
+                            <input
+                              ref={prefixInputRef}
+                              autoFocus
+                              value={prefixInputValue}
+                              onChange={e => setPrefixInputValue(e.target.value)}
+                              onKeyDown={e => {
+                                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                  e.preventDefault();
+                                  const addable = filteredSuggestions.find(l => !prefixes.includes(l));
+                                  if (addable && !trimmed) {
+                                    addPrefix(addable);
+                                  } else {
+                                    addPrefix(prefixInputValue);
+                                  }
+                                  setShowPrefixInput(false);
+                                  setPrefixInputValue("");
+                                } else if (e.key === "Escape") {
+                                  setShowPrefixInput(false);
+                                  setPrefixInputValue("");
+                                }
+                              }}
+                              onBlur={() => {
+                                setTimeout(() => {
+                                  setShowPrefixInput(false);
+                                  setPrefixInputValue("");
+                                }, 150);
+                              }}
+                              placeholder="ラベル名"
+                              style={{ fontSize: 11, fontWeight: 700, padding: "3px 8px", borderRadius: 20, border: "1px solid #4F46E5", outline: "none", background: "#EEF2FF", color: "#4F46E5", width: 96, fontFamily: "inherit" }}
+                            />
+                            {showDropdown && (() => {
+                              const rect = prefixInputRef.current?.getBoundingClientRect();
+                              if (filteredSuggestions.length === 0 && !canCreate) return null;
+                              return (
+                                <div style={{ position: "fixed", top: rect ? rect.bottom + 4 : 0, left: rect ? rect.left : 0, background: "#fff", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 10, boxShadow: "0 8px 24px rgba(0,0,0,0.14)", zIndex: zIndexBase + 10, minWidth: 168, maxHeight: 200, overflowY: "auto" }}>
+                                  {filteredSuggestions.map(label => {
+                                    const isUsed = prefixes.includes(label);
+                                    return (
+                                      <button
+                                        type="button"
+                                        key={label}
+                                        onMouseDown={e => {
+                                          e.preventDefault();
+                                          if (!isUsed) {
+                                            addPrefix(label);
+                                            setShowPrefixInput(false);
+                                            setPrefixInputValue("");
+                                          }
+                                        }}
+                                        style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", textAlign: "left", padding: "7px 12px", fontSize: 12, fontWeight: 600, color: isUsed ? "#B0A9A4" : "#1A1714", background: "transparent", border: "none", cursor: isUsed ? "default" : "pointer", fontFamily: "inherit" }}
+                                        onMouseEnter={e => { if (!isUsed) (e.currentTarget as HTMLElement).style.background = "#F5F3F0"; }}
+                                        onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}
+                                      >
+                                        <span>{label}</span>
+                                        {isUsed && <Check style={{ width: 12, height: 12, color: "#059669", flexShrink: 0 }} />}
+                                      </button>
+                                    );
+                                  })}
+                                  {canCreate && (
+                                    <button
+                                      type="button"
+                                      onMouseDown={e => {
+                                        e.preventDefault();
+                                        addPrefix(trimmed);
+                                        setShowPrefixInput(false);
+                                        setPrefixInputValue("");
+                                      }}
+                                      style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", textAlign: "left", padding: "7px 12px", fontSize: 12, fontWeight: 600, color: "#4F46E5", background: "transparent", border: "none", borderTop: filteredSuggestions.length > 0 ? "1px solid rgba(26,23,20,0.08)" : "none", cursor: "pointer", fontFamily: "inherit" }}
+                                      onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#EEF2FF"; }}
+                                      onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}
+                                    >
+                                      <Plus style={{ width: 11, height: 11, flexShrink: 0 }} />
+                                      「{trimmed}」を追加
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })()}
+                          </div>
+                        );
+                      })() : (prefixes.length < 3 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowPrefixInput(true)}
+                          title="ラベルを追加（最大3つ）"
+                          style={{
+                            display: "flex", alignItems: "center", gap: 3,
+                            padding: "3px 8px", fontSize: 10, fontWeight: 700, borderRadius: 20, cursor: "pointer",
+                            border: "1px dashed rgba(26,23,20,0.20)",
+                            background: "transparent", color: "#A09690", transition: "all 0.15s"
+                          }}
+                          onMouseEnter={e => { (e.currentTarget as HTMLElement).style.borderColor = "#4F46E5"; (e.currentTarget as HTMLElement).style.color = "#4F46E5"; }}
+                          onMouseLeave={e => { (e.currentTarget as HTMLElement).style.borderColor = "rgba(26,23,20,0.20)"; (e.currentTarget as HTMLElement).style.color = "#A09690"; }}
+                        >
+                          <Plus style={{ width: 10, height: 10 }} />
+                          ラベル
+                        </button>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
+                  );
+                })()}
+              </div>
 
-          <div>
-            <label className={labelCls}>添付ファイル</label>
-            <FileAttachments
-              items={pendingFiles.map(p => ({ id: p.id, fileName: p.file.name, fileSize: p.file.size }))}
-              onAdd={addPendingFiles}
-              onRemove={id => setPendingFiles(prev => prev.filter(p => p.id !== id))}
-            />
-            {pendingFiles.length > 0 && (
-              <p style={{ fontSize: 10, color: "#C9C4BB", marginTop: 6 }}>
-                チケットの作成と同時にアップロードされます
-              </p>
-            )}
+              {/* ENHA2-034: 担当者。右の「自動アサイン」ボタンでレコメンドのモーダルを開く。 */}
+              <div>
+                <label className={labelCls}>担当者</label>
+                <div style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <CustomSelect
+                      value={assignee}
+                      options={assigneeList.map(m => ({ value: m.name, label: m.name }))}
+                      onChange={v => setAssignee(v)}
+                    />
+                  </div>
+                  {userOrgId && skills.length > 0 && (
+                    <button type="button" onClick={() => setShowRecommend(true)}
+                      title="AIにおすすめ担当者を提案してもらう"
+                      style={{ flexShrink: 0, display: "flex", alignItems: "center", gap: 5, padding: "0 14px", fontSize: 12.5, fontWeight: 600, borderRadius: 10, border: "1px solid rgba(5,150,105,0.35)", background: "#ECFDF5", color: "#059669", cursor: "pointer", whiteSpace: "nowrap" }}
+                      onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#D1FAE5"; }}
+                      onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "#ECFDF5"; }}>
+                      <Sparkles style={{ width: 14, height: 14 }} />自動アサイン
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {showRecommend && userOrgId && (
+                <AssigneeRecommendModal
+                  orgId={userOrgId}
+                  skills={skills}
+                  estimatedHours={estimatedHours}
+                  priority={priority}
+                  candidateNames={currentProjectMembers.length > 0 ? currentProjectMembers : undefined}
+                  initialRequired={requiredSkills}
+                  initialScale={devScale}
+                  ticketTitle={title}
+                  ticketDescription={description}
+                  ticketPrefixes={prefixes}
+                  ticketId={ticketId.current}
+                  ticketStartDate={startDate}
+                  ticketDueDate={dueDate}
+                  onClose={() => setShowRecommend(false)}
+                  onPick={(name, req, scale) => {
+                    // 選んだ担当者をセットしつつ、モーダルで選んだ必要スキル・開発規模も
+                    // チケットに反映する（②レコメンドの学習材料としてDBに保存される）。
+                    setAssignee(name);
+                    setRequiredSkills(req);
+                    setDevScale(scale);
+                  }}
+                />
+              )}
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                <DatePicker label="開始日" value={startDate}
+                  onChange={v => handleDateChange("start", v)}
+                  min={effectiveSprintStart} max={effectiveSprintEnd} />
+                <DatePicker label="終了日" value={dueDate}
+                  onChange={v => handleDateChange("due", v)}
+                  min={startDate || effectiveSprintStart} max={effectiveSprintEnd} />
+              </div>
+
+              <div>
+                <label className={labelCls}>見積工数（開始・終了日から自動計算）</label>
+                <div style={{ background: "#F4F5F6", borderRadius: 10, padding: "10px 14px", fontSize: 13, color: "#6B6458" }}>
+                  <span style={{ fontSize: 20, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)" }}>{estimatedHours}</span> h
+                  {estimatedHours === 0 && <span style={{ fontSize: 11, color: "#C9C4BB", marginLeft: 8 }}>（開始日・終了日を入力すると自動計算されます）</span>}
+                </div>
+              </div>
+            </div>
+            {/* KAIZEN202612-065: 添付は右の列の下に置き、左右の列の高さを揃える（狭い画面ではいちばん下） */}
+            <div className="nt-attach">
+              <div>
+                <label className={labelCls}>添付画像</label>
+                <div
+                  onDragOver={e => { e.preventDefault(); setImageDragOver(true); }}
+                  onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setImageDragOver(false); }}
+                  onDrop={e => { e.preventDefault(); setImageDragOver(false); addImages(e.dataTransfer.files); }}
+                  style={{ border: `2px dashed ${imageDragOver ? "rgba(5,150,105,0.5)" : "rgba(26,23,20,0.12)"}`, borderRadius: 10, padding: "14px", background: imageDragOver ? "rgba(5,150,105,0.04)" : "#FAFAF8", transition: "border-color 0.15s, background 0.15s" }}>
+                  <label style={{ display: "flex", flexDirection: "column" as const, alignItems: "center", gap: 5, cursor: "pointer" }}>
+                    <div style={{ width: 36, height: 36, background: imageDragOver ? "rgba(5,150,105,0.10)" : "#F4F5F6", borderRadius: 9, display: "flex", alignItems: "center", justifyContent: "center", transition: "background 0.15s" }}>
+                      <Plus style={{ width: 16, height: 16, color: imageDragOver ? "#059669" : "#B0A9A4" }} />
+                    </div>
+                    <span style={{ fontSize: 12, color: imageDragOver ? "#059669" : "#B0A9A4" }}>
+                      {imageDragOver ? "ドロップして追加" : "クリックして選択、Ctrl+V で貼り付け、またはドラッグ&ドロップ"}
+                    </span>
+                    <span style={{ fontSize: 10, color: "#C9C4BB" }}>PNG, JPG, GIF, WebP 対応</span>
+                    <input type="file" accept="image/*" multiple style={{ display: "none" }}
+                      onChange={e => { addImages(e.target.files || []); e.target.value = ""; }} />
+                  </label>
+                  {uploadingImages > 0 && <div style={{ marginTop: 10, textAlign: "center" }}><UploadingNote count={uploadingImages} /></div>}
+                  {images.length > 0 && (
+                    <div style={{ display: "flex", flexWrap: "wrap" as const, gap: 8, marginTop: 10 }}>
+                      {images.map((url, i) => (
+                        <div key={i} style={{ position: "relative", width: 68, height: 68 }}>
+                          <img src={url} alt="" style={{ width: 68, height: 68, objectFit: "cover" as const, borderRadius: 7, border: "1px solid rgba(26,23,20,0.10)" }} />
+                          <button onClick={() => setImages(prev => prev.filter((_, j) => j !== i))}
+                            style={{ position: "absolute", top: -5, right: -5, width: 18, height: 18, borderRadius: "50%", background: "#1A1714", border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                            <X style={{ width: 10, height: 10, color: "#fff" }} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <label className={labelCls}>添付ファイル</label>
+                <FileAttachments
+                  items={pendingFiles.map(p => ({ id: p.id, fileName: p.file.name, fileSize: p.file.size }))}
+                  onAdd={addPendingFiles}
+                  onRemove={id => setPendingFiles(prev => prev.filter(p => p.id !== id))}
+                />
+                {pendingFiles.length > 0 && (
+                  <p style={{ fontSize: 10, color: "#C9C4BB", marginTop: 6 }}>
+                    チケットの作成と同時にアップロードされます
+                  </p>
+                )}
+              </div>
+            </div>
           </div>
         </div>
 

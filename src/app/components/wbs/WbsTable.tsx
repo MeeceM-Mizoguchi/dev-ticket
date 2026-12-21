@@ -25,6 +25,7 @@
 //   ・列の見出しをドラッグすると、列の順番を入れ替えられる（BRU20-011。チェックボックスの列は動かさない）。
 //     並びは WbsWorkspace がWBSごと・利用者ごとにブラウザへ保存する。
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, ChevronRight, GripVertical, Minus, Plus } from "lucide-react";
 import { ColumnFilter } from "@/app/components/shared/ColumnFilter";
@@ -197,6 +198,8 @@ interface WbsTableProps {
   newIds?: ReadonlySet<string>;
   /** いちばん下の空の行に入力したとき。新しい大項目を足す */
   onAddNew: (name: string) => void;
+  /** いちばん下の空の行から足した行を保存している間。入力欄のすぐ下にぐるぐるを出す（KAIZEN202612-069） */
+  adding?: boolean;
   /** 右の枠の末尾に出すガント */
   gantt: WbsGanttModel;
   /** 「チケット」列の中身（紐づいたチケットのチップと「＋」） */
@@ -680,7 +683,7 @@ function WbsTableRow({ row, cols, side, template, selected, highlighted, flashed
 
 export function WbsTable({
   rows, levels, statuses, members, holidays, canEdit, freezeKey, checkedIds, onToggleCheck, onToggleAll, allCheckState, editing, onEditingChange,
-  highlightIds, scrollTo, flashId = null, focusGroupId = null, onUpdate, onMove, gantt, renderTickets, renderLog, onFreezeChange, onInsert, onAddNew, collapseKey,
+  highlightIds, scrollTo, flashId = null, focusGroupId = null, onUpdate, onMove, gantt, renderTickets, renderLog, onFreezeChange, onInsert, onAddNew, adding = false, collapseKey,
   filters, filterOptions, onFilterChange, shownIds, colOrder, onColOrderChange, newIds,
 }: WbsTableProps) {
   // 絞り込み中は、行の追加（境目のボタン）とドラッグでの並べ替えを止める
@@ -833,7 +836,7 @@ export function WbsTable({
     });
 
   // 編集できる人には、入力用の空の行を必ず1行は出す（行が画面いっぱいまで増えても足せるように）
-  const fillerCount = Math.max(canEdit ? 1 : 0, Math.ceil((viewH - headH) / WBS_ROW_H) - display.length);
+  const fillerCount = Math.max(canEdit ? (adding ? 2 : 1) : 0, Math.ceil((viewH - headH) / WBS_ROW_H) - display.length);
 
   // ── 縦スクロールの同期 ──
   // 片方の枠が動いたら、もう片方へ同じ位置を書き込む。書き込んだ側から返ってくる通知（こだま）は、
@@ -1191,10 +1194,15 @@ export function WbsTable({
       <div key={`f${i}`} style={{ height: WBS_ROW_H, ...(side === "left" ? { display: "grid", gridTemplateColumns: leftTemplate } : { display: "flex" }) }}>
         {list.map(c => {
           const isEntry = canEdit && i === 0 && c.key === "name";
+          // 入力は空の行で続けられるので、入力欄はそのままにして、すぐ下の行に「追加しています」を出す
+          const isAddingNote = adding && canEdit && i === 1 && c.key === "name";
           return (
             <div key={c.key} style={{ ...cellBase, ...(side === "right" ? { flex: `0 0 ${c.width}px`, width: c.width } : null), ...(isEntry ? { cursor: "text" } : null) }}>
               {isEntry && (
                 <div style={{ width: "100%", minWidth: 0, paddingLeft: levels > 1 ? 22 : 0 }}>{entryCell(WBS_NEW_ROW_ID, "new", 1, onAddNew)}</div>
+              )}
+              {isAddingNote && (
+                <div data-wbs-adding="" style={{ paddingLeft: levels > 1 ? 22 : 0, fontSize: 11, color: "#6B6458" }}><InlineLoading label="行を追加しています" size={11} /></div>
               )}
             </div>
           );

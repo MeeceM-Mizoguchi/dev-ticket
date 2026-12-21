@@ -18,7 +18,7 @@ const ARCHIVED_OPTION = "__archived__";
 const DELETED_OPTION = "__deleted__";
 
 export function WbsSheetBar({
-  sheets, current, canEdit, onSelect, onCreate, onOpenManual, onCopyUrl, onOpenMaster, onOpenSettings,
+  sheets, current, canEdit, onSelect, onCreate, onOpenManual, onCopyUrl, onOpenMaster, onOpenSettings, settingsSaving = null,
   archivedCount = 0, archivedSelected = false, onOpenArchived,
   deletedCount = 0, deletedSelected = false, onOpenDeleted,
   snapshots = [], snapshotId = "", snapshotLoadingId = null, onSelectSnapshot, onOpenAiUpdate, children,
@@ -42,6 +42,11 @@ export function WbsSheetBar({
    * アーカイブ・WBSの削除）。渡さなければボタンを出さない（閲覧のみの人には渡さない）
    */
   onOpenSettings?: () => void;
+  /**
+   * KAIZEN202612-069 設定のモーダルで選んだ操作（ロック・段数の変更）を保存している間の文言。
+   * モーダルは先に閉じるので、設定のボタンの横にぐるぐると一緒に出す
+   */
+  settingsSaving?: string | null;
   /** KAIZEN2611-004 アーカイブ済みのWBSの数。1件以上あれば、切り替えのプルダウンの一番下に出す */
   archivedCount?: number;
   /** アーカイブ済みの一覧を開いているか */
@@ -138,6 +143,9 @@ export function WbsSheetBar({
           title="名前変更・段数・公開設定・ステータス設定・休日設定・ロック・アーカイブ・WBSの削除" style={wbsToolBtn}>
           <Settings style={{ width: 12, height: 12 }} />設定
         </button>
+      )}
+      {current && settingsSaving && (
+        <span data-wbs-settings-saving="" style={{ fontSize: 12, color: "#6B6458", flexShrink: 0 }}><InlineLoading label={settingsSaving} size={12} /></span>
       )}
     </div>
   );

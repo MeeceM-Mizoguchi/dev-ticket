@@ -108,6 +108,11 @@ export function GithubIntegrationSetting({ projectId, projectSlug, isAdmin, orgI
 
   const [saving, setSaving] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  /** 接続を始めたボタン（"add" … GitHubアカウントを追加／installationId … そのアカウントの「リポジトリを追加・変更」）。押したボタンにだけぐるぐるを出す（KAIZEN202612-069） */
+  const [connectFrom, setConnectFrom] = useState<string>("add");
+  /** ［一覧を再取得］を押して待っている間 */
+  const [refetching, setRefetching] = useState(false);
+  const refetchingRef = useRef(false); // BUG-05
   /** 解除中のインストールID（""=全部）。null なら解除していない */
   const [disconnectingId, setDisconnectingId] = useState<string | null>(null);
   const [adopting, setAdopting] = useState(false);
@@ -355,7 +360,8 @@ export function GithubIntegrationSetting({ projectId, projectSlug, isAdmin, orgI
 
 
   // ── 操作 ──────────────────────────────────────────────────
-  const handleConnect = async () => {
+  const handleConnect = async (from = "add") => {
+    setConnectFrom(from);
     setConnecting(true);
     try {
       await startGithubInstall(orgId, { projectId, returnPath });
@@ -363,6 +369,13 @@ export function GithubIntegrationSetting({ projectId, projectSlug, isAdmin, orgI
       setConnecting(false);
       toast(e instanceof GithubApiError ? e.message : "接続を開始できませんでした", "error");
     }
+  };
+
+  const refetch = async () => {
+    if (refetchingRef.current) return;
+    refetchingRef.current = true;
+    setRefetching(true);
+    try { await Promise.all([loadRepos(), loadStatus()]); } finally { refetchingRef.current = false; setRefetching(false); }
   };
 
   const handleAdopt = async (installationId: string) => {
@@ -764,12 +777,12 @@ export function GithubIntegrationSetting({ projectId, projectSlug, isAdmin, orgI
           )}
 
           {status?.installed && status.revoked
-            ? <RevokedCard onReconnect={handleConnect} connecting={connecting} />
+            ? <RevokedCard onReconnect={() => void handleConnect()} connecting={connecting} />
             : <ConnectCard
                 visibility={status?.visibility ?? "public"}
                 connecting={connecting}
                 copied={copied}
-                onConnect={handleConnect}
+                onConnect={() => void handleConnect()}
                 onCopyUrl={handleCopyUrl}
               />}
         </div>
@@ -790,7 +803,8 @@ export function GithubIntegrationSetting({ projectId, projectSlug, isAdmin, orgI
                   busy={disconnectingId === inst.installationId}
                   disabled={disconnectingId !== null || connecting}
                   readOnly={!isAdmin}
-                  onManage={handleConnect}
+                  managing={connecting && connectFrom === (inst.installationId || inst.accountLogin)}
+                  onManage={() => void handleConnect(inst.installationId || inst.accountLogin)}
                   onDisconnect={() => handleDisconnect(inst)}
                 />
               ))}
@@ -824,14 +838,14 @@ export function GithubIntegrationSetting({ projectId, projectSlug, isAdmin, orgI
             )}
 
             {isAdmin && <><div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" as const, marginTop: 12 }}>
-              <button onClick={handleConnect} disabled={connecting}
+              <button onClick={() => void handleConnect()} disabled={connecting}
                 style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "8px 16px", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "none", background: connecting ? "#9CA3AF" : GITHUB_BLACK, color: "#FFF", cursor: connecting ? "default" : "pointer", whiteSpace: "nowrap" as const }}>
                 <Plus style={{ width: 13, height: 13 }} />
-                GitHubアカウントを追加{connecting && <BtnSpinner inFlex />}
+                GitHubアカウントを追加{connecting && connectFrom === "add" && <BtnSpinner inFlex />}
               </button>
-              <button onClick={() => { void loadRepos(); void loadStatus(); }}
-                style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "8px 14px", fontSize: 12, fontWeight: 600, borderRadius: 9, border: "1px solid rgba(26,23,20,0.15)", background: "#FFF", color: "#4B4540", cursor: "pointer" }}>
-                <RefreshCw style={{ width: 11, height: 11 }} />一覧を再取得
+              <button onClick={() => void refetch()} disabled={refetching} aria-busy={refetching || undefined}
+                style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "8px 14px", fontSize: 12, fontWeight: 600, borderRadius: 9, border: "1px solid rgba(26,23,20,0.15)", background: "#FFF", color: "#4B4540", cursor: refetching ? "progress" : "pointer" }}>
+                <RefreshCw className={refetching ? "animate-spin" : undefined} style={{ width: 11, height: 11 }} />一覧を再取得
               </button>
             </div>
 
@@ -1206,11 +1220,13 @@ function DeployOverviewRow({ row, last, rechecking, onRecheck }: {
  * ＝ 自分のアカウントを新しく足すこともできる。
  * 直リンクは「そのアカウントを管理できる人だけ」と断ったうえで、下に小さく置く。
  */
-function AccountCard({ inst, fallbackRepoCount, busy, disabled, readOnly, onManage, onDisconnect }: {
+function AccountCard({ inst, fallbackRepoCount, busy, managing, disabled, readOnly, onManage, onDisconnect }: {
   inst: GithubInstallation;
   /** サーバーが件数を返せなかったときの代わり（接続が1つのときだけ意味がある） */
   fallbackRepoCount: number | null;
   busy: boolean;
+  /** 「リポジトリを追加・変更」を押して、GitHub の画面へ移るのを待っている */
+  managing: boolean;
   disabled: boolean;
   /** 変える権限が無い人。状態だけを見せる */
   readOnly: boolean;
@@ -1258,7 +1274,7 @@ function AccountCard({ inst, fallbackRepoCount, busy, disabled, readOnly, onMana
       {!readOnly && <div style={{ display: "flex", flexWrap: "wrap" as const, gap: 8 }}>
         <button onClick={onManage} disabled={disabled}
           style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 12px", fontSize: 12, fontWeight: 600, borderRadius: 7, border: "1px solid rgba(26,23,20,0.15)", background: "#FFF", color: GITHUB_BLACK, cursor: disabled ? "default" : "pointer", opacity: disabled ? 0.6 : 1, whiteSpace: "nowrap" as const }}>
-          {ok ? "リポジトリを追加・変更" : "接続し直す"} <ExternalLink style={{ width: 11, height: 11 }} />
+          {ok ? "リポジトリを追加・変更" : "接続し直す"} {managing ? <BtnSpinner size={11} inFlex /> : <ExternalLink style={{ width: 11, height: 11 }} />}
         </button>
         <button onClick={onDisconnect} disabled={disabled}
           style={{ padding: "5px 12px", fontSize: 12, fontWeight: 500, borderRadius: 7, border: "1px solid rgba(220,38,38,0.25)", background: "#FEF2F2", color: "#DC2626", cursor: disabled ? "default" : "pointer", opacity: disabled ? 0.6 : 1, whiteSpace: "nowrap" as const }}>

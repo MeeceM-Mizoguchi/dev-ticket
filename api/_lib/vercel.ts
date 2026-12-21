@@ -159,6 +159,17 @@ export function reconnectMessage(state: ConnectionState): string {
   return `${state === "expired" ? "Vercel のキーの期限が切れています。" : "保存してある Vercel のキーが使えなくなっています。"}プロジェクトの「設定」の「インフラ」で、つなぎ直してください。`;
 }
 
+/** 結びつけを変えたあと、本番のブランチを決め直させる（github_flow_repos の控えを古いものとして扱わせる） */
+export async function forgetProd(sb: SupabaseClient, orgId: string, repo?: string) {
+  const { data } = await sb.from("projects").select("id").eq("organization_id", orgId).order("id", { ascending: true });
+  const ids = ((data ?? []) as any[]).map(p => String(p.id));
+  if (!ids.length) return;
+  let q = sb.from("github_flow_repos").update({ prod_checked_at: null }).in("project_id", ids);
+  if (repo) q = q.eq("repo", repo);
+  const { error } = await q;
+  if (error && !isMissingTable(error)) console.error("[vercel] forget prod", error.message);
+}
+
 /** 保存した接続で Vercel を呼ぶ。キーが使えなくなっていたら、そう記録して画面に「つなぎ直してください」を出す */
 export async function callSaved(
   sb: SupabaseClient, conn: VercelConnection, path: string, init?: { method?: string; body?: unknown; timeoutMs?: number },

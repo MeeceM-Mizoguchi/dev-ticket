@@ -1,6 +1,6 @@
 // ホワイトボード画面。左にボード一覧、右にリアルタイム共同編集キャンバス（遅延ロード）。
 // 権限は議事録と同型（owner/admin=edit固定、他は project_member_permissions を参照）。
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useNavigate, useSearchParams } from "react-router";
 import { PenTool } from "lucide-react";
 import { isSupabaseEnabled } from "@/lib/supabase";
@@ -109,11 +109,25 @@ export function WhiteboardPage() {
     });
   }, []);
 
-  const handleCreate = useCallback(async () => {
+  // KAIZEN202612-069 一覧の操作（新規・アーカイブ・削除・プライベート）を待つ間、押した所にぐるぐるを出す。
+  // 二重に走らせないよう ref でも止める（BUG-05）
+  const [boardPending, setBoardPending] = useState<{ id: string | null; label: string } | null>(null);
+  const boardPendingRef = useRef(false);
+  const withBoardPending = useCallback(async (id: string | null, label: string, fn: () => Promise<void>) => {
+    if (boardPendingRef.current) return;
+    boardPendingRef.current = true;
+    setBoardPending({ id, label });
+    try { await fn(); } finally {
+      boardPendingRef.current = false;
+      setBoardPending(null);
+    }
+  }, []);
+
+  const handleCreate = useCallback(() => withBoardPending(null, "作っています", async () => {
     if (!projectId) return;
     const b = await createBoard(projectId, "無題のボード", userId);
     if (b) { setBoards((prev) => [b, ...prev]); navigate(`/${projectSlug}/whiteboard/${b.id}`); }
-  }, [projectId, userId, projectSlug, navigate]);
+  }), [projectId, userId, projectSlug, navigate, withBoardPending]);
 
   const handleRename = useCallback(async (id: string, title: string) => {
     await renameBoard(id, title, userId);
@@ -216,8 +230,8 @@ export function WhiteboardPage() {
     const board = boards.find((b) => b.id === id);
     if (!board) return;
     if (board.visibility === "private") setUnprivateTarget(board);  // 公開に戻すので確認する
-    else void applyVisibility(board, true);
-  }, [boards, applyVisibility]);
+    else void withBoardPending(board.id, "保存しています", () => applyVisibility(board, true));
+  }, [boards, applyVisibility, withBoardPending]);
 
   // 開いている最中に、そのボードの公開範囲が変わった。
   //   evicted = 自分が締め出された（プライベート化・共有解除）→ 一覧へ戻す
@@ -239,22 +253,24 @@ export function WhiteboardPage() {
     const board = boards.find((b) => b.id === id);
     if (!board) return;
     const archive = !board.archivedAt;
-    const next = await setBoardArchived(id, archive, userId);
-    if (!next) {
-      toast("アーカイブを変更できませんでした", "error");
-      return;
-    }
-    setBoards((prev) => prev.map((b) => (b.id === next.id ? next : b)));
-    toast(archive
-      ? `「${next.title}」をアーカイブしました。一覧の「アーカイブ済み」からいつでも戻せます`
-      : `「${next.title}」をアーカイブから戻しました`, "success");
-  }, [boards, userId, toast]);
+    await withBoardPending(id, archive ? "アーカイブしています" : "戻しています", async () => {
+      const next = await setBoardArchived(id, archive, userId);
+      if (!next) {
+        toast("アーカイブを変更できませんでした", "error");
+        return;
+      }
+      setBoards((prev) => prev.map((b) => (b.id === next.id ? next : b)));
+      toast(archive
+        ? `「${next.title}」をアーカイブしました。一覧の「アーカイブ済み」からいつでも戻せます`
+        : `「${next.title}」をアーカイブから戻しました`, "success");
+    });
+  }, [boards, userId, toast, withBoardPending]);
 
-  const handleDelete = useCallback(async (id: string) => {
+  const handleDelete = useCallback((id: string) => withBoardPending(id, "削除しています", async () => {
     await deleteBoard(id);
     setBoards((prev) => prev.filter((b) => b.id !== id));
     if (boardId === id) navigate(`/${projectSlug}/whiteboard`);
-  }, [boardId, projectSlug, navigate]);
+  }), [boardId, projectSlug, navigate, withBoardPending]);
 
   // 黙ってリダイレクトせず、理由と開こうとしたURLを出す（docs/not-found-page-design.md）。
   if (!loading && notFound) return <NotFoundView kind="project" />;
@@ -321,6 +337,7 @@ export function WhiteboardPage() {
             onToggleArchive={handleToggleArchive}
             onOpenShare={handleOpenShare}
             onCollapse={toggleCollapsed}
+            pending={boardPending}
           />
         )}
         <div style={{ position: "relative", flex: 1, background: "#FFFFFF", borderRadius: 14, border: "1px solid rgba(26,23,20,0.07)", overflow: "hidden" }}>

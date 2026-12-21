@@ -93,6 +93,8 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
   const [merged, setMerged] = useState<string[]>([]);
   // 「AI で直す」
   const [fixing, setFixing] = useState(false);
+  /** KAIZEN202612-069 ブランチごとの［AI で直す］で、いま直しているブランチの PR 番号。そのボタンにぐるぐるを出す */
+  const [fixingNumber, setFixingNumber] = useState<number | null>(null);
   const [fixNote, setFixNote] = useState<{ tone: "ok" | "red"; text: string } | null>(null);
   const [manualPrompt, setManualPrompt] = useState<string | null>(null);
 
@@ -302,6 +304,7 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
     if (busyRef.current || !s?.number) return;
     busyRef.current = true;
     setFixing(true); setFixNote(null); setManualPrompt(null);
+    setFixingNumber(link ? s.number : null);
     try {
       const r = await prepareFlowFix({ projectId, repo, number: s.number });
       if (!r.conflict) { setFixNote({ tone: "ok", text: "コンフリクトは、もう直っています。［もう一度マージ］を押してください。" }); return; }
@@ -314,6 +317,7 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
     } finally {
       busyRef.current = false;
       setFixing(false);
+      setFixingNumber(null);
     }
   };
 
@@ -512,7 +516,7 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
           <p style={{ fontSize: 12, color: C.sub, wordBreak: "break-word" }}>外したので、マージしていないブランチ：{dropped.join("・")}</p>
         )}
         {manyRun.current && phase !== "confirm" && phase !== "running" && phase !== "done" && !onlySql && (
-          <ManyStatus links={manyRun.current.links} via={manyRun.current.links.some(l => l.into !== finalInto)} busy={fixing} onFix={l => void fixWithAi(l)} />
+          <ManyStatus links={manyRun.current.links} via={manyRun.current.links.some(l => l.into !== finalInto)} busy={fixing} fixingNumber={fixingNumber} onFix={l => void fixWithAi(l)} />
         )}
         {manyIn.some(l => l.state === "merged" && l.into === finalInto) && (phase === "conflict" || phase === "error" || phase === "reason") && manySql && !manySql.sqlFirst && !manyRun.current?.sqlDone && (
           <Notice tone="amber">マージ済みのブランチの SQL は、まだ流していません。残りを全部マージしたあとに、まとめて流します。</Notice>

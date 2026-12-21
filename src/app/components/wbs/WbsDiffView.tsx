@@ -71,7 +71,7 @@ const display = wbsDiffCellText;
 const FIXED_EDITOR_WIDTH: Partial<Record<WbsDiffEditField, number>> = { progress: 52, statusId: 92 };
 
 export function WbsDiffView({
-  title, meta, model, warnings, notice, canApply, disabledReason, busy, onApply, onReject, onClose, applyLabel = "この内容で反映", edit,
+  title, meta, model, warnings, notice, canApply, disabledReason, busy, busyAction, onApply, onReject, onClose, applyLabel = "この内容で反映", edit,
   printInfo, share, readOnly, marks: marksProp, logs = [], actions, banner, highlights,
 }: {
   title: string;
@@ -85,6 +85,11 @@ export function WbsDiffView({
   /** 押せないときの理由（マウスを乗せると出す） */
   disabledReason?: string;
   busy: boolean;
+  /**
+   * KAIZEN202612-069 どのボタンを押して待っているか。ぐるぐるは押したボタンにだけ出す。
+   * 渡さなければ、これまでどおり busy の間「反映」のボタンに出す。null なら、どちらにも出さない（ほかの操作を待っている）
+   */
+  busyAction?: "apply" | "reject" | null;
   onApply: () => void;
   /** 「取り消す」。無ければ出さない */
   onReject?: () => void;
@@ -175,14 +180,14 @@ export function WbsDiffView({
         <span title={applyDisabled && disabledReason ? disabledReason : undefined} style={{ display: "inline-flex" }}>
           <button type="button" onClick={onApply} disabled={applyDisabled}
             style={applyDisabled ? { ...wbsToolBtnDisabled, pointerEvents: "none" } : { ...wbsToolBtn, color: "#FFFFFF", background: PURPLE, border: `1px solid ${PURPLE}` }}>
-            {applyLabel}{busy && <BtnSpinner />}
+            {applyLabel}{(busyAction === undefined ? busy : busyAction === "apply") && <BtnSpinner />}
           </button>
         </span>
         {onReject && (
           <span title={!canApply && disabledReason ? disabledReason : undefined} style={{ display: "inline-flex" }}>
             <button type="button" onClick={onReject} disabled={!canApply || busy}
               style={!canApply || busy ? { ...wbsToolBtnDisabled, pointerEvents: "none" } : { ...wbsToolBtn, color: "#B91C1C" }}>
-              取り消す
+              取り消す{busyAction === "reject" && <BtnSpinner />}
             </button>
           </span>
         )}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X, FileWarning, ExternalLink, File as FileIcon } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
@@ -13,6 +13,7 @@ import { openGoogleFile, openGoogleFileEnsuringAccess, DRAWIO_OPEN_HINT, officeO
 import { useGoogleLinkGate } from "@/app/hooks/useGoogleLinkGate";
 import { FileViewerModal } from "./FileViewerModal";
 import { FileKindIcon } from "./FileKindIcon";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 // ENHA2-035 %ファイルメンションのプレビュー
 // チケット/バックログ/Wiki/議事録の本文からその場で開く。
@@ -24,6 +25,9 @@ export function FileLinkPreview({ fileId, onClose }: { fileId: string; onClose: 
   const { toast } = useToast();
   // BRU17-028 未紐づけなら開く前に紐づけるかを尋ねる。このカード(zIndex 9999)より前に出す
   const googleLinkGate = useGoogleLinkGate({ zIndex: 10000 });
+  // KAIZEN202612-069 Googleドライブで開く前に権限を付けている間、ボタンにぐるぐるを出し、二重に開かない
+  const [googleOpening, setGoogleOpening] = useState(false);
+  const googleOpeningRef = useRef(false);
 
   useEffect(() => {
     if (!isSupabaseEnabled) return;
@@ -92,7 +96,20 @@ export function FileLinkPreview({ fileId, onClose }: { fileId: string; onClose: 
     );
   }
 
-  if (!file) return null;
+  // KAIZEN202612-069 ファイルの情報を読み終わるまで、押した直後に何も出ない状態にしない
+  if (!file) {
+    if (!isSupabaseEnabled) return null;
+    return createPortal(
+      <div onClick={onClose} data-file-link-loading=""
+        style={{ position: "fixed", inset: 0, zIndex: 9999, background: "rgba(0,0,0,0.55)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <div onClick={e => e.stopPropagation()}
+          style={{ background: "#fff", borderRadius: 14, padding: "18px 24px", fontSize: 13, color: "#6B6458" }}>
+          <InlineLoading label="ファイルを開いています" />
+        </div>
+      </div>,
+      document.body
+    );
+  }
 
   // Googleファイルはビューアで描画できない（中身は Drive にあり、storage に実体が無い）。
   // ビューアに渡すと空の画面になるので、Google で開くためのカードを出す。
@@ -144,11 +161,18 @@ export function FileLinkPreview({ fileId, onClose }: { fileId: string; onClose: 
                 if (file.externalLinked) { opened({ opened: openGoogleFile(file) }); return; }
                 googleLinkGate.guard(() => {
                   // 紐づけたGoogleアカウントに権限が無ければ、付けてから開く（FileBoxPage の handleOpenGoogle と同じ）
-                  void openGoogleFileEnsuringAccess(file, googleLinkGate.linked).then(opened);
+                  if (googleOpeningRef.current) return;
+                  googleOpeningRef.current = true;
+                  setGoogleOpening(true);
+                  void openGoogleFileEnsuringAccess(file, googleLinkGate.linked).then(opened).finally(() => {
+                    googleOpeningRef.current = false;
+                    setGoogleOpening(false);
+                  });
                 });
               }}
+              disabled={googleOpening}
               style={{ padding: "8px 16px", background: "#059669", border: "none", borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: "pointer", color: "#fff", display: "flex", alignItems: "center", gap: 6 }}>
-              <ExternalLink style={{ width: 12, height: 12 }} />Googleドライブで開く
+              {googleOpening ? <BtnSpinner size={12} inFlex /> : <ExternalLink style={{ width: 12, height: 12 }} />}Googleドライブで開く
             </button>
           </div>
           {/* カードの中に置く。カードがクリックの伝播を止めているので、確認の操作で背景の「閉じる」が走らない */}

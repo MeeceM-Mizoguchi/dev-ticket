@@ -3,6 +3,7 @@ import { Image as ImageIcon, X, Copy, CheckCheck } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { PlanTooltip } from "./PlanTooltip";
 import { ImageLightbox, useImageLightbox } from "./ImageLightbox";
+import { UploadingNote } from "./PageLoader";
 
 interface Props {
   images: string[];
@@ -17,6 +18,8 @@ export function ImageAttachments({ images, onImagesChange, uploadPathPrefix, rea
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const { lightbox, openLightbox, closeLightbox, setLightboxIndex } = useImageLightbox();
   const imagesRef = useRef<string[]>(images);
+  /** アップロードしている数。置く場所に「アップロードしています」を出す（KAIZEN202612-069） */
+  const [uploading, setUploading] = useState(0);
   imagesRef.current = images;
 
   const uploadImage = useCallback(async (file: Blob): Promise<string> => {
@@ -31,15 +34,19 @@ export function ImageAttachments({ images, onImagesChange, uploadPathPrefix, rea
   }, [uploadPathPrefix]);
 
   const addImages = useCallback(async (files: FileList | File[]) => {
-    for (const f of Array.from(files)) {
-      if (!f.type.startsWith("image/")) continue;
+    const list = Array.from(files).filter(f => f.type.startsWith("image/"));
+    let left = list.length;
+    setUploading(n => n + left);
+    for (const f of list) {
       if (maxImages !== null && maxImages !== undefined && imagesRef.current.length >= maxImages) break;
-      const url = await uploadImage(f);
+      const url = await uploadImage(f).catch(() => "").finally(() => { left--; setUploading(n => n - 1); });
       if (!url) continue;
       const next = [...imagesRef.current, url];
       imagesRef.current = next;
       onImagesChange(next);
     }
+    // 上限で途中でやめたときの残り
+    if (left > 0) setUploading(n => n - left);
   }, [uploadImage, onImagesChange, maxImages]);
 
   const removeImage = useCallback((idx: number) => {
@@ -116,6 +123,7 @@ export function ImageAttachments({ images, onImagesChange, uploadPathPrefix, rea
             </label>
           );
         })()}
+        {uploading > 0 && <div style={{ marginTop: 6 }}><UploadingNote count={uploading} /></div>}
         {images.length > 0 && (
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
             {images.map((img, i) => (

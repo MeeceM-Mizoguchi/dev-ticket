@@ -66,6 +66,8 @@ export function MemberSlackSetting({ orgId }: MemberSlackSettingProps) {
   const [members, setMembers] = useState<MemberRow[]>([]);
   const [loading, setLoading] = useState(true);
   const savingIds = useRef(new Set<string>());
+  /** ［解除］を押して待っている人。押したボタンにぐるぐるを出す（KAIZEN202612-069） */
+  const [clearingId, setClearingId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isSupabaseEnabled) { setLoading(false); return; }
@@ -118,12 +120,16 @@ export function MemberSlackSetting({ orgId }: MemberSlackSettingProps) {
   };
 
   const handleClear = async (memberId: string) => {
-    if (!isSupabaseEnabled) return;
+    if (!isSupabaseEnabled || savingIds.current.has(memberId)) return;
+    savingIds.current.add(memberId); // BUG-05 連打で二重に送らない
+    setClearingId(memberId);
     const { error, count } = await supabase!
       .from("profiles")
       .update({ slack_member_id: null })
       .eq("id", memberId)
-      .select("id", { count: "exact", head: true });
+      .select("id", { count: "exact", head: true })
+      .then(r => r, e => ({ error: e as { message?: string }, count: null }))
+      .finally(() => { savingIds.current.delete(memberId); setClearingId(null); });
     if (error || count === 0) {
       console.error("[MemberSlackSetting] 解除失敗:", error?.message ?? "0 rows updated (RLS?)");
       alert("解除に失敗しました。Supabase の RLS ポリシーを確認してください（add_admin_slack_update.sql を適用済みか確認）。");
@@ -228,11 +234,12 @@ export function MemberSlackSetting({ orgId }: MemberSlackSettingProps) {
                     {isLinked && !isDirty && (
                       <button
                         onClick={() => handleClear(member.id)}
-                        style={{ padding: "7px 10px", fontSize: 12, fontWeight: 500, borderRadius: 8, border: "1px solid rgba(220,38,38,0.2)", background: "transparent", color: "#DC2626", cursor: "pointer", transition: "background 0.15s", flexShrink: 0 }}
+                        disabled={clearingId === member.id} aria-busy={clearingId === member.id || undefined}
+                        style={{ padding: "7px 10px", fontSize: 12, fontWeight: 500, borderRadius: 8, border: "1px solid rgba(220,38,38,0.2)", background: "transparent", color: "#DC2626", cursor: clearingId === member.id ? "progress" : "pointer", transition: "background 0.15s", flexShrink: 0, display: "inline-flex", alignItems: "center" }}
                         onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#FEF2F2"; }}
                         onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}
                       >
-                        解除
+                        解除{clearingId === member.id && <BtnSpinner />}
                       </button>
                     )}
                   </div>

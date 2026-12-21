@@ -18,6 +18,8 @@
 //   （人が手で進めたチケットは、クローズしたときに DB のトリガーが一律で付ける。値が入っていればトリガーは変えない）
 // 親のブランチ（dev・stg・main・production）が2本以上あるリポジトリでは、「ブランチ作成」の下で
 //   入れ先と開発ブランチを選ぶ（ENHA2-061-3。欄と読み込みは components/branches/useFlowTarget.tsx）
+// モーダルの枠から開いたときは、左に選ぶもの・右にステータスの進み方と APIキー・フッターに手順をコピーの2列で出す（KAIZEN202612-065）。
+//   API連携のタブの中（ApiIntegrationDialog）では、今までどおり1列で出す
 // 依存関係と手順書の中身は src/app/lib/apiImplementPrompt.ts が持つ。
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -41,7 +43,8 @@ import {
   bulkStatusPlan, buildBulkImplementPrompt, FINAL_STATUSES, finalStatusLockedReason, setFinalStatus, setNotProd,
   type ImplementSelection, type ImplementStep, type BulkImplementTicket, type FinalStatus,
 } from "@/app/lib/apiImplementPrompt";
-import { AiSqlOption, useAiSql } from "@/app/components/branches/AiSqlOption";
+import { AiSqlOption, aiSqlHeightKey, useAiSql } from "@/app/components/branches/AiSqlOption";
+import { LoadingField, knownFieldHeight } from "@/app/components/branches/parts";
 import { FlowFinalNote, FlowMergeNote, FlowTargetField, useFlowTarget } from "@/app/components/branches/useFlowTarget";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
@@ -51,6 +54,15 @@ const PURPLE = "#7C3AED";
 /** この画面から発行するキーの名前と期限。権限は「すべて」固定（読み取り・ステータス更新・PRの紐づけに要る） */
 const QUICK_KEY_NAME = "AIで実装用";
 const QUICK_KEY_DAYS = 90;
+
+/** 幅の狭い画面では、2列をやめて1列に並べ、本文全体をスクロールする（KAIZEN202612-065） */
+const SPLIT_CSS = `@media (max-width: 760px) {
+  .aiimpl-split { flex-direction: column !important; overflow-y: auto; }
+  .aiimpl-split > .aiimpl-col { flex: none !important; overflow: visible !important; }
+  .aiimpl-split > .aiimpl-right { border-left: none !important; border-top: 1px solid rgba(26,23,20,0.07); }
+  .aiimpl-fill { flex: none !important; }
+  .aiimpl-prompt { flex: none !important; max-height: 280px; }
+}`;
 
 /**
  * 手順をコピーしたチケット（親だけ）に、クローズ後に動作確認するかを保存する（KAIZEN202612-017）。
@@ -87,6 +99,8 @@ export interface AiImplementPanelProps {
   onKeyIssued?: (row: ApiKeyRow) => void;
   /** 最初に選んでおくリポジトリと入れ先（ブランチ管理からドラッグして開いたとき）。渡すと「ブランチ作成」まで選んだ状態で開く */
   initialTarget?: { repo: string; target: string };
+  /** モーダルの枠（AiImplementDialog）から開いたとき。左右2列とフッターで出す（KAIZEN202612-065） */
+  split?: { onClose: () => void };
 }
 
 /**
@@ -94,7 +108,7 @@ export interface AiImplementPanelProps {
  * マージの確認だけは body 直下へ出す。枠が transform を持つため、中に fixed で置くと枠に引きずられる。
  */
 export function AiImplementPanel({
-  ticket, childCount = 0, tickets, projectId, projectName, zIndexBase = 310, keysRevision = 0, onKeyIssued, initialTarget,
+  ticket, childCount = 0, tickets, projectId, projectName, zIndexBase = 310, keysRevision = 0, onKeyIssued, initialTarget, split,
 }: AiImplementPanelProps) {
   const bulk = tickets && tickets.length > 0 ? tickets : null;
   const { userRole } = useAuth();
@@ -425,9 +439,19 @@ export function AiImplementPanel({
 
   const sectionTitle: React.CSSProperties = { fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 };
 
-  return (
-    <>
-      <div style={{ display: "flex", flexDirection: "column", gap: 17 }}>
+  /** 手順をコピーするボタン（モーダルではフッター、API連携のタブでは本文のいちばん下に置く。KAIZEN202612-065） */
+  const copyButton = (
+      <button type="button" onClick={() => void handleCopy()} disabled={!!blockedReason || reserving}
+        style={{
+          display: "inline-flex", alignItems: "center", gap: 6, padding: "10px 18px",
+          fontSize: 12.5, fontWeight: 700, color: "#FFFFFF", background: GREEN, border: "none", borderRadius: 9,
+          cursor: blockedReason ? "not-allowed" : "pointer", opacity: blockedReason ? 0.45 : 1, whiteSpace: "nowrap",
+        }}>
+        <Copy style={{ width: 13, height: 13 }} />
+        {keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"}{reserving && <BtnSpinner inFlex />}
+      </button>
+  );
+  const intro = <>
         <p style={{ fontSize: 12.5, color: "#4B4640", lineHeight: 1.8 }}>
           どこまでやるかを選んで手順をコピーし、AIに貼り付けてください。
           {bulk
@@ -435,7 +459,8 @@ export function AiImplementPanel({
             : <>チケットの本文・画像・コメント{target.childCount > 0 ? <>・<strong>子チケット {target.childCount} 件</strong></> : ""}は、AIが自分で読み取ります。</>}
           <strong>コピーして貼り直す必要はありません。</strong>
         </p>
-
+      </>;
+  const ticketList = <>
         {/* 実装するチケット（複数選んだときだけ）。この順に実装させる */}
         {bulk && (
           <div>
@@ -454,7 +479,8 @@ export function AiImplementPanel({
             </div>
           </div>
         )}
-
+      </>;
+  const repoSection = <>
         {/*
           反映するリポジトリ（KAIZEN202612-013）。最初はメイン。
           登録が1本だけのときも欄は出し、その1本を選んだ状態で変えられない（RepoSelect が非活性にする）。
@@ -472,7 +498,8 @@ export function AiImplementPanel({
             </p>
           </div>
         )}
-
+      </>;
+  const stepsSection = <>
         {/* どこまでやるか */}
         <div>
           <p style={sectionTitle}>どこまでやりますか（選んだものだけを実行します）</p>
@@ -528,6 +555,12 @@ export function AiImplementPanel({
                     <AiSqlOption s={aiSql} />
                   </div>
                 )}
+                {/* 入れ先を読み込んでいる間は、前にこのリポジトリで SQL の欄が出ていたら、その高さで場所を取る（KAIZEN202612-065） */}
+                {s.id === "merge" && checked && !(aiSql.loading || aiSql.error || aiSql.plan) && branchTarget.loading && repo && knownFieldHeight(aiSqlHeightKey(repo)) && (
+                  <div style={{ padding: "0 14px 12px 41px", background: "#F0FDF4" }}>
+                    <LoadingField label="SQL の実行先を調べています" height={knownFieldHeight(aiSqlHeightKey(repo))!} />
+                  </div>
+                )}
                 {/* 最後に進めるステータス。label の中に置くと、選ぶたびにチェックが切り替わりうるので外に出す */}
                 {s.id === "status" && checked && canChooseFinal && (
                   <div style={{ padding: "0 14px 12px 41px", background: "#F0FDF4" }}>
@@ -554,7 +587,8 @@ export function AiImplementPanel({
             })}
           </div>
         </div>
-
+      </>;
+  const operationCheckSection = <>
         {/* クローズ後に動作確認する（KAIZEN202612-017）。子チケットだけのときは、クローズにならないので出さない */}
         {parentWbsList.length > 0 && (
           <label data-operation-check-option="" style={{
@@ -572,7 +606,8 @@ export function AiImplementPanel({
             </div>
           </label>
         )}
-
+      </>;
+  const statusPlanSection = <>
         {/* ステータスがどこまで進むか。選んだ範囲で変わるので、コピーの前に見せる */}
         {selection.status && (
           <div style={{ padding: "12px 14px", background: "#F5F3FF", border: `1px solid ${PURPLE}22`, borderRadius: 10 }}>
@@ -585,30 +620,15 @@ export function AiImplementPanel({
             </p>
           </div>
         )}
-
+      </>;
+  const keySection = <>
         {/* 使用するキー */}
         <div>
           <p style={sectionTitle}>使用するAPIキー</p>
           {renderKeySection()}
         </div>
-
-        {/* コピー */}
-        <div>
-          <button type="button" onClick={() => void handleCopy()} disabled={!!blockedReason || reserving}
-            style={{
-              display: "inline-flex", alignItems: "center", gap: 6, padding: "10px 18px",
-              fontSize: 12.5, fontWeight: 700, color: "#FFFFFF", background: GREEN, border: "none", borderRadius: 9,
-              cursor: blockedReason ? "not-allowed" : "pointer", opacity: blockedReason ? 0.45 : 1, whiteSpace: "nowrap",
-            }}>
-            <Copy style={{ width: 13, height: 13 }} />
-            {keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"}{reserving && <BtnSpinner inFlex />}
-          </button>
-          {reserveError && <p style={{ fontSize: 11.5, color: "#DC2626", marginTop: 7, lineHeight: 1.7 }}>{reserveError}</p>}
-          {blockedReason && !keyProblem && (
-            <p style={{ fontSize: 11, color: "#9E9690", marginTop: 7, lineHeight: 1.7 }}>{blockedReason}</p>
-          )}
-        </div>
-
+      </>;
+  const pasteSection = <>
         {/* 貼り付け先 */}
         <div style={{ padding: "12px 14px", background: "#F0FDF4", border: `1px solid ${GREEN}22`, borderRadius: 10 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
@@ -622,7 +642,20 @@ export function AiImplementPanel({
             ブラウザ版のAI（Claude.ai・ChatGPT など）では動きません。
           </p>
         </div>
-
+      </>;
+  const promptText = revealedKey ? prompt.split(revealedKey).join(`${maskedKey(selectedKey?.keyPrefix ?? "")}（コピー時は実際のキーが入ります）`) : prompt;
+  const promptSection = split ? (
+        // 2列のときは、右の列の残りの高さいっぱいに手順の中身を出し、列の下に空きを残さない（KAIZEN202612-065）
+        <div className="aiimpl-fill" data-aiimpl-prompt="" style={{ flex: "1 1 0", minHeight: 180, display: "flex", flexDirection: "column" }}>
+          <p style={sectionTitle}>手順の中身</p>
+          <pre className="aiimpl-prompt" style={{
+            flex: "1 1 0", minHeight: 0, padding: "12px 14px", overflow: "auto",
+            background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
+            fontSize: 10.5, lineHeight: 1.65, fontFamily: "var(--font-mono)",
+            color: "#4B4640", whiteSpace: "pre-wrap", wordBreak: "break-word",
+          }}>{promptText}</pre>
+        </div>
+      ) : <>
         <div>
           <button type="button" onClick={() => setPromptOpen(v => !v)}
             style={{ display: "flex", alignItems: "center", gap: 5, background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, fontWeight: 600, color: GREEN }}>
@@ -635,10 +668,11 @@ export function AiImplementPanel({
               background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
               fontSize: 10.5, lineHeight: 1.65, fontFamily: "var(--font-mono)",
               color: "#4B4640", whiteSpace: "pre-wrap", wordBreak: "break-word",
-            }}>{revealedKey ? prompt.split(revealedKey).join(`${maskedKey(selectedKey?.keyPrefix ?? "")}（コピー時は実際のキーが入ります）`) : prompt}</pre>
+            }}>{promptText}</pre>
           )}
         </div>
-
+      </>;
+  const manualSection = <>
         {manualCopyText && (
           <div>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 7 }}>
@@ -666,10 +700,8 @@ export function AiImplementPanel({
             />
           </div>
         )}
-      </div>
-
-      {/* マージの確認 */}
-      {mergeConfirm && createPortal(
+      </>;
+  const mergeConfirmDialog = mergeConfirm && createPortal(
         <>
           <div onClick={() => setMergeConfirm(false)} style={{ position: "fixed", inset: 0, zIndex: zIndexBase + 10, background: "rgba(10,14,12,0.35)" }} />
           <div style={{
@@ -701,7 +733,51 @@ export function AiImplementPanel({
           </div>
         </>,
         document.body,
-      )}
+  );
+
+  // モーダル（AiImplementDialog）から開いたとき：左に選ぶもの、右に結果（ステータスの進み方・APIキー）、フッターに手順をコピー（KAIZEN202612-065）。
+  // 左の列だけがスクロールし、右の列とフッターは動かない。幅の狭い画面では1列に並べる（SPLIT_CSS）
+  if (split) {
+    return (
+      <>
+        <style>{SPLIT_CSS}</style>
+        <div className="aiimpl-split" data-aiimpl-split="" style={{ display: "flex", flex: "1 1 auto", minHeight: 0 }}>
+          <div className="aiimpl-col" data-aiimpl-left="" style={{ flex: "1.45 1 0", minWidth: 0, overflowY: "auto", padding: "18px 22px 20px 24px", display: "flex", flexDirection: "column", gap: 17 }}>
+            {intro}{ticketList}{repoSection}{stepsSection}{operationCheckSection}
+          </div>
+          <div className="aiimpl-col aiimpl-right" data-aiimpl-right="" style={{ flex: "1 1 0", minWidth: 0, overflowY: "auto", padding: "18px 24px 20px 22px", borderLeft: "1px solid rgba(26,23,20,0.07)", display: "flex", flexDirection: "column", gap: 17 }}>
+            {statusPlanSection}{keySection}{pasteSection}{promptSection}{manualSection}
+          </div>
+        </div>
+        <div data-aiimpl-footer="" style={{ padding: "12px 24px", borderTop: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10, flexWrap: "wrap", flexShrink: 0 }}>
+          {(reserveError || blockedReason) && (
+            <p data-copy-blocked="" role="status" style={{ flex: "1 1 240px", minWidth: 0, fontSize: 11, lineHeight: 1.6, color: reserveError || keyProblem ? "#DC2626" : "#9E9690" }}>{reserveError ?? blockedReason}</p>
+          )}
+          <button type="button" onClick={split.onClose}
+            style={{ padding: "9px 16px", fontSize: 12.5, fontWeight: 700, color: "#6B6458", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 9, cursor: "pointer" }}>
+            閉じる
+          </button>
+          {copyButton}
+        </div>
+        {mergeConfirmDialog}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <div style={{ display: "flex", flexDirection: "column", gap: 17 }}>
+        {intro}{ticketList}{repoSection}{stepsSection}{operationCheckSection}{statusPlanSection}{keySection}
+        <div>
+          {copyButton}
+          {reserveError && <p style={{ fontSize: 11.5, color: "#DC2626", marginTop: 7, lineHeight: 1.7 }}>{reserveError}</p>}
+          {blockedReason && !keyProblem && (
+            <p style={{ fontSize: 11, color: "#9E9690", marginTop: 7, lineHeight: 1.7 }}>{blockedReason}</p>
+          )}
+        </div>
+        {pasteSection}{promptSection}{manualSection}
+      </div>
+      {mergeConfirmDialog}
     </>
   );
 }
@@ -722,7 +798,7 @@ export function AiImplementDialog({
 
       <div style={{
         position: "fixed", top: "5vh", left: "50%", transform: "translateX(-50%)",
-        width: "min(94vw, 620px)", maxHeight: "90vh",
+        width: "min(96vw, 1040px)", maxHeight: "90vh",
         background: "#FAFAF8", zIndex: zIndexBase + 1, borderRadius: 16,
         boxShadow: "0 24px 80px rgba(0,0,0,0.22)",
         display: "flex", flexDirection: "column", overflow: "hidden",
@@ -746,18 +822,8 @@ export function AiImplementDialog({
             style={{ width: 28, height: 28, borderRadius: 8, border: "1px solid rgba(26,23,20,0.10)", background: "#FFFFFF", cursor: "pointer", color: "#9E9690", flexShrink: 0, fontSize: 15, lineHeight: 1 }}>×</button>
         </div>
 
-        {/* 本文 */}
-        <div style={{ padding: "18px 24px 20px", overflowY: "auto", flex: 1 }}>
-          <AiImplementPanel {...panel} zIndexBase={zIndexBase} />
-        </div>
-
-        {/* フッター */}
-        <div style={{ padding: "13px 24px", borderTop: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", display: "flex", justifyContent: "flex-end", flexShrink: 0 }}>
-          <button type="button" onClick={onClose}
-            style={{ padding: "9px 16px", fontSize: 12.5, fontWeight: 700, color: "#6B6458", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 9, cursor: "pointer" }}>
-            閉じる
-          </button>
-        </div>
+        {/* 本文（左右2列）とフッター（閉じる・手順をコピー）は、本体が出す（KAIZEN202612-065） */}
+        <AiImplementPanel {...panel} zIndexBase={zIndexBase} split={{ onClose }} />
       </div>
     </>
   );

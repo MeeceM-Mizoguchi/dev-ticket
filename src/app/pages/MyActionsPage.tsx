@@ -1369,8 +1369,12 @@ export function MyActionsPage() {
   ];
 
   // ─── メモのチケット詳細をパネルで開く ────────────────────
+  // KAIZEN202612-069 メモの窓は押すとすぐ閉じるので、チケットを読み終わるまで画面の中央に「チケットを開いています」を出す。
+  // 読んでいる間にもう一度押しても、二重に読まない（BUG-05）
+  const panelLoadingRef = useRef(false);
   const handleMemoOpen = async (memo: ActionMemo) => {
-    if (!memo.ticketId || !isSupabaseEnabled) return;
+    if (!memo.ticketId || !isSupabaseEnabled || panelLoadingRef.current) return;
+    panelLoadingRef.current = true;
     setPanelLoading(true);
     try {
       const { data: ticketData } = await supabase!
@@ -1401,24 +1405,32 @@ export function MyActionsPage() {
         projectSlug,
       });
     } finally {
+      panelLoadingRef.current = false;
       setPanelLoading(false);
     }
   };
 
   // content内の#WBSクリック → 同プロジェクトのチケットを検索して開く
   const handleNavigateWbs = async (wbs: string, memo: ActionMemo) => {
-    if (!isSupabaseEnabled) return;
-    const { data } = await supabase!
-      .from("sprint_tickets").select("*").eq("wbs", wbs).single();
-    if (!data) return;
-    const sprintId: string = data.sprint_id ?? "";
-    let projectId = "";
-    let projectSlug = memo.projectSlug;
-    if (sprintId) {
-      const { data: sd } = await supabase!.from("sprints").select("project_id").eq("id", sprintId).single();
-      if (sd) projectId = sd.project_id ?? "";
+    if (!isSupabaseEnabled || panelLoadingRef.current) return;
+    panelLoadingRef.current = true;
+    setPanelLoading(true);
+    try {
+      const { data } = await supabase!
+        .from("sprint_tickets").select("*").eq("wbs", wbs).single();
+      if (!data) return;
+      const sprintId: string = data.sprint_id ?? "";
+      let projectId = "";
+      let projectSlug = memo.projectSlug;
+      if (sprintId) {
+        const { data: sd } = await supabase!.from("sprints").select("project_id").eq("id", sprintId).single();
+        if (sd) projectId = sd.project_id ?? "";
+      }
+      setMemoPanel({ ticket: mapSprintTicket(data), projectId, sprintId, projectSlug });
+    } finally {
+      panelLoadingRef.current = false;
+      setPanelLoading(false);
     }
-    setMemoPanel({ ticket: mapSprintTicket(data), projectId, sprintId, projectSlug });
   };
 
   const handleToggleDone = async (memo: ActionMemo) => {
@@ -1667,6 +1679,12 @@ export function MyActionsPage() {
       )}
 
       {/* ─── 通知タブのチケット詳細パネル ─── */}
+      {panelLoading && (
+        <div data-memo-ticket-opening="" role="status"
+          style={{ position: "fixed", top: "50%", left: "50%", transform: "translate(-50%, -50%)", zIndex: 900, padding: "12px 20px", background: "#FFFFFF", borderRadius: 12, boxShadow: "0 8px 30px rgba(0,0,0,0.18)", border: "1px solid rgba(26,23,20,0.08)", fontSize: 13, color: "#6B6458" }}>
+          <InlineLoading label="チケットを開いています" />
+        </div>
+      )}
       {memoPanel && (
         <TicketDetailPanel
           ticket={memoPanel.ticket}

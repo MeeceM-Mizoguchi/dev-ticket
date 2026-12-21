@@ -25,6 +25,18 @@ export function BtnSpinner({ size = 13, inFlex = false }: { size?: number; inFle
   );
 }
 
+/**
+ * 画像・ファイルをアップロードしている間、置く場所に出す（KAIZEN202612-069）。
+ * count … アップロードしている数。2件以上のときだけ数を出す
+ */
+export function UploadingNote({ count = 1 }: { count?: number }) {
+  return (
+    <span data-uploading={count} style={{ display: "inline-flex", fontSize: 12, color: "#6B6458" }}>
+      <InlineLoading label={`アップロードしています${count > 1 ? `（${count}件）` : ""}`} size={12} />
+    </span>
+  );
+}
+
 /** 画面や欄の中の読み込み中。ぐるぐる＋文字。大きさと色は、置いた所の文字に合わせる */
 export function InlineLoading({ label = "読み込み中", size = 13 }: { label?: string; size?: number }) {
   return (

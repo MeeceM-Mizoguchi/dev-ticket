@@ -8,11 +8,14 @@ import { ProjectActualHours } from "@/app/components/projects/ProjectActualHours
 import { usePlan } from "@/app/contexts/PlanContext";
 import { PlanTooltip } from "@/app/components/shared/PlanTooltip";
 import { formatArchivedDate } from "@/app/lib/projectArchive";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 
 export function ProjectCard({
   project, onNavigate, onOpenNewTab, onEdit, onDelete, onArchive, onUnarchive, onCategorySettings, onDownload, onEditTags, onEnvMemo, onTimeline,
-  highlight = false,
+  highlight = false, busyLabel = null,
 }: {
+  /** KAIZEN202612-069 メニューから選んだ操作（アーカイブから戻す・CSV）を待っている間の文言。「…」のボタンの横にぐるぐると出す */
+  busyLabel?: string | null;
   project: Project;
   onNavigate: () => void;
   /** 作成直後などに強調表示する。画面外なら自動でスクロールして見せる */
@@ -121,6 +124,9 @@ export function ProjectCard({
             </p>
           </div>
 
+          {busyLabel && (
+            <span data-project-busy="" style={{ alignSelf: "center", fontSize: 11, color: "#6B6458", flexShrink: 0, whiteSpace: "nowrap" }}><InlineLoading label={busyLabel} size={11} /></span>
+          )}
           {/* Three-dot menu */}
           <div ref={menuRef} style={{ position: "relative", flexShrink: 0 }} onClick={e => e.stopPropagation()}>
             <button onClick={() => setMenuOpen(o => !o)}

@@ -47,7 +47,7 @@ import { outlineFromMarkdown, flattenOutline, resolveSection, type OutlineNode }
 import { submitOnModEnter } from "@/app/lib/submitKey";
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
-import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 const PHASE_LABEL: Record<KnowledgeImportProgress["phase"], string> = {
   reading: "読み込み中", chunking: "分割中", saving: "保存中",
@@ -402,10 +402,14 @@ export function KnowledgePage() {
     return onModelDownload((_f, p) => setModelProgress(p));
   }, []);
 
+  // KAIZEN202612-069 開こうとしている資料の ID。読み終わるまで前の資料や「資料を選んでください」を出さず、ぐるぐるを出す
+  const [openingDocId, setOpeningDocId] = useState<string | null>(null);
+
   // URL の :docId に対応する資料を開く
   useEffect(() => {
-    if (!routeDocId) { setOpenDoc(null); return; }
+    if (!routeDocId) { setOpenDoc(null); setOpeningDocId(null); return; }
     let alive = true;
+    setOpeningDocId(routeDocId);
     void (async () => {
       try {
         const d = await getDocument(routeDocId);
@@ -417,6 +421,8 @@ export function KnowledgePage() {
         if (!alive) return;
         if (isSetupMissingError(e)) setSetupRequired(true);
         else toast(e instanceof Error ? e.message : "資料を開けませんでした", "error");
+      } finally {
+        if (alive) setOpeningDocId(null);
       }
     })();
     return () => { alive = false; };
@@ -752,6 +758,10 @@ export function KnowledgePage() {
     }
   }, [outline, selectNodeAt]);
 
+  /** KAIZEN202612-069 資料を移している先のフォルダ（未分類は UNFILED） */
+  const [movingTo, setMovingTo] = useState<string | null>(null);
+  const movingRef = useRef(false);
+
   const submitFolderName = async (name: string) => {
     if (!project || !folderDialog) return;
     if (folderDialog.mode === "create") {
@@ -772,8 +782,16 @@ export function KnowledgePage() {
 
     const movingId = e.dataTransfer.getData("text/kn-doc");
     if (movingId) {
+      // KAIZEN202612-069 移している間、落とした先のフォルダにぐるぐるを出し、二重に動かさない（BUG-05）
+      if (movingRef.current) return;
+      movingRef.current = true;
+      setMovingTo(folderId ?? UNFILED);
       try { await moveDocument(movingId, folderId); await load(); }
       catch (err) { toast(err instanceof Error ? err.message : "移動できませんでした", "error"); }
+      finally {
+        movingRef.current = false;
+        setMovingTo(null);
+      }
       return;
     }
     const files = Array.from(e.dataTransfer?.files ?? []);
@@ -1138,6 +1156,9 @@ export function KnowledgePage() {
                           </>
                         )}
                       </div>
+                      {movingTo === f.id && (
+                        <div data-kn-moving="" style={{ fontSize: 11, color: "#6B6458", padding: "3px 8px 6px 22px" }}><InlineLoading label="移しています" size={11} /></div>
+                      )}
                       {!collapsed && fdocs.map(renderDocRow)}
                       {!collapsed && fdocs.length === 0 && (
                         <div style={{ fontSize: 10.5, color: "#C4BDB6", padding: "3px 8px 6px 22px" }}>ここに資料をドロップ</div>
@@ -1153,6 +1174,9 @@ export function KnowledgePage() {
                   onDrop={e => void handleDropOnFolder(e, null)}
                   style={{ marginTop: 4, borderRadius: 8, outline: dragOverFolder === UNFILED ? "2px dashed #059669" : "none", outlineOffset: -2 }}
                 >
+                  {movingTo === UNFILED && (
+                    <div data-kn-moving="" style={{ fontSize: 11, color: "#6B6458", padding: "3px 8px 6px 8px" }}><InlineLoading label="移しています" size={11} /></div>
+                  )}
                   {(docsByFolder.get(UNFILED) ?? []).length > 0 && (
                     <div style={{ display: "flex", alignItems: "center", gap: 5, padding: "6px 8px" }}>
                       <input
@@ -1322,7 +1346,12 @@ export function KnowledgePage() {
                   </button>
                 ))}
               </>
-            ) : loading ? null : !openDoc ? (
+            ) : loading || (openingDocId !== null && openDoc?.id !== openingDocId) ? (
+              // KAIZEN202612-069 開いたときの読み込み・資料を押したあとは、読み終わるまで前の資料や「資料を選んでください」を出さない
+              <div data-kn-opening="" style={{ height: "100%", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12.5, color: "#6B6458" }}>
+                <InlineLoading label={loading ? "読み込んでいます" : "資料を開いています"} />
+              </div>
+            ) : !openDoc ? (
               <div style={{ height: "100%", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: "#A09790" }}>
                 <BookOpen style={{ width: 26, height: 26, marginBottom: 12 }} />
                 <div style={{ fontSize: 14, fontWeight: 700, color: "#1A1714", marginBottom: 6 }}>資料を選んでください</div>

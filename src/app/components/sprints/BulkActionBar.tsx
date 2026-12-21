@@ -9,6 +9,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Trash2, ArrowRightLeft, Sparkles, Link2, Download, X, Bot, GitPullRequest, Check, ClipboardList } from "lucide-react";
 import { TICKET_EXPORT_LABEL, type TicketExportFormat } from "@/app/lib/ticketExport";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const EXPORT_FORMATS: TicketExportFormat[] = ["csv", "docx", "md"];
 
@@ -20,7 +21,7 @@ const EXPORT_FORMATS: TicketExportFormat[] = ["csv", "docx", "md"];
 export const BULK_ACTION_BAR_CLEARANCE = 96;
 
 export function BulkActionBar({
-  count, onDelete, onMove, onMoveToBacklog, onAssign, onCopyLinks, onCopyPrLinks, onPrWaive, onAiImplement, onExport, exportEnabled = true, onClear, disabled,
+  count, onDelete, onMove, onMoveToBacklog, onAssign, onCopyLinks, onCopyPrLinks, onPrWaive, onAiImplement, onExport, exportEnabled = true, onClear, disabled, working = null,
 }: {
   count: number;
   onDelete: () => void;
@@ -41,6 +42,8 @@ export function BulkActionBar({
   exportEnabled?: boolean;
   onClear: () => void;
   disabled?: boolean;
+  /** 押して待っている操作。そのボタンにぐるぐるを出し、そのボタンだけは薄くしない（KAIZEN202612-069） */
+  working?: "copyPrs" | "waive" | "export" | null;
 }) {
   const [exportOpen, setExportOpen] = useState(false);
   const exportRef = useRef<HTMLDivElement>(null);
@@ -79,6 +82,7 @@ export function BulkActionBar({
     cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.6 : 1,
     transition: "all 0.15s",
   } as const;
+  const busyStyle = { opacity: 1, cursor: "progress" } as const;
 
   // width:max-content が要点。left:50% で置いた fixed 要素の shrink-to-fit 幅は
   // 「画面右半分」しか取れず、収まらないと min-content（＝各ボタンが折り返した幅）まで
@@ -125,10 +129,11 @@ export function BulkActionBar({
       {onCopyPrLinks && (
         <button type="button" disabled={disabled} onClick={onCopyPrLinks}
           title="選んだチケットに紐づくプルリクエストのリンクをまとめてコピー"
-          style={{ ...btnBase, background: "rgba(255,255,255,0.10)", color: "#F3F4F6", border: "1px solid rgba(255,255,255,0.16)" }}
+          aria-busy={working === "copyPrs" || undefined}
+          style={{ ...btnBase, background: "rgba(255,255,255,0.10)", color: "#F3F4F6", border: "1px solid rgba(255,255,255,0.16)", ...(working === "copyPrs" ? busyStyle : {}) }}
           onMouseEnter={e => { if (!disabled) (e.currentTarget as HTMLElement).style.background = "rgba(255,255,255,0.18)"; }}
           onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "rgba(255,255,255,0.10)"; }}>
-          <GitPullRequest style={{ width: 14, height: 14 }} />PRのリンクをコピー
+          <GitPullRequest style={{ width: 14, height: 14 }} />PRのリンクをコピー{working === "copyPrs" && <BtnSpinner size={13} inFlex />}
         </button>
       )}
 
@@ -136,11 +141,11 @@ export function BulkActionBar({
         <div ref={waiveRef} style={{ position: "relative", flexShrink: 0 }}>
           <button type="button" disabled={disabled}
             title="選んだチケットの「プルリクエスト不要」を付け外しする"
-            onClick={() => setWaiveOpen(o => !o)}
-            style={{ ...btnBase, background: "rgba(255,255,255,0.10)", color: "#F3F4F6", border: "1px solid rgba(255,255,255,0.16)" }}
+            onClick={() => setWaiveOpen(o => !o)} aria-busy={working === "waive" || undefined}
+            style={{ ...btnBase, background: "rgba(255,255,255,0.10)", color: "#F3F4F6", border: "1px solid rgba(255,255,255,0.16)", ...(working === "waive" ? busyStyle : {}) }}
             onMouseEnter={e => { if (!disabled) (e.currentTarget as HTMLElement).style.background = "rgba(255,255,255,0.18)"; }}
             onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "rgba(255,255,255,0.10)"; }}>
-            <GitPullRequest style={{ width: 14, height: 14 }} />PR不要
+            <GitPullRequest style={{ width: 14, height: 14 }} />PR不要{working === "waive" && <BtnSpinner size={13} inFlex />}
           </button>
           {waiveOpen && !disabled && (
             <div style={{ position: "absolute", bottom: "calc(100% + 8px)", left: "50%", transform: "translateX(-50%)", minWidth: 168, padding: 5, background: "#241F1B", border: "1px solid rgba(255,255,255,0.14)", borderRadius: 10, boxShadow: "0 10px 30px rgba(0,0,0,0.35)", display: "flex", flexDirection: "column", gap: 2 }}>
@@ -175,11 +180,11 @@ export function BulkActionBar({
         <div ref={exportRef} style={{ position: "relative", flexShrink: 0 }}>
           <button type="button" disabled={disabled || !exportEnabled}
             title={exportEnabled ? undefined : "現在のプランではご利用できません"}
-            onClick={() => setExportOpen(o => !o)}
-            style={{ ...btnBase, background: "rgba(255,255,255,0.10)", color: "#F3F4F6", border: "1px solid rgba(255,255,255,0.16)", cursor: (disabled || !exportEnabled) ? "not-allowed" : "pointer", opacity: (disabled || !exportEnabled) ? 0.6 : 1 }}
+            onClick={() => setExportOpen(o => !o)} aria-busy={working === "export" || undefined}
+            style={{ ...btnBase, background: "rgba(255,255,255,0.10)", color: "#F3F4F6", border: "1px solid rgba(255,255,255,0.16)", cursor: (disabled || !exportEnabled) ? "not-allowed" : "pointer", opacity: (disabled || !exportEnabled) ? 0.6 : 1, ...(working === "export" ? busyStyle : {}) }}
             onMouseEnter={e => { if (!disabled && exportEnabled) (e.currentTarget as HTMLElement).style.background = "rgba(255,255,255,0.18)"; }}
             onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "rgba(255,255,255,0.10)"; }}>
-            <Download style={{ width: 14, height: 14 }} />エクスポート
+            <Download style={{ width: 14, height: 14 }} />エクスポート{working === "export" && <BtnSpinner size={13} inFlex />}
           </button>
           {exportOpen && (
             <div style={{ position: "absolute", bottom: "calc(100% + 8px)", left: "50%", transform: "translateX(-50%)", minWidth: 168, padding: 5, background: "#241F1B", border: "1px solid rgba(255,255,255,0.14)", borderRadius: 10, boxShadow: "0 10px 30px rgba(0,0,0,0.35)", display: "flex", flexDirection: "column", gap: 2 }}>

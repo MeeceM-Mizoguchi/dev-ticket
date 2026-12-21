@@ -97,6 +97,8 @@ export function ClientNotesPage() {
   const initializedRef = useRef(false);
   // BUG-05: 「新規メモ」「新規フォルダ」連打での二重登録を止める
   const creatingRef = useRef(false);
+  // KAIZEN202612-069 作っている間、押したボタンにぐるぐるを出す（"note:<親のID か root>"・"folder:<親のID か root>"）
+  const [creating, setCreating] = useState<string | null>(null);
 
   const canEdit = isSupabaseEnabled
     && (userRole === "owner" || userRole === "admin" || userRole === "project-manager");
@@ -274,6 +276,7 @@ export function ClientNotesPage() {
     // BUG-05: await をまたぐので ref でガードする（state だけだと同レンダーの連打をすり抜ける）
     if (creatingRef.current) return;
     creatingRef.current = true;
+    setCreating(`note:${parentId ?? "root"}`);
     try {
       const id = crypto.randomUUID();
       const today = new Date().toISOString().slice(0, 10);
@@ -293,6 +296,7 @@ export function ClientNotesPage() {
       flashCreated([id]);
     } finally {
       creatingRef.current = false;
+      setCreating(null);
     }
   };
 
@@ -301,6 +305,7 @@ export function ClientNotesPage() {
     if (!client || !isSupabaseEnabled) return;
     if (creatingRef.current) return;
     creatingRef.current = true;
+    setCreating(`folder:${parentId ?? "root"}`);
     try {
       const id = crypto.randomUUID();
       const { error } = await supabase!.from("client_notes").insert({
@@ -320,6 +325,7 @@ export function ClientNotesPage() {
       flashCreated([id]);
     } finally {
       creatingRef.current = false;
+      setCreating(null);
     }
   };
 
@@ -563,7 +569,7 @@ export function ClientNotesPage() {
               <input ref={bulkMdInputRef} type="file" accept={MINUTES_MD_ACCEPT} multiple onChange={handleMdInputChange} style={{ display: "none" }} />
               <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
                 <DropdownMenu>
-                  <DropdownMenuTrigger asChild disabled={!!mdImportProgress}>
+                  <DropdownMenuTrigger asChild disabled={!!mdImportProgress || creating !== null}>
                     <button
                       style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 5, padding: "7px 8px", background: "#ECFDF5", color: "#059669", border: "1.5px solid #A7F3D0", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: mdImportProgress ? "default" : "pointer" }}>
                       {mdImportProgress ? (
@@ -574,7 +580,7 @@ export function ClientNotesPage() {
                       ) : (
                         <>
                           <Plus style={{ width: 12, height: 12 }} />新規メモ
-                          <ChevronDown style={{ width: 11, height: 11 }} />
+                          {creating === "note:root" ? <BtnSpinner size={11} inFlex /> : <ChevronDown style={{ width: 11, height: 11 }} />}
                         </>
                       )}
                     </button>
@@ -591,10 +597,10 @@ export function ClientNotesPage() {
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
-                <button onClick={() => handleAddFolder(null)}
+                <button onClick={() => handleAddFolder(null)} disabled={creating !== null}
                   title="新規フォルダ"
                   style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 4, padding: "7px 10px", background: "#FFFBEB", color: "#D97706", border: "1.5px solid #FDE68A", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
-                  <FolderPlus style={{ width: 13, height: 13 }} />
+                  {creating === "folder:root" ? <BtnSpinner size={13} inFlex /> : <FolderPlus style={{ width: 13, height: 13 }} />}
                 </button>
               </div>
             </>
@@ -701,9 +707,9 @@ export function ClientNotesPage() {
                   <Link2 style={{ width: 13, height: 13 }} />リンクをコピー
                 </button>
                 {canEdit && (
-                  <button onClick={() => handleAdd(selected.id)}
+                  <button onClick={() => handleAdd(selected.id)} disabled={creating !== null}
                     style={{ display: "flex", alignItems: "center", gap: 5, padding: "7px 12px", background: "#FFFFFF", color: "#6B6458", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
-                    <Plus style={{ width: 13, height: 13 }} />このフォルダにメモを追加
+                    <Plus style={{ width: 13, height: 13 }} />このフォルダにメモを追加{creating === `note:${selected.id}` && <BtnSpinner inFlex />}
                   </button>
                 )}
                 {/* フォルダを開いた状態からも取り込めるようにする。取り込み先はこのフォルダ。 */}

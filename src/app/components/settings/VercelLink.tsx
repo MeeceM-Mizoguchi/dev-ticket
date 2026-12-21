@@ -1,12 +1,12 @@
 // インフラで「Vercel」を選んだ環境の、つなぎ先（接続と Vercel のプロジェクト）。リポジトリごとに1つ（KAIZEN202612-050）。
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { SmallBtn } from "@/app/components/branches/parts";
 import { useToast } from "@/app/contexts/ToastContext";
-import type { InfraState } from "@/app/lib/infra";
+import type { InfraState, VercelAuto } from "@/app/lib/infra";
 import { fetchVercelProjects, linkVercel, VERCEL_STATE_TEXT, type VercelConnection, type VercelProject } from "@/app/lib/vercel";
 import { Box, day, message } from "./VercelConnectForm";
 import { connectionLabel, expiresSoon, VercelConnectDialog, VercelConnectionsDialog } from "./VercelConnections";
@@ -38,8 +38,10 @@ export function VercelLink({ orgId, infra, connections, connectionsError, envs, 
   const [asking, setAsking] = useState<{ id: string; name: string } | null>(null);
 
   const list = connections ?? [];
-  // 選んでいなければ、今の結びつけの接続。まだ無ければ、1つだけのときはそれ
-  const currentId = (picked && list.some(c => c.id === picked) ? picked : null) ?? vercel?.connectionId ?? (list.length === 1 ? list[0].id : "");
+  // 選んでいなければ、今の結びつけの接続。結びつけが無ければ、接続が1つだけでも選ばない（ほかのプロジェクトの設定に見えるため。KAIZEN202612-068）。
+  // 接続を複数持てるようにする前の結びつけ（接続の ID が無い）は、接続が1つだけならそれ（サーバーの connectionFor と同じ）
+  const currentId = (picked && list.some(c => c.id === picked) ? picked : null)
+    || vercel?.connectionId || (vercel && list.length === 1 ? list[0].id : "");
   const conn = list.find(c => c.id === currentId) ?? null;
   const usable = conn?.state === "ok";
   const stamp = conn ? `${conn.id} ${conn.connectedAt} ${conn.state}` : "";
@@ -152,6 +154,9 @@ export function VercelLink({ orgId, infra, connections, connectionsError, envs, 
               </div>
             </div>
           )}
+      {linking && <p data-vercel-saving style={{ marginTop: 8, color: "#6B6458" }}><InlineLoading label="保存しています" size={12} /></p>}
+      {connections && list.length > 0 && <AutoNote auto={infra.vercelAuto} linked={!!vercel} list={list} picked={currentId}
+        onPick={id => { setPicked(id); setLinkError(""); }} onNew={() => setDialog("new")} />}
       {conn && conn.state !== "ok" && (
         <div style={{ marginTop: 10 }}><Box tone="red" title="つなぎ直してください">
           {VERCEL_STATE_TEXT[conn.state]}結びつけは残っています。<div style={{ marginTop: 6 }}><SmallBtn onClick={() => setDialog("replace")}>新しいキーを貼る</SmallBtn></div>
@@ -179,5 +184,52 @@ export function VercelLink({ orgId, infra, connections, connectionsError, envs, 
           message={askText} onConfirm={() => link(asking.id)} onClose={() => setAsking(null)} />
       )}
     </div>
+  );
+}
+
+/**
+ * GitHub のデプロイの記録から Vercel のプロジェクトを探した結果の案内（KAIZEN202612-068）。
+ * 自動で結びつけたときは根拠を、結びつけられなかったときは、次にすることを出す
+ */
+function AutoNote({ auto, linked, list, picked, onPick, onNew }: {
+  auto: VercelAuto | null | undefined; linked: boolean; list: VercelConnection[]; picked: string;
+  onPick: (connectionId: string) => void; onNew: () => void;
+}) {
+  if (!auto) return null;
+  const where = auto.projectName
+    ? `Vercel の${auto.teamName ? `「${auto.teamName}」の` : ""}「${auto.projectName}」`
+    : "Vercel";
+  const wrap = (node: ReactNode) => <div data-vercel-auto={auto.state} style={{ marginTop: 10 }}>{node}</div>;
+  if (auto.state === "linked") return linked ? wrap(<Box tone="green">{auto.basis}（{where}）</Box>) : null;
+  if (linked) return null;
+  if (auto.state === "many") {
+    return wrap(
+      <Box tone="amber" title="使う接続を選んでください">
+        本番は {where} で動いています（GitHub のデプロイの記録）。このプロジェクトを読める接続が {auto.candidates.length}つあるので、自動では結びつけていません。
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+          {auto.candidates.map(c => {
+            const conn = list.find(x => x.id === c.connectionId);
+            return conn && (
+              <SmallBtn key={c.connectionId} onClick={() => onPick(c.connectionId)} disabled={picked === c.connectionId}>
+                {connectionLabel(conn)}{c.projectName ? `（${c.projectName}）` : ""}
+              </SmallBtn>
+            );
+          })}
+        </div>
+      </Box>,
+    );
+  }
+  if (auto.state === "none") {
+    return wrap(
+      <Box tone="amber" title="今の接続では、本番の Vercel のプロジェクトを読めません">
+        本番は {where} で動いています（GitHub のデプロイの記録）。今の接続のキーでは、このプロジェクトを読めません。読めるキーを［＋ 新しく接続する］で貼ってください。
+        <div style={{ marginTop: 6 }}><SmallBtn onClick={onNew}>＋ 新しく接続する</SmallBtn></div>
+      </Box>,
+    );
+  }
+  return wrap(
+    <Box tone="amber" title="自動では結びつけていません">
+      GitHub のデプロイの記録にある本番の {where} は、Vercel の設定でこのリポジトリにつながっていません。使うプロジェクトを選んでください。
+    </Box>,
   );
 }

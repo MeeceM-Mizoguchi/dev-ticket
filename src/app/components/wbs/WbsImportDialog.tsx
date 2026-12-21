@@ -12,6 +12,7 @@ import { Check, Download, FileUp } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 import { downloadBlob } from "@/app/lib/articleExport/download";
 import { buildWbsTemplateXlsx, readWbsFile } from "@/app/lib/wbsExcel";
 import { parseWbsTable, type WbsImportResult } from "@/app/lib/wbsImport";
@@ -72,11 +73,14 @@ export function WbsImportDialog({ sheet, statuses, existingRowCount, tailSortOrd
   // 取り込み・ダウンロードの連打で二重に走らせないためのガード
   const busyRef = useRef(false);
 
-  const guarded = async (fn: () => Promise<void>) => {
+  /** 押して待っている操作（"template"・"file"）。押したボタンにぐるぐるを出す（KAIZEN202612-069） */
+  const [working, setWorking] = useState<"template" | "file" | null>(null);
+  const guarded = async (fn: () => Promise<void>, what: "template" | "file" | null = null) => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
-    try { await fn(); } finally { busyRef.current = false; setBusy(false); }
+    setWorking(what);
+    try { await fn(); } finally { busyRef.current = false; setBusy(false); setWorking(null); }
   };
 
   const downloadTemplate = () => guarded(async () => {
@@ -85,7 +89,7 @@ export function WbsImportDialog({ sheet, statuses, existingRowCount, tailSortOrd
     } catch {
       setMessage("テンプレートを作れませんでした。");
     }
-  });
+  }, "template");
 
   const handleFile = (file: File | undefined) => guarded(async () => {
     if (!file) return;
@@ -107,7 +111,7 @@ export function WbsImportDialog({ sheet, statuses, existingRowCount, tailSortOrd
     } catch {
       setMessage("ファイルを読み込めませんでした。Excel（.xlsx）か CSV のファイルかを確かめてください。");
     }
-  });
+  }, "file");
 
   // チケット番号のうち、このプロジェクトに無いもの（紐づけずに取り込む）
   const unknownTickets = parsed
@@ -156,13 +160,13 @@ export function WbsImportDialog({ sheet, statuses, existingRowCount, tailSortOrd
       <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
         <button type="button" onClick={downloadTemplate} disabled={busy}
           style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 34, padding: "0 14px", fontSize: 13, fontWeight: 600, color: "#4B5563", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.14)", borderRadius: 10, cursor: busy ? "not-allowed" : "pointer" }}>
-          <Download style={{ width: 13, height: 13 }} />テンプレートをダウンロード
+          <Download style={{ width: 13, height: 13 }} />テンプレートをダウンロード{working === "template" && <BtnSpinner inFlex />}
         </button>
         <input ref={fileRef} type="file" accept=".xlsx,.csv,.tsv,.txt,text/csv" style={{ display: "none" }}
           onChange={e => { handleFile(e.target.files?.[0]); e.target.value = ""; }} />
         <button type="button" onClick={() => fileRef.current?.click()} disabled={busy}
           style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 34, padding: "0 14px", fontSize: 13, fontWeight: 700, color: "#FFFFFF", background: busy ? "#9CA3AF" : "#059669", border: "none", borderRadius: 10, cursor: busy ? "not-allowed" : "pointer" }}>
-          <FileUp style={{ width: 13, height: 13 }} />ファイルを選ぶ
+          <FileUp style={{ width: 13, height: 13 }} />ファイルを選ぶ{working === "file" && <BtnSpinner inFlex />}
         </button>
         {fileName && <span style={{ fontSize: 12, color: "#6B6458", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{fileName}</span>}
       </div>
