@@ -39,7 +39,7 @@ import { TruncatedText } from "@/app/components/shared/TruncatedText";
 import { useCopyShareLink } from "@/app/hooks/useCopyShareLink";
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
-import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 function formatDate(d: string) {
   if (!d) return "";
@@ -58,10 +58,30 @@ function ActionItemsPanel({
   const [assignee, setAssignee] = useState(members[0] ?? "");
   const { toast } = useToast();
 
+  // KAIZEN202612-069 読み終わるまで「なし」を出さない
+  const [loaded, setLoaded] = useState(false);
   const load = useCallback(async () => {
-    const { data } = await supabase!.from("action_memos").select("*").eq("meeting_minute_id", minuteId).order("created_at");
-    setItems((data ?? []).map(mapActionMemo));
+    try {
+      const { data } = await supabase!.from("action_memos").select("*").eq("meeting_minute_id", minuteId).order("created_at");
+      setItems((data ?? []).map(mapActionMemo));
+    } finally {
+      setLoaded(true);
+    }
   }, [minuteId]);
+
+  // KAIZEN202612-069 追加・完了のチェック・削除を待つ間の操作（"add"・"toggle:ID"・"del:ID"）。
+  // その場所にぐるぐるを出し、待つ間は二重に送らない（BUG-05）
+  const [busy, setBusy] = useState<string | null>(null);
+  const busyRef = useRef(false);
+  const guarded = async (key: string, fn: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(key);
+    try { await fn(); } finally {
+      busyRef.current = false;
+      setBusy(null);
+    }
+  };
 
   useEffect(() => { load(); }, [load]);
 
@@ -71,43 +91,50 @@ function ActionItemsPanel({
 
   const handleAdd = async () => {
     if (!text.trim() || !assignee) return;
-    const { error } = await supabase!.from("action_memos").insert({
-      user_name: assignee, title: text.trim(), category: "todo",
-      meeting_minute_id: minuteId, project_id: projectId, project_slug: projectSlug,
+    await guarded("add", async () => {
+      const { error } = await supabase!.from("action_memos").insert({
+        user_name: assignee, title: text.trim(), category: "todo",
+        meeting_minute_id: minuteId, project_id: projectId, project_slug: projectSlug,
+      });
+      if (error) { toast("アクション項目の追加に失敗しました", "error"); return; }
+      setText("");
+      await load();
     });
-    if (error) { toast("アクション項目の追加に失敗しました", "error"); return; }
-    setText("");
-    load();
   };
 
-  const handleToggle = async (item: ActionMemo) => {
+  const handleToggle = (item: ActionMemo) => guarded(`toggle:${item.id}`, async () => {
     await supabase!.from("action_memos").update({ is_done: !item.isDone, updated_at: new Date().toISOString() }).eq("id", item.id);
     setItems(prev => prev.map(i => i.id === item.id ? { ...i, isDone: !i.isDone } : i));
-  };
+  });
 
-  const handleDelete = async (id: string) => {
+  const handleDelete = (id: string) => guarded(`del:${id}`, async () => {
     await supabase!.from("action_memos").delete().eq("id", id);
     setItems(prev => prev.filter(i => i.id !== id));
-  };
+  });
 
   return (
     <div style={{ marginTop: 20 }}>
       <p style={{ fontSize: 12, fontWeight: 700, color: "#4A4540", marginBottom: 8 }}>アクション項目</p>
-      {items.length === 0 ? (
+      {!loaded ? (
+        <p style={{ fontSize: 11, color: "#6B6458", marginBottom: 10 }}><InlineLoading label="読み込んでいます" size={11} /></p>
+      ) : items.length === 0 ? (
         <p style={{ fontSize: 11, color: "#D4CEC8", marginBottom: 10 }}>なし</p>
       ) : (
         <div style={{ marginBottom: 10, maxHeight: 90, overflowY: "auto" }}>
           {items.map(item => (
             <div key={item.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 0", borderBottom: "1px solid rgba(26,23,20,0.05)" }}>
-              <button onClick={() => handleToggle(item)}
+              <button onClick={() => { void handleToggle(item); }} disabled={busy !== null}
                 style={{ width: 16, height: 16, borderRadius: 4, border: `2px solid ${item.isDone ? "#059669" : "#D4CEC8"}`, background: item.isDone ? "#059669" : "transparent", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
                 {item.isDone && <Check style={{ width: 10, height: 10, color: "#fff" }} />}
               </button>
               <span style={{ flex: 1, fontSize: 12, color: item.isDone ? "#B0A9A4" : "#1A1714", textDecoration: item.isDone ? "line-through" : "none" }}>{item.title}</span>
+              {busy === `toggle:${item.id}` && (
+                <span data-action-saving="" style={{ fontSize: 10, color: "#6B6458", flexShrink: 0 }}><InlineLoading label="保存しています" size={10} /></span>
+              )}
               <span style={{ fontSize: 10, color: "#9E9690", flexShrink: 0 }}>{item.userName}</span>
               {canEdit && (
-                <button onClick={() => handleDelete(item.id)} style={{ background: "none", border: "none", cursor: "pointer", color: "#C9C4BB", padding: 2 }}>
-                  <X style={{ width: 11, height: 11 }} />
+                <button onClick={() => { void handleDelete(item.id); }} disabled={busy !== null} style={{ display: "flex", background: "none", border: "none", cursor: "pointer", color: "#C9C4BB", padding: 2 }}>
+                  {busy === `del:${item.id}` ? <BtnSpinner size={11} inFlex /> : <X style={{ width: 11, height: 11 }} />}
                 </button>
               )}
             </div>
@@ -122,7 +149,7 @@ function ActionItemsPanel({
           <div style={{ width: 140 }}>
             <CustomSelect value={assignee} onChange={setAssignee} options={members.map(m => ({ value: m, label: m }))} />
           </div>
-          <button onClick={handleAdd} style={{ padding: "7px 14px", background: "#059669", color: "#fff", border: "none", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>追加</button>
+          <button onClick={() => { void handleAdd(); }} disabled={busy !== null} style={{ display: "inline-flex", alignItems: "center", padding: "7px 14px", background: "#059669", color: "#fff", border: "none", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: busy !== null ? "not-allowed" : "pointer" }}>追加{busy === "add" && <BtnSpinner inFlex />}</button>
         </div>
       )}
     </div>
@@ -410,7 +437,21 @@ export function MinutesPage() {
     }
   }, [selectedId]);
 
-  const handleAdd = async (parentId: string | null = null) => {
+  // KAIZEN202612-069 新しい議事録・フォルダを作る間、押したボタンにぐるぐるを出し、二重に作らない（BUG-05）
+  // キーは "minute:<親のID か root>"・"folder:<親のID か root>"
+  const [creating, setCreating] = useState<string | null>(null);
+  const creatingRef = useRef(false);
+  const withCreating = async (key: string, fn: () => Promise<void>) => {
+    if (creatingRef.current) return;
+    creatingRef.current = true;
+    setCreating(key);
+    try { await fn(); } finally {
+      creatingRef.current = false;
+      setCreating(null);
+    }
+  };
+  const handleAdd = (parentId: string | null = null) => withCreating(`minute:${parentId ?? "root"}`, () => addMinuteNow(parentId));
+  const addMinuteNow = async (parentId: string | null) => {
     if (!project) return;
     const id = crypto.randomUUID();
     const today = new Date().toISOString().slice(0, 10);
@@ -428,7 +469,8 @@ export function MinutesPage() {
   };
 
   // ── フォルダ（Wikiと同仕様） ─────────────────────────────────
-  const handleAddFolder = async (parentId: string | null = null) => {
+  const handleAddFolder = (parentId: string | null = null) => withCreating(`folder:${parentId ?? "root"}`, () => addFolderNow(parentId));
+  const addFolderNow = async (parentId: string | null) => {
     if (!project) return;
     const id = crypto.randomUUID();
     const { error } = await supabase!.from("meeting_minutes").insert({
@@ -664,7 +706,7 @@ export function MinutesPage() {
               <input ref={bulkMdInputRef} type="file" accept={MINUTES_MD_ACCEPT} multiple onChange={handleMdInputChange} style={{ display: "none" }} />
               <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
                 <DropdownMenu>
-                  <DropdownMenuTrigger asChild disabled={!!mdImportProgress}>
+                  <DropdownMenuTrigger asChild disabled={!!mdImportProgress || creating !== null}>
                     <button
                       style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 5, padding: "7px 8px", background: "#ECFDF5", color: "#059669", border: "1.5px solid #A7F3D0", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: mdImportProgress ? "default" : "pointer" }}>
                       {mdImportProgress ? (
@@ -675,7 +717,7 @@ export function MinutesPage() {
                       ) : (
                         <>
                           <Plus style={{ width: 12, height: 12 }} />新規議事録
-                          <ChevronDown style={{ width: 11, height: 11 }} />
+                          {creating === "minute:root" ? <BtnSpinner size={11} inFlex /> : <ChevronDown style={{ width: 11, height: 11 }} />}
                         </>
                       )}
                     </button>
@@ -692,10 +734,10 @@ export function MinutesPage() {
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
-                <button onClick={() => handleAddFolder(null)}
+                <button onClick={() => handleAddFolder(null)} disabled={creating !== null}
                   title="新規フォルダ"
                   style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 4, padding: "7px 10px", background: "#FFFBEB", color: "#D97706", border: "1.5px solid #FDE68A", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
-                  <FolderPlus style={{ width: 13, height: 13 }} />
+                  {creating === "folder:root" ? <BtnSpinner size={13} inFlex /> : <FolderPlus style={{ width: 13, height: 13 }} />}
                 </button>
               </div>
             </>
@@ -730,6 +772,9 @@ export function MinutesPage() {
                 );
               });
             })()
+          ) : tree.length === 0 && loading ? (
+            // 読み終わるまで「議事録がありません」を出さない（load は一度読んだら loading を戻さない＝BUG-02/03）
+            <div data-minutes-loading="" style={{ padding: "24px 8px", textAlign: "center", fontSize: 12, color: "#6B6458" }}><InlineLoading label="読み込んでいます" /></div>
           ) : tree.length === 0 ? (
             <div style={{ padding: "24px 8px", textAlign: "center" }}>
               <FileText style={{ width: 24, height: 24, color: "#D4CEC8", margin: "0 auto 8px" }} />
@@ -815,9 +860,9 @@ export function MinutesPage() {
                   <Link2 style={{ width: 13, height: 13 }} />リンクをコピー
                 </button>
                 {canEdit && (
-                  <button onClick={() => handleAdd(selected.id)}
+                  <button onClick={() => handleAdd(selected.id)} disabled={creating !== null}
                     style={{ display: "flex", alignItems: "center", gap: 5, padding: "7px 12px", background: "#FFFFFF", color: "#6B6458", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
-                    <Plus style={{ width: 13, height: 13 }} />このフォルダに議事録を追加
+                    <Plus style={{ width: 13, height: 13 }} />このフォルダに議事録を追加{creating === `minute:${selected.id}` && <BtnSpinner inFlex />}
                   </button>
                 )}
                 {/* フォルダを開いた状態からも取り込めるようにする。取り込み先はこのフォルダ。 */}

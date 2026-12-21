@@ -692,7 +692,22 @@ export function WikiPage() {
 
   useEffect(() => () => { if (highlightTimer.current) clearTimeout(highlightTimer.current); }, []);
 
+  // KAIZEN202612-069 新しいページ・フォルダを作る間、押したボタンにぐるぐるを出し、二重に作らない（BUG-05）
+  // キーは "page:<親のID か root>"・"folder:<親のID か root>"
+  const [creating, setCreating] = useState<string | null>(null);
+  const creatingRef = useRef(false);
   const handleAddItem = async (parentId: string | null, isFolder: boolean) => {
+    if (!project || creatingRef.current) return;
+    creatingRef.current = true;
+    setCreating(`${isFolder ? "folder" : "page"}:${parentId ?? "root"}`);
+    try {
+      await addItemNow(parentId, isFolder);
+    } finally {
+      creatingRef.current = false;
+      setCreating(null);
+    }
+  };
+  const addItemNow = async (parentId: string | null, isFolder: boolean) => {
     if (!project) return;
     const id = crypto.randomUUID();
     const { error } = await supabase!.from("wiki_pages").insert({
@@ -863,7 +878,7 @@ export function WikiPage() {
           {canEdit && !sidebarSearch && (
             <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
               <DropdownMenu>
-                <DropdownMenuTrigger asChild disabled={!!mdImportProgress}>
+                <DropdownMenuTrigger asChild disabled={!!mdImportProgress || creating !== null}>
                   <button
                     style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 5, padding: "7px 8px", background: "#ECFDF5", color: "#059669", border: "1.5px solid #A7F3D0", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: mdImportProgress ? "default" : "pointer" }}>
                     {mdImportProgress ? (
@@ -874,7 +889,7 @@ export function WikiPage() {
                     ) : (
                       <>
                         <Plus style={{ width: 12, height: 12 }} />新規ページ
-                        <ChevronDown style={{ width: 11, height: 11 }} />
+                        {creating === "page:root" ? <BtnSpinner size={11} inFlex /> : <ChevronDown style={{ width: 11, height: 11 }} />}
                       </>
                     )}
                   </button>
@@ -891,10 +906,10 @@ export function WikiPage() {
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
-              <button onClick={() => handleAddItem(null, true)}
+              <button onClick={() => handleAddItem(null, true)} disabled={creating !== null}
                 title="新規フォルダ"
                 style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 4, padding: "7px 10px", background: "#FFFBEB", color: "#D97706", border: "1.5px solid #FDE68A", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
-                <FolderPlus style={{ width: 13, height: 13 }} />
+                {creating === "folder:root" ? <BtnSpinner size={13} inFlex /> : <FolderPlus style={{ width: 13, height: 13 }} />}
               </button>
             </div>
           )}
@@ -929,6 +944,9 @@ export function WikiPage() {
                 </div>
               );
             })()
+          ) : tree.length === 0 && loading ? (
+            // 読み終わるまで「ページがありません」を出さない。一覧があるときの読み直しでは一覧を隠さない（BUG-02/03）
+            <div data-wiki-loading="" style={{ padding: "24px 8px", textAlign: "center", fontSize: 12, color: "#6B6458" }}><InlineLoading label="読み込んでいます" /></div>
           ) : tree.length === 0 ? (
             <div style={{ padding: "24px 8px", textAlign: "center" }}>
               <BookOpen style={{ width: 24, height: 24, color: "#D4CEC8", margin: "0 auto 8px" }} />
