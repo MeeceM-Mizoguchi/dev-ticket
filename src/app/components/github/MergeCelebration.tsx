@@ -29,6 +29,16 @@ export interface MergeCelebrationInfo {
 
 let show: ((info: MergeCelebrationInfo) => void) | null = null;
 
+/** いま出しているか。デプロイの進み具合のモーダルは、これが閉じてから出す（KAIZEN202612-058） */
+let visible = false;
+let idleWaiters: (() => void)[] = [];
+
+/** 「マージ完了」の表示が閉じるのを待つ。出していなければすぐに返る */
+export function afterCelebration(): Promise<void> {
+  if (!visible) return Promise.resolve();
+  return new Promise(resolve => { idleWaiters.push(resolve); });
+}
+
 /** 「マージ完了」を出す。表示する側がまだ居ない場合は何もしない */
 export function celebrateMerge(info: MergeCelebrationInfo) {
   show?.(info);
@@ -66,6 +76,15 @@ export function MergeCelebrationHost() {
     show = handler;
     return () => { if (show === handler) show = null; };
   }, []);
+
+  // 閉じたら、待っているもの（デプロイの進み具合のモーダル）へ渡す
+  useEffect(() => {
+    visible = !!current;
+    if (current) return;
+    const waiters = idleWaiters;
+    idleWaiters = [];
+    waiters.forEach(w => w());
+  }, [current]);
 
   const run = current?.run;
   useEffect(() => {
