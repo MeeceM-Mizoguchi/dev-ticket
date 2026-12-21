@@ -7208,7 +7208,10 @@ async function handleFlowPull(sb: SupabaseClient, caller: Caller, req: any, res:
     const inside = rows.tickets.filter(t => t.branch_id === src.id);
     const rest = inside.filter(t => !t.implemented_at).map(t => t.ticket_id);
     if (rest.length && (body.finish === true || rest.length === inside.length)) {
-      await markImplemented(sb, src.id, rest, String((reused ? pr.updated_at : pr.created_at) ?? new Date().toISOString()), sourceSha);
+      const at = String((reused ? pr.updated_at : pr.created_at) ?? new Date().toISOString());
+      await markImplemented(sb, src.id, rest, at, sourceSha);
+      // 下の控えのチケット（ticketIdsOf）は印のあるものだけを数えるので、読んだ記録にも印を付ける（KAIZEN202612-072）
+      for (const t of inside) if (rest.includes(t.ticket_id)) Object.assign(t, { implemented_at: at, implemented_sha: sourceSha });
     }
   }
   const prev = rows.merges.find(m => m.pr_number === number);
