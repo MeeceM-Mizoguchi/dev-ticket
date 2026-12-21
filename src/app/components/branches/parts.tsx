@@ -22,14 +22,17 @@ export function Notice({ tone, children }: { tone: "red" | "amber"; children: Re
   return <div style={{ background: t[0], border: `1px solid ${t[1]}`, color: t[2], borderRadius: 8, padding: "8px 10px", fontSize: 12, margin: "8px 0", lineHeight: 1.6 }}>{children}</div>;
 }
 
-/** 行の中に置く小さなボタン */
-export function SmallBtn({ disabled, onClick, children, title }: { disabled?: boolean; onClick: () => void; children: ReactNode; title?: string }) {
+/**
+ * 行の中に置く小さなボタン。
+ * loading … 押したあと待っている間。文字の横にぐるぐるを出し、押せなくする（薄くはしない。KAIZEN202612-069）
+ */
+export function SmallBtn({ disabled, loading = false, onClick, children, title }: { disabled?: boolean; loading?: boolean; onClick: () => void; children: ReactNode; title?: string }) {
   return (
-    <button type="button" onClick={onClick} disabled={disabled} title={title} style={{
-      fontSize: 11.5, fontWeight: 600, padding: "4px 10px", borderRadius: 7, cursor: disabled ? "default" : "pointer",
-      border: "1px solid rgba(26,23,20,0.15)", background: C.card, color: C.text, opacity: disabled ? 0.45 : 1, whiteSpace: "nowrap",
+    <button type="button" onClick={onClick} disabled={disabled || loading} title={title} aria-busy={loading || undefined} style={{
+      fontSize: 11.5, fontWeight: 600, padding: "4px 10px", borderRadius: 7, cursor: loading ? "progress" : disabled ? "default" : "pointer",
+      border: "1px solid rgba(26,23,20,0.15)", background: C.card, color: C.text, opacity: disabled && !loading ? 0.45 : 1, whiteSpace: "nowrap",
       display: "inline-flex", alignItems: "center", gap: 5,
-    }}>{children}</button>
+    }}>{children}{loading && <BtnSpinner size={11} inFlex />}</button>
   );
 }
 
