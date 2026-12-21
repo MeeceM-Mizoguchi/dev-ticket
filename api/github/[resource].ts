@@ -200,18 +200,33 @@ async function installationToken(installationId: string): Promise<string> {
   // 残り5分を切ったら取り直す
   if (hit && hit.expiresAt - Date.now() > 5 * 60_000) return hit.token;
 
-  const res = await fetch(`${GITHUB_API}/app/installations/${installationId}/access_tokens`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${appJwt()}`,
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": UA,
-    },
-  });
+  // 失敗の理由を種類ごとに分けて投げる（KAIZEN202612-057）。
+  // 「接続が解除されている」と記録してよいのは、GitHub が外されている・止められていると答えたときだけ。
+  // 鍵が読めない（App の設定の誤り）は、再接続では直らないので別の種類にする
+  let jwt: string;
+  try {
+    jwt = appJwt();
+  } catch (e) {
+    throw new InstallationTokenError(500, String((e as Error)?.message ?? e), "auth");
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${GITHUB_API}/app/installations/${installationId}/access_tokens`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${jwt}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": UA,
+      },
+    });
+  } catch {
+    throw new InstallationTokenError(502, "installation token の取得で GitHub につながりませんでした", "transient");
+  }
   if (!res.ok) {
-    const body = await res.text();
-    throw new GithubError(res.status, `installation token の取得に失敗しました: ${body.slice(0, 200)}`);
+    const body = await res.text().catch(() => "");
+    throw new InstallationTokenError(res.status, `installation token の取得に失敗しました: ${body.slice(0, 200)}`,
+      tokenFailureReason(res.status, body));
   }
   const json = await res.json() as { token: string; expires_at: string };
   tokenCache.set(installationId, { token: json.token, expiresAt: new Date(json.expires_at).getTime() });
@@ -221,6 +236,46 @@ async function installationToken(installationId: string): Promise<string> {
 class GithubError extends Error {
   status: number;
   constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
+/**
+ * 接続（インストール）が使えなかった理由（KAIZEN202612-057）。
+ *   gone      … GitHub から App が外されている（404）
+ *   suspended … GitHub 側で App が止められている（403 suspended）
+ *   auth      … Dev Ticket の App 自身の認証が通らない（401・鍵が読めない）。再接続では直らない
+ *   transient … 通信の失敗・GitHub の 5xx・回数制限など。時間をおけば直る
+ * revoked_at を書き込むのは gone と suspended のときだけ。
+ */
+type InstallFailure = "gone" | "suspended" | "auth" | "transient";
+
+class InstallationTokenError extends GithubError {
+  reason: InstallFailure;
+  constructor(status: number, message: string, reason: InstallFailure) { super(status, message); this.reason = reason; }
+}
+
+function tokenFailureReason(status: number, body: string): InstallFailure {
+  if (status === 404) return "gone";
+  if (status === 401) return "auth";
+  if (status === 403 && /suspend/i.test(body)) return "suspended";
+  return "transient";
+}
+
+/** 接続の確認で起きた失敗の種類。トークン以外の失敗は、止められている場合を除いて一時的とみなす */
+function installFailureReason(e: unknown): InstallFailure {
+  if (e instanceof InstallationTokenError) return e.reason;
+  if (e instanceof GithubError && e.status === 403 && /suspend/i.test(e.message)) return "suspended";
+  return "transient";
+}
+
+const NOT_CONNECTED = "GitHubとの接続が解除されています。管理者に再接続を依頼してください。";
+
+function installFailureMessage(reason: InstallFailure): string {
+  switch (reason) {
+    case "gone": return NOT_CONNECTED;
+    case "suspended": return "GitHub 側で Dev Ticket の GitHub App が止められています。管理者に再接続を依頼してください。";
+    case "auth": return "Dev Ticket の GitHub App の認証が通りませんでした。再接続では直りません。Dev Ticket の GitHub App の設定（App ID と秘密鍵）を、システムの管理者に確かめてもらってください。";
+    default: return "GitHub につながりませんでした。時間をおいて、もう一度お試しください。";
+  }
 }
 
 async function gh(token: string, path: string, init?: { method?: string; body?: unknown }) {
@@ -243,10 +298,15 @@ async function gh(token: string, path: string, init?: { method?: string; body?: 
 
 /** GitHub の英語メッセージをそのまま出さない（docs/github-integration-design.md 8-7） */
 function jaMessage(e: unknown): { status: number; message: string } {
+  // 接続のトークンが取れなかったときは、理由の種類ごとに文を分ける（KAIZEN202612-057）。
+  // 再接続の案内は、本当に外れている・止められているときだけ
+  if (e instanceof InstallationTokenError) {
+    return { status: 502, message: installFailureMessage(e.reason) };
+  }
   if (e instanceof GithubError) {
     const raw = (e.message || "").toLowerCase();
     if (e.status === 401 || e.status === 404) {
-      if (raw.includes("installation")) {
+      if (e.status === 404 && raw.includes("installation")) {
         return { status: 502, message: "GitHubとの接続が解除されています。管理者に再接続を依頼してください。" };
       }
       return { status: 502, message: "リポジトリにアクセスできません。GitHub側で Dev Ticket の許可対象から外れた可能性があります。" };
@@ -1047,7 +1107,62 @@ function repoOwner(repo: string | null | undefined): string {
   return String(repo ?? "").split("/")[0].trim().toLowerCase();
 }
 
-const NOT_CONNECTED = "GitHubとの接続が解除されています。管理者に再接続を依頼してください。";
+/**
+ * revoked_at が入った接続を、GitHub に確かめ直す（KAIZEN202612-057）。
+ *
+ * 一時的な失敗で revoked_at が書かれると、実際はつながっていても全操作が止まっていた。
+ * トークンが取れれば revoked_at を消して null（使える）を返し、取れなければ失敗の種類を返す。
+ * 同じ接続の確かめ直しは短い間まとめ、失敗を繰り返して GitHub へ何度も送らない。
+ */
+const RECHECK_TTL_MS = 60_000;
+const recheckMemo = new Map<string, { at: number; result: Promise<InstallFailure | null> }>();
+
+async function recheckInstallation(sb: SupabaseClient, orgId: string | null, row: InstallationRow): Promise<InstallFailure | null> {
+  const key = `${orgId ?? ""}|${row.installation_id}`;
+  const hit = recheckMemo.get(key);
+  if (hit && Date.now() - hit.at < RECHECK_TTL_MS) return hit.result;
+  const result = (async (): Promise<InstallFailure | null> => {
+    try {
+      await installationToken(row.installation_id);
+    } catch (e) {
+      return installFailureReason(e);
+    }
+    await sb.from("github_installations").update({ revoked_at: null })
+      .eq("organization_id", String(orgId ?? "")).eq("installation_id", row.installation_id);
+    row.revoked_at = null;
+    return null;
+  })();
+  recheckMemo.set(key, { at: Date.now(), result });
+  return result;
+}
+
+/** 確かめ直しに失敗したときのエラー。外れている・止められているときだけ再接続を案内する */
+function installFailureError(reason: InstallFailure): HttpError {
+  return new HttpError(reason === "gone" || reason === "suspended" ? 409 : 502, installFailureMessage(reason));
+}
+
+/**
+ * 組織の接続のうち、使えるもの（BRU14-014・KAIZEN202612-057）。
+ * revoked_at が入った接続は GitHub に確かめ直し、つながっていれば使える側に戻す。
+ * 1つも使えないときは、失敗の種類に合ったエラーを投げる。
+ */
+async function usableInstallations(sb: SupabaseClient, orgId: string | null): Promise<InstallationRow[]> {
+  const rows = await listInstallations(sb, orgId);
+  if (!rows.length) throw new HttpError(409, NOT_CONNECTED);
+  const failures: InstallFailure[] = [];
+  const checked = await Promise.all(rows.map(async r => {
+    if (!r.revoked_at) return true;
+    const failure = await recheckInstallation(sb, orgId, r);
+    if (failure) failures.push(failure);
+    return !failure;
+  }));
+  const usable = rows.filter((_, i) => checked[i]);
+  if (!usable.length) {
+    // 一時的な失敗・App の認証エラーが混ざっていれば、そちらを出す（再接続では直らないため）
+    throw installFailureError(failures.find(f => f === "transient") ?? failures.find(f => f === "auth") ?? failures[0] ?? "gone");
+  }
+  return usable;
+}
 
 /**
  * そのリポジトリを扱えるインストールを選ぶ。
@@ -1055,22 +1170,34 @@ const NOT_CONNECTED = "GitHubとの接続が解除されています。管理者
  * GitHub App のインストールはアカウント単位で、アクセスできるのは
  * そのアカウントが所有するリポジトリだけ。したがって owner 名で一意に決まる。
  * repo を渡さない呼び出し（組織全体に対する処理）は最初に接続したものを使う。
+ *
+ * 選んだ接続に revoked_at が入っていれば、その接続だけを GitHub に確かめ直す（KAIZEN202612-057）。
+ * 接続が正常なとき（revoked_at が空）は、GitHub へは問い合わせない。
  */
 async function getInstallationId(sb: SupabaseClient, orgId: string | null, repo?: string | null): Promise<string> {
-  const live = (await listInstallations(sb, orgId)).filter(r => !r.revoked_at);
-  if (!live.length) throw new HttpError(409, NOT_CONNECTED);
-
+  const rows = await listInstallations(sb, orgId);
+  const live = rows.filter(r => !r.revoked_at);
   const owner = repoOwner(repo);
-  if (!owner) return live[0].installation_id;
 
-  const hit = live.find(r => String(r.account_login ?? "").toLowerCase() === owner);
-  if (hit) return hit.installation_id;
+  let pick: InstallationRow | undefined;
+  if (!owner) {
+    pick = live[0] ?? rows[0];
+  } else {
+    pick = rows.find(r => String(r.account_login ?? "").toLowerCase() === owner);
+    // GitHub 側でアカウント名が変わった直後などは owner が一致しない。
+    // 接続が1つしか無ければ選びようがないので、従来どおりそれを使う。
+    if (!pick && live.length === 1) pick = live[0];
+    if (!pick && !live.length && rows.length === 1) pick = rows[0];
+  }
+  if (!pick) {
+    if (!live.length) throw new HttpError(409, NOT_CONNECTED);
+    throw new HttpError(409, `${repo} を扱えるGitHubアカウント（${owner}）が接続されていません。プロジェクトの「設定」の「GitHub」から ${owner} を追加してください。`);
+  }
+  if (!pick.revoked_at) return pick.installation_id;
 
-  // GitHub 側でアカウント名が変わった直後などは owner が一致しない。
-  // 接続が1つしか無ければ選びようがないので、従来どおりそれを使う。
-  if (live.length === 1) return live[0].installation_id;
-
-  throw new HttpError(409, `${repo} を扱えるGitHubアカウント（${owner}）が接続されていません。プロジェクトの「設定」の「GitHub」から ${owner} を追加してください。`);
+  const failure = await recheckInstallation(sb, orgId, pick);
+  if (failure) throw installFailureError(failure);
+  return pick.installation_id;
 }
 
 /** 1つのリポジトリに向けた GitHub の呼び出し（api/_lib/githubFlow.ts に渡す形） */
@@ -2089,7 +2216,8 @@ async function handleDeployOverview(sb: SupabaseClient, caller: Caller, req: any
 
   // ブランチ保護は GitHub を叩かないと分からない。接続が無ければ判定不能のまま返す。
   // 複数アカウントを接続できるので、リポジトリの owner ごとにトークンを使い分ける
-  const live = (await listInstallations(sb, orgId)).filter(r => !r.revoked_at);
+  // revoked_at が入った接続は確かめ直してから使う（KAIZEN202612-057）。1つも使えなければ判定不能のまま返す
+  const live = await usableInstallations(sb, orgId).catch(() => [] as InstallationRow[]);
   const tokenByOwner = new Map<string, string>();
   for (const inst of live) {
     try {
@@ -3249,6 +3377,8 @@ async function handleStatus(sb: SupabaseClient, caller: Caller, req: any, res: a
   const installations = await Promise.all(rows.map(async row => {
     let repoCount: number | null = null;
     let revoked = !!row.revoked_at;
+    /** 一時的な失敗・App の認証エラーで確かめられなかったときの理由（解除とは記録しない） */
+    let checkError: string | null = null;
     try {
       const token = await installationToken(row.installation_id);
       const repos = await gh(token, "/installation/repositories?per_page=1");
@@ -3258,11 +3388,19 @@ async function handleStatus(sb: SupabaseClient, caller: Caller, req: any, res: a
           .eq("organization_id", orgId).eq("installation_id", row.installation_id);
         revoked = false;
       }
-    } catch {
-      revoked = true;
-      if (!row.revoked_at) {
-        await sb.from("github_installations").update({ revoked_at: new Date().toISOString() })
-          .eq("organization_id", orgId).eq("installation_id", row.installation_id);
+    } catch (e) {
+      // 「解除」と記録するのは、GitHub が外されている・止められていると答えたときだけ（KAIZEN202612-057）。
+      // 通信の失敗・5xx・回数制限・App の認証エラーで書き込むと、つながっていても全操作が止まる
+      const reason = installFailureReason(e);
+      if (reason === "gone" || reason === "suspended") {
+        revoked = true;
+        if (!row.revoked_at) {
+          await sb.from("github_installations").update({ revoked_at: new Date().toISOString() })
+            .eq("organization_id", orgId).eq("installation_id", row.installation_id);
+        }
+      } else {
+        revoked = false;
+        checkError = installFailureMessage(reason);
       }
     }
     return {
@@ -3274,6 +3412,7 @@ async function handleStatus(sb: SupabaseClient, caller: Caller, req: any, res: a
       connectedByName: row.connected_by ? (byUser.get(String(row.connected_by)) ?? null) : null,
       repoCount,
       revoked,
+      checkError,
       manageUrl: installationManageUrl(row),
     };
   }));
@@ -3463,8 +3602,8 @@ async function handleDisconnect(sb: SupabaseClient, caller: Caller, req: any, re
  * 全部落として空を返すと「リポジトリが1件も無い」と誤読されるため。
  */
 async function handleRepos(sb: SupabaseClient, caller: Caller, req: any, res: any) {
-  const live = (await listInstallations(sb, targetOrgId(caller, req))).filter(r => !r.revoked_at);
-  if (!live.length) throw new HttpError(409, NOT_CONNECTED);
+  // revoked_at が入った接続は確かめ直してから使う。1つも使えなければ理由に合ったエラーになる（KAIZEN202612-057）
+  const live = await usableInstallations(sb, targetOrgId(caller, req));
 
   const out: { fullName: string; defaultBranch: string; private: boolean; accountLogin: string }[] = [];
   const seen = new Set<string>();
