@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { X, Plus, Pencil, Trash2, Check } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import type { TicketCategory } from "@/app/types";
 import { mapTicketCategory } from "@/app/lib/mappers";
 import { escStack } from "@/app/lib/escStack";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 export function CategorySettingsModal({
   projectId, projectName, onClose,
@@ -16,13 +17,29 @@ export function CategorySettingsModal({
   const [newName, setNewName] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
-  const [saving, setSaving] = useState(false);
+  // KAIZEN202612-069 押して待っている操作（"add"・"edit:ID"・"del:ID"）。押したボタンにぐるぐるを出し、待つ間は押せない（BUG-05）
+  const [busy, setBusy] = useState<string | null>(null);
+  const busyRef = useRef(false);
+  const saving = busy !== null;
+  // 開いて読み終わるまで「分類がありません」を出さない
+  const [loaded, setLoaded] = useState(!isSupabaseEnabled);
 
   const loadCategories = async () => {
     if (!isSupabaseEnabled) return;
-    const { data } = await supabase!.from("ticket_categories")
-      .select("*").eq("project_id", projectId).order("created_at");
-    if (data) setCategories(data.map(mapTicketCategory));
+    try {
+      const { data } = await supabase!.from("ticket_categories")
+        .select("*").eq("project_id", projectId).order("created_at");
+      if (data) setCategories(data.map(mapTicketCategory));
+    } finally {
+      setLoaded(true);
+    }
+  };
+
+  const guarded = async (what: string, fn: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(what);
+    try { await fn(); } finally { busyRef.current = false; setBusy(null); }
   };
 
   useEffect(() => { loadCategories(); }, [projectId]);
@@ -33,33 +50,37 @@ export function CategorySettingsModal({
 
   const handleAdd = async () => {
     if (!newName.trim() || saving) return;
-    setSaving(true);
-    if (isSupabaseEnabled) {
-      await supabase!.from("ticket_categories").insert({
-        id: `CAT-${Date.now()}`,
-        project_id: projectId,
-        name: newName.trim(),
-      });
-    }
-    setNewName("");
-    await loadCategories();
-    setSaving(false);
+    await guarded("add", async () => {
+      if (isSupabaseEnabled) {
+        await supabase!.from("ticket_categories").insert({
+          id: `CAT-${Date.now()}`,
+          project_id: projectId,
+          name: newName.trim(),
+        });
+      }
+      setNewName("");
+      await loadCategories();
+    });
   };
 
   const handleEdit = async (id: string) => {
     if (!editName.trim()) return;
-    if (isSupabaseEnabled) {
-      await supabase!.from("ticket_categories").update({ name: editName.trim() }).eq("id", id);
-    }
-    setEditingId(null);
-    await loadCategories();
+    await guarded(`edit:${id}`, async () => {
+      if (isSupabaseEnabled) {
+        await supabase!.from("ticket_categories").update({ name: editName.trim() }).eq("id", id);
+      }
+      await loadCategories();
+      setEditingId(null);
+    });
   };
 
   const handleDelete = async (id: string) => {
-    if (isSupabaseEnabled) {
-      await supabase!.from("ticket_categories").delete().eq("id", id);
-    }
-    setCategories(prev => prev.filter(c => c.id !== id));
+    await guarded(`del:${id}`, async () => {
+      if (isSupabaseEnabled) {
+        await supabase!.from("ticket_categories").delete().eq("id", id);
+      }
+      setCategories(prev => prev.filter(c => c.id !== id));
+    });
   };
 
   return (
@@ -84,7 +105,9 @@ export function CategorySettingsModal({
 
         {/* Body */}
         <div style={{ padding: "16px 24px 20px", maxHeight: "calc(70vh - 120px)", overflowY: "auto" }}>
-          {categories.length === 0 ? (
+          {!loaded ? (
+            <div data-category-loading="" style={{ textAlign: "center", padding: "28px 0", color: "#6B6458", fontSize: 13 }}><InlineLoading label="読み込んでいます" /></div>
+          ) : categories.length === 0 ? (
             <div style={{ textAlign: "center", padding: "28px 0", color: "#C9C4BB", fontSize: 13 }}>分類がありません</div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 16 }}>
@@ -99,9 +122,9 @@ export function CategorySettingsModal({
                         onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) handleEdit(cat.id); if (e.key === "Escape") setEditingId(null); }}
                         style={{ flex: 1, fontSize: 13, border: "1.5px solid #059669", borderRadius: 7, padding: "5px 8px", outline: "none", background: "#FFF" }}
                       />
-                      <button onClick={() => handleEdit(cat.id)}
+                      <button onClick={() => handleEdit(cat.id)} disabled={saving}
                         style={{ padding: "5px 8px", background: "#059669", color: "#FFF", border: "none", borderRadius: 7, cursor: "pointer", display: "flex", alignItems: "center" }}>
-                        <Check style={{ width: 13, height: 13 }} />
+                        {busy === `edit:${cat.id}` ? <BtnSpinner size={13} inFlex /> : <Check style={{ width: 13, height: 13 }} />}
                       </button>
                       <button onClick={() => setEditingId(null)}
                         style={{ padding: "5px 10px", background: "#F4F5F6", color: "#6B6458", border: "none", borderRadius: 7, cursor: "pointer", fontSize: 13 }}>
@@ -119,11 +142,11 @@ export function CategorySettingsModal({
                         <Pencil style={{ width: 12, height: 12 }} />
                       </button>
                       <button
-                        onClick={() => handleDelete(cat.id)}
+                        onClick={() => handleDelete(cat.id)} disabled={saving}
                         style={{ padding: 5, borderRadius: 6, border: "none", background: "transparent", cursor: "pointer", color: "#C9C4BB", display: "flex" }}
                         onMouseEnter={e => { (e.currentTarget as HTMLElement).style.color = "#DC2626"; (e.currentTarget as HTMLElement).style.background = "#FEF2F2"; }}
                         onMouseLeave={e => { (e.currentTarget as HTMLElement).style.color = "#C9C4BB"; (e.currentTarget as HTMLElement).style.background = "transparent"; }}>
-                        <Trash2 style={{ width: 12, height: 12 }} />
+                        {busy === `del:${cat.id}` ? <BtnSpinner size={12} inFlex /> : <Trash2 style={{ width: 12, height: 12 }} />}
                       </button>
                     </>
                   )}
@@ -147,7 +170,7 @@ export function CategorySettingsModal({
               onClick={handleAdd}
               disabled={!newName.trim() || saving}
               style={{ display: "flex", alignItems: "center", gap: 5, padding: "8px 16px", background: !newName.trim() ? "#F4F5F6" : "#059669", color: !newName.trim() ? "#B0A9A4" : "#FFF", border: "none", borderRadius: 9, cursor: !newName.trim() ? "not-allowed" : "pointer", fontSize: 12, fontWeight: 700, transition: "all 0.15s", flexShrink: 0 }}>
-              <Plus style={{ width: 13, height: 13 }} />追加
+              <Plus style={{ width: 13, height: 13 }} />追加{busy === "add" && <BtnSpinner inFlex />}
             </button>
           </div>
         </div>

@@ -7,7 +7,7 @@
 // 検出キーワード: 過去チケットのタイトル等からこのスキルを自動判定するための手がかり。
 //   ここに登録した語が、次回の分析からスキル検出に使われる。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { X, Plus, Trash2, RefreshCw } from "lucide-react";
 import type { Skill, SkillLayer } from "@/app/types";
 import { SKILL_LAYERS } from "@/app/lib/skills";
@@ -35,10 +35,16 @@ export function SkillMasterDialog({ orgId, onClose, onChanged }: {
   };
   useEffect(() => { void load(); }, [orgId]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  /** KAIZEN202612-069 押して待っている操作（"add"・"del:スキルのID"）。押したボタンにぐるぐるを出し、待つ間は押せない */
+  const [busy, setBusy] = useState<string | null>(null);
+  const busyRef = useRef(false); // BUG-05
+
   const add = async () => {
     const n = name.trim();
-    if (!n) return;
+    if (!n || busyRef.current) return;
     const kw = keywords.split(/[,、\s]+/).map(s => s.trim()).filter(Boolean);
+    busyRef.current = true;
+    setBusy("add");
     try {
       await createSkill(orgId, layer, n, kw);
       setName(""); setKeywords("");
@@ -47,14 +53,25 @@ export function SkillMasterDialog({ orgId, onClose, onChanged }: {
       toast(`スキル「${n}」を登録しました`);
     } catch (e) {
       toast(`登録に失敗しました: ${e}`, "error");
+    } finally {
+      busyRef.current = false;
+      setBusy(null);
     }
   };
 
   const remove = async (s: Skill) => {
-    await deleteSkill(s.id);
-    await load();
-    onChanged?.();
-    toast(`スキル「${s.name}」を削除しました`);
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(`del:${s.id}`);
+    try {
+      await deleteSkill(s.id);
+      await load();
+      onChanged?.();
+      toast(`スキル「${s.name}」を削除しました`);
+    } finally {
+      busyRef.current = false;
+      setBusy(null);
+    }
   };
 
   // 「今すぐ再分析」。次の深夜3時を待たずにスキルを更新する。
@@ -129,11 +146,11 @@ export function SkillMasterDialog({ orgId, onClose, onChanged }: {
                         <p style={{ flex: 1, fontSize: 10.5, color: "#A09790", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {s.keywords.length > 0 ? `検出語: ${s.keywords.join(" / ")}` : "検出語なし"}
                         </p>
-                        <button onClick={() => remove(s)} title="削除"
-                          style={{ background: "transparent", border: "none", cursor: "pointer", color: "#C9C4BB", padding: 3, flexShrink: 0 }}
+                        <button onClick={() => remove(s)} title="削除" disabled={busy !== null}
+                          style={{ display: "flex", background: "transparent", border: "none", cursor: busy !== null ? "not-allowed" : "pointer", color: "#C9C4BB", padding: 3, flexShrink: 0 }}
                           onMouseEnter={e => { (e.currentTarget as HTMLElement).style.color = "#DC2626"; }}
                           onMouseLeave={e => { (e.currentTarget as HTMLElement).style.color = "#C9C4BB"; }}>
-                          <Trash2 style={{ width: 12, height: 12 }} />
+                          {busy === `del:${s.id}` ? <BtnSpinner size={12} inFlex /> : <Trash2 style={{ width: 12, height: 12 }} />}
                         </button>
                       </div>
                     ))}
@@ -157,9 +174,9 @@ export function SkillMasterDialog({ orgId, onClose, onChanged }: {
             <input value={keywords} onChange={e => setKeywords(e.target.value)} placeholder="検出キーワード（カンマ区切り）"
               title="過去チケットのタイトル等からこのスキルを自動判定するための語"
               style={{ flex: 1, padding: "8px 10px", fontSize: 12, borderRadius: 8, border: "1px solid rgba(26,23,20,0.12)", background: "#fff", color: "#1A1714", outline: "none", minWidth: 0 }} />
-            <button onClick={add} disabled={!name.trim()}
+            <button onClick={add} disabled={!name.trim() || busy !== null}
               style={{ display: "flex", alignItems: "center", gap: 4, padding: "8px 13px", fontSize: 12, fontWeight: 600, borderRadius: 8, border: "none", background: name.trim() ? "#059669" : "#D1D5DB", color: "#fff", cursor: name.trim() ? "pointer" : "not-allowed", flexShrink: 0 }}>
-              <Plus style={{ width: 12, height: 12 }} />追加
+              <Plus style={{ width: 12, height: 12 }} />追加{busy === "add" && <BtnSpinner inFlex />}
             </button>
           </div>
         </div>

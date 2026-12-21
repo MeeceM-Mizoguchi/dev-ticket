@@ -74,6 +74,10 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
   const [loadError, setLoadError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** KAIZEN202612-069 押して待っているのが「反映」か「取り消す」か。押したボタンにだけぐるぐるを出す */
+  const [deciding, setDeciding] = useState<"apply" | "reject" | null>(null);
+  /** KAIZEN202612-069 待っている確認依頼の操作。押したボタンにだけぐるぐるを出す */
+  const [reviewWhat, setReviewWhat] = useState<"request" | "cancel" | "ok" | "return" | null>(null);
   // BUG-05 反映・取り消しは await を含むので ref で二重送信を止める
   const busyRef = useRef(false);
   /** KAIZEN202612-005 直した値（行の id → 直した値）。保存せず、反映のときに AI の案へ重ねる */
@@ -185,13 +189,15 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
 
   // ── KAIZEN202612-027 確認依頼 ─────────────────────────────
   /** await を含む確認依頼の操作を、二重に送らないように包む */
-  const runReview = async (fn: () => Promise<void>) => {
+  const runReview = async (fn: () => Promise<void>, what: "request" | "cancel" | "ok" | "return" | null = null) => {
     if (reviewBusyRef.current) return;
     reviewBusyRef.current = true;
     setReviewBusy(true);
+    setReviewWhat(what);
     try { await fn(); } finally {
       reviewBusyRef.current = false;
       setReviewBusy(false);
+      setReviewWhat(null);
     }
   };
 
@@ -212,7 +218,7 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
       setEdits({});
       toast(`${reviewerIds.length}人に確認を依頼しました。全員が OK すると、自動で WBS に反映します`);
       await reloadReview();
-    });
+    }, "request");
     return done;
   };
 
@@ -224,7 +230,7 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
     setEdits(activeReview.edits);
     toast("確認依頼を取り下げました");
     await reloadReview();
-  });
+  }, "cancel");
 
   const answerReview = (answer: "ok" | "returned", reason?: string) => runReview(async () => {
     if (!activeReview) return;
@@ -271,12 +277,13 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
       toast(edited ? "直した内容で OK を送りました。ほかの人の返事を待っています" : "OK を送りました。ほかの人の返事を待っています");
     }
     await reloadReview();
-  });
+  }, answer === "ok" ? "ok" : "return");
 
   const decide = async (action: "apply" | "reject") => {
     if (!proposal || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
+    setDeciding(action);
     setNotice(null);
     try {
       const edited = action === "apply" && hasEdits;
@@ -300,6 +307,7 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
     } finally {
       busyRef.current = false;
       setBusy(false);
+      setDeciding(null);
     }
   };
 
@@ -387,9 +395,9 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
     reviewBtn("確認依頼", () => setRequesting(true), { disabledReason: requestDisabledReason })
   ) : (
     <>
-      {myAnswer?.answer === "pending" && reviewBtn(hasEdits ? "直して OK" : "OK", () => { void answerReview("ok"); }, { tone: "primary", loading: reviewBusy })}
+      {myAnswer?.answer === "pending" && reviewBtn(hasEdits ? "直して OK" : "OK", () => { void answerReview("ok"); }, { tone: "primary", loading: reviewWhat === "ok" })}
       {myAnswer?.answer === "pending" && reviewBtn("差し戻し", () => setReturnReason(""), { tone: "danger" })}
-      {isRequester && reviewBtn("依頼を取り下げる", () => { void cancelReview(); })}
+      {isRequester && reviewBtn("依頼を取り下げる", () => { void cancelReview(); }, { loading: reviewWhat === "cancel" })}
     </>
   );
   const okCount = activeReview ? activeReview.answers.filter(a => a.answer === "ok").length : 0;
@@ -454,6 +462,7 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
       canApply={canEdit && !decided && !reviewing}
       disabledReason={disabledReason}
       busy={busy || reviewBusy}
+      busyAction={deciding}
       onApply={() => { void decide("apply"); }}
       onReject={() => { if (hasEdits) setConfirming("reject"); else void decide("reject"); }}
       onClose={() => { if (hasEdits) setConfirming("close"); else onClose(); }}
@@ -495,7 +504,7 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
       <DialogShell title="差し戻し" size="md" minHeight={0} busy={reviewBusy} onClose={() => setReturnReason(null)}
         footer={<>
           <BtnSecondary onClick={() => setReturnReason(null)}>キャンセル</BtnSecondary>
-          <BtnPrimary onClick={() => { void answerReview("returned", returnReason.trim()); }} disabled={!returnReason.trim()} loading={reviewBusy}>差し戻す</BtnPrimary>
+          <BtnPrimary onClick={() => { void answerReview("returned", returnReason.trim()); }} disabled={!returnReason.trim()} loading={reviewWhat === "return"}>差し戻す</BtnPrimary>
         </>}>
         <p style={{ fontSize: 13, color: "#1A1714", lineHeight: 1.7 }}>
           差し戻すと、この確認依頼は終わり、案は反映待ちに戻ります。理由は依頼した人に届きます。

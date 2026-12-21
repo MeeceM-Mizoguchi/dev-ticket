@@ -147,6 +147,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
   const [colOrder, setColOrder] = useState<WbsColKey[]>(() => readColOrder(userId, sheet.id));
   // 追加の連打で同じ行を2つ作らないためのガード
   const addingRef = useRef(false);
+  const [addingNew, setAddingNew] = useState(false);
   // 列ごとの絞り込み。保存しない（WBSを切り替えると key で作り直されるので、そこで解除される）
   const [filters, setFilters] = useState<WbsFilters>({});
   // 開いたときのお知らせ（遅延・未着手）。出すかの判定は最初の読み込みのあと1回だけ
@@ -550,6 +551,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
   const addItem = async (parentId: string | null, level: number, name: string): Promise<boolean> => {
     if (addingRef.current) return false;
     addingRef.current = true;
+    setAddingNew(true);
     try {
       // 新しい行の初期値は先頭のステータス（既定では「未着手」）
       const created = await createWbsItem({
@@ -563,6 +565,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
       return true;
     } finally {
       addingRef.current = false;
+      setAddingNew(false);
     }
   };
 
@@ -862,7 +865,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
           highlightIds={highlightSet} scrollTo={scrollTo} flashId={flashId}
           focusGroupId={focusGroupId}
           onUpdate={handleUpdate} onMove={handleMove}
-          onInsert={handleInsert} onAddNew={handleAddNew}
+          onInsert={handleInsert} onAddNew={handleAddNew} adding={addingNew}
           collapseKey={`devticket:wbs:collapsed:${userId}:${sheet.id}`}
           newIds={snapshot ? undefined : newIds}
           gantt={gantt} renderTickets={renderTickets}

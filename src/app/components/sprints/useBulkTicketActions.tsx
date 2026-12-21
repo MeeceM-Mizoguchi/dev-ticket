@@ -90,6 +90,7 @@ export function useBulkTicketActions({
   const [pendingMoved, setPendingMoved] = useState<{ wbsList: string[]; targetSprintId: string } | null>(null);
   // 書き出し中はバーを操作できないようにする（Word は生成に少し時間がかかる）
   const [exporting, setExporting] = useState(false);
+  const exportingRef = useRef(false); // BUG-05
   // PR不要の書き換え中もバーを押せなくする。state は表示用、二重実行は ref で止める（BUG-05）
   const [waiving, setWaiving] = useState(false);
   const waivingRef = useRef(false);
@@ -245,7 +246,8 @@ export function useBulkTicketActions({
     const items = source
       .filter(t => selectedIds.has(t.id) && !seen.has(t.id) && (seen.add(t.id), true))
       .map(t => ({ ticket: t, sprintName: exportOptions.getSprintName(t) }));
-    if (items.length === 0) return;
+    if (items.length === 0 || exportingRef.current) return;
+    exportingRef.current = true;
     setExporting(true);
     try {
       await exportTicketList({
@@ -259,6 +261,7 @@ export function useBulkTicketActions({
     } catch (e) {
       showAlert("エクスポートに失敗しました。\n\n" + String(e), "エラー");
     } finally {
+      exportingRef.current = false;
       setExporting(false);
     }
   };
@@ -420,6 +423,7 @@ export function useBulkTicketActions({
       <BulkActionBar
         count={selectedIds.size}
         disabled={!!assignState || exporting || waiving || copyingPrs}
+        working={copyingPrs ? "copyPrs" : waiving ? "waive" : exporting ? "export" : null}
         onAssign={runBulkAssign}
         onMove={async () => { await onBeforeMove?.(); setBulkAction("move"); }}
         onMoveToBacklog={projectId && isSupabaseEnabled

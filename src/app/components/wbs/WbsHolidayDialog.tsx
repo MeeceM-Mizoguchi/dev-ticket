@@ -14,6 +14,7 @@ import { Check, FileUp, Plus, Trash2 } from "lucide-react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 import { DatePicker } from "@/app/components/shared/DatePicker";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { createWbsHolidays, deleteWbsHoliday, wbsWriteFailMessage } from "@/app/lib/wbsService";
@@ -59,15 +60,18 @@ export function WbsHolidayDialog({ projectId, projectName, sheetId, sheetName, h
   const [applyAll, setApplyAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** 押して待っている操作（"add"・"del:休日のID"）。押したボタンにぐるぐるを出す（KAIZEN202612-069） */
+  const [working, setWorking] = useState<string | null>(null);
   const [preview, setPreview] = useState<CsvPreview | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   // 追加・削除・取り込みの連打で二重に走らせないためのガード
   const busyRef = useRef(false);
 
-  const run = async (fn: () => Promise<boolean>, failMessage: string): Promise<boolean> => {
+  const run = async (fn: () => Promise<boolean>, failMessage: string, what: string | null = null): Promise<boolean> => {
     if (busyRef.current) return false;
     busyRef.current = true;
     setBusy(true);
+    setWorking(what);
     setError(null);
     try {
       const ok = await fn();
@@ -77,6 +81,7 @@ export function WbsHolidayDialog({ projectId, projectName, sheetId, sheetName, h
     } finally {
       busyRef.current = false;
       setBusy(false);
+      setWorking(null);
     }
   };
 
@@ -88,6 +93,7 @@ export function WbsHolidayDialog({ projectId, projectName, sheetId, sheetName, h
     const ok = await run(
       () => createWbsHolidays(projectId, scopeSheetId, [{ date, name: name.trim() }]),
       "休日を追加できませんでした。",
+      "add",
     );
     if (ok) { setDate(""); setName(""); }
   };
@@ -140,9 +146,9 @@ export function WbsHolidayDialog({ projectId, projectName, sheetId, sheetName, h
               </span>
               <button type="button" disabled={busy} aria-label={`${formatDate(h.date)}を削除`}
                 title={all ? "削除（全WBSに適用されているので、ほかのWBSからも消えます）" : "削除"}
-                onClick={() => { run(() => deleteWbsHoliday(h.id), "休日を削除できませんでした。"); }}
+                onClick={() => { run(() => deleteWbsHoliday(h.id), "休日を削除できませんでした。", `del:${h.id}`); }}
                 style={{ width: 28, height: 28, display: "flex", alignItems: "center", justifyContent: "center", background: "transparent", border: "none", borderRadius: 6, cursor: busy ? "not-allowed" : "pointer", color: "#DC2626", flexShrink: 0 }}>
-                <Trash2 style={{ width: 14, height: 14 }} />
+                {working === `del:${h.id}` ? <BtnSpinner size={14} inFlex /> : <Trash2 style={{ width: 14, height: 14 }} />}
               </button>
             </div>
           );
@@ -177,7 +183,7 @@ export function WbsHolidayDialog({ projectId, projectName, sheetId, sheetName, h
             style={{ flex: 1, minWidth: 0, height: 38, padding: "0 10px", fontSize: 13, color: "#1A1714", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.14)", borderRadius: 10, outline: "none", boxSizing: "border-box" }} />
           <button type="button" onClick={handleAdd} disabled={busy}
             style={{ display: "inline-flex", alignItems: "center", gap: 4, height: 38, padding: "0 14px", fontSize: 13, fontWeight: 700, color: "#FFFFFF", background: busy ? "#9CA3AF" : "#059669", border: "none", borderRadius: 10, cursor: busy ? "not-allowed" : "pointer", flexShrink: 0 }}>
-            <Plus style={{ width: 13, height: 13 }} />追加
+            <Plus style={{ width: 13, height: 13 }} />追加{working === "add" && <BtnSpinner inFlex />}
           </button>
         </div>
       </div>

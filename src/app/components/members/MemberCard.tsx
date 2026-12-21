@@ -6,6 +6,7 @@ import { getRoleMeta } from "@/app/lib/helpers";
 import { layerMeta } from "@/app/lib/skills";
 import { setSkillAutoUpdate } from "@/app/lib/skillsApi";
 import { Avatar } from "@/app/components/shared/Avatar";
+import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 const ROLE_COLORS: Record<string, { grad: string; badge: string; text: string }> = {
   admin: { grad: "linear-gradient(135deg,#FB7185,#F43F5E)", badge: "#FFF1F2", text: "#F43F5E" },
@@ -30,34 +31,43 @@ export function MemberCard({ member, canEdit, canDelete, canManageSkills, skills
 }) {
   const [projectCount, setProjectCount] = useState<number>(member.projects ?? 0);
   const [ticketCount, setTicketCount] = useState<number>(member.tickets ?? 0);
+  // KAIZEN202612-069 DB から数を読み終わるまで、0件などの仮の数を出さずにぐるぐるを出す
+  const [countsLoaded, setCountsLoaded] = useState<boolean>(!isSupabaseEnabled || !member.name);
   const [autoUpdate, setAutoUpdate] = useState<boolean>(member.skillAutoUpdate !== false);
 
   useEffect(() => { setAutoUpdate(member.skillAutoUpdate !== false); }, [member.skillAutoUpdate]);
 
   // 🌟 追加: カードが描画された際に、DBから実際の件数を同期取得する
   useEffect(() => {
-    if (!isSupabaseEnabled || !member.name) return;
+    if (!isSupabaseEnabled || !member.name) { setCountsLoaded(true); return; }
+    let alive = true;
+    setCountsLoaded(false);
 
     const fetchCounts = async () => {
-      // 担当プロジェクトのカウント
-      const { data: projData } = await supabase!.from("projects").select("members");
-      if (projData) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const count = projData.filter((p: any) => Array.isArray(p.members) && p.members.includes(member.name)).length;
-        setProjectCount(count);
-      }
+      try {
+        // 担当プロジェクトのカウント
+        const { data: projData } = await supabase!.from("projects").select("members");
+        if (projData) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const count = projData.filter((p: any) => Array.isArray(p.members) && p.members.includes(member.name)).length;
+          if (alive) setProjectCount(count);
+        }
 
-      // 担当チケットのカウント
-      const { count: tktCount } = await supabase!
-        .from("sprint_tickets")
-        .select("id", { count: "exact", head: true })
-        .eq("assignee", member.name);
-      if (tktCount !== null) {
-        setTicketCount(tktCount);
+        // 担当チケットのカウント
+        const { count: tktCount } = await supabase!
+          .from("sprint_tickets")
+          .select("id", { count: "exact", head: true })
+          .eq("assignee", member.name);
+        if (tktCount !== null) {
+          if (alive) setTicketCount(tktCount);
+        }
+      } finally {
+        if (alive) setCountsLoaded(true);
       }
     };
 
     fetchCounts();
+    return () => { alive = false; };
   }, [member.name]);
 
   const rc = getRoleColor(member.role);
@@ -194,7 +204,7 @@ export function MemberCard({ member, canEdit, canDelete, canManageSkills, skills
           {/* 🌟 修正: valueの参照先を取得した projectCount と ticketCount に変更 */}
           {[{ value: projectCount, label: "PJ", accent: "#059669" }, { value: ticketCount, label: "チケット", accent: "#0284C7" }].map(({ value, label }) => (
             <div key={label} style={{ background: "#F4F5F6", borderRadius: 10, padding: "12px", textAlign: "center" as const }}>
-              <p style={{ fontSize: 26, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.04em", lineHeight: 1 }}>{value}</p>
+              <p style={{ fontSize: 26, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.04em", lineHeight: 1 }}>{countsLoaded ? value : <span aria-label="読み込んでいます" style={{ display: "inline-flex", height: 26, alignItems: "center", color: "#A09790" }}><BtnSpinner size={16} inFlex /></span>}</p>
               <p style={{ fontSize: 9, color: "#B0A9A4", marginTop: 3, fontWeight: 700, textTransform: "uppercase" as const, letterSpacing: "0.07em" }}>{label}</p>
             </div>
           ))}

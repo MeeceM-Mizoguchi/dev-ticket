@@ -3,6 +3,7 @@ import type { Member } from "@/app/types";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { getRoleMeta } from "@/app/lib/helpers";
 import { Avatar } from "@/app/components/shared/Avatar";
+import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 
@@ -17,33 +18,43 @@ const DEFAULT_ROLE_COLOR = { grad: "linear-gradient(135deg,#9CA3AF,#6B7280)", ba
 export function MemberDetailDialog({ member, onClose }: { member: Member; onClose: () => void }) {
   const [projectCount, setProjectCount] = useState<number>(member.projects ?? 0);
   const [ticketCount, setTicketCount] = useState<number>(member.tickets ?? 0);
+  // KAIZEN202612-069 DB から数を読み終わるまで、0件などの仮の数を出さずにぐるぐるを出す
+  const [countsLoaded, setCountsLoaded] = useState<boolean>(!isSupabaseEnabled || !member.name);
 
   // 🌟 追加: モーダルが開かれた際に、DBから実際の件数を同期取得する
   useEffect(() => {
-    if (!isSupabaseEnabled || !member.name) return;
+    if (!isSupabaseEnabled || !member.name) { setCountsLoaded(true); return; }
+    let alive = true;
+    setCountsLoaded(false);
 
     const fetchCounts = async () => {
-      // 担当プロジェクトのカウント（members配列に名前が含まれるもの）
-      const { data: projData } = await supabase!.from("projects").select("members");
-      if (projData) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const count = projData.filter((p: any) => Array.isArray(p.members) && p.members.includes(member.name)).length;
-        setProjectCount(count);
-      }
+      try {
+        // 担当プロジェクトのカウント（members配列に名前が含まれるもの）
+        const { data: projData } = await supabase!.from("projects").select("members");
+        if (projData) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const count = projData.filter((p: any) => Array.isArray(p.members) && p.members.includes(member.name)).length;
+          if (alive) setProjectCount(count);
+        }
 
-      // 担当チケットのカウント（assigneeが一致するもの）
-      const { count: tktCount } = await supabase!
-        .from("sprint_tickets")
-        .select("id", { count: "exact", head: true })
-        .eq("assignee", member.name);
-      if (tktCount !== null) {
-        setTicketCount(tktCount);
+        // 担当チケットのカウント（assigneeが一致するもの）
+        const { count: tktCount } = await supabase!
+          .from("sprint_tickets")
+          .select("id", { count: "exact", head: true })
+          .eq("assignee", member.name);
+        if (tktCount !== null) {
+          if (alive) setTicketCount(tktCount);
+        }
+      } finally {
+        if (alive) setCountsLoaded(true);
       }
     };
 
     fetchCounts();
+    return () => { alive = false; };
   }, [member.name]);
 
+  const loadingCount = <span style={{ fontSize: 12, fontWeight: 500, color: "#6B6458" }}><InlineLoading label="読み込んでいます" size={12} /></span>;
   const rc = ROLE_COLORS[member.role] ?? DEFAULT_ROLE_COLOR;
   const statusLabel = member.status === "active" ? "アクティブ" : member.status === "invited" ? "招待中" : "非アクティブ";
   return (
@@ -61,7 +72,7 @@ export function MemberDetailDialog({ member, onClose }: { member: Member; onClos
       </div>
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
         {/* 🌟 修正: valueの参照先を取得した projectCount と ticketCount に変更 */}
-        {[{ label: "所属グループ", value: member.group || "—" }, { label: "担当プロジェクト", value: `${projectCount}件` }, { label: "担当チケット", value: `${ticketCount}件` }, { label: "ID", value: member.id }].map(({ label, value }) => (
+        {[{ label: "所属グループ", value: member.group || "—" }, { label: "担当プロジェクト", value: countsLoaded ? `${projectCount}件` : loadingCount }, { label: "担当チケット", value: countsLoaded ? `${ticketCount}件` : loadingCount }, { label: "ID", value: member.id }].map(({ label, value }) => (
           <div key={label} style={{ background: "#F4F5F6", borderRadius: 10, padding: "12px 14px" }}>
             <p style={{ fontSize: 10, color: "#B0A9A4", fontWeight: 700, textTransform: "uppercase" as const, letterSpacing: "0.06em", marginBottom: 4 }}>{label}</p>
             <p style={{ fontSize: 13, color: "#1A1714", fontWeight: 600 }}>{value}</p>

@@ -97,19 +97,21 @@ function validateDrop(
   return null;
 }
 
-function TicketCard({ ticket, sprintId, onSelect, parentTicket, highlighted, canEdit = true }: {
+function TicketCard({ ticket, sprintId, onSelect, parentTicket, highlighted, canEdit = true, moving = false }: {
   ticket: SprintTicket; sprintId: string; onSelect?: (t: SprintTicket) => void;
   parentTicket?: SprintTicket;
+  /** 別のステータスへ動かして保存している間。カードにぐるぐるを出し、もう一度は動かせない（KAIZEN202612-069） */
+  moving?: boolean;
   /** 一括作成の直後に強調表示する */
   highlighted?: boolean;
   canEdit?: boolean;
 }) {
   const [{ isDragging }, drag] = useDrag<DragItem, void, { isDragging: boolean }>(() => ({
     type: DRAG_TYPE,
-    canDrag: canEdit,
+    canDrag: canEdit && !moving,
     item: { id: ticket.id, sprintId, currentStatus: ticket.status },
     collect: m => ({ isDragging: m.isDragging() }),
-  }), [ticket.id, sprintId, ticket.status, canEdit]);
+  }), [ticket.id, sprintId, ticket.status, canEdit, moving]);
 
   const [showParentTooltip, setShowParentTooltip] = useState(false);
 
@@ -120,7 +122,12 @@ function TicketCard({ ticket, sprintId, onSelect, parentTicket, highlighted, can
   const needsHours = ticket.status === "waiting-release" && (ticket.actualWorkHours == null);
 
   return (
-    <div data-wbs={ticket.wbs} style={{ position: "relative" }}>
+    <div data-wbs={ticket.wbs} aria-busy={moving || undefined} style={{ position: "relative" }}>
+      {moving && (
+        <div data-card-moving="" style={{ position: "absolute", inset: 0, zIndex: 5, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, background: "rgba(255,255,255,0.72)", borderRadius: 10, fontSize: 11, fontWeight: 600, color: "#6B6458", cursor: "progress" }}>
+          <BtnSpinner size={13} inFlex />保存しています
+        </div>
+      )}
       {isChild && showParentTooltip && parentTicket && (
         <div style={{ position: "absolute", bottom: "calc(100% + 6px)", left: 0, right: 0, zIndex: 50, background: "#1A1714", color: "#FFF", borderRadius: 8, padding: "8px 10px", fontSize: 10, lineHeight: 1.5, boxShadow: "0 4px 16px rgba(0,0,0,0.25)", pointerEvents: "none" }}>
           <div style={{ fontSize: 9, color: "rgba(255,255,255,0.55)", marginBottom: 2 }}>親チケット</div>
@@ -154,7 +161,9 @@ function TicketCard({ ticket, sprintId, onSelect, parentTicket, highlighted, can
   );
 }
 
-function DropColumn({ sprintId, col, tickets, allTickets, onDrop, onSelectTicket, highlightWbs, style: extraStyle, canEdit = true }: {
+function DropColumn({ sprintId, col, tickets, allTickets, onDrop, onSelectTicket, highlightWbs, style: extraStyle, canEdit = true, movingId = null }: {
+  /** 保存している間のカード */
+  movingId?: string | null;
   sprintId: string;
   col: typeof TICKET_STATUSES[number];
   tickets: SprintTicket[];
@@ -186,7 +195,7 @@ function DropColumn({ sprintId, col, tickets, allTickets, onDrop, onSelectTicket
       )}
       {tickets.map(t => {
         const parent = t.parentId ? allTickets.find(p => p.id === t.parentId) : undefined;
-        return <TicketCard key={t.id} ticket={t} sprintId={sprintId} onSelect={onSelectTicket} parentTicket={parent} highlighted={highlightWbs?.has(t.wbs)} canEdit={canEdit} />;
+        return <TicketCard key={t.id} ticket={t} sprintId={sprintId} onSelect={onSelectTicket} parentTicket={parent} highlighted={highlightWbs?.has(t.wbs)} canEdit={canEdit} moving={movingId === t.id} />;
       })}
     </div>
   );
@@ -227,6 +236,8 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
   const [sourceUrl, setSourceUrl] = useState("");
   const [sourceFile, setSourceFile] = useState<File | null>(null);
   const [saving, setSaving] = useState(false);
+  const [movingId, setMovingId] = useState<string | null>(null);
+  const savingRef = useRef(false); // BUG-05
 
   const currentSprint = sprints.find(s => s.id === selectedSprintId) ?? sprints[0] ?? null;
   const currentSprintRef = useRef(currentSprint);
@@ -280,7 +291,10 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
     ticketId: string, newStatus: TicketStatus, comment: string,
     reviewer?: string, srcFile?: File | null, srcUrl?: string
   ) => {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
+    setMovingId(ticketId);
     try {
       if (isSupabaseEnabled) {
         const updateData: Record<string, unknown> = {
@@ -328,7 +342,9 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
       }
       onUpdated?.();
     } finally {
+      savingRef.current = false;
       setSaving(false);
+      setMovingId(null);
       setPendingDrop(null);
       setPendingError(null);
       setModalComment("");
@@ -493,7 +509,7 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
                 const colTickets = currentSprint.tickets.filter(t => effectiveStatus(t) === col.value);
                 return (
                   <div key={col.value} style={{ flex: "0 0 180px", display: "flex", flexDirection: "column" }}>
-                    <DropColumn sprintId={currentSprint.id} col={col} tickets={colTickets} allTickets={currentSprint.tickets} onDrop={handleDrop} onSelectTicket={onSelectTicket}
+                    <DropColumn sprintId={currentSprint.id} col={col} tickets={colTickets} allTickets={currentSprint.tickets} onDrop={handleDrop} onSelectTicket={onSelectTicket} movingId={movingId}
                       highlightWbs={bulkHighlight} style={{ flex: 1 }} canEdit={canEdit} />
                   </div>
                 );
@@ -529,7 +545,7 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
                   style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "10px 0", background: saving ? "#F4F5F6" : "#FFFBEB", color: saving ? "#B0A9A4" : "#F59E0B", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "1.5px solid rgba(245,158,11,0.35)", cursor: saving ? "not-allowed" : "pointer", transition: "background 0.15s" }}
                   onMouseEnter={e => { if (!saving) (e.currentTarget as HTMLElement).style.background = "#FEF3C7"; }}
                   onMouseLeave={e => { if (!saving) (e.currentTarget as HTMLElement).style.background = "#FFFBEB"; }}>
-                  <ChevronsRight style={{ width: 14, height: 14 }} />
+                  {saving ? <BtnSpinner size={14} inFlex /> : <ChevronsRight style={{ width: 14, height: 14 }} />}
                   {pendingError.skipLabel}
                 </button>
               )}

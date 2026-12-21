@@ -13,7 +13,7 @@
 //   「動いたが変更が無かった」と「そもそも動かなかった」を区別できなかった。
 //   夜間バッチが毎晩ちゃんと動いているかは、こちらのタブで確認する。
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { X, Trash2, Sparkles, Check, History, Zap, ClipboardList } from "lucide-react";
 import type { Member, Skill, MemberSkill, SkillLevel, SkillLayer, MlBatchRun, MlBatchTrigger } from "@/app/types";
 import { SKILL_LAYERS, SKILL_LEVELS, evidenceText } from "@/app/lib/skills";
@@ -167,14 +167,25 @@ export function MemberSkillDialog({ member, orgId, canRestore, onClose, onSaved 
   };
 
   // 自由入力で新しいスキルを作って追加する
+  // KAIZEN202612-069 スキルマスタへ登録している間は「追加」のボタンにぐるぐるを出し、二重に登録しない（BUG-05）
+  const [addingCustom, setAddingCustom] = useState(false);
+  const addingCustomRef = useRef(false);
   const addCustom = async (layer: SkillLayer) => {
     const name = customName.trim();
-    if (!name) return;
+    if (!name || addingCustomRef.current) return;
     // 同名が既にあればそれを使う（重複作成を防ぐ）
     const existing = skills.find(s => s.layer === layer && s.name === name);
     let skillId = existing?.id;
     if (!skillId) {
-      const created = await createSkill(orgId, layer, name, []);
+      addingCustomRef.current = true;
+      setAddingCustom(true);
+      let created: Awaited<ReturnType<typeof createSkill>>;
+      try {
+        created = await createSkill(orgId, layer, name, []);
+      } finally {
+        addingCustomRef.current = false;
+        setAddingCustom(false);
+      }
       if (!created) return;
       setSkills(prev => [...prev, created]);
       skillId = created.id;
@@ -381,9 +392,9 @@ export function MemberSkillDialog({ member, orgId, canRestore, onClose, onSaved 
                         onKeyDown={submitOnEnter(() => void addCustom(layer.key), { onCancel: () => { setCustomLayer(null); setCustomName(""); } })}
                         placeholder="スキル名を入力（例: Svelte）"
                         style={{ flex: 1, padding: "6px 10px", fontSize: 12, borderRadius: 8, border: "1px solid rgba(5,150,105,0.4)", outline: "none", background: "#FFFFFF", color: "#1A1714" }} />
-                      <button onClick={() => void addCustom(layer.key)} disabled={!customName.trim()}
-                        style={{ padding: "6px 12px", fontSize: 12, fontWeight: 600, borderRadius: 8, border: "none", background: customName.trim() ? "#059669" : "#D1D5DB", color: "#fff", cursor: customName.trim() ? "pointer" : "not-allowed" }}>
-                        追加
+                      <button onClick={() => void addCustom(layer.key)} disabled={!customName.trim() || addingCustom}
+                        style={{ display: "inline-flex", alignItems: "center", padding: "6px 12px", fontSize: 12, fontWeight: 600, borderRadius: 8, border: "none", background: customName.trim() ? "#059669" : "#D1D5DB", color: "#fff", cursor: customName.trim() ? "pointer" : "not-allowed" }}>
+                        追加{addingCustom && <BtnSpinner inFlex />}
                       </button>
                       <button onClick={() => { setCustomLayer(null); setCustomName(""); }}
                         style={{ padding: "6px 9px", fontSize: 12, borderRadius: 8, border: "1px solid rgba(26,23,20,0.12)", background: "transparent", color: "#A09790", cursor: "pointer" }}>

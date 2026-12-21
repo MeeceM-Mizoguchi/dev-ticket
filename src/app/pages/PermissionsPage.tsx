@@ -148,6 +148,21 @@ export function PermissionsPage() {
   const [showNewGroupModal, setShowNewGroupModal] = useState(false);
   const [settingsGroupId, setSettingsGroupId] = useState<number | null>(null);
   const [conflict, setConflict] = useState<ConflictInfo | null>(null);
+  // KAIZEN202612-069 保存を待っている操作（押した×・落とした先・競合のボタン・グループの作成）。
+  // その場所にぐるぐるを出し、同じ操作を待つ間は二重に走らせない（BUG-05）
+  const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
+  const pendingRef = useRef(new Set<string>());
+  const withPending = async (key: string, fn: () => Promise<void>) => {
+    if (pendingRef.current.has(key)) return;
+    pendingRef.current.add(key);
+    setPending(new Set(pendingRef.current));
+    try {
+      await fn();
+    } finally {
+      pendingRef.current.delete(key);
+      setPending(new Set(pendingRef.current));
+    }
+  };
   const [permTarget, setPermTarget] = useState<{ member: Member; projectId: string } | null>(null);
   const [loading, setLoading] = useState(isSupabaseEnabled);
   const [needsMigration, setNeedsMigration] = useState(false);
@@ -731,11 +746,13 @@ export function PermissionsPage() {
           onDragStart={startDrag}
           onDragOver={(e, id) => { e.preventDefault(); setDragOver({ type: "group", id }); }}
           onDragLeave={() => setDragOver(null)}
-          onDrop={handleDropOnGroup}
-          onRemoveMember={removeMemberFromGroup}
+          // 落とした内容（dataTransfer）は handleDropOnGroup の最初の await より前に読むので、包んでも読める
+          onDrop={(e, groupId) => { void withPending(`drop-group:${groupId}`, () => handleDropOnGroup(e, groupId)); }}
+          onRemoveMember={(groupId, memberId) => { void withPending(`gm-del:${groupId}:${memberId}`, () => removeMemberFromGroup(groupId, memberId)); }}
           onSettings={(id) => setSettingsGroupId(id)}
-          onDelete={handleDeleteGroup}
+          onDelete={(groupId) => { void withPending(`group-del:${groupId}`, () => handleDeleteGroup(groupId)); }}
           onCreate={() => setShowNewGroupModal(true)}
+          pending={pending}
         />
 
         {/* ── Column 3: Projects ── */}
@@ -748,10 +765,11 @@ export function PermissionsPage() {
           conflict={conflict}
           onDragOver={(e, id) => { e.preventDefault(); setDragOver({ type: "project", id }); }}
           onDragLeave={() => setDragOver(null)}
-          onDrop={handleDropOnProject}
-          onRemoveGroup={removeGroupFromProject}
-          onRemoveMember={removeMemberFromProject}
-          onResolveConflict={resolveConflict}
+          onDrop={(e, project) => { void withPending(`drop-project:${project.id}`, () => handleDropOnProject(e, project)); }}
+          onRemoveGroup={(groupId, project) => { void withPending(`pg-del:${project.id}:${groupId}`, () => removeGroupFromProject(groupId, project)); }}
+          onRemoveMember={(name, project) => { void withPending(`pm-del:${project.id}:${name}`, () => removeMemberFromProject(name, project)); }}
+          onResolveConflict={resolution => { if (!pendingRef.current.has("conflict:remove-individual") && !pendingRef.current.has("conflict:exclude-from-group")) void withPending(`conflict:${resolution}`, () => resolveConflict(resolution)); }}
+          pending={pending}
           onCancelConflict={() => setConflict(null)}
           onPermClick={(member, projectId) => setPermTarget({ member, projectId })}
           getIndividualMemberNames={getIndividualMemberNames}
@@ -761,7 +779,7 @@ export function PermissionsPage() {
       </div>
 
       {showNewGroupModal && (
-        <NewGroupModal onClose={() => setShowNewGroupModal(false)} onCreate={handleCreateGroup} />
+        <NewGroupModal onClose={() => setShowNewGroupModal(false)} onCreate={(name, perms) => { void withPending("group-create", () => handleCreateGroup(name, perms)); }} />
       )}
       {settingsGroupId !== null && settingsGroup && (
         <GroupSettingsModal
@@ -859,7 +877,9 @@ function MembersColumn({ members, groups, groupMemberships, onDragStart, current
 }
 
 // ── Groups Column ─────────────────────────────────────────────────────────────
-function GroupsColumn({ groups, members, groupMemberships, dragOver, onDragStart, onDragOver, onDragLeave, onDrop, onRemoveMember, onSettings, onDelete, onCreate }: {
+function GroupsColumn({ groups, members, groupMemberships, dragOver, onDragStart, onDragOver, onDragLeave, onDrop, onRemoveMember, onSettings, onDelete, onCreate, pending }: {
+  /** 保存を待っている操作のキー（KAIZEN202612-069） */
+  pending: ReadonlySet<string>;
   groups: PermissionGroup[];
   members: Member[];
   groupMemberships: GroupMembership[];
@@ -892,6 +912,9 @@ function GroupsColumn({ groups, members, groupMemberships, dragOver, onDragStart
               </button>
             </div>
           </div>
+          {pending.has("group-create") && (
+            <p data-perm-pending="group-create" style={{ fontSize: 11, color: "#6B6458", marginBottom: 6 }}><InlineLoading label="グループを作っています" size={11} /></p>
+          )}
           <div style={{ position: "relative", marginBottom: 6 }}>
             <Search style={{ width: 12, height: 12, color: "#A09790", position: "absolute", left: 8, top: "50%", transform: "translateY(-50%)" }} />
             <input
@@ -945,11 +968,11 @@ function GroupsColumn({ groups, members, groupMemberships, dragOver, onDragStart
                       onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; (e.currentTarget as HTMLElement).style.color = "#6B6458"; }}>
                       <Settings style={{ width: 11, height: 11 }} />
                     </button>
-                    <button onClick={e => { e.stopPropagation(); onDelete(group.id); }}
-                      style={{ padding: "4px 6px", borderRadius: 6, border: "none", background: "transparent", cursor: "pointer", color: "#C9C4BB", display: "flex", transition: "all 0.15s" }}
+                    <button onClick={e => { e.stopPropagation(); onDelete(group.id); }} disabled={pending.has(`group-del:${group.id}`)}
+                      style={{ padding: "4px 6px", borderRadius: 6, border: "none", background: "transparent", cursor: pending.has(`group-del:${group.id}`) ? "progress" : "pointer", color: "#C9C4BB", display: "flex", transition: "all 0.15s" }}
                       onMouseEnter={e => { (e.currentTarget as HTMLElement).style.color = "#DC2626"; (e.currentTarget as HTMLElement).style.background = "#FEF2F2"; }}
                       onMouseLeave={e => { (e.currentTarget as HTMLElement).style.color = "#C9C4BB"; (e.currentTarget as HTMLElement).style.background = "transparent"; }}>
-                      <X style={{ width: 12, height: 12 }} />
+                      {pending.has(`group-del:${group.id}`) ? <BtnSpinner size={12} inFlex /> : <X style={{ width: 12, height: 12 }} />}
                     </button>
                   </div>
                 </div>
@@ -973,6 +996,9 @@ function GroupsColumn({ groups, members, groupMemberships, dragOver, onDragStart
                   {isOver && (
                     <p style={{ textAlign: "center" as const, fontSize: 11, color: "#059669", marginBottom: 4, fontWeight: 600 }}>ここにドロップ</p>
                   )}
+                  {pending.has(`drop-group:${group.id}`) && (
+                    <p data-perm-pending="drop-group" style={{ fontSize: 11, color: "#6B6458", marginBottom: 4 }}><InlineLoading label="追加しています" size={11} /></p>
+                  )}
                   {groupMemberList.length === 0 && !isOver ? (
                     <div style={{ padding: "6px 0", textAlign: "center" as const, border: "1px dashed rgba(26,23,20,0.10)", borderRadius: 6 }}>
                       <p style={{ fontSize: 10, color: "#C9C4BB" }}>メンバーをドラッグ</p>
@@ -984,11 +1010,11 @@ function GroupsColumn({ groups, members, groupMemberships, dragOver, onDragStart
                           style={{ display: "flex", alignItems: "center", gap: 4, background: "#FFF", borderRadius: 20, padding: "3px 5px 3px 4px", border: "1px solid rgba(26,23,20,0.08)", userSelect: "none" as const }}>
                           <Avatar name={m.name} size="xs" />
                           <span style={{ fontSize: 10, fontWeight: 600, color: "#3D3732" }}>{m.name}</span>
-                          <button onClick={e => { e.stopPropagation(); onRemoveMember(group.id, m.id); }}
+                          <button onClick={e => { e.stopPropagation(); onRemoveMember(group.id, m.id); }} disabled={pending.has(`gm-del:${group.id}:${m.id}`)}
                             style={{ padding: "1px", border: "none", background: "transparent", cursor: "pointer", color: "#C9C4BB", display: "flex", borderRadius: 3, transition: "color 0.1s" }}
                             onMouseEnter={e => { (e.currentTarget as HTMLElement).style.color = "#DC2626"; }}
                             onMouseLeave={e => { (e.currentTarget as HTMLElement).style.color = "#C9C4BB"; }}>
-                            <X style={{ width: 9, height: 9 }} />
+                            {pending.has(`gm-del:${group.id}:${m.id}`) ? <BtnSpinner size={9} inFlex /> : <X style={{ width: 9, height: 9 }} />}
                           </button>
                         </div>
                       ))}
@@ -1005,7 +1031,9 @@ function GroupsColumn({ groups, members, groupMemberships, dragOver, onDragStart
 }
 
 // ── Projects Column ───────────────────────────────────────────────────────────
-function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver, conflict, onDragOver, onDragLeave, onDrop, onRemoveGroup, onRemoveMember, onResolveConflict, onCancelConflict, onPermClick, getIndividualMemberNames, getGroupMemberIds, currentUserRole }: {
+function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver, conflict, onDragOver, onDragLeave, onDrop, onRemoveGroup, onRemoveMember, onResolveConflict, onCancelConflict, onPermClick, getIndividualMemberNames, getGroupMemberIds, currentUserRole, pending }: {
+  /** 保存を待っている操作のキー（KAIZEN202612-069） */
+  pending: ReadonlySet<string>;
   projects: Project[];
   groups: PermissionGroup[];
   members: Member[];
@@ -1026,6 +1054,7 @@ function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver,
 }) {
   const isCurrentUserAdmin = currentUserRole === "admin";
   const isCurrentUserOwner = currentUserRole === "owner";
+  const conflictBusy = pending.has("conflict:remove-individual") || pending.has("conflict:exclude-from-group");
   const [expandedProjects, setExpandedProjects] = useState<Set<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -1079,15 +1108,15 @@ function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver,
             </div>
           </div>
           <div style={{ display: "flex", gap: 6 }}>
-            <button onClick={() => onResolveConflict("remove-individual")}
-              style={{ flex: 1, padding: "6px 10px", fontSize: 11, fontWeight: 600, borderRadius: 7, border: "1.5px solid rgba(217,119,6,0.40)", background: "#FEF3C7", color: "#92400E", cursor: "pointer" }}>
-              個別割り当てを解除してグループ適用
+            <button onClick={() => onResolveConflict("remove-individual")} disabled={conflictBusy}
+              style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", flex: 1, padding: "6px 10px", fontSize: 11, fontWeight: 600, borderRadius: 7, border: "1.5px solid rgba(217,119,6,0.40)", background: "#FEF3C7", color: "#92400E", cursor: "pointer" }}>
+              個別割り当てを解除してグループ適用{pending.has("conflict:remove-individual") && <BtnSpinner size={11} inFlex />}
             </button>
-            <button onClick={() => onResolveConflict("exclude-from-group")}
-              style={{ flex: 1, padding: "6px 10px", fontSize: 11, fontWeight: 600, borderRadius: 7, border: "1.5px solid rgba(26,23,20,0.12)", background: "#FFF", color: "#6B6458", cursor: "pointer" }}>
-              グループから除外・個別を維持
+            <button onClick={() => onResolveConflict("exclude-from-group")} disabled={conflictBusy}
+              style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", flex: 1, padding: "6px 10px", fontSize: 11, fontWeight: 600, borderRadius: 7, border: "1.5px solid rgba(26,23,20,0.12)", background: "#FFF", color: "#6B6458", cursor: "pointer" }}>
+              グループから除外・個別を維持{pending.has("conflict:exclude-from-group") && <BtnSpinner size={11} inFlex />}
             </button>
-            <button onClick={onCancelConflict}
+            <button onClick={onCancelConflict} disabled={conflictBusy}
               style={{ padding: "6px 10px", fontSize: 11, fontWeight: 600, borderRadius: 7, border: "none", background: "transparent", color: "#B0A9A4", cursor: "pointer" }}>
               <X style={{ width: 13, height: 13 }} />
             </button>
@@ -1153,6 +1182,9 @@ function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver,
                   {isOver && (
                     <span style={{ fontSize: 11, color: "#059669", fontWeight: 600, whiteSpace: "nowrap" as const }}>ここにドロップ ↓</span>
                   )}
+                  {!isOver && pending.has(`drop-project:${project.id}`) && (
+                    <span data-perm-pending="drop-project" style={{ fontSize: 11, color: "#6B6458", whiteSpace: "nowrap" as const, flexShrink: 0 }}><InlineLoading label="アサインしています" size={11} /></span>
+                  )}
                   {!isOver && isEmpty && (
                     <span style={{ fontSize: 11, color: "#C9C4BB" }}>グループ・メンバーをドラッグしてアサイン</span>
                   )}
@@ -1170,11 +1202,11 @@ function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver,
                               <Users style={{ width: 10, height: 10, color: "#059669", flexShrink: 0 }} />
                               <span style={{ fontSize: 10, fontWeight: 700, color: "#065F46", whiteSpace: "nowrap" as const }}>{g.name}</span>
                               <span style={{ fontSize: 9, color: "#059669" }}>{gMembers.length}名</span>
-                              <button onClick={e => { e.stopPropagation(); onRemoveGroup(g.id, project); }}
+                              <button onClick={e => { e.stopPropagation(); onRemoveGroup(g.id, project); }} disabled={pending.has(`pg-del:${project.id}:${g.id}`)}
                                 style={{ padding: "1px", border: "none", background: "transparent", cursor: "pointer", color: "#A7F3D0", display: "flex", borderRadius: 3, transition: "color 0.1s", flexShrink: 0 }}
                                 onMouseEnter={e => { (e.currentTarget as HTMLElement).style.color = "#DC2626"; }}
                                 onMouseLeave={e => { (e.currentTarget as HTMLElement).style.color = "#A7F3D0"; }}>
-                                <X style={{ width: 10, height: 10 }} />
+                                {pending.has(`pg-del:${project.id}:${g.id}`) ? <BtnSpinner size={10} inFlex /> : <X style={{ width: 10, height: 10 }} />}
                               </button>
                             </div>
                           );
@@ -1210,11 +1242,11 @@ function ProjectsColumn({ projects, groups, members, groupMemberships, dragOver,
                                   <span style={{ fontSize: 10, fontWeight: 600, color: "#3D3732", whiteSpace: "nowrap" as const, maxWidth: 80, overflow: "hidden", textOverflow: "ellipsis" }}>{m.name}</span>
                                 </button>
                               )}
-                              <button onClick={e => { e.stopPropagation(); onRemoveMember(m.name, project); }}
+                              <button onClick={e => { e.stopPropagation(); onRemoveMember(m.name, project); }} disabled={pending.has(`pm-del:${project.id}:${m.name}`)}
                                 style={{ padding: "3px 6px 3px 2px", border: "none", background: "transparent", cursor: "pointer", color: "#C9C4BB", display: "flex", alignItems: "center", transition: "color 0.1s", flexShrink: 0 }}
                                 onMouseEnter={e => { (e.currentTarget as HTMLElement).style.color = "#DC2626"; }}
                                 onMouseLeave={e => { (e.currentTarget as HTMLElement).style.color = "#C9C4BB"; }}>
-                                <X style={{ width: 11, height: 11 }} />
+                                {pending.has(`pm-del:${project.id}:${m.name}`) ? <BtnSpinner size={11} inFlex /> : <X style={{ width: 11, height: 11 }} />}
                               </button>
                             </div>
                           );
