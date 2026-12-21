@@ -26,9 +26,11 @@ export function TicketBranchSection({ projectId, projectSlug, ticketId, parentId
     if (!visible || !supabase) return;
     let alive = true;
     void (async () => {
+      // PR を作ったブランチだけ。「AIで実装」で手順をコピーしただけの記録（implemented_at が空）は出さない（KAIZEN202612-072）
       const { data, error } = await supabase!.from("github_flow_branch_tickets")
         .select("ticket_id, branch_id")
         .eq("project_id", projectId).in("ticket_id", parentId ? [ticketId, parentId] : [ticketId])
+        .not("implemented_at", "is", null)
         .order("created_at", { ascending: true }).order("branch_id", { ascending: true });
       if (!alive) return;
       if (error) { setRecs(prev => prev ?? "off"); return; }

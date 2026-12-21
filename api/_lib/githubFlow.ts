@@ -321,12 +321,16 @@ export function envListError(list: FlowEnv[], base: string): string | null {
   return null;
 }
 
-/** ブランチの中のチケット。まとめのブランチは、中の開発ブランチのチケット全部 */
+/**
+ * ブランチの中のチケット。まとめのブランチは、中の開発ブランチのチケット全部。
+ * PR を作ったもの（implemented_at があるもの）だけ。「AIで実装」で手順をコピーしただけのもの・
+ * PR の無い push を取り込んだものは、まだブランチに入っていないものとして数えない（KAIZEN202612-072）
+ */
 export function ticketIdsOf(rows: FlowRows, name: string): string[] {
   const b = rows.branches.find(x => x.name === name);
   if (!b) return [];
   const own = new Set([b.id, ...(b.kind === "bundle" ? rows.members.filter(m => m.bundle_id === b.id).map(m => m.branch_id) : [])]);
-  return Array.from(new Set(rows.tickets.filter(t => own.has(t.branch_id)).map(t => t.ticket_id)));
+  return Array.from(new Set(rows.tickets.filter(t => own.has(t.branch_id) && t.implemented_at).map(t => t.ticket_id)));
 }
 
 // ── 親のブランチとマージの方式 ────────────────────────────────
@@ -788,14 +792,17 @@ export function buildFlowView(rows: FlowRows, topo: FlowTopo, edges: FlowEdge[],
   const kindOf = new Map(rows.branches.map(b => [b.name, b.kind]));
   const latest = (source: string, target: string) =>
     [...edges].reverse().find(e => e.source === source && e.target === target) ?? null;
+  // PR を作ったチケットだけを、ブランチに入っているものとして出す。手順をコピーしただけのもの
+  // （flow-reserve の記録）は、ブランチの下・件数・チケット詳細に出さない（KAIZEN202612-072）
+  const made = rows.tickets.filter(t => t.implemented_at);
   const own = new Map<string, string[]>();
-  for (const t of rows.tickets) {
+  for (const t of made) {
     const n = byId.get(t.branch_id)?.name;
     if (n) own.set(n, [...(own.get(n) ?? []), t.ticket_id]);
   }
 
   // 同じチケットが2本のブランチに入っているとき（作り直し）は、後から実装したほうを見る
-  const ordered = [...rows.tickets].sort((a, b) =>
+  const ordered = [...made].sort((a, b) =>
     String(a.implemented_at ?? "").localeCompare(String(b.implemented_at ?? "")) || a.branch_id - b.branch_id);
 
   const tickets: Record<string, FlowTicketState> = {};
@@ -953,6 +960,22 @@ export async function readFlow(
   // PRの控えを GitHub に合わせる
   const byName = new Map(rows.branches.map(b => [b.name, b]));
   const known = new Set([...names, ...byName.keys()]);
+
+  // PRが GitHub の画面など Dev Ticket の外で作られたときは「実装し終えた」印が付いていない。
+  // まだ1件も印が無いブランチからPRが出ていたら、中のチケットは全部そのPRに入ったものとして扱う
+  // （1件でも印があれば、印の無いものは作業中なので変えない）。
+  // 下のPRの控えのチケット（ticketIdsOf）は印のあるものだけを数えるので、控えを書く前に付ける（KAIZEN202612-072）
+  for (const b of rows.branches) {
+    const inside = rows.tickets.filter(t => t.branch_id === b.id);
+    if (!inside.length || inside.some(t => t.implemented_at)) continue;
+    const pr = own.filter(p => String(p.head?.ref ?? "") === b.name && (p.merged_at || p.state === "open") && known.has(String(p.base?.ref ?? "")))
+      .sort((x, y) => String(x.created_at).localeCompare(String(y.created_at)))[0];
+    if (!pr) continue;
+    const sha = pr.head?.sha ?? null;
+    await markImplemented(sb, b.id, inside.map(t => t.ticket_id), pr.created_at, sha);
+    for (const t of inside) Object.assign(t, { implemented_at: pr.created_at, implemented_sha: sha });
+  }
+
   const recs = new Map(rows.merges.map(m => [m.pr_number, m]));
   for (const p of own) {
     const number = Number(p.number);
@@ -983,20 +1006,6 @@ export async function readFlow(
     }
   }
   rows.merges = Array.from(recs.values()).sort((a, b) => a.pr_number - b.pr_number);
-
-  // PRが GitHub の画面など Dev Ticket の外で作られたときは「実装し終えた」印が付いていない。
-  // まだ1件も印が無いブランチからPRが出ていたら、中のチケットは全部そのPRに入ったものとして扱う
-  // （1件でも印があれば、印の無いものは作業中なので変えない）
-  for (const b of rows.branches) {
-    const inside = rows.tickets.filter(t => t.branch_id === b.id);
-    if (!inside.length || inside.some(t => t.implemented_at)) continue;
-    const pr = own.filter(p => String(p.head?.ref ?? "") === b.name && (p.merged_at || p.state === "open") && known.has(String(p.base?.ref ?? "")))
-      .sort((x, y) => String(x.created_at).localeCompare(String(y.created_at)))[0];
-    if (!pr) continue;
-    const sha = pr.head?.sha ?? null;
-    await markImplemented(sb, b.id, inside.map(t => t.ticket_id), pr.created_at, sha);
-    for (const t of inside) Object.assign(t, { implemented_at: pr.created_at, implemented_sha: sha });
-  }
 
   const url = (n: number) => `https://github.com/${repo}/pull/${n}`;
   const edges = edgesOf(rows, repo);
