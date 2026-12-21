@@ -18,9 +18,10 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { encryptSecret } from "../_lib/secretBox.js";
 import {
-  atConnection, callSaved, callVercel, connectionFor, isMissingTable, listProjects, loadConnections, multiReady, reconnectMessage, teamsOf, tokenExpiry,
+  atConnection, callSaved, callVercel, connectionFor, forgetProd, isMissingTable, listProjects, loadConnections, multiReady, reconnectMessage, teamsOf, tokenExpiry,
   vercelReady, VercelError, type VercelConnection,
 } from "../_lib/vercel.js";
+import { rememberUnlink } from "../_lib/vercelAutoLink.js";
 
 const NAME_MAX = 50;
 
@@ -72,17 +73,6 @@ async function orgRepos(sb: SupabaseClient, orgId: string): Promise<{ repo: stri
     }
   }
   return [...out].map(([repo, names]) => ({ repo, projects: [...names] }));
-}
-
-/** 結びつけを変えたあと、本番のブランチを決め直させる（github_flow_repos の控えを古いものとして扱わせる） */
-async function forgetProd(sb: SupabaseClient, orgId: string, repo?: string) {
-  const { data } = await sb.from("projects").select("id").eq("organization_id", orgId).order("id", { ascending: true });
-  const ids = ((data ?? []) as any[]).map(p => String(p.id));
-  if (!ids.length) return;
-  let q = sb.from("github_flow_repos").update({ prod_checked_at: null }).in("project_id", ids);
-  if (repo) q = q.eq("repo", repo);
-  const { error } = await q;
-  if (error && !isMissingTable(error)) console.error("[vercel] forget prod", error.message);
 }
 
 /** 組織の結びつけ。connection は、使っている接続（決められなければ null） */
@@ -225,6 +215,8 @@ async function handleLink(sb: SupabaseClient, caller: Caller, orgId: string, bod
     const { error } = await sb.from("vercel_links").delete().eq("organization_id", orgId).eq("repo", repo);
     if (error) throw new Error(error.message);
     await forgetProd(sb, orgId, repo);
+    // 人が外したリポジトリは、GitHub のデプロイの記録から自動で結びつけ直さない（KAIZEN202612-068）
+    await rememberUnlink(sb, orgId, repo, caller.name, true);
     return res.status(200).json({ ok: true, vercelProjectId: null });
   }
   if (!/^[\w-]{1,100}$/.test(projectId)) throw new HttpError(400, "Vercel のプロジェクトの指定が不正です。");
@@ -250,6 +242,7 @@ async function handleLink(sb: SupabaseClient, caller: Caller, orgId: string, bod
     if (e && !isMissingTable(e)) throw new Error(e.message);
   }
   await forgetProd(sb, orgId, repo);
+  await rememberUnlink(sb, orgId, repo, caller.name, false);
   return res.status(200).json({ ok: true, vercelProjectId: String(p.id), vercelProjectName: String(p.name) });
 }
 

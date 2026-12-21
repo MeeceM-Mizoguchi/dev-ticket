@@ -34,6 +34,20 @@ export interface InfraState extends Pick<FlowState, "repo" | "parents" | "prod" 
   sharedWith: string[];
   /** インフラの「データベース」（KAIZEN202612-060）。Vercel に接続していなくても入る。DB の準備がまだなら null */
   db?: InfraDb | null;
+  /** 結びつけが無いリポジトリで、GitHub のデプロイの記録から Vercel のプロジェクトを探した結果（KAIZEN202612-068）。探さなかったときは null */
+  vercelAuto?: VercelAuto | null;
+}
+
+/**
+ * linked … 自動で結びつけて保存した／many … 読める接続が2つ以上（candidates から選ぶ）
+ * none … どの接続でも読めない／mismatch … 読めたが、その Vercel のプロジェクトはこのリポジトリにつながっていない
+ */
+export interface VercelAuto {
+  state: "linked" | "many" | "none" | "mismatch";
+  /** 根拠の文（「GitHub のデプロイの記録から自動でセットしました（日付）」） */
+  basis: string;
+  teamName: string | null; projectName: string | null;
+  candidates: { connectionId: string; projectName: string }[];
 }
 
 /** 登録した接続先。接続文字列は入らない */
