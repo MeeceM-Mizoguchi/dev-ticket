@@ -5,6 +5,7 @@
 //   応答・ログ・エラー文に入れない。つなげなかったときは、理由の種類ごとに決めた文だけを出す。
 // ・社内のアドレスや自分自身にはつながない（serverConn.ts と同じ確かめ方。確かめた IP にそのままつなぐ）
 // ・TLS だけを使い、サーバーの証明書を確かめる。Supabase は独自の発行元なので、公開されている発行元の証明書を持っておく
+// ・AWS の RDS・Aurora も独自の発行元なので、ホスト名が RDS のときだけ、AWS が配っている発行元の証明書を足す（rdsCa.ts。KAIZEN202612-060）
 // ============================================================
 import crypto from "crypto";
 import net from "net";
@@ -12,8 +13,11 @@ import tls from "tls";
 import type { Client } from "pg";
 import { ConnError, hostError, publicAddress } from "./serverConn.js";
 
-/** format … 形がおかしい／address … つないではいけない／connect … つながらない／cert … 証明書／login／database … DB が無い／permission … テーブルを変えられない */
-export type SqlConnErrorKind = "format" | "address" | "connect" | "cert" | "login" | "database" | "permission";
+/**
+ * format … 形がおかしい／address … つないではいけない／connect … つながらない／closed … 外からの接続を断っている見込み（KAIZEN202612-060）／
+ * cert … 証明書／login／database … DB が無い／permission … テーブルを変えられない
+ */
+export type SqlConnErrorKind = "format" | "address" | "connect" | "closed" | "cert" | "login" | "database" | "permission";
 export class SqlConnError extends Error {
   constructor(readonly kind: SqlConnErrorKind, message: string) { super(message); }
 }
@@ -58,6 +62,26 @@ export interface PgTarget {
 const FORMAT = "接続文字列の形が正しくありません。postgresql://ユーザー名:パスワード@ホスト:5432/postgres の形で貼ってください。";
 const decode = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
 const isSupabaseHost = (host: string) => /\.supabase\.(co|com|net)$/i.test(host);
+/** AWS の RDS・Aurora（RDS Proxy を含む）のエンドポイント */
+export const isRdsHost = (host: string) => /\.rds\.amazonaws\.com(\.cn)?\.?$/i.test(host);
+
+/** DB の種類（KAIZEN202612-060）。画面で選ぶ。接続文字列のホスト名と合わなければ保存しない */
+export type DbKind = "supabase" | "aws" | "other";
+export const DB_KINDS: DbKind[] = ["supabase", "aws", "other"];
+export const parseDbKind = (v: unknown): DbKind | null => (DB_KINDS.includes(v as DbKind) ? v as DbKind : null);
+/** 接続文字列のホスト名から見た種類 */
+export const kindOfHost = (host: string): DbKind => (isSupabaseHost(host) ? "supabase" : isRdsHost(host) ? "aws" : "other");
+
+/** 選んだ種類と、接続文字列のホスト名が合わないときの理由。合えば null（「その他」は何でもよい） */
+export function kindProblem(kind: DbKind, t: PgTarget): string | null {
+  if (kind === "supabase" && !t.supabaseRef) {
+    return "種類に「Supabase」を選んでいますが、接続文字列のホスト名が Supabase のもの（〜.pooler.supabase.com など）ではありません。Supabase の画面の「Connect」の「Session pooler」から、そのままコピーしてください。";
+  }
+  if (kind === "aws" && !isRdsHost(t.host)) {
+    return "種類に「AWS（RDS・Aurora）」を選んでいますが、接続文字列のホスト名が「〜.rds.amazonaws.com」ではありません。RDS の画面の「接続とセキュリティ」の「エンドポイント」を、そのまま使ってください（独自のドメイン名では、証明書を確かめられません）。";
+  }
+  return null;
+}
 
 /**
  * 接続文字列を読む。パスワードに @ や / や # がそのまま入っていても読めるように、URL としてではなく、
@@ -103,22 +127,33 @@ export function supabaseRefsIn(values: string[]): string[] {
 // ── 接続 ──────────────────────────────────────────────────────
 
 const POOLER = "Supabase では、「Connect」の「Session pooler」の接続文字列を使ってください（Direct connection は IPv6 だけなので、つながらないことがあります）。";
+/** 外からの接続を断っている見込みのとき。DB を広く公開することはすすめない */
+const CLOSED = "DB のサーバーに届きませんでした。DB の側（AWS ではセキュリティグループ・ネットワーク ACL など）で、外からの接続を断っている（閉じている）見込みです。Dev Ticket の接続元の IP アドレスは決まっていないので、IP アドレスで許可する方法では、つながらないことがあります。";
+const PRIVATE_RDS = "この DB のホスト名は、AWS の中だけで使うアドレスを指しています（DB の「パブリックアクセス」が「なし」の見込みです）。外からつなげない DB なので、Dev Ticket からは直接つなげません。";
+const isTimeout = (code: string, text: string) => code === "ETIMEDOUT" || code === "ENETUNREACH" || code === "EHOSTUNREACH" || /timeout|timed out/i.test(text);
 
 /** つなぐときの失敗を、決めた文にする。元の文には接続先の情報が入ることがあるので、使わない */
 function connectError(e: any, t: PgTarget): SqlConnError {
   if (e instanceof SqlConnError) return e;
   const code = String(e?.code ?? ""), text = String(e?.message ?? "");
+  const rds = isRdsHost(t.host);
   if (e instanceof ConnError) {
-    return e.kind === "address" ? new SqlConnError("address", e.message)
-      : new SqlConnError("connect", `DB のサーバーが見つかりません。接続文字列のホスト名を確かめてください。${t.supabaseRef ? POOLER : ""}`);
+    if (e.kind === "address") return rds ? new SqlConnError("closed", PRIVATE_RDS) : new SqlConnError("address", e.message);
+    return new SqlConnError("connect", `DB のサーバーが見つかりません。接続文字列のホスト名を確かめてください。${t.supabaseRef ? POOLER : rds ? "RDS の画面の「接続とセキュリティ」の「エンドポイント」を、そのまま使ってください。" : ""}`);
   }
   if (code === "28P01" || code === "28000" || /tenant or user not found|password authentication failed|SCRAM/i.test(text)) {
-    return new SqlConnError("login", `DB にログインできませんでした。ユーザー名とパスワードを確かめてください。${t.supabaseRef ? "パスワードは、Supabase の Database Settings で作り直せます。" : ""}`);
+    return new SqlConnError("login", `DB にログインできませんでした。ユーザー名とパスワードを確かめてください。${t.supabaseRef ? "パスワードは、Supabase の Database Settings で作り直せます。" : rds ? "RDS のマスターユーザー名は、RDS の画面の「設定」で確かめられます（パスワードは「変更」で設定し直せます）。" : ""}`);
   }
-  if (code === "3D000") return new SqlConnError("database", "接続文字列の DB の名前が見つかりません。最後の / より後ろの名前を確かめてください。");
+  if (code === "3D000") {
+    return new SqlConnError("database", `接続文字列の DB の名前が見つかりません。最後の / より後ろの名前を確かめてください。${rds ? "RDS では、作るときに付けた「最初のデータベース名」（付けなかったときは postgres）です。" : ""}`);
+  }
   if (code === "53300" || /max clients|too many (clients|connections)/i.test(text)) return new SqlConnError("connect", "DB の接続の数が上限に達していて、つながりませんでした。少し待ってから、もう一度お試しください。");
   if (/does not support SSL/i.test(text)) return new SqlConnError("cert", "この DB は、暗号化した接続（TLS）を受け付けていないため、つなぎません。");
-  if (/CERT|SIGNATURE|ISSUER|SELF_SIGNED|ALTNAME/.test(code)) return new SqlConnError("cert", "DB のサーバーの証明書を確かめられないため、つなぎませんでした。ホスト名が正しいかを確かめてください。");
+  if (/CERT|SIGNATURE|ISSUER|SELF_SIGNED|ALTNAME/.test(code)) {
+    return new SqlConnError("cert", `DB のサーバーの証明書を確かめられないため、つなぎませんでした。ホスト名が正しいかを確かめてください。${rds ? "RDS では、エンドポイントのホスト名をそのまま使ってください（独自のドメイン名や IP アドレスでは、証明書を確かめられません）。" : ""}`);
+  }
+  if (code === "ECONNREFUSED") return new SqlConnError("connect", "DB のサーバーには届きましたが、接続を断られました。ポートの番号（PostgreSQL は通常 5432）を確かめてください。");
+  if (isTimeout(code, text) && !t.supabaseRef) return new SqlConnError("closed", CLOSED);
   return new SqlConnError("connect", `DB につながりませんでした。ホスト名とポートを確かめてください。${t.supabaseRef ? POOLER : "DB 側で接続元の IP アドレスを制限していると、つながりません。"}`);
 }
 
@@ -131,11 +166,13 @@ export async function withDb<T>(url: string, fn: (db: Client) => Promise<T>): Pr
     // 使うときだけ読み込む（ほかの処理の起動を重くしない）
     const mod = await import("pg");
     const { Client: PgClient } = mod.default ?? mod;
+    // 発行元を足すのは、そのサービスのホスト名のときだけ。足しても、公開されている発行元はそのまま使う
+    const extra = isSupabaseHost(t.host) ? [SUPABASE_CA] : isRdsHost(t.host) ? (await import("./rdsCa.js")).RDS_CA : [];
     db = new PgClient({
       host: ip, port: t.port, user: t.user, password: t.password, database: t.database,
       ssl: {
         rejectUnauthorized: true, ...(net.isIP(t.host) ? {} : { servername: t.host }),
-        ...(isSupabaseHost(t.host) ? { ca: [...tls.rootCertificates, SUPABASE_CA] } : {}),
+        ...(extra.length ? { ca: [...tls.rootCertificates, ...extra] } : {}),
       },
       connectionTimeoutMillis: CONNECT_MS, keepAlive: true, application_name: "dev-ticket",
     });

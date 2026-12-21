@@ -1,4 +1,5 @@
 // プロジェクトの設定の「インフラ」の、1つの環境の行（KAIZEN202612-050）。動いている場所と、それに合う設定を出す。
+// 「データベース」の欄は、動いている場所が何でも、Vercel に接続していなくても出す（KAIZEN202612-060。InfraDb.tsx）。
 import { useEffect, useRef, useState } from "react";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
@@ -8,8 +9,9 @@ import { Chip, MONO, SmallBtn } from "@/app/components/branches/parts";
 import { useToast } from "@/app/contexts/ToastContext";
 import { envUrlError, saveFlowUrl, saveSqlProdTarget, type FlowUrls } from "@/app/lib/githubFlow";
 import { inputCls } from "@/app/lib/helpers";
-import { MEMO_MAX, PLACE_LABEL, PLACES, saveEnvPlace, type EnvPlaces, type InfraState, type Place } from "@/app/lib/infra";
+import { MEMO_MAX, PLACE_LABEL, PLACES, saveEnvPlace, type EnvPlaces, type InfraDbTarget, type InfraState, type Place } from "@/app/lib/infra";
 import { submitOnEnter } from "@/app/lib/submitKey";
+import { InfraDbSection } from "./InfraDb";
 import { ErrorNote } from "./parts";
 import { ServerDeploy } from "./ServerDeploy";
 import { message } from "./VercelConnectForm";
@@ -17,10 +19,13 @@ import { message } from "./VercelConnectForm";
 const UNSET = "unset";
 const fieldLabel = { display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 6 } as const;
 
-export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces, onReload, onUrls, onChooseDb, onManageDbs, onSqlProd, onDirtyChange }: {
+export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces, onReload, onUrls, onChooseDb, onManageDbs, onSqlProd, onRegisterDb, onConfirmDb, onDirtyChange }: {
   projectId: string; infra: InfraState; branch: string; canEdit: boolean; first: boolean;
   onPlaces: (p: EnvPlaces) => void; onReload: () => Promise<void>; onUrls: (n: FlowUrls) => void;
-  onChooseDb: () => void; onManageDbs: () => void; onSqlProd: (targetId: string | null) => void; onDirtyChange: (dirty: boolean) => void;
+  onChooseDb: () => void; onManageDbs: () => void; onSqlProd: (targetId: string | null) => void;
+  /** この環境のための DB を登録する／どの SQL まで実行済みかを確かめる（KAIZEN202612-060） */
+  onRegisterDb: () => void; onConfirmDb: (t: InfraDbTarget) => void;
+  onDirtyChange: (dirty: boolean) => void;
 }) {
   const { toast } = useToast();
   const { repo } = infra;
@@ -88,7 +93,8 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
   });
 
   const isProd = branch === infra.prod.branch;
-  const sqlProd = isProd ? infra.vercel?.sqlProd : null;
+  // 「データベース」の欄があるときは、そちらで選ぶ（KAIZEN202612-060）
+  const sqlProd = isProd && !infra.db ? infra.vercel?.sqlProd : null;
   const sqlTarget = sqlProd?.targets.find(t => t.id === sqlProd.targetId);
   const pickSqlProd = (id: string) => {
     if (id === (sqlProd?.targetId ?? UNSET)) return;
@@ -188,9 +194,9 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
             </div>
           )}
           {/* Vercel に接続しないと出ない設定。今の状態で次に何をすれば出るかを書く（KAIZEN202612-059） */}
-          {place === "vercel" && !infra.vercel && (
+          {place === "vercel" && !infra.vercel && !(isProd && infra.db) && (
             <p data-infra-vercel-next={branch} style={{ fontSize: 11.5, color: "#6B6458", lineHeight: 1.7 }}>
-              {isProd ? "SQLを流す本番DB" : "つなぐ DB"}は、Vercel に接続すると選べます。{canEdit
+              {isProd ? "SQLを流す本番DB" : infra.db ? "環境がつなぐ DB の切り替え" : "つなぐ DB"}は、Vercel に接続すると選べます。{infra.db && !isProd && "SQL を流す DB は、下の「データベース」で、Vercel に接続しなくても選べます。"}{canEdit
                 ? "この下の「Vercel のつなぎ先」で［Vercel に接続する］を押して Vercel のキーを貼り、このリポジトリの Vercel のプロジェクトを選んでください。"
                 : "オーナー・管理者に、この画面の「Vercel のつなぎ先」で Vercel に接続するよう依頼してください。"}
             </p>
@@ -200,6 +206,12 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
               Vercel のキーが使えない状態のため、つなぐ DB を選べません。この下の「Vercel のつなぎ先」で、新しいキーを貼ってつなぎ直してください。
             </p>
           )}
+        </div>
+      )}
+      {infra.db && (
+        <div style={{ marginTop: 10 }}>
+          <InfraDbSection projectId={projectId} repo={repo} branch={branch} isProd={isProd || branch === infra.prod.live} db={infra.db} canEdit={canEdit}
+            onRegister={onRegisterDb} onManage={onManageDbs} onConfirm={onConfirmDb} onReload={onReload} />
         </div>
       )}
       {error && <ErrorNote>{error}</ErrorNote>}

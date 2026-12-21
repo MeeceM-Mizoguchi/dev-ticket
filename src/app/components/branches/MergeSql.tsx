@@ -1,7 +1,8 @@
 // マージの確認で、マージ先の DB にまだ流していない SQL を見せ、一緒に流す（KAIZEN202612-054）。
 //
 // マージの確認・まとめてマージ・ブランチ管理のマージの、3つのモーダルで同じものを使う。
-// ・チェックは毎回オフから始める。オフのとき・流す先が決まらないときは、マージは今までと同じ動きになる
+// ・チェックは、環境の「マージのときに SQL を自動で流す」がオンならオン、それ以外はオフから始める（KAIZEN202612-060）。
+//   オフのとき・流す先が決まらないときは、マージは今までと同じ動きになる
 // ・本番の環境・本番の DB … SQL を全部流してからマージする。それ以外 … マージしてから SQL を流す
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
@@ -80,6 +81,8 @@ export function useMergeSql({ projectId, repo, items, locked = false, keep = fal
   const stagesRef = useRef(stages);
   /** 画面で見せた一覧。recheck で、これと比べる */
   const shownRef = useRef<Map<string, SqlPlan>>(new Map());
+  /** 初めのチェックを付けた items。同じ items を読み直したときは、人が外したチェックを付け直さない */
+  const defaultedRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!items.length || locked) return;
@@ -90,6 +93,12 @@ export function useMergeSql({ projectId, repo, items, locked = false, keep = fal
         if (!alive) return;
         shownRef.current = new Map(r.plans.map(p => [p.base, p]));
         setLoaded({ key, plans: r.plans, error: null });
+        // 環境の「自動で流す」がオンなら、チェックを入れた状態から始める
+        if (!keep && defaultedRef.current !== key) {
+          defaultedRef.current = key;
+          const auto = r.plans.filter(p => p.auto === true && !p.reason && p.files.length > 0 && !p.files[0].stop).map(p => p.base);
+          if (auto.length) setOn(new Set(auto));
+        }
       }).catch(e => { if (alive) { shownRef.current = new Map(); setLoaded({ key, plans: [], error: messageOf(e) }); } });
     }, loaded ? 250 : 0);
     return () => { alive = false; clearTimeout(t); };

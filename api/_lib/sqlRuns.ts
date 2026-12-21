@@ -7,6 +7,7 @@
 // ============================================================
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { VercelLink } from "./vercel.js";
+import { saveFolderOf, type DbHome } from "./dbSettings.js";
 import { at, check, DbError, findTarget, needSql, SQL_RUN_STALE_MS, type Place } from "./vercelDb.js";
 
 export type SqlRunState = "running" | "success" | "failed" | "unknown" | "manual";
@@ -107,8 +108,10 @@ const MARKS_MAX = 3000;
  * since … 画面で見ていた DB の印。ほかの人が接続文字列を別の DB に変えていたら止める
  */
 export async function markRuns(
-  sb: SupabaseClient, link: VercelLink, by: { id: string; name: string }, p: { id: string; since: string; confirm: boolean; marks: unknown },
+  sb: SupabaseClient, home: Pick<DbHome, "place" | "folder">, by: { id: string; name: string }, p: { id: string; since: string; confirm: boolean; marks: unknown },
 ): Promise<{ name: string; done: string[]; undone: string[] }> {
+  const link = home.place;
+  const folder = home.folder;
   const target = await findSqlTarget(sb, link, p.id);
   const same = !!target.sql_since && new Date(target.sql_since).getTime() === new Date(p.since).getTime();
   if (!same || p.confirm === !!target.sql_checked_at) {
@@ -118,7 +121,7 @@ export async function markRuns(
   if (!Array.isArray(p.marks) || p.marks.length > MARKS_MAX) throw new DbError(400, "印の指定が不正です。");
   for (const m of p.marks as any[]) {
     const path = String(m?.path ?? ""), hash = String(m?.hash ?? "");
-    if (!path.startsWith(`${link.sqlFolder}/`) || !/^[^/]+\.sql$/i.test(path.slice(link.sqlFolder!.length + 1)) || !/^[0-9a-f]{40}$/i.test(hash)) {
+    if (!path.startsWith(`${folder}/`) || !/^[^/]+\.sql$/i.test(path.slice(folder.length + 1)) || !/^[0-9a-f]{40}$/i.test(hash)) {
       throw new DbError(400, "印の指定が不正です。画面を読み直してください。");
     }
     marks.set(path, { hash, done: m.done === true });
@@ -157,13 +160,12 @@ export async function markRuns(
 }
 
 /** SQL のフォルダを変える。並ぶファイルが変わるので、どの接続先も、実行済みかを確かめ直してもらう */
-export async function saveSqlFolder(sb: SupabaseClient, link: VercelLink, folder: string) {
+export async function saveSqlFolder(sb: SupabaseClient, home: DbHome, folder: string, by: string) {
   await needSql(sb);
-  if (folder === link.sqlFolder) return;
-  const { error } = await at(sb.from("vercel_db_targets").update({ sql_checked_at: null, sql_checked_by_name: null }), link).not("sql_cipher", "is", null);
+  if (folder === home.folder) return;
+  const { error } = await at(sb.from("vercel_db_targets").update({ sql_checked_at: null, sql_checked_by_name: null }), home.place).not("sql_cipher", "is", null);
   check(error);
-  const { error: e } = await at(sb.from("vercel_links").update({ sql_folder: folder }), link);
-  check(e);
+  await saveFolderOf(sb, home, folder, by);
 }
 
 /** 本番の環境で SQL を流す接続先を決める（空なら外す）。Vercel の環境変数もデプロイも変えない */

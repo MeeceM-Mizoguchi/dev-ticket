@@ -2,16 +2,18 @@
 // 環境（ブランチ管理の親のブランチ）ごとに動いている場所を選び、保存した場所に合う設定だけを出す。
 // GitHub から読み取った候補が1つに決まる環境は、開いたときにサーバーが自動でセットして保存する（KAIZEN202612-059）。
 // 人が選んだ環境（未設定に戻した場合も含む）は、自動では上書きしない。
+// 環境ごとの「データベース」と、リポジトリごとの SQL のフォルダは、Vercel に接続していなくても出す（KAIZEN202612-060）。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
-import { EnvDbDialog } from "@/app/components/branches/EnvDbDialog";
-import { SmallBtn } from "@/app/components/branches/parts";
+import { EnvDbDialog, SqlFolderRow } from "@/app/components/branches/EnvDbDialog";
+import { Code, SmallBtn } from "@/app/components/branches/parts";
+import { SqlDoneDialog } from "@/app/components/branches/SqlDoneDialog";
 import { useEnvDbWatch } from "@/app/components/branches/useFlowState";
 import { useAuth } from "@/app/contexts/AuthContext";
-import type { FlowEnvDb } from "@/app/lib/githubFlow";
+import { saveSqlEnv, type FlowEnvDb } from "@/app/lib/githubFlow";
 import { fetchProjectRepos } from "@/app/lib/githubRepos";
-import { fetchInfra, saveEnvPlace, type InfraState } from "@/app/lib/infra";
+import { fetchInfra, saveEnvPlace, type InfraDbTarget, type InfraState } from "@/app/lib/infra";
 import { fetchVercelStatus, type VercelConnection } from "@/app/lib/vercel";
 import { InfraEnvRow } from "./InfraEnvRow";
 import { ErrorNote, OrgWideNote, PanelHead, ReadOnlyNote } from "./parts";
@@ -109,8 +111,10 @@ function RepoInfra({ projectId, orgId, repo, canEdit, version, connections, conn
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const turn = useRef(0);
-  /** つなぐ DB のモーダルを開いている環境。branch が null なら、接続先の登録・編集だけ */
-  const [dbOf, setDbOf] = useState<{ branch: string | null } | null>(null);
+  /** つなぐ DB のモーダルを開いている環境。branch が null なら、接続先の登録・編集だけ。register … その環境のための DB を登録する */
+  const [dbOf, setDbOf] = useState<{ branch: string | null; register?: { branch: string; isProd: boolean } } | null>(null);
+  /** どの SQL まで実行済みかを確かめている接続先（KAIZEN202612-060） */
+  const [sqlOf, setSqlOf] = useState<InfraDbTarget | null>(null);
   const [dirtyEnvs, setDirtyEnvs] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
@@ -172,8 +176,16 @@ function RepoInfra({ projectId, orgId, repo, canEdit, version, connections, conn
               onUrls={next => setInfra(prev => prev && { ...prev, urls: next.urls, envUrls: next.envUrls })}
               onChooseDb={() => setDbOf({ branch: b })} onManageDbs={() => setDbOf({ branch: null })}
               onSqlProd={targetId => setInfra(prev => (prev?.vercel?.sqlProd ? { ...prev, vercel: { ...prev.vercel, sqlProd: { ...prev.vercel.sqlProd, targetId } } } : prev))}
+              onRegisterDb={() => setDbOf({ branch: null, register: { branch: b, isProd: b === infra.prod.branch || b === infra.prod.live } })} onConfirmDb={setSqlOf}
               onDirtyChange={v => setDirtyEnvs(m => (!!m[b] === v ? m : { ...m, [b]: v }))} />
           ))}
+          {infra.db && infra.parents.length > 0 && (
+            <div data-infra-sql-folder="" style={{ borderTop: "1px solid rgba(26,23,20,0.10)", padding: "12px 0" }}>
+              {canEdit
+                ? <SqlFolderRow projectId={projectId} repo={repo} folder={infra.db.folder} disabled={false} onSaved={() => void load()} />
+                : <p style={{ fontSize: 11.5, color: "#6B6458" }}>SQL のフォルダ：<Code>{infra.db.folder}</Code>（直下の .sql のファイル）</p>}
+            </div>
+          )}
           {onVercel.length > 0 && (
             <div style={{ borderTop: "1px solid rgba(26,23,20,0.10)", padding: "14px 0 10px" }}>
               <VercelLink orgId={orgId} infra={infra} connections={connections} connectionsError={connectionsError} envs={onVercel} onReload={onVercelChanged}
@@ -187,10 +199,15 @@ function RepoInfra({ projectId, orgId, repo, canEdit, version, connections, conn
           )}
         </>}
       </div>
-      {dbOf && infra?.vercel?.dbs && (
-        <EnvDbDialog projectId={projectId} repo={repo} branch={dbOf.branch}
+      {dbOf && infra && (infra.vercel?.dbs || infra.db) && (
+        <EnvDbDialog projectId={projectId} repo={repo} branch={dbOf.branch} kindReady={!!infra.db} register={dbOf.register}
           flow={{ parents: infra.parents, prod: infra.prod, vercel: infra.vercel, places: Object.fromEntries(infra.parents.map(b => [b, infra.places[b].place])) }}
+          onRegistered={async id => { if (dbOf.register) await saveSqlEnv({ projectId, repo, branch: dbOf.register.branch, targetId: id, auto: false }); }}
           onClose={() => setDbOf(null)} onChanged={applyDb} onTargetsChanged={() => void load()} />
+      )}
+      {sqlOf && (
+        <SqlDoneDialog projectId={projectId} repo={repo} targetId={sqlOf.id} name={sqlOf.name}
+          onClose={() => setSqlOf(null)} onSaved={() => { setSqlOf(null); void load(); }} />
       )}
     </div>
   );
