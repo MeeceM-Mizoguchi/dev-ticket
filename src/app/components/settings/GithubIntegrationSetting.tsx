@@ -1238,7 +1238,9 @@ function AccountCard({ inst, fallbackRepoCount, busy, disabled, readOnly, onMana
           </span>
           <p style={{ fontSize: 11, color: ok ? "#166534" : "#92400E", marginTop: 2, lineHeight: 1.6 }}>
             {ok
-              ? <>許可リポジトリ {count ?? "―"}件</>
+              ? inst.checkError
+                ? <span style={{ color: "#92400E" }}>{inst.checkError}</span>
+                : <>許可リポジトリ {count ?? "―"}件</>
               : <>GitHub 側でアンインストールされたか、権限が失効しています。</>}
             {inst.connectedAt && ` ・ ${new Date(inst.connectedAt).toLocaleDateString("ja-JP")} に ${inst.connectedByName ?? "―"} が接続`}
           </p>
