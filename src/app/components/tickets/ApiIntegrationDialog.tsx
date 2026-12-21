@@ -55,20 +55,22 @@ const EXPIRY_OPTIONS: { label: string; days: number | null }[] = [
 
 // コンポーネント外に置く。中で定義すると再レンダーのたびに別コンポーネント扱いになり、
 // 配下の input からフォーカスが外れる。
-function Btn({ onClick, children, tone = "primary", disabled }: {
+function Btn({ onClick, children, tone = "primary", disabled, loading = false }: {
   onClick: () => void; children: React.ReactNode; tone?: "primary" | "ghost" | "danger"; disabled?: boolean;
+  /** 押したあと待っている間。ぐるぐるを出し、押せなくする（KAIZEN202612-069） */
+  loading?: boolean;
 }) {
   const color = tone === "danger" ? "#DC2626" : tone === "ghost" ? "#6B6458" : "#FFFFFF";
   const bg = tone === "danger" ? "#FEF2F2" : tone === "ghost" ? "#FFFFFF" : GREEN;
   const border = tone === "primary" ? "none" : `1px solid ${tone === "danger" ? "rgba(220,38,38,0.25)" : "rgba(26,23,20,0.12)"}`;
   return (
-    <button type="button" onClick={onClick} disabled={disabled}
+    <button type="button" onClick={onClick} disabled={disabled || loading} aria-busy={loading || undefined}
       style={{
         display: "inline-flex", alignItems: "center", gap: 6, padding: "9px 16px",
         fontSize: 12.5, fontWeight: 700, color, background: bg, border, borderRadius: 9,
-        cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.5 : 1, whiteSpace: "nowrap",
+        cursor: loading ? "progress" : disabled ? "not-allowed" : "pointer", opacity: disabled && !loading ? 0.5 : 1, whiteSpace: "nowrap",
       }}>
-      {children}
+      {children}{loading && <BtnSpinner inFlex />}
     </button>
   );
 }
@@ -607,14 +609,24 @@ export function ApiIntegrationDialog({
     setKeysRevision(v => v + 1);
   };
 
-  const handleRevoke = async (key: ApiKeyRow) => {
+  // 押して待っている操作（"revoke:キーのID" など）。押したボタンにぐるぐるを出す（KAIZEN202612-069）。BUG-05 は ref で止める
+  const [keyBusy, setKeyBusy] = useState<string | null>(null);
+  const keyBusyRef = useRef(false);
+  const withKeyBusy = async (what: string, fn: () => Promise<void>) => {
+    if (keyBusyRef.current) return;
+    keyBusyRef.current = true;
+    setKeyBusy(what);
+    try { await fn(); } finally { keyBusyRef.current = false; setKeyBusy(null); }
+  };
+
+  const handleRevoke = (key: ApiKeyRow) => withKeyBusy(`revoke:${key.id}`, async () => {
     const { error } = await revokeApiKey(key.id);
-    setRevokeTarget(null);
-    if (error) { toast(error, "error"); return; }
+    if (error) { setRevokeTarget(null); toast(error, "error"); return; }
     toast(`「${key.name}」を失効させました`);
     await reloadKeys();
+    setRevokeTarget(null);
     setKeysRevision(v => v + 1);
-  };
+  });
 
   // 「AIで実装」タブで発行したキーを「APIキー」タブの一覧にも出す
   const handleImplementKeyIssued = useCallback((row: ApiKeyRow) => {
@@ -622,7 +634,7 @@ export function ApiIntegrationDialog({
   }, []);
 
   /** 一覧からキーの平文をコピーする。暗号化して保存してあるので後からでも取り出せる。 */
-  const handleCopyKey = async (key: ApiKeyRow) => {
+  const handleCopyKey = (key: ApiKeyRow) => withKeyBusy(`copy:${key.id}`, async () => {
     const result = await revealApiKey(key.id);
     if (!result.ok) {
       toast(
@@ -634,13 +646,13 @@ export function ApiIntegrationDialog({
       return;
     }
     await copy(result.plainKey, `APIキー（${key.name}）`);
-  };
+  });
 
-  const handleDelete = async (key: ApiKeyRow) => {
+  const handleDelete = (key: ApiKeyRow) => withKeyBusy(`delete:${key.id}`, async () => {
     const { error } = await deleteApiKey(key.id);
     if (error) { toast(error, "error"); return; }
     setKeys(prev => prev.filter(k => k.id !== key.id));
-  };
+  });
 
   // ── 発行直後の表示（最優先で出す） ────────────────────────────
   const renderIssued = () => issuedKey && (
@@ -1276,11 +1288,11 @@ export function ApiIntegrationDialog({
                 ? (
                   <div style={{ display: "flex", gap: 2, flexShrink: 0 }}>
                     {/* 暗号化して保存してあるので、後からでも平文を取り出せる */}
-                    <button type="button" onClick={() => void handleCopyKey(k)} title="このキーをコピーする"
-                      style={{ padding: 7, borderRadius: 8, border: "none", background: "transparent", cursor: "pointer", color: "#C9C4BB" }}
+                    <button type="button" onClick={() => void handleCopyKey(k)} title="このキーをコピーする" disabled={keyBusy === `copy:${k.id}`}
+                      style={{ padding: 7, borderRadius: 8, border: "none", background: "transparent", cursor: keyBusy === `copy:${k.id}` ? "progress" : "pointer", color: "#C9C4BB", display: "inline-flex" }}
                       onMouseEnter={e => { e.currentTarget.style.background = "#ECFDF5"; e.currentTarget.style.color = GREEN; }}
                       onMouseLeave={e => { e.currentTarget.style.background = "transparent"; e.currentTarget.style.color = "#C9C4BB"; }}>
-                      <Copy style={{ width: 14, height: 14 }} />
+                      {keyBusy === `copy:${k.id}` ? <BtnSpinner size={14} inFlex /> : <Copy style={{ width: 14, height: 14 }} />}
                     </button>
                     <button type="button" onClick={() => setRevokeTarget(k)} title="このキーを失効させる"
                       style={{ padding: 7, borderRadius: 8, border: "none", background: "transparent", cursor: "pointer", color: "#C9C4BB" }}
@@ -1291,11 +1303,11 @@ export function ApiIntegrationDialog({
                   </div>
                 )
                 : (
-                  <button type="button" onClick={() => void handleDelete(k)} title="一覧から削除する"
-                    style={{ padding: 7, borderRadius: 8, border: "none", background: "transparent", cursor: "pointer", color: "#C9C4BB", flexShrink: 0 }}
+                  <button type="button" onClick={() => void handleDelete(k)} title="一覧から削除する" disabled={keyBusy === `delete:${k.id}`}
+                    style={{ padding: 7, borderRadius: 8, border: "none", background: "transparent", cursor: keyBusy === `delete:${k.id}` ? "progress" : "pointer", color: "#C9C4BB", flexShrink: 0, display: "inline-flex" }}
                     onMouseEnter={e => { e.currentTarget.style.background = "#FEF2F2"; e.currentTarget.style.color = "#DC2626"; }}
                     onMouseLeave={e => { e.currentTarget.style.background = "transparent"; e.currentTarget.style.color = "#C9C4BB"; }}>
-                    <Trash2 style={{ width: 14, height: 14 }} />
+                    {keyBusy === `delete:${k.id}` ? <BtnSpinner size={14} inFlex /> : <Trash2 style={{ width: 14, height: 14 }} />}
                   </button>
                 )
             )}
@@ -1475,8 +1487,8 @@ export function ApiIntegrationDialog({
               最終利用: {formatRelative(revokeTarget.lastUsedAt)}
             </p>
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 18 }}>
-              <Btn tone="ghost" onClick={() => setRevokeTarget(null)}>キャンセル</Btn>
-              <Btn tone="danger" onClick={() => void handleRevoke(revokeTarget)}>失効させる</Btn>
+              <Btn tone="ghost" onClick={() => setRevokeTarget(null)} disabled={keyBusy === `revoke:${revokeTarget.id}`}>キャンセル</Btn>
+              <Btn tone="danger" onClick={() => void handleRevoke(revokeTarget)} loading={keyBusy === `revoke:${revokeTarget.id}`}>失効させる</Btn>
             </div>
           </div>
         </>

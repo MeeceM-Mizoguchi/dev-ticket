@@ -39,7 +39,7 @@ import { parseInternalLink } from "@/app/lib/internalLink";
 import { navigateInActiveTab, getActiveTabPath } from "@/app/contexts/TabContext";
 import { useNavigate } from "react-router";
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
-import { InlineLoading } from "./PageLoader";
+import { InlineLoading, UploadingNote } from "./PageLoader";
 
 // ── Markdown ファイル取り込み ────────────────────────────────
 // 受け付ける拡張子。file.type は環境によって空文字や text/plain になり当てにならないため、
@@ -779,6 +779,13 @@ export function RichEditor({
   const mdInputRef = useRef<HTMLInputElement>(null);
   const { toast } = useToast();
 
+  // 貼った・落とした画像をアップロードしている数。エディタの下に「アップロードしています」を出す（KAIZEN202612-069）。
+  // 本文には何も入れない（onChange は自動保存につながっているため。BUG-07）
+  const [uploading, setUploading] = useState(0);
+  const uploadOne = async (file: File) => {
+    setUploading(n => n + 1);
+    try { return await onImageUpload!(file); } catch { return ""; } finally { setUploading(n => n - 1); }
+  };
   const editor = useEditor({
     extensions: [
       // 🌟 修正: StarterKit(v3)にLinkが内蔵されているため、別パッケージを追加せず
@@ -972,7 +979,7 @@ export function RichEditor({
         }
         event.preventDefault();
         imgFiles.forEach(async (file) => {
-          const url = await onImageUpload(file);
+          const url = await uploadOne(file);
           if (url) editor?.chain().focus().setImage({ src: url }).run();
           // アップロードが失敗すると「貼り付けたのに何も起きない」状態になるので必ず記録する
           else console.warn("[RichEditor] 画像を貼り付けられませんでした（アップロード先がURLを返しませんでした）", { type: file.type, size: file.size, clipboardTypes: data?.types });
@@ -997,7 +1004,7 @@ export function RichEditor({
         if (imgFiles.length === 0) return false;
         event.preventDefault();
         imgFiles.forEach(async (file) => {
-          const url = await onImageUpload(file);
+          const url = await uploadOne(file);
           if (url) editor?.chain().focus().setImage({ src: url }).run();
         });
         return true;
@@ -1967,6 +1974,7 @@ export function RichEditor({
           <style>{`.tiptap p.is-editor-empty:first-child::before { content: "${placeholder}"; }`}</style>
         )}
       </div>
+      {uploading > 0 && <div data-editor-uploading style={{ flexShrink: 0, padding: "6px 12px", borderTop: "1px solid rgba(26,23,20,0.06)" }}><UploadingNote count={uploading} /></div>}
       {mermaidModalOpen && (
         <MermaidEditModal
           initialCode=""

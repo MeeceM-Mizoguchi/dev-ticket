@@ -41,7 +41,7 @@ import { DatePicker } from "@/app/components/shared/DatePicker";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
-import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, InlineLoading, UploadingNote } from "@/app/components/shared/PageLoader";
 import { NewTicketDialog } from "@/app/components/tickets/NewTicketDialog";
 import { NewSprintDialog } from "@/app/components/sprints/NewSprintDialog";
 import { fetchSprintOrder, applySprintOrder } from "@/app/lib/sprintOrder";
@@ -557,6 +557,8 @@ export function TicketDetailPanel({
   const [releaseNotRequired, setReleaseNotRequired] = useState(ticket?.releaseNotRequired ?? false);
   const [showReleaseNotRequiredConfirm, setShowReleaseNotRequiredConfirm] = useState(false);
   const releaseNotRequiredBusyRef = useRef(false);
+  /** リリース不要のチェックを保存している間。チェックの横にぐるぐるを出す（KAIZEN202612-069） */
+  const [releaseNotRequiredSaving, setReleaseNotRequiredSaving] = useState(false);
 
   // 関連PR（BRU13-013）。リリースノートに追加したのにPRが紐付いていないチケットを取り残さないための状態。
   // 判定材料は TicketPrSection が持っているので、そこから上げてもらう
@@ -1350,14 +1352,20 @@ export function TicketDetailPanel({
     }
   }, []);
 
-  const pasteImage = useCallback((e: React.ClipboardEvent, setter: React.Dispatch<React.SetStateAction<string[]>>, pathPrefix: string) => {
+  /** slot … アップロード中の表示を出す欄（KAIZEN202612-069） */
+  const pasteImage = useCallback((e: React.ClipboardEvent, setter: React.Dispatch<React.SetStateAction<string[]>>, pathPrefix: string, slot?: string) => {
     const items = Array.from(e.clipboardData?.items ?? []);
     const imgFiles = items.filter(i => i.type.startsWith("image/")).map(i => i.getAsFile()).filter(Boolean) as File[];
     if (imgFiles.length === 0) return;
     e.preventDefault();
     imgFiles.forEach(async f => {
-      const url = await uploadImageToStorage(f, pathPrefix);
-      if (url) setter(prev => [...prev, url]);
+      if (slot) setCommentUploads(m => ({ ...m, [slot]: (m[slot] ?? 0) + 1 }));
+      try {
+        const url = await uploadImageToStorage(f, pathPrefix);
+        if (url) setter(prev => [...prev, url]);
+      } finally {
+        if (slot) setCommentUploads(m => ({ ...m, [slot]: Math.max(0, (m[slot] ?? 0) - 1) }));
+      }
     });
   }, [uploadImageToStorage]);
 
@@ -1370,27 +1378,40 @@ export function TicketDetailPanel({
     return Array.isArray(data?.images) ? (data!.images as string[]) : [];
   }, []);
 
+  /** 詳細の画像をアップロード・保存している数と、外している画像。待つ間ぐるぐるを出す（KAIZEN202612-069） */
+  const [imagesUploading, setImagesUploading] = useState(0);
+  const [removingImage, setRemovingImage] = useState<string | null>(null);
+  const removingImageRef = useRef(false);
   const addTicketImages = useCallback(async (files: FileList | File[]) => {
     if (!ticket) return;
-    for (const f of Array.from(files)) {
-      if (!f.type.startsWith("image/")) continue;
-      if (plan.maxImagesPerItem !== null && ticketImagesRef.current.length >= plan.maxImagesPerItem) break;
-      const url = await uploadImageToStorage(f, `tickets/${ticket.id}/detail`);
-      if (!url) continue;
-      if (isSupabaseEnabled) {
-        // サーバ最新値に追加(他タブの追加分を保持)
-        const server = await fetchServerImages(ticket.id);
-        const next = server.includes(url) ? server : [...server, url];
-        ticketImagesRef.current = next;
-        setTicketImages(next);
-        const { error } = await supabase!.from("sprint_tickets").update({ images: next }).eq("id", ticket.id);
-        if (error) console.error("[images] DB save failed:", error.message);
-        else emitMine();
-      } else {
-        const next = [...ticketImagesRef.current, url];
-        ticketImagesRef.current = next;
-        setTicketImages(next);
+    const list = Array.from(files).filter(f => f.type.startsWith("image/"));
+    let left = list.length;
+    setImagesUploading(n => n + left);
+    const done = () => { left--; setImagesUploading(n => n - 1); };
+    try {
+      for (const f of list) {
+        if (plan.maxImagesPerItem !== null && ticketImagesRef.current.length >= plan.maxImagesPerItem) break;
+        const url = await uploadImageToStorage(f, `tickets/${ticket.id}/detail`);
+        if (!url) { done(); continue; }
+        if (isSupabaseEnabled) {
+          // サーバ最新値に追加(他タブの追加分を保持)
+          const server = await fetchServerImages(ticket.id);
+          const next = server.includes(url) ? server : [...server, url];
+          ticketImagesRef.current = next;
+          setTicketImages(next);
+          const { error } = await supabase!.from("sprint_tickets").update({ images: next }).eq("id", ticket.id);
+          if (error) console.error("[images] DB save failed:", error.message);
+          else emitMine();
+        } else {
+          const next = [...ticketImagesRef.current, url];
+          ticketImagesRef.current = next;
+          setTicketImages(next);
+        }
+        done();
       }
+    } finally {
+      // 上限で途中でやめたとき・失敗したときの残り
+      if (left > 0) setImagesUploading(n => n - left);
     }
   }, [ticket?.id, uploadImageToStorage, plan.maxImagesPerItem, fetchServerImages, emitMine]);
 
@@ -1399,13 +1420,18 @@ export function TicketDetailPanel({
     // 削除対象はインデックスではなくURL値で特定(サーバ側の並びズレに強い)
     const target = ticketImagesRef.current[idx];
     if (isSupabaseEnabled) {
-      const server = await fetchServerImages(ticket.id);
-      const next = server.filter(u => u !== target);
-      ticketImagesRef.current = next;
-      setTicketImages(next);
-      const { error } = await supabase!.from("sprint_tickets").update({ images: next }).eq("id", ticket.id);
-      if (error) console.error("[images] DB delete failed:", error.message);
-      else emitMine();
+      if (removingImageRef.current) return; // BUG-05
+      removingImageRef.current = true;
+      setRemovingImage(target);
+      try {
+        const server = await fetchServerImages(ticket.id);
+        const next = server.filter(u => u !== target);
+        ticketImagesRef.current = next;
+        setTicketImages(next);
+        const { error } = await supabase!.from("sprint_tickets").update({ images: next }).eq("id", ticket.id);
+        if (error) console.error("[images] DB delete failed:", error.message);
+        else emitMine();
+      } finally { removingImageRef.current = false; setRemovingImage(null); }
     } else {
       const next = ticketImagesRef.current.filter((_, j) => j !== idx);
       ticketImagesRef.current = next;
@@ -1871,6 +1897,7 @@ export function TicketDetailPanel({
     if (!ticket || ticket.parentId || !isSupabaseEnabled) return;
     if (releaseNotRequiredBusyRef.current) return;
     releaseNotRequiredBusyRef.current = true;
+    setReleaseNotRequiredSaving(true);
     try {
       if (!checked) {
         const { error } = await supabase!.from("sprint_tickets").update({ release_not_required: false }).eq("id", ticket.id);
@@ -1898,6 +1925,7 @@ export function TicketDetailPanel({
       syncSprint();
     } finally {
       releaseNotRequiredBusyRef.current = false;
+      setReleaseNotRequiredSaving(false);
     }
   };
 
@@ -1983,6 +2011,11 @@ export function TicketDetailPanel({
       await applyAssignee(name, prevAssignee);
       return;
     }
+    // 引き継ぎのダイアログを出すまで読み込む間、担当者の欄にぐるぐるを出す（KAIZEN202612-069）
+    await withPending("assignee", () => prepareHandover(name, prevAssignee));
+  };
+  const prepareHandover = async (name: string, prevAssignee: string) => {
+    if (!ticket) return;
     // ★ マイルストーンはDBから読み直す ★
     //   ticket プロップは開いたときのスナップショットで、パネル内でステータスを進めても
     //   更新されない（reloadTicketFields はフィールドの state しか直さない）。
@@ -2411,12 +2444,13 @@ export function TicketDetailPanel({
     );
   };
 
-  const openMoveModal = async () => {
+  // 移動先の候補を読む間は、押したボタンにぐるぐるを出す（KAIZEN202612-069）
+  const openMoveModal = () => withPending("move", async () => {
     if (!ticket || !isSupabaseEnabled || !projectId) return;
     await loadMoveCandidates();
     setMoveTargetSprintId(null);
     setShowMoveModal(true);
-  };
+  });
 
   const handleMoveTicket = async () => {
     if (!ticket || !isSupabaseEnabled || !moveTargetSprintId || !projectId) return;
@@ -2510,11 +2544,36 @@ export function TicketDetailPanel({
     }
   };
 
-  const handleDeleteComment = async (id: string) => {
+  // 押して待っている操作（"del:コメントのID" など）。押したボタンにぐるぐるを出す（KAIZEN202612-069）。
+  // BUG-05: 同じ操作は ref でガードし、待つ間はもう一度送らない
+  const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(new Set());
+  const pendingKeysRef = useRef<Set<string>>(new Set());
+  const isPending = (key: string) => pendingKeys.has(key);
+  const withPending = async (key: string, fn: () => Promise<void>) => {
+    if (pendingKeysRef.current.has(key)) return;
+    pendingKeysRef.current.add(key);
+    setPendingKeys(new Set(pendingKeysRef.current));
+    try { await fn(); } finally {
+      pendingKeysRef.current.delete(key);
+      setPendingKeys(new Set(pendingKeysRef.current));
+    }
+  };
+
+  // コメント・返信・レビューの欄で、アップロードしている画像の数（欄ごと）。画像の欄の横に「アップロードしています」を出す（KAIZEN202612-069）
+  const [commentUploads, setCommentUploads] = useState<Record<string, number>>({});
+  const bumpCommentUpload = (slot: string, d: number) => setCommentUploads(m => ({ ...m, [slot]: Math.max(0, (m[slot] ?? 0) + d) }));
+  const uploadCommentImage = async (f: Blob, slot: string) => {
+    if (!ticket) return "";
+    bumpCommentUpload(slot, 1);
+    try { return await uploadImageToStorage(f, `tickets/${ticket.id}/comments`); } finally { bumpCommentUpload(slot, -1); }
+  };
+  const commentUploadNote = (slot: string) => (commentUploads[slot] ?? 0) > 0 ? <UploadingNote count={commentUploads[slot]} /> : null;
+
+  const handleDeleteComment = (id: string) => withPending(`del:${id}`, async () => {
     if (isSupabaseEnabled) await supabase!.from("ticket_comments").delete().eq("id", id);
     setComments(prev => prev.filter(c => c.id !== id));
     emitCommentAckChanged(); // 未確認のコメントを消したら、一覧の件数も減らす（BRU25-002）
-  };
+  });
 
   // コメントの「確認済み」チェックの切り替え（BRU25-002）。誰でも付け外しできる。
   // BUG-05: コメントごとに ref でガードする（同じレンダーで2回押されても1回だけ送る）
@@ -2522,6 +2581,7 @@ export function TicketDetailPanel({
   const toggleCommentAck = async (c: TicketComment) => {
     if (ackBusyRef.current.has(c.id)) return;
     ackBusyRef.current.add(c.id);
+    setPendingKeys(prev => new Set(prev).add(`ack:${c.id}`));
     try {
       const r = await setCommentAck(c.id, c.resolvedAt === null, userName);
       if ("error" in r) { showAlert(`確認済みの切り替えに失敗しました: ${r.error}`, "エラー"); return; }
@@ -2529,16 +2589,17 @@ export function TicketDetailPanel({
       emitMine(); // 他タブの同一チケットへ反映
     } finally {
       ackBusyRef.current.delete(c.id);
+      setPendingKeys(prev => { const n = new Set(prev); n.delete(`ack:${c.id}`); return n; });
     }
   };
 
   const handleEditComment = (c: TicketComment) => { setEditingId(c.id); setEditContent(c.content); setEditImages(c.images ?? []); };
-  const handleSaveEdit = async (id: string) => {
+  const handleSaveEdit = (id: string) => withPending(`edit:${id}`, async () => {
     if (isSupabaseEnabled) await supabase!.from("ticket_comments").update({ content: editContent, images: editImages }).eq("id", id);
     setComments(prev => prev.map(c => c.id === id ? { ...c, content: editContent, images: editImages } : c));
     setEditingId(null);
     setEditImages([]);
-  };
+  });
 
   // 返信の確定（⌘/Ctrl + Enter と「返信」ボタンの共通経路）。
   // 返信欄は通常フロー／レビューフローの2箇所で描画されるので共通化する
@@ -2558,10 +2619,10 @@ export function TicketDetailPanel({
     })();
   };
 
-  const handleDeleteSourceFile = async (id: string) => {
+  const handleDeleteSourceFile = (id: string) => withPending(`src:${id}`, async () => {
     if (isSupabaseEnabled) await supabase!.from("ticket_source_files").delete().eq("id", id);
     setSourceFiles(prev => prev.filter(f => f.id !== id));
-  };
+  });
 
   // バックログへ戻すダイアログ。移したあとの一覧の読み直しでチケットが消え（ticket が null になっ）ても、
   // 「移動しました」を出し続けるため、パネルの中身とは別に出す（BRU24-004）
@@ -2654,9 +2715,9 @@ export function TicketDetailPanel({
       // 自分宛てではない未確認のコメントには何も出さない（BRU25-010）
       if (!isUnackedForMe(c, userName)) return null;
       return (
-        <button onClick={() => void toggleCommentAck(c)} title="このコメントを確認済みにする"
-          style={{ padding: "2px 8px", borderRadius: 6, border: "1px solid rgba(249,115,22,0.45)", background: "#FFF7ED", color: "#C2410C", fontSize: 10, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" as const }}>
-          ☐ 確認済みにする
+        <button onClick={() => void toggleCommentAck(c)} title="このコメントを確認済みにする" disabled={isPending(`ack:${c.id}`)}
+          style={{ padding: "2px 8px", borderRadius: 6, border: "1px solid rgba(249,115,22,0.45)", background: "#FFF7ED", color: "#C2410C", fontSize: 10, fontWeight: 700, cursor: isPending(`ack:${c.id}`) ? "progress" : "pointer", whiteSpace: "nowrap" as const }}>
+          ☐ 確認済みにする{isPending(`ack:${c.id}`) && <BtnSpinner size={10} />}
         </button>
       );
     }
@@ -2664,9 +2725,9 @@ export function TicketDetailPanel({
       ? "既存のコメント"
       : [c.resolvedBy, c.resolvedAt ? formatTs(c.resolvedAt) : ""].filter(Boolean).join("・");
     return (
-      <button onClick={() => void toggleCommentAck(c)} title="チェックを外して未確認に戻す"
-        style={{ padding: "2px 6px", borderRadius: 6, border: "none", background: "transparent", color: "#059669", fontSize: 10, fontWeight: 600, cursor: "pointer", whiteSpace: "nowrap" as const }}>
-        ✓ 確認済み{who ? `（${who}）` : ""}
+      <button onClick={() => void toggleCommentAck(c)} title="チェックを外して未確認に戻す" disabled={isPending(`ack:${c.id}`)}
+        style={{ padding: "2px 6px", borderRadius: 6, border: "none", background: "transparent", color: "#059669", fontSize: 10, fontWeight: 600, cursor: isPending(`ack:${c.id}`) ? "progress" : "pointer", whiteSpace: "nowrap" as const }}>
+        ✓ 確認済み{who ? `（${who}）` : ""}{isPending(`ack:${c.id}`) && <BtnSpinner size={10} />}
       </button>
     );
   };
@@ -3404,11 +3465,11 @@ export function TicketDetailPanel({
                 </PlanTooltip>
               )}
               {canEdit && !ticket.parentId && (
-                <button onClick={openMoveModal} title="別のスプリントへ移動"
-                  style={{ padding: 7, borderRadius: 9, border: "none", background: "transparent", cursor: "pointer", color: "#B0A9A4" }}
+                <button onClick={() => void openMoveModal()} title="別のスプリントへ移動" disabled={isPending("move")}
+                  style={{ padding: 7, borderRadius: 9, border: "none", background: "transparent", cursor: isPending("move") ? "progress" : "pointer", color: "#B0A9A4", display: "inline-flex" }}
                   onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#F0F9FF"; (e.currentTarget as HTMLElement).style.color = "#0284C7"; }}
                   onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; (e.currentTarget as HTMLElement).style.color = "#B0A9A4"; }}>
-                  <ArrowRightLeft style={{ width: 15, height: 15 }} />
+                  {isPending("move") ? <BtnSpinner size={15} inFlex /> : <ArrowRightLeft style={{ width: 15, height: 15 }} />}
                 </button>
               )}
               {canEdit && projectId && isSupabaseEnabled && (
@@ -3606,6 +3667,7 @@ export function TicketDetailPanel({
                       <input
                         type="checkbox"
                         checked={releaseNotRequired}
+                        disabled={releaseNotRequiredSaving}
                         onChange={e => {
                           if (e.target.checked) setShowReleaseNotRequiredConfirm(true);
                           else void handleSetReleaseNotRequired(false);
@@ -3613,6 +3675,7 @@ export function TicketDetailPanel({
                         style={{ accentColor: "#059669", width: 13, height: 13, cursor: "pointer" }}
                       />
                       <span style={{ fontSize: 11, color: "#6B7280" }}>このチケットはリリース不要（作業のみ）</span>
+                      {releaseNotRequiredSaving && <span data-saving="release-not-required" style={{ fontSize: 11, color: "#6B6458" }}><InlineLoading label="保存しています" size={11} /></span>}
                     </label>
                   )}
                 </div>
@@ -3683,9 +3746,10 @@ export function TicketDetailPanel({
                   )}
                 </div>
                 <button onClick={e => { e.stopPropagation(); if (canEdit) setAssigneeOpen(o => !o); }}
-                  disabled={!canEdit}
+                  disabled={!canEdit || isPending("assignee")}
                   style={{ width: "100%", background: "transparent", border: "none", outline: "none", fontSize: 13, fontWeight: 600, color: !assignee ? "#C9C4BB" : "#1A1714", cursor: canEdit ? "pointer" : "not-allowed", display: "flex", alignItems: "center", justifyContent: "space-between", padding: 0 }}>
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, textAlign: "left" }}>{assigneeLabel}</span>
+                  {isPending("assignee") && <span data-saving="assignee" style={{ fontSize: 11, fontWeight: 400, color: "#6B6458", marginRight: 6 }}><InlineLoading label="読み込んでいます" size={11} /></span>}
                   {canEdit && <CaretDown style={{ width: 12, height: 12, color: "#B0A9A4", flexShrink: 0, transform: assigneeOpen ? "rotate(180deg)" : "none", transition: "transform 0.15s" }} />}
                 </button>
                 {canEdit && assigneeOpen && (
@@ -3946,6 +4010,7 @@ export function TicketDetailPanel({
                     onChange={e => { addTicketImages(e.target.files || []); e.target.value = ""; }} />
                 </label>
               )}
+              {imagesUploading > 0 && <div style={{ marginTop: 6 }}><UploadingNote count={imagesUploading} /></div>}
               {ticketImages.length > 0 && (
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
                   {ticketImages.map((img, i) => (
@@ -3958,9 +4023,9 @@ export function TicketDetailPanel({
                         {copiedImageUrl === img ? <CheckCheck style={{ width: 8, height: 8, color: "#4ADE80" }} /> : <Copy style={{ width: 8, height: 8, color: "#FFF" }} />}
                       </button>
                       {canEdit && (
-                        <button onClick={() => removeTicketImage(i)}
-                          style={{ position: "absolute", top: -5, right: -5, width: 18, height: 18, borderRadius: "50%", background: "#1A1714", border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }}>
-                          <X style={{ width: 9, height: 9, color: "#FFF" }} />
+                        <button onClick={() => removeTicketImage(i)} disabled={!!removingImage} aria-busy={removingImage === img || undefined} title="画像を外す"
+                          style={{ position: "absolute", top: -5, right: -5, width: 18, height: 18, borderRadius: "50%", background: "#1A1714", border: "none", cursor: removingImage === img ? "progress" : "pointer", display: "flex", alignItems: "center", justifyContent: "center", color: "#FFF" }}>
+                          {removingImage === img ? <BtnSpinner size={9} inFlex /> : <X style={{ width: 9, height: 9, color: "#FFF" }} />}
                         </button>
                       )}
                     </div>
@@ -4085,10 +4150,10 @@ export function TicketDetailPanel({
                                           ? <a href={f.fileUrl} target="_blank" rel="noreferrer" style={{ flex: 1, fontSize: 11, color: "#059669", textDecoration: "none", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{f.fileName}</a>
                                           : <span style={{ flex: 1, fontSize: 11, color: "#1A1714", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{f.fileName}</span>}
                                         {isAssignee && (
-                                          <button onClick={() => handleDeleteSourceFile(f.id)} style={{ padding: 3, borderRadius: 4, border: "none", background: "transparent", cursor: "pointer", color: "#D5D0CB", flexShrink: 0 }}
+                                          <button onClick={() => void handleDeleteSourceFile(f.id)} disabled={isPending(`src:${f.id}`)} title="削除" style={{ padding: 3, borderRadius: 4, border: "none", background: "transparent", cursor: isPending(`src:${f.id}`) ? "progress" : "pointer", color: "#D5D0CB", flexShrink: 0 }}
                                             onMouseEnter={e => { (e.currentTarget as HTMLElement).style.color = "#DC2626"; }}
                                             onMouseLeave={e => { (e.currentTarget as HTMLElement).style.color = "#D5D0CB"; }}>
-                                            <Trash2 style={{ width: 11, height: 11 }} />
+                                            {isPending(`src:${f.id}`) ? <BtnSpinner size={11} inFlex /> : <Trash2 style={{ width: 11, height: 11 }} />}
                                           </button>
                                         )}
                                       </div>
@@ -4199,7 +4264,7 @@ export function TicketDetailPanel({
                     </div>
                   ) : (
                     <div
-                      onPaste={e => pasteImage(e, setReviewImages, `tickets/${ticket.id}/comments`)}
+                      onPaste={e => pasteImage(e, setReviewImages, `tickets/${ticket.id}/comments`, "review")}
                       onDragOver={e => { e.preventDefault(); setFileDragOver(true); }}
                       onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setFileDragOver(false); }}
                       onDrop={async e => {
@@ -4208,7 +4273,7 @@ export function TicketDetailPanel({
                         if (!e.dataTransfer.files.length) return;
                         Array.from(e.dataTransfer.files).forEach(f => {
                           if (f.type.startsWith("image/")) {
-                            uploadImageToStorage(f, `tickets/${ticket.id}/comments`).then(url => { if (url) setReviewImages(prev => [...prev, url]); });
+                            uploadCommentImage(f, "review").then(url => { if (url) setReviewImages(prev => [...prev, url]); });
                           } else {
                             setReviewFiles(prev => [...prev, { name: f.name, file: f }]);
                           }
@@ -4295,12 +4360,13 @@ export function TicketDetailPanel({
                             onChange={async e => {
                               for (const f of Array.from(e.target.files || [])) {
                                 if (!f.type.startsWith("image/")) continue;
-                                const url = await uploadImageToStorage(f, `tickets/${ticket.id}/comments`);
+                                const url = await uploadCommentImage(f, "review");
                                 if (url) setReviewImages(prev => [...prev, url]);
                               }
                               e.target.value = "";
                             }} />
                         </label>
+                        {commentUploadNote("review")}
                         <label style={{ display: "flex", alignItems: "center", gap: 5, padding: "7px 12px", background: "#F4F5F6", color: "#6B6458", fontSize: 11, fontWeight: 600, borderRadius: 8, cursor: "pointer", border: "1px solid rgba(26,23,20,0.10)", flexShrink: 0, opacity: status === "in-review" ? 0.5 : 1, pointerEvents: status === "in-review" ? "none" : "auto" }}>
                           <Paperclip style={{ width: 12, height: 12 }} />ファイル添付
                           <input type="file" multiple style={{ display: "none" }} onChange={e => { Array.from(e.target.files || []).forEach(f => setReviewFiles(prev => [...prev, { name: f.name, file: f }])); e.target.value = ""; }} />
@@ -4404,10 +4470,10 @@ export function TicketDetailPanel({
                                 </button>
                               )}
                               {isOwn && (
-                                <button onClick={() => handleDeleteComment(c.id)} style={{ padding: 3, borderRadius: 4, border: "none", background: "transparent", cursor: "pointer", color: "#D5D0CB" }}
+                                <button onClick={() => void handleDeleteComment(c.id)} disabled={isPending(`del:${c.id}`)} title="削除" style={{ padding: 3, borderRadius: 4, border: "none", background: "transparent", cursor: isPending(`del:${c.id}`) ? "progress" : "pointer", color: "#D5D0CB" }}
                                   onMouseEnter={e => { (e.currentTarget as HTMLElement).style.color = "#DC2626"; }}
                                   onMouseLeave={e => { (e.currentTarget as HTMLElement).style.color = "#D5D0CB"; }}>
-                                  <Trash2 style={{ width: 11, height: 11 }} />
+                                  {isPending(`del:${c.id}`) ? <BtnSpinner size={11} inFlex /> : <Trash2 style={{ width: 11, height: 11 }} />}
                                 </button>
                               )}
                               <button onClick={() => { setReplyingToId(replyingToId === c.id ? null : c.id); setReplyText(""); setReplyImages([]); }} style={{ padding: 3, borderRadius: 4, border: "none", background: "transparent", cursor: "pointer", color: replyingToId === c.id ? "#0284C7" : "#D5D0CB" }}
@@ -4422,7 +4488,7 @@ export function TicketDetailPanel({
                             </div>
                           </div>
                           {editingId === c.id ? (
-                            <div onPaste={e => pasteImage(e, setEditImages, `tickets/${ticket.id}/comments`)}>
+                            <div onPaste={e => pasteImage(e, setEditImages, `tickets/${ticket.id}/comments`, "edit")}>
                               <RichEditor value={editContent} onChange={setEditContent} onSubmit={() => void handleSaveEdit(c.id)} minHeight={60} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
                               {editImages.length > 0 && (
                                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6, margin: "8px 0" }}>
@@ -4450,15 +4516,16 @@ export function TicketDetailPanel({
                                     onChange={async e => {
                                       for (const f of Array.from(e.target.files || [])) {
                                         if (!f.type.startsWith("image/")) continue;
-                                        const url = await uploadImageToStorage(f, `tickets/${ticket.id}/comments`);
+                                        const url = await uploadCommentImage(f, "edit");
                                         if (url) setEditImages(prev => [...prev, url]);
                                       }
                                       e.target.value = "";
                                     }} />
                                 </label>
+                                {commentUploadNote("edit")}
                                 <div style={{ display: "flex", gap: 6 }}>
-                                  <button onClick={() => handleSaveEdit(c.id)} style={{ display: "flex", alignItems: "center", gap: 4, padding: "5px 10px", background: "#059669", color: "#FFF", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", cursor: "pointer" }}>
-                                    <Check style={{ width: 11, height: 11 }} />保存
+                                  <button onClick={() => void handleSaveEdit(c.id)} disabled={isPending(`edit:${c.id}`)} style={{ display: "flex", alignItems: "center", gap: 4, padding: "5px 10px", background: "#059669", color: "#FFF", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", cursor: isPending(`edit:${c.id}`) ? "progress" : "pointer" }}>
+                                    <Check style={{ width: 11, height: 11 }} />保存{isPending(`edit:${c.id}`) && <BtnSpinner size={11} inFlex />}
                                   </button>
                                   <button onClick={() => { setEditingId(null); setEditImages([]); }} style={{ padding: "5px 10px", background: "#F4F5F6", color: "#6B6458", fontSize: 11, borderRadius: 7, border: "none", cursor: "pointer" }}>キャンセル</button>
                                 </div>
@@ -4507,10 +4574,10 @@ export function TicketDetailPanel({
                                       </button>
                                     )}
                                     {isOwnReply && (
-                                      <button onClick={() => handleDeleteComment(reply.id)} style={{ padding: 3, borderRadius: 4, border: "none", background: "transparent", cursor: "pointer", color: "#D5D0CB" }}
+                                      <button onClick={() => void handleDeleteComment(reply.id)} disabled={isPending(`del:${reply.id}`)} title="削除" style={{ padding: 3, borderRadius: 4, border: "none", background: "transparent", cursor: isPending(`del:${reply.id}`) ? "progress" : "pointer", color: "#D5D0CB" }}
                                         onMouseEnter={e => { (e.currentTarget as HTMLElement).style.color = "#DC2626"; }}
                                         onMouseLeave={e => { (e.currentTarget as HTMLElement).style.color = "#D5D0CB"; }}>
-                                        <Trash2 style={{ width: 11, height: 11 }} />
+                                        {isPending(`del:${reply.id}`) ? <BtnSpinner size={11} inFlex /> : <Trash2 style={{ width: 11, height: 11 }} />}
                                       </button>
                                     )}
                                     {projectSlug && ticket.wbs && (
@@ -4519,7 +4586,7 @@ export function TicketDetailPanel({
                                   </div>
                                 </div>
                                 {editingId === reply.id ? (
-                                  <div onPaste={e => pasteImage(e, setEditImages, `tickets/${ticket.id}/comments`)}>
+                                  <div onPaste={e => pasteImage(e, setEditImages, `tickets/${ticket.id}/comments`, "edit")}>
                                     <RichEditor value={editContent} onChange={setEditContent} onSubmit={() => void handleSaveEdit(reply.id)} minHeight={60} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
                                     {editImages.length > 0 && (
                                       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, margin: "8px 0" }}>
@@ -4543,15 +4610,16 @@ export function TicketDetailPanel({
                                           onChange={async e => {
                                             for (const f of Array.from(e.target.files || [])) {
                                               if (!f.type.startsWith("image/")) continue;
-                                              const url = await uploadImageToStorage(f, `tickets/${ticket.id}/comments`);
+                                              const url = await uploadCommentImage(f, "edit");
                                               if (url) setEditImages(prev => [...prev, url]);
                                             }
                                             e.target.value = "";
                                           }} />
                                       </label>
+                                      {commentUploadNote("edit")}
                                       <div style={{ display: "flex", gap: 6 }}>
-                                        <button onClick={() => handleSaveEdit(reply.id)} style={{ display: "flex", alignItems: "center", gap: 4, padding: "5px 10px", background: "#059669", color: "#FFF", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", cursor: "pointer" }}>
-                                          <Check style={{ width: 11, height: 11 }} />保存
+                                        <button onClick={() => void handleSaveEdit(reply.id)} disabled={isPending(`edit:${reply.id}`)} style={{ display: "flex", alignItems: "center", gap: 4, padding: "5px 10px", background: "#059669", color: "#FFF", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", cursor: isPending(`edit:${reply.id}`) ? "progress" : "pointer" }}>
+                                          <Check style={{ width: 11, height: 11 }} />保存{isPending(`edit:${reply.id}`) && <BtnSpinner size={11} inFlex />}
                                         </button>
                                         <button onClick={() => { setEditingId(null); setEditImages([]); }} style={{ padding: "5px 10px", background: "#F4F5F6", color: "#6B6458", fontSize: 11, borderRadius: 7, border: "none", cursor: "pointer" }}>キャンセル</button>
                                       </div>
@@ -4616,7 +4684,7 @@ export function TicketDetailPanel({
                         })}
                         {/* Reply form */}
                         {replyingToId === c.id && (
-                          <div id={`reply-form-${c.id}`} onPaste={e => pasteImage(e, setReplyImages, `tickets/${ticket.id}/comments`)} style={{ display: "flex", gap: 8, marginTop: 10, paddingLeft: 12, borderLeft: "2px solid rgba(26,23,20,0.07)" }}>
+                          <div id={`reply-form-${c.id}`} onPaste={e => pasteImage(e, setReplyImages, `tickets/${ticket.id}/comments`, "reply")} style={{ display: "flex", gap: 8, marginTop: 10, paddingLeft: 12, borderLeft: "2px solid rgba(26,23,20,0.07)" }}>
                             <Avatar name={userName} size="xs" />
                             <div style={{ flex: 1, minWidth: 0 }}>
                               <RichEditor value={replyText} onChange={setReplyText} onSubmit={() => submitReply(c)} autoFocus placeholder="返信を入力" minHeight={60} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
@@ -4639,12 +4707,13 @@ export function TicketDetailPanel({
                                     onChange={async e => {
                                       for (const f of Array.from(e.target.files || [])) {
                                         if (!f.type.startsWith("image/")) continue;
-                                        const url = await uploadImageToStorage(f, `tickets/${ticket.id}/comments`);
+                                        const url = await uploadCommentImage(f, "reply");
                                         if (url) setReplyImages(prev => [...prev, url]);
                                       }
                                       e.target.value = "";
                                     }} />
                                 </label>
+                                {commentUploadNote("reply")}
                                 <div style={{ display: "flex", gap: 6 }}>
                                   <button onClick={() => submitReply(c)} disabled={isBlankRichText(replyText) || isPostingReply}
                                     style={{ padding: "6px 12px", background: (isBlankRichText(replyText) || isPostingReply) ? "#F4F5F6" : "#0284C7", color: (isBlankRichText(replyText) || isPostingReply) ? "#B0A9A4" : "#FFF", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", cursor: (isBlankRichText(replyText) || isPostingReply) ? "not-allowed" : "pointer" }}>
@@ -4657,7 +4726,7 @@ export function TicketDetailPanel({
                           </div>
                         )}
                         {showReviewForm && (
-                          <div onPaste={e => pasteImage(e, setRevisionImages, `tickets/${ticket.id}/comments`)} style={{ padding: "14px 16px", background: "#F9F8F6", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10 }}>
+                          <div onPaste={e => pasteImage(e, setRevisionImages, `tickets/${ticket.id}/comments`, "revision")} style={{ padding: "14px 16px", background: "#F9F8F6", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10 }}>
                             <p style={{ fontSize: 10, fontWeight: 700, color: "#6B6458", marginBottom: 8 }}>レビューコメント（任意）</p>
                             <RichEditor value={revisionInput} onChange={setRevisionInput} placeholder="指摘内容・承認コメントを入力（Ctrl+V で画像貼り付け可）" minHeight={60} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
                             {revisionImages.length > 0 && (
@@ -4685,12 +4754,13 @@ export function TicketDetailPanel({
                                 onChange={async e => {
                                   for (const f of Array.from(e.target.files || [])) {
                                     if (!f.type.startsWith("image/")) continue;
-                                    const url = await uploadImageToStorage(f, `tickets/${ticket.id}/comments`);
+                                    const url = await uploadCommentImage(f, "revision");
                                     if (url) setRevisionImages(prev => [...prev, url]);
                                   }
                                   e.target.value = "";
                                 }} />
                             </label>
+                            {commentUploadNote("revision")}
                             <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
                               <button onClick={() => handleRevisionRequest(revisionInput)}
                                 style={{ flex: 1, padding: "8px 0", background: "#FFF7ED", color: "#D97706", fontSize: 11, fontWeight: 700, borderRadius: 8, border: "1px solid rgba(217,119,6,0.25)", cursor: "pointer" }}>
@@ -4728,10 +4798,10 @@ export function TicketDetailPanel({
                               </button>
                             )}
                             {isOwn && (
-                              <button onClick={() => handleDeleteComment(c.id)} style={{ padding: 3, borderRadius: 4, border: "none", background: "transparent", cursor: "pointer", color: "#D5D0CB" }}
+                              <button onClick={() => void handleDeleteComment(c.id)} disabled={isPending(`del:${c.id}`)} title="削除" style={{ padding: 3, borderRadius: 4, border: "none", background: "transparent", cursor: isPending(`del:${c.id}`) ? "progress" : "pointer", color: "#D5D0CB" }}
                                 onMouseEnter={e => { (e.currentTarget as HTMLElement).style.color = "#DC2626"; }}
                                 onMouseLeave={e => { (e.currentTarget as HTMLElement).style.color = "#D5D0CB"; }}>
-                                <Trash2 style={{ width: 11, height: 11 }} />
+                                {isPending(`del:${c.id}`) ? <BtnSpinner size={11} inFlex /> : <Trash2 style={{ width: 11, height: 11 }} />}
                               </button>
                             )}
                             <button onClick={() => {
@@ -4754,7 +4824,7 @@ export function TicketDetailPanel({
                         </div>
 
                         {editingId === c.id ? (
-                          <div onPaste={e => pasteImage(e, setEditImages, `tickets/${ticket.id}/comments`)}>
+                          <div onPaste={e => pasteImage(e, setEditImages, `tickets/${ticket.id}/comments`, "edit")}>
                             <RichEditor value={editContent} onChange={setEditContent} onSubmit={() => void handleSaveEdit(c.id)} minHeight={60} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
                             {editImages.length > 0 && (
                               <div style={{ display: "flex", flexWrap: "wrap", gap: 6, margin: "8px 0" }}>
@@ -4782,15 +4852,16 @@ export function TicketDetailPanel({
                                   onChange={async e => {
                                     for (const f of Array.from(e.target.files || [])) {
                                       if (!f.type.startsWith("image/")) continue;
-                                      const url = await uploadImageToStorage(f, `tickets/${ticket.id}/comments`);
+                                      const url = await uploadCommentImage(f, "edit");
                                       if (url) setEditImages(prev => [...prev, url]);
                                     }
                                     e.target.value = "";
                                   }} />
                               </label>
+                              {commentUploadNote("edit")}
                               <div style={{ display: "flex", gap: 6 }}>
-                                <button onClick={() => handleSaveEdit(c.id)} style={{ display: "flex", alignItems: "center", gap: 4, padding: "5px 10px", background: "#059669", color: "#FFF", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", cursor: "pointer" }}>
-                                  <Check style={{ width: 11, height: 11 }} />保存
+                                <button onClick={() => void handleSaveEdit(c.id)} disabled={isPending(`edit:${c.id}`)} style={{ display: "flex", alignItems: "center", gap: 4, padding: "5px 10px", background: "#059669", color: "#FFF", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", cursor: isPending(`edit:${c.id}`) ? "progress" : "pointer" }}>
+                                  <Check style={{ width: 11, height: 11 }} />保存{isPending(`edit:${c.id}`) && <BtnSpinner size={11} inFlex />}
                                 </button>
                                 <button onClick={() => { setEditingId(null); setEditImages([]); }} style={{ padding: "5px 10px", background: "#F4F5F6", color: "#6B6458", fontSize: 11, borderRadius: 7, border: "none", cursor: "pointer" }}>キャンセル</button>
                               </div>
@@ -4841,10 +4912,10 @@ export function TicketDetailPanel({
                                   )}
                                   {/* 2. 削除ボタン */}
                                   {isOwnReply && (
-                                    <button onClick={() => handleDeleteComment(reply.id)} style={{ padding: 3, borderRadius: 4, border: "none", background: "transparent", cursor: "pointer", color: "#D5D0CB" }}
+                                    <button onClick={() => void handleDeleteComment(reply.id)} disabled={isPending(`del:${reply.id}`)} title="削除" style={{ padding: 3, borderRadius: 4, border: "none", background: "transparent", cursor: isPending(`del:${reply.id}`) ? "progress" : "pointer", color: "#D5D0CB" }}
                                       onMouseEnter={e => { (e.currentTarget as HTMLElement).style.color = "#DC2626"; }}
                                       onMouseLeave={e => { (e.currentTarget as HTMLElement).style.color = "#D5D0CB"; }}>
-                                      <Trash2 style={{ width: 11, height: 11 }} />
+                                      {isPending(`del:${reply.id}`) ? <BtnSpinner size={11} inFlex /> : <Trash2 style={{ width: 11, height: 11 }} />}
                                     </button>
                                   )}
                                   {/* 3. 返信ボタン（直前のコメントのみを枠で囲って引用） */}
@@ -4867,7 +4938,7 @@ export function TicketDetailPanel({
                                 </div>
                               </div>
                               {editingId === reply.id ? (
-                                <div onPaste={e => pasteImage(e, setEditImages, `tickets/${ticket.id}/comments`)}>
+                                <div onPaste={e => pasteImage(e, setEditImages, `tickets/${ticket.id}/comments`, "edit")}>
                                   <RichEditor value={editContent} onChange={setEditContent} onSubmit={() => void handleSaveEdit(reply.id)} minHeight={60} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
                                   {editImages.length > 0 && (
                                     <div style={{ display: "flex", flexWrap: "wrap", gap: 6, margin: "8px 0" }}>
@@ -4891,15 +4962,16 @@ export function TicketDetailPanel({
                                         onChange={async e => {
                                           for (const f of Array.from(e.target.files || [])) {
                                             if (!f.type.startsWith("image/")) continue;
-                                            const url = await uploadImageToStorage(f, `tickets/${ticket.id}/comments`);
+                                            const url = await uploadCommentImage(f, "edit");
                                             if (url) setEditImages(prev => [...prev, url]);
                                           }
                                           e.target.value = "";
                                         }} />
                                     </label>
+                                    {commentUploadNote("edit")}
                                     <div style={{ display: "flex", gap: 6 }}>
-                                      <button onClick={() => handleSaveEdit(reply.id)} style={{ display: "flex", alignItems: "center", gap: 4, padding: "5px 10px", background: "#059669", color: "#FFF", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", cursor: "pointer" }}>
-                                        <Check style={{ width: 11, height: 11 }} />保存
+                                      <button onClick={() => void handleSaveEdit(reply.id)} disabled={isPending(`edit:${reply.id}`)} style={{ display: "flex", alignItems: "center", gap: 4, padding: "5px 10px", background: "#059669", color: "#FFF", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", cursor: isPending(`edit:${reply.id}`) ? "progress" : "pointer" }}>
+                                        <Check style={{ width: 11, height: 11 }} />保存{isPending(`edit:${reply.id}`) && <BtnSpinner size={11} inFlex />}
                                       </button>
                                       <button onClick={() => { setEditingId(null); setEditImages([]); }} style={{ padding: "5px 10px", background: "#F4F5F6", color: "#6B6458", fontSize: 11, borderRadius: 7, border: "none", cursor: "pointer" }}>キャンセル</button>
                                     </div>
@@ -4963,7 +5035,7 @@ export function TicketDetailPanel({
                       })}
                       {/* Reply form */}
                       {replyingToId === c.id && (
-                        <div id={`reply-form-${c.id}`} onPaste={e => pasteImage(e, setReplyImages, `tickets/${ticket.id}/comments`)} style={{ display: "flex", gap: 8, marginTop: 10, paddingLeft: 12, borderLeft: "2px solid rgba(26,23,20,0.07)" }}>
+                        <div id={`reply-form-${c.id}`} onPaste={e => pasteImage(e, setReplyImages, `tickets/${ticket.id}/comments`, "reply")} style={{ display: "flex", gap: 8, marginTop: 10, paddingLeft: 12, borderLeft: "2px solid rgba(26,23,20,0.07)" }}>
                           <Avatar name={userName} size="xs" />
                           <div style={{ flex: 1, minWidth: 0 }}>
                             <RichEditor value={replyText} onChange={setReplyText} onSubmit={() => submitReply(c)} autoFocus placeholder="返信を入力" minHeight={60} members={projectMemberNames.length > 0 ? [...new Set([...projectMemberNames, ...adminMemberNames])] : memberNames} tickets={projectTickets} backlogItems={projectBacklogItems} wikiItems={projectWikiItems} minuteItems={projectMinuteItems} fileItems={projectFileItems} onTicketClick={handleTicketMentionClick} onBacklogClick={handleBacklogMentionClick} onWikiClick={handleWikiMentionClick} onMinuteClick={handleMinuteMentionClick} onFileClick={handleFileMentionClick} />
@@ -4986,12 +5058,13 @@ export function TicketDetailPanel({
                                   onChange={async e => {
                                     for (const f of Array.from(e.target.files || [])) {
                                       if (!f.type.startsWith("image/")) continue;
-                                      const url = await uploadImageToStorage(f, `tickets/${ticket.id}/comments`);
+                                      const url = await uploadCommentImage(f, "reply");
                                       if (url) setReplyImages(prev => [...prev, url]);
                                     }
                                     e.target.value = "";
                                   }} />
                               </label>
+                              {commentUploadNote("reply")}
                               <div style={{ display: "flex", gap: 6 }}>
                                 <button onClick={() => submitReply(c)} disabled={isBlankRichText(replyText) || isPostingReply}
                                   style={{ padding: "6px 12px", background: (isBlankRichText(replyText) || isPostingReply) ? "#F4F5F6" : "#0284C7", color: (isBlankRichText(replyText) || isPostingReply) ? "#B0A9A4" : "#FFF", fontSize: 11, fontWeight: 700, borderRadius: 7, border: "none", cursor: (isBlankRichText(replyText) || isPostingReply) ? "not-allowed" : "pointer" }}>
@@ -5009,7 +5082,7 @@ export function TicketDetailPanel({
               })}
 
               {/* Add comment */}
-              <div onPaste={e => pasteImage(e, setCommentImages, `tickets/${ticket.id}/comments`)} style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 12, padding: "12px 14px" }}>
+              <div onPaste={e => pasteImage(e, setCommentImages, `tickets/${ticket.id}/comments`, "comment")} style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 12, padding: "12px 14px" }}>
                 <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
                   <Avatar name={userName} size="xs" />
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -5038,12 +5111,13 @@ export function TicketDetailPanel({
                       onChange={async e => {
                         for (const f of Array.from(e.target.files || [])) {
                           if (!f.type.startsWith("image/")) continue;
-                          const url = await uploadImageToStorage(f, `tickets/${ticket.id}/comments`);
+                          const url = await uploadCommentImage(f, "comment");
                           if (url) setCommentImages(prev => [...prev, url]);
                         }
                         e.target.value = "";
                       }} />
                   </label>
+                  {commentUploadNote("comment")}
                   <button onClick={handleAddComment} disabled={isBlankRichText(commentText) || isPostingComment}
                     style={{ display: "flex", alignItems: "center", gap: 5, padding: "7px 14px", background: (isBlankRichText(commentText) || isPostingComment) ? "#F4F5F6" : "#059669", color: (isBlankRichText(commentText) || isPostingComment) ? "#B0A9A4" : "#FFF", fontSize: 12, fontWeight: 700, borderRadius: 8, border: "none", cursor: (isBlankRichText(commentText) || isPostingComment) ? "not-allowed" : "pointer" }}>
                     投稿{isPostingComment && <BtnSpinner inFlex />}

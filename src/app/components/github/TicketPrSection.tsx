@@ -48,7 +48,7 @@ import type {
   TicketGithubLink, TicketGithubLinkCandidate, TicketGithubBranch, GithubPull, GithubBranch,
   GithubAccessLevel, GithubMergeMethod, GithubPerms, TicketStatus, ProjectGithubRepo,
 } from "@/app/types";
-import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
 const BLACK = "#1F2328";
 
@@ -143,6 +143,9 @@ export function TicketPrSection({
   const [available, setAvailable] = useState<GithubPull[] | null>(null);
   const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
+  /** 押して待っている操作（"unlink:紐付けのID"／"waive"）。押した所にぐるぐるを出す（KAIZEN202612-069）。BUG-05 は ref で止める */
+  const [busyWhat, setBusyWhat] = useState<string | null>(null);
+  const busyWhatRef = useRef(false);
   // 紐付け処理中のPR番号。押した行そのものに進捗を出すために持つ（BRU13-017）。
   // 候補の行を押してから完了までは通信2往復（紐付け＋取り直し）あって数秒かかるため、
   // 何も出ないと固まったように見える。
@@ -357,6 +360,9 @@ export function TicketPrSection({
   };
 
   const handleUnlink = async (id: number) => {
+    if (busyWhatRef.current) return;
+    busyWhatRef.current = true;
+    setBusyWhat(`unlink:${id}`);
     setBusy(true);
     try {
       await unlinkTicket(projectId, id);
@@ -365,6 +371,8 @@ export function TicketPrSection({
     } catch (e) {
       toast(e instanceof GithubApiError ? e.message : "解除に失敗しました", "error");
     } finally {
+      busyWhatRef.current = false;
+      setBusyWhat(null);
       setBusy(false);
     }
   };
@@ -563,6 +571,9 @@ export function TicketPrSection({
   };
 
   const setWaived = async (waived: boolean) => {
+    if (busyWhatRef.current) return;
+    busyWhatRef.current = true;
+    setBusyWhat("waive");
     setBusy(true);
     try {
       if (isSupabaseEnabled) {
@@ -573,6 +584,8 @@ export function TicketPrSection({
       onWaiveChange?.(waived);
       onLinked?.();
     } finally {
+      busyWhatRef.current = false;
+      setBusyWhat(null);
       setBusy(false);
     }
   };
@@ -808,7 +821,7 @@ export function TicketPrSection({
                 {canEditLinks && (
                   <button onClick={() => handleUnlink(l.id)} disabled={busy} title="紐付けを解除"
                     style={{ width: 20, height: 20, display: "flex", alignItems: "center", justifyContent: "center", background: "transparent", border: "none", cursor: busy ? "default" : "pointer", color: "#B0A9A4", flexShrink: 0 }}>
-                    <X style={{ width: 11, height: 11 }} />
+                    {busyWhat === `unlink:${l.id}` ? <BtnSpinner size={11} inFlex /> : <X style={{ width: 11, height: 11 }} />}
                   </button>
                 )}
               </div>
@@ -827,6 +840,7 @@ export function TicketPrSection({
           <span style={{ fontSize: 11, color: "#6B6458" }}>
             このチケットはプルリクエスト不要（未紐付けのアラートを出さない）
           </span>
+          {busyWhat === "waive" && <span data-saving="pr-waived" style={{ fontSize: 11, color: "#6B6458" }}><InlineLoading label="保存しています" size={11} /></span>}
         </label>
       )}
 

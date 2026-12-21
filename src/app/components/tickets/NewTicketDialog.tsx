@@ -11,6 +11,7 @@ import { usePlan } from "@/app/contexts/PlanContext";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { RichEditor, clipboardHasTable } from "@/app/components/shared/RichEditor";
+import { UploadingNote } from "@/app/components/shared/PageLoader";
 import { DatePicker } from "@/app/components/shared/DatePicker";
 import { fireSlackNotify, slackTicketLink } from "@/app/utils/slackNotify";
 // CustomSelect コンポーネントをインポート
@@ -405,17 +406,22 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
     }
   };
 
+  /** アップロードしている画像の数。置く場所に「アップロードしています」を出す（KAIZEN202612-069） */
+  const [uploadingImages, setUploadingImages] = useState(0);
   const addImages = useCallback(async (files: FileList | File[]) => {
     for (const f of Array.from(files)) {
       if (!f.type.startsWith("image/")) continue;
       if (isSupabaseEnabled) {
-        const extMap: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp' };
-        const ext = extMap[f.type] ?? 'png';
-        const path = `tickets/${ticketId.current}/detail/${Date.now()}_${Math.random().toString(36).slice(2, 6)}.${ext}`;
-        const { data, error } = await supabase!.storage.from("ticket-images").upload(path, f, { upsert: false });
-        if (error || !data) { console.error("[image upload] failed:", error); continue; }
-        const { data: { publicUrl } } = supabase!.storage.from("ticket-images").getPublicUrl(path);
-        setImages(prev => [...prev, publicUrl]);
+        setUploadingImages(n => n + 1);
+        try {
+          const extMap: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp' };
+          const ext = extMap[f.type] ?? 'png';
+          const path = `tickets/${ticketId.current}/detail/${Date.now()}_${Math.random().toString(36).slice(2, 6)}.${ext}`;
+          const { data, error } = await supabase!.storage.from("ticket-images").upload(path, f, { upsert: false });
+          if (error || !data) { console.error("[image upload] failed:", error); continue; }
+          const { data: { publicUrl } } = supabase!.storage.from("ticket-images").getPublicUrl(path);
+          setImages(prev => [...prev, publicUrl]);
+        } finally { setUploadingImages(n => n - 1); }
       } else {
         const reader = new FileReader();
         reader.onload = e => { if (e.target?.result) setImages(prev => [...prev, e.target!.result as string]); };
@@ -1089,6 +1095,7 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
                     <input type="file" accept="image/*" multiple style={{ display: "none" }}
                       onChange={e => { addImages(e.target.files || []); e.target.value = ""; }} />
                   </label>
+                  {uploadingImages > 0 && <div style={{ marginTop: 10, textAlign: "center" }}><UploadingNote count={uploadingImages} /></div>}
                   {images.length > 0 && (
                     <div style={{ display: "flex", flexWrap: "wrap" as const, gap: 8, marginTop: 10 }}>
                       {images.map((url, i) => (
