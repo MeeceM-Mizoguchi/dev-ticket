@@ -14,6 +14,7 @@ import { useCallback, useEffect, useState, type CSSProperties } from "react";
 // @ts-ignore 型定義（@types/canvas-confetti）は未導入。本体は package.json に入っている
 import confetti from "canvas-confetti";
 import { escStack } from "@/app/lib/escStack";
+import { MODAL_LAYER_POSITION, modalLayerAttrs } from "@/app/components/shared/ModalLayer";
 
 /** 自動で閉じるまでの時間 */
 const SHOW_MS = 3000;
@@ -108,8 +109,8 @@ export function MergeCelebrationHost() {
   const { info } = current;
 
   return (
-    <div key={current.run} className="mgc-root" onClick={close} role="status"
-      style={{ position: "fixed", inset: 0, zIndex: Z, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 24, textAlign: "center", color: "#FFF", cursor: "pointer", background: "linear-gradient(135deg, #047857 0%, #10B981 55%, #34D399 100%)", animation: "mgc-wipe 0.55s cubic-bezier(0.65,0,0.35,1) both" }}>
+    <div {...modalLayerAttrs()} key={current.run} className="mgc-root" onClick={close} role="status"
+      style={{ ...MODAL_LAYER_POSITION, zIndex: Z, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 24, textAlign: "center", color: "#FFF", cursor: "pointer", background: "linear-gradient(135deg, #047857 0%, #10B981 55%, #34D399 100%)", animation: "mgc-wipe 0.55s cubic-bezier(0.65,0,0.35,1) both" }}>
       <style>{KEYFRAMES}</style>
       <svg width="260" height="98" viewBox="0 0 240 90" fill="none" stroke="#FFF" strokeWidth="5" strokeLinecap="round" style={{ maxWidth: "70vw" }} aria-hidden="true">
         <path d="M10 60 H230" pathLength={1} strokeDasharray={1} strokeDashoffset={1} style={LINE} opacity="0.55" />

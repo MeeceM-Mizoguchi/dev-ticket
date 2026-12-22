@@ -20,12 +20,12 @@ interface Choice { name: string; label: string }
 /**
  * 入れ先 parent を選んだときに選べる、既にある開発ブランチ。
  * 中のチケットがすべて main（flow.base）に入ったものは、終わったブランチなので出さない（KAIZEN202612-053）。
- * チケットの記録が1件も無いブランチは、終わったかどうかが分からないので出す。
+ * main にマージ済み・マージ中（main への PR が開いている）のブランチも出さない。チケットの記録が無いブランチも同じ（KAIZEN202612-074）。
  * flow.live は名前の重なりの確認とブランチ管理でも使うので、そちらからは除かない
  */
 function existingChoices(flow: FlowState, parent: string): Choice[] {
   const finished = (ids: string[]) => ids.length > 0 && ids.every(id => flow.tickets[id]?.in.includes(flow.base));
-  const live = new Map(flow.live.filter(b => !finished(b.ticketIds)).map(b => [b.name, b.ticketIds.length]));
+  const live = new Map(flow.live.filter(b => !finished(b.ticketIds) && !flow.baseMerge?.[b.name]).map(b => [b.name, b.ticketIds.length]));
   const out = new Map<string, string>();
   const add = (name: string, note: string) => {
     if (live.has(name) && !out.has(name)) out.set(name, `${name}（${live.get(name)}件${note}）`);

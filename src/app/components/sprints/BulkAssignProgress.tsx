@@ -6,6 +6,7 @@
 //   phase = "error":     失敗（閉じるボタンを出す）
 
 import { Sparkles, Loader2, AlertTriangle } from "lucide-react";
+import { MODAL_LAYER_POSITION, modalLayerAttrs } from "@/app/components/shared/ModalLayer";
 
 export type BulkAssignPhase = "analyzing" | "saving" | "error";
 
@@ -22,7 +23,7 @@ export function BulkAssignProgress({
   const isError = phase === "error";
 
   return (
-    <div style={{ position: "fixed", inset: 0, zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(10,14,12,0.55)", backdropFilter: "blur(3px)" }}
+    <div {...modalLayerAttrs(true)} style={{ ...MODAL_LAYER_POSITION, zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(10,14,12,0.55)", backdropFilter: "blur(3px)" }}
       onClick={e => e.stopPropagation()}>
       <style>{`@keyframes bulk-spin { to { transform: rotate(360deg); } }
         @keyframes bulk-indeterminate { 0% { left: -40%; } 100% { left: 100%; } }`}</style>

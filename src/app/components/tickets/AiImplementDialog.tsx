@@ -49,6 +49,7 @@ import { LoadingField, knownFieldHeight } from "@/app/components/branches/parts"
 import { FlowFinalNote, FlowMergeNote, FlowTargetField, useFlowTarget } from "@/app/components/branches/useFlowTarget";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
 import { HelpPopover } from "@/app/components/shared/HelpPopover";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP, modalVh, useModalPortalTarget } from "@/app/components/shared/ModalLayer";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -109,11 +110,13 @@ export interface AiImplementPanelProps {
 
 /**
  * 「AIで実装」の本体（どこまでやるか・キー・コピー）。ESC で閉じる処理はモーダル枠の側が持つ。
- * マージの確認だけは body 直下へ出す。枠が transform を持つため、中に fixed で置くと枠に引きずられる。
+ * マージの確認だけはポータルで枠の外（タブの中の出し先。タブの外では body 直下）へ出す。枠が transform を持つため、中に fixed で置くと枠に引きずられる。
  */
 export function AiImplementPanel({
   ticket, childCount = 0, tickets, projectId, projectName, zIndexBase = 310, keysRevision = 0, onKeyIssued, initialTarget, split,
 }: AiImplementPanelProps) {
+  // KAIZEN202612-075 body の直下ではなく、このタブの出し先へ出す（別のタブへ移ったら、いっしょに隠れる）
+  const modalRoot = useModalPortalTarget();
   const bulk = tickets && tickets.length > 0 ? tickets : null;
   const { userRole } = useAuth();
   const { toast } = useToast();
@@ -885,9 +888,9 @@ export function AiImplementPanel({
       </>;
   const mergeConfirmDialog = mergeConfirm && createPortal(
         <>
-          <div onClick={() => setMergeConfirm(false)} style={{ position: "fixed", inset: 0, zIndex: zIndexBase + 10, background: "rgba(10,14,12,0.35)" }} />
+          <div {...modalLayerAttrs()} onClick={() => setMergeConfirm(false)} style={{ ...MODAL_LAYER_POSITION, zIndex: zIndexBase + 10, background: "rgba(10,14,12,0.35)" }} />
           <div style={{
-            position: "fixed", top: "50%", left: "50%", transform: "translate(-50%,-50%)",
+            position: "fixed", top: MODAL_CENTER_TOP, left: "50%", transform: "translate(-50%,-50%)",
             width: "min(92vw, 440px)", background: "#FFFFFF", zIndex: zIndexBase + 11, borderRadius: 14,
             boxShadow: "0 24px 80px rgba(0,0,0,0.24)", padding: "20px 22px",
           }}>
@@ -914,15 +917,15 @@ export function AiImplementPanel({
             </div>
           </div>
         </>,
-        document.body,
+        modalRoot,
   );
 
   /** 手順の中身を大きな枠で見る（2列のとき。「手順の中身を見る」で開く。KAIZEN202612-065） */
   const promptViewer = split && promptOpen && createPortal(
         <>
-          <div onClick={() => setPromptOpen(false)} style={{ position: "fixed", inset: 0, zIndex: zIndexBase + 20, background: "rgba(10,14,12,0.35)" }} />
+          <div {...modalLayerAttrs()} onClick={() => setPromptOpen(false)} style={{ ...MODAL_LAYER_POSITION, zIndex: zIndexBase + 20, background: "rgba(10,14,12,0.35)" }} />
           <div role="dialog" aria-label="手順の中身" data-aiimpl-prompt-viewer="" style={{
-            position: "fixed", top: "50%", left: "50%", transform: "translate(-50%,-50%)",
+            position: "fixed", top: MODAL_CENTER_TOP, left: "50%", transform: "translate(-50%,-50%)",
             width: "min(92vw, 880px)", height: "82vh", background: "#FFFFFF", zIndex: zIndexBase + 21, borderRadius: 14,
             boxShadow: "0 24px 80px rgba(0,0,0,0.24)", display: "flex", flexDirection: "column", overflow: "hidden",
           }}>
@@ -938,7 +941,7 @@ export function AiImplementPanel({
             }}>{promptText}</pre>
           </div>
         </>,
-        document.body,
+        modalRoot,
   );
 
   // モーダル（AiImplementDialog）から開いたとき：左に選ぶもの、右に選んだ作業の設定・APIキー・貼り付け先・手順の中身、フッターに手順をコピー（KAIZEN202612-065）。
@@ -1005,13 +1008,13 @@ export function AiImplementDialog({
 
   return (
     <>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
 
       <div style={{
-        position: "fixed", top: "50%", left: "50%", transform: "translate(-50%,-50%)",
+        position: "fixed", top: MODAL_CENTER_TOP, left: "50%", transform: "translate(-50%,-50%)",
         // 高さは中身（左の列）に合わせる。左の列はチェックを付け外ししても高さが変わらず、右の列は高さに数えないので、
         // 付け外しで枠の下端とフッターのボタンは動かない。下に空きも残さない（KAIZEN202612-065）
-        width: "min(96vw, 1040px)", maxHeight: "94vh",
+        width: "min(96vw, 1040px)", maxHeight: modalVh(94),
         background: "#FAFAF8", zIndex: zIndexBase + 1, borderRadius: 16,
         boxShadow: "0 24px 80px rgba(0,0,0,0.22)",
         display: "flex", flexDirection: "column", overflow: "hidden",

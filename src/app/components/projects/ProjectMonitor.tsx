@@ -11,6 +11,7 @@ import { Avatar } from "@/app/components/shared/Avatar";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { escStack } from "@/app/lib/escStack";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs } from "@/app/components/shared/ModalLayer";
 
 // 工程ラベルの定義
 const SEGMENT_LABELS = [
@@ -260,8 +261,8 @@ export function ProjectMonitor({
   const isEligibleForEdit = ticketStatus === "waiting-release" || ticketStatus === "waiting_release" || ticketStatus === "released" || ticketStatus === "closed";
 
   return (
-    <div
-      style={{ position: "fixed", inset: 0, zIndex: 1000, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center" }}
+    <div {...modalLayerAttrs()}
+      style={{ ...MODAL_LAYER_POSITION, zIndex: 1000, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center" }}
       onClick={onClose}
     >
       <div

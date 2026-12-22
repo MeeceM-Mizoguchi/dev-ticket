@@ -18,6 +18,7 @@ import { listApiKeys, createApiKey, revealApiKey, isActiveKey, maskedKey, scopeL
 import { buildWbsUpdatePrompt } from "@/app/lib/apiWbsPrompt";
 import type { WbsSheet } from "@/app/types";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh } from "@/app/components/shared/ModalLayer";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -210,10 +211,10 @@ export function WbsAiUpdateDialog({ sheet, projectId, projectName, onClose }: {
   };
 
   return (
-    <div style={{ position: "fixed", inset: 0, zIndex: 300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+    <div {...modalLayerAttrs()} style={{ ...MODAL_LAYER_POSITION, zIndex: 300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
       <div style={{ position: "absolute", inset: 0, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} onClick={onClose} />
       <div role="dialog" aria-modal="true" aria-label="AIで更新"
-        style={{ position: "relative", zIndex: 10, display: "flex", flexDirection: "column", width: "min(94vw, 620px)", maxHeight: "90vh", background: "#FAFAF8", borderRadius: 16, overflow: "hidden", boxShadow: "0 24px 80px rgba(0,0,0,0.22)" }}>
+        style={{ position: "relative", zIndex: 10, display: "flex", flexDirection: "column", width: "min(94vw, 620px)", maxHeight: modalVh(90), background: "#FAFAF8", borderRadius: 16, overflow: "hidden", boxShadow: "0 24px 80px rgba(0,0,0,0.22)" }}>
         {/* ヘッダー */}
         <div style={{ padding: "18px 24px 14px", borderBottom: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>

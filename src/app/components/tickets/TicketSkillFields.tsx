@@ -9,6 +9,7 @@ import type { Skill, DevScale, Priority, AssigneeRecommendation } from "@/app/ty
 import { SKILL_LAYERS, DEV_SCALES, layerMeta, detectSkillKeywords, ticketSearchText } from "@/app/lib/skills";
 import { fetchRecommendations, logRecommendationAccepted } from "@/app/lib/skillsApi";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh } from "@/app/components/shared/ModalLayer";
 
 /** 見積工数(h)から開発規模をざっくり推定する（未入力なら未設定のまま） */
 function estimateScale(hours: number): DevScale | null {
@@ -241,11 +242,11 @@ export function AssigneeRecommendModal({
   }, []);
 
   return (
-    <div style={{ position: "fixed", inset: 0, background: "rgba(26,23,20,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 500, padding: 20 }}
+    <div {...modalLayerAttrs()} style={{ ...MODAL_LAYER_POSITION, background: "rgba(26,23,20,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 500, padding: 20 }}
       onClick={onClose}>
       <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
       <div onClick={e => e.stopPropagation()}
-        style={{ background: "#FFFFFF", borderRadius: 16, width: 520, maxWidth: "100%", maxHeight: "88vh", display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.25)" }}>
+        style={{ background: "#FFFFFF", borderRadius: 16, width: 520, maxWidth: "100%", maxHeight: modalVh(88), display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.25)" }}>
 
         {/* ヘッダー */}
         <div style={{ padding: "18px 22px", borderBottom: "1px solid rgba(26,23,20,0.08)", display: "flex", alignItems: "center", justifyContent: "space-between" }}>

@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { MermaidView } from "./MermaidView";
 import { isSubmitShortcut } from "@/app/lib/submitKey";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh, useModalPortalTarget } from "@/app/components/shared/ModalLayer";
 
 interface Props {
   initialCode: string;
@@ -23,6 +24,8 @@ const DEFAULT_TEMPLATE = `flowchart TD
   D --> E`;
 
 export function MermaidEditModal({ initialCode, title = "Mermaid図", saveLabel = "挿入", onSave, onClose }: Props) {
+  // KAIZEN202612-075 body の直下ではなく、このタブの出し先へ出す（別のタブへ移ったら、いっしょに隠れる）
+  const modalRoot = useModalPortalTarget();
   const [code, setCode] = useState(initialCode || DEFAULT_TEMPLATE);
   const canSave = code.trim().length > 0;
 
@@ -37,11 +40,11 @@ export function MermaidEditModal({ initialCode, title = "Mermaid図", saveLabel 
   }, [onClose]);
 
   return createPortal(
-    <div
-      style={{ position: "fixed", inset: 0, zIndex: 10000, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
+    <div {...modalLayerAttrs()}
+      style={{ ...MODAL_LAYER_POSITION, zIndex: 10000, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
-      <div style={{ width: "min(920px, 96vw)", maxHeight: "90vh", background: "#fff", borderRadius: 12, boxShadow: "0 24px 80px rgba(0,0,0,0.35)", display: "flex", flexDirection: "column", overflow: "hidden" }}>
+      <div style={{ width: "min(920px, 96vw)", maxHeight: modalVh(90), background: "#fff", borderRadius: 12, boxShadow: "0 24px 80px rgba(0,0,0,0.35)", display: "flex", flexDirection: "column", overflow: "hidden" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 16px", borderBottom: "1px solid rgba(0,0,0,0.08)" }}>
           <div style={{ fontWeight: 700, fontSize: 14, color: "#1A1714" }}>{title}</div>
           <button type="button" onClick={onClose}
@@ -91,6 +94,6 @@ export function MermaidEditModal({ initialCode, title = "Mermaid図", saveLabel 
         </div>
       </div>
     </div>,
-    document.body
+    modalRoot
   );
 }

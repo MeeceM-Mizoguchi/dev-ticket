@@ -63,6 +63,7 @@ import { escStack } from "@/app/lib/escStack";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { OperationCheckChip, needsOperationCheck } from "@/app/components/tickets/OperationCheckChip";
 import { AiImplementingChip, isAiImplementing } from "@/app/components/tickets/AiImplementingChip";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, TAB_MODAL_TOP } from "@/app/components/shared/ModalLayer";
 
 function truncateQuoteHtml(html: string, maxLength = 100): string {
   if (!html) return "";
@@ -2973,7 +2974,7 @@ export function TicketDetailPanel({
           sprintName={breadcrumbSprintName}
           projectId={projectId}
           projectName={breadcrumbProjName}
-          implementTicket={{ wbs: ticket.wbs, title: ticket.title, parentId: ticket.parentId, childCount: childTickets.length }}
+          implementTicket={{ id: ticket.id, wbs: ticket.wbs, title: ticket.title, parentId: ticket.parentId, childCount: childTickets.length }}
           // 子チケットの登録は、管理者・親チケット・一括作成が使えるプランのときだけ（渡さないとタブが出ない）
           parentTicket={canRegisterChildrenByApi ? { wbs: ticket.wbs, title: ticket.title } : undefined}
           zIndexBase={310}
@@ -2988,11 +2989,11 @@ export function TicketDetailPanel({
           onIndexChange={setLightboxIndex} onClose={closeLightbox} zIndex={400} />
       )}
 
-      <div onClick={stableEscHandler} style={{ position: "fixed", inset: 0, zIndex: 300, background: "rgba(10,14,12,0.30)", backdropFilter: "blur(3px)" }} />
+      <div {...modalLayerAttrs()} onClick={stableEscHandler} style={{ ...MODAL_LAYER_POSITION, zIndex: 300, background: "rgba(10,14,12,0.30)", backdropFilter: "blur(3px)" }} />
 
       {/* 背景親チケットパネル — 子チケット表示中に親を裏に見せる */}
       {showParentBackground && breadcrumbParentTicket && (
-        <div style={{ position: "fixed", top: 0, right: 0, bottom: 0, width: "56%", minWidth: 520, background: "#FAFAF8", zIndex: 301, boxShadow: "-16px 0 60px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column" }}>
+        <div style={{ position: "fixed", top: TAB_MODAL_TOP, right: 0, bottom: 0, width: "56%", minWidth: 520, background: "#FAFAF8", zIndex: 301, boxShadow: "-16px 0 60px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column" }}>
           <div style={{ padding: "16px 24px 14px", borderBottom: "1px solid rgba(26,23,20,0.07)", background: "#FFF", flexShrink: 0 }}>
             <div style={{ fontSize: 11, fontWeight: 700, color: "#A09690", letterSpacing: "0.05em", marginBottom: 10 }}>{breadcrumbParentTicket.wbs}</div>
             <div style={{ fontSize: 17, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", lineHeight: 1.2 }}>{breadcrumbParentTicket.title}</div>
@@ -3001,7 +3002,7 @@ export function TicketDetailPanel({
         </div>
       )}
 
-      <div style={{ position: "fixed", top: 0, right: 0, bottom: 0, width: "56%", minWidth: 520, background: "#FAFAF8", zIndex: showParentBackground ? 302 : 301, boxShadow: "-16px 0 60px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column", animation: isClosing ? "slideOutPanel 0.26s cubic-bezier(0.4,0,1,1) forwards" : (forceNoAnim || isParentNavigationActive) ? "none" : panelAnim, overflow: "hidden" }}>
+      <div style={{ position: "fixed", top: TAB_MODAL_TOP, right: 0, bottom: 0, width: "56%", minWidth: 520, background: "#FAFAF8", zIndex: showParentBackground ? 302 : 301, boxShadow: "-16px 0 60px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column", animation: isClosing ? "slideOutPanel 0.26s cubic-bezier(0.4,0,1,1) forwards" : (forceNoAnim || isParentNavigationActive) ? "none" : panelAnim, overflow: "hidden" }}>
 
         {/* 初回ロード中はパネル全面を覆う。ヘッダーも覆うことで、
             フィールドの後追い書き換えと、子チケット未読込のままのステータス変更操作を防ぐ。 */}

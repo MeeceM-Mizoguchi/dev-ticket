@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from "react";
 import { X, Megaphone, ZoomIn } from "lucide-react";
 import { escStack } from "@/app/lib/escStack";
 import type { Announcement, AnnouncementItem } from "@/app/types";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, TAB_MODAL_TOP } from "@/app/components/shared/ModalLayer";
 
 interface Props {
   announcement: Announcement;
@@ -126,14 +127,14 @@ export function AnnouncementModal({ announcement, onClose, anchorX = 0 }: Props)
       {lightboxSrc && (
         <>
           {/* 背景オーバーレイ */}
-          <div
+          <div {...modalLayerAttrs()}
             onClick={closeLightbox}
-            style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.88)", zIndex: 2000, animation: "lightboxFade 0.2s ease forwards" }}
+            style={{ ...MODAL_LAYER_POSITION, background: "rgba(0,0,0,0.88)", zIndex: 2000, animation: "lightboxFade 0.2s ease forwards" }}
           />
           {/* 閉じるボタン */}
           <button
             onClick={closeLightbox}
-            style={{ position: "fixed", top: 20, right: 24, width: 40, height: 40, borderRadius: "50%", background: "rgba(255,255,255,0.15)", border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 2001, transition: "background 0.15s" }}
+            style={{ position: "fixed", top: `calc(20px + ${TAB_MODAL_TOP})`, right: 24, width: 40, height: 40, borderRadius: "50%", background: "rgba(255,255,255,0.15)", border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 2001, transition: "background 0.15s" }}
             onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "rgba(255,255,255,0.28)"; }}
             onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "rgba(255,255,255,0.15)"; }}
           >
@@ -141,7 +142,7 @@ export function AnnouncementModal({ announcement, onClose, anchorX = 0 }: Props)
           </button>
           {/* 画像 */}
           <div
-            style={{ position: "fixed", inset: "48px 48px", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 2001, pointerEvents: "none" }}
+            style={{ position: "fixed", inset: "48px 48px", top: `calc(48px + ${TAB_MODAL_TOP})`, display: "flex", alignItems: "center", justifyContent: "center", zIndex: 2001, pointerEvents: "none" }}
           >
             <img
               src={lightboxSrc}

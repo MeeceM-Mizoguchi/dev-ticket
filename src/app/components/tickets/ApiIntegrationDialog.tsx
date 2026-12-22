@@ -7,6 +7,8 @@
 //   ・AIで実装 … AIにチケットを読み取らせて実装させる手順をコピーする（チケット詳細から開いたときだけ）
 //   ・AIで修正 … AIにチケットを読み取らせ、利用者が書き足した内容で項目を直させる手順をコピーする
 //                （チケット詳細から開いたときだけ。表示できる人は「AIで実装」と同じ。ENHA2-057）
+//   ・AIで手直し … 実装済みのチケットを、元のブランチのまま AI に直させる手順をコピーする（AiFixPanel）
+//                （チケット詳細から開き、そのチケットにブランチの記録があるときだけ。表示できる人は「AIで実装」と同じ。KAIZEN202612-077）
 //   ・使い方   … AIに貼り付ける、チケットを登録するプロンプトをコピーする（毎フェーズ使う）
 //   ・組み込み … 外部のシステムから API を叩くサンプル（登録・読み取り・ステータス更新・PR紐づけ）
 //   ・APIキー … キーの発行・失効・棚卸し（年に数回しか使わない）
@@ -40,8 +42,10 @@ import {
   type SampleLang, type SampleKind, type BacklogSampleKind,
 } from "@/app/lib/apiSamples";
 import { AiImplementPanel } from "@/app/components/tickets/AiImplementDialog";
+import { AiFixPanel, useFixBranches } from "@/app/components/tickets/AiFixPanel";
 import { MD_STATUS_LABELS, MD_PRIORITY_LABELS } from "@/app/lib/mdTickets/parse";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP, modalVh, modalTopVh } from "@/app/components/shared/ModalLayer";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -79,7 +83,7 @@ function SectionNote({ children }: { children: React.ReactNode }) {
   return <p style={{ fontSize: 11.5, color: "#9E9690", lineHeight: 1.7 }}>{children}</p>;
 }
 
-type DialogTab = "implement" | "update" | "usage" | "embed" | "keys";
+type DialogTab = "implement" | "update" | "fix" | "usage" | "embed" | "keys";
 
 /** 「AIで修正」タブから発行するキーの名前と期限。修正のAPIは権限「すべて」のキーだけが使える */
 const UPDATE_KEY_NAME = "AIで修正用";
@@ -375,7 +379,7 @@ export function ApiIntegrationDialog({
    * チケット詳細から開いたときの対象チケット。渡すと「AIで実装」タブを出し、そこを初めに開く。
    * 渡さないとき（スプリント画面）は「使い方」を初めに開く。
    */
-  implementTicket?: { wbs: string; title: string; parentId?: string | null; childCount: number };
+  implementTicket?: { id?: string; wbs: string; title: string; parentId?: string | null; childCount: number };
   /**
    * バックログ画面から開いたとき（BRU24-002）。渡すとバックログ登録用の表示になる。
    * folder はフォルダを選んだ状態で開いたときの登録先（プロンプトの folderId を固定する）。
@@ -390,6 +394,9 @@ export function ApiIntegrationDialog({
 
   const canManage = userRole === "admin" || userRole === "owner";
 
+  // 「AIで手直し」の元のブランチ（KAIZEN202612-077）。記録が無いチケットではタブを出さない
+  const fixBranches = useFixBranches(implementTicket ? projectId : undefined, implementTicket?.id, implementTicket?.parentId);
+
   // チケット詳細から開いたときは、タブごとに使える人が違う。
   //   AIで実装 … 編集権限があれば誰でも（子チケットでも・プランの制限なし）
   //   使い方   … 子チケットを登録できるとき（親から parentTicket が渡されたとき）だけ
@@ -400,13 +407,15 @@ export function ApiIntegrationDialog({
     if (implementTicket) list.push(["implement", "AIで実装"]);
     // 「AIで修正」を出せる人は「AIで実装」と同じ（ENHA2-057）
     if (implementTicket) list.push(["update", "AIで修正"]);
+    // 「AIで手直し」を出せる人も「AIで実装」と同じ。ブランチの記録があるときだけ（KAIZEN202612-077）
+    if (implementTicket && fixBranches && fixBranches.length > 0) list.push(["fix", "AIで手直し"]);
     if (!implementTicket || parentTicket) list.push(["usage", parentTicket ? "AIで子チケット登録" : "AIから使う"]);
     if (!implementTicket || canManage) {
       list.push(["embed", "システムに組み込む"]);
       list.push(["keys", "APIキー"]);
     }
     return list;
-  }, [implementTicket, parentTicket, canManage, keysOnly]);
+  }, [implementTicket, parentTicket, canManage, keysOnly, fixBranches]);
   const initialTab: DialogTab = keysOnly ? "keys" : implementTicket ? "implement" : "usage";
 
   const [tab, setTab] = useState<DialogTab>(initialTab);
@@ -1330,14 +1339,15 @@ export function ApiIntegrationDialog({
   // ── 描画 ──────────────────────────────────────────────────────
   const showImplement = !!implementTicket && tab === "implement" && !issuedKey;
   const showUpdate = !!implementTicket && tab === "update" && !issuedKey;
+  const showFix = !!implementTicket && tab === "fix" && !issuedKey && !!fixBranches && fixBranches.length > 0;
 
   return (
     <>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
 
       <div style={{
-        position: "fixed", top: "5vh", left: "50%", transform: "translateX(-50%)",
-        width: "min(94vw, 640px)", maxHeight: "90vh",
+        position: "fixed", top: modalTopVh(5), left: "50%", transform: "translateX(-50%)",
+        width: "min(94vw, 640px)", maxHeight: modalVh(90),
         background: "#FAFAF8", zIndex: zIndexBase + 1, borderRadius: 16,
         boxShadow: "0 24px 80px rgba(0,0,0,0.22)",
         display: "flex", flexDirection: "column", overflow: "hidden",
@@ -1421,7 +1431,20 @@ export function ApiIntegrationDialog({
               />
             </div>
           )}
-          {!showImplement && !showUpdate && (loadError
+          {/* 「AIで手直し」もキーの読み込みを自分で持つ。タブを切り替えても書いた内容が残るよう、隠すだけにする（KAIZEN202612-077） */}
+          {implementTicket && projectId && fixBranches && fixBranches.length > 0 && (
+            <div style={{ display: showFix ? "block" : "none" }}>
+              <AiFixPanel
+                ticket={{ wbs: implementTicket.wbs, title: implementTicket.title, parentId: implementTicket.parentId }}
+                projectId={projectId}
+                projectName={projectName}
+                branches={fixBranches}
+                keysRevision={keysRevision}
+                onKeyIssued={handleImplementKeyIssued}
+              />
+            </div>
+          )}
+          {!showImplement && !showUpdate && !showFix && (loadError
             ? <p style={{ fontSize: 12, color: "#DC2626" }}>{loadError}</p>
             : loading
               ? (
@@ -1467,9 +1490,9 @@ export function ApiIntegrationDialog({
       {/* 失効の確認 */}
       {revokeTarget && (
         <>
-          <div onClick={() => setRevokeTarget(null)} style={{ position: "fixed", inset: 0, zIndex: zIndexBase + 20, background: "rgba(10,14,12,0.35)" }} />
+          <div {...modalLayerAttrs()} onClick={() => setRevokeTarget(null)} style={{ ...MODAL_LAYER_POSITION, zIndex: zIndexBase + 20, background: "rgba(10,14,12,0.35)" }} />
           <div style={{
-            position: "fixed", top: "50%", left: "50%", transform: "translate(-50%,-50%)",
+            position: "fixed", top: MODAL_CENTER_TOP, left: "50%", transform: "translate(-50%,-50%)",
             width: "min(92vw, 420px)", background: "#FFFFFF", zIndex: zIndexBase + 21, borderRadius: 14,
             boxShadow: "0 24px 80px rgba(0,0,0,0.24)", padding: "20px 22px",
           }}>

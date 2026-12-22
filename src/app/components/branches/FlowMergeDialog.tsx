@@ -3,6 +3,7 @@
 // 1つの操作で、まとめのブランチを作る → PR を作る → マージ、を順に行う（段ごとに PR は1つ）。
 // コンフリクトで止まったら「AI で直す」で手順書をコピーし、直ったあと［もう一度マージ］で同じ段から続ける。
 // 選んだ複数のブランチをまとめて入れるとき（request.many）の実行は、flowMergeMany.ts で行う（KAIZEN202612-055）。
+// main へのマージを、AIで実装中のチケットがあるために止めたときは、そのチケットと「予定を外す」を出す（KAIZEN202612-074）。
 import { useReducer, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { DialogShell } from "@/app/components/shared/DialogShell";
@@ -14,8 +15,8 @@ import { branchNameError } from "@/app/components/github/CreateBranchDialog";
 import { celebrateMerge } from "@/app/components/github/MergeCelebration";
 import { GithubApiError } from "@/app/lib/github";
 import {
-  buildConflictPrompt, createFlowBundle, mergeFlowPull, prepareFlowFix, prepareFlowPull, reachesProd,
-  type FlowState, type SqlPlan, type SqlPlanItem,
+  buildConflictPrompt, createFlowBundle, mergeFlowPull, prepareFlowFix, prepareFlowPull, reachesProd, releaseFlowReserve,
+  type AiBusyTicket, type FlowState, type SqlPlan, type SqlPlanItem,
 } from "@/app/lib/githubFlow";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { copyText } from "@/lib/clipboard";
@@ -24,6 +25,7 @@ import { afterDrop, dropStopped, droppable, isIn, manyLinks, manySteps, newManyR
 import { ManyOrder, ManyStatus, ManyUnfinished } from "./FlowMergeManyParts";
 import { SqlAfterMerge, useMergeSql } from "./MergeSql";
 import { C, MONO, Notice, PrimaryBtn, radioLabel } from "./parts";
+import { useModalPortalTarget } from "@/app/components/shared/ModalLayer";
 
 /** 1段のマージ。number … 止まっていた PR をもう一度マージするとき */
 export interface FlowLink { from: string; into: string; pullDown?: boolean; number?: number }
@@ -70,6 +72,8 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
   /** GitHub の状態が変わったとき（画面とチケットを読み直す） */
   onChanged: () => void;
 }) {
+  // KAIZEN202612-075 body の直下ではなく、このタブの出し先へ出す（別のタブへ移ったら、いっしょに隠れる）
+  const modalRoot = useModalPortalTarget();
   const bundles = flow.bundles;
   const pullDown = !!request.links[0].pullDown;
   // 取り込む環境。はじめはどれも選ばない（自動では取り込まない）。main へ戻す分は選ばせず、いつも先に行う
@@ -97,6 +101,8 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
   const [fixingNumber, setFixingNumber] = useState<number | null>(null);
   const [fixNote, setFixNote] = useState<{ tone: "ok" | "red"; text: string } | null>(null);
   const [manualPrompt, setManualPrompt] = useState<string | null>(null);
+  /** KAIZEN202612-074 main へのマージを止めた、AIで実装中のチケット */
+  const [aiBusy, setAiBusy] = useState<AiBusyTicket[] | null>(null);
 
   const busyRef = useRef(false);
   /** 実行中の段。止まったところから続けるため、描画とは別に持つ */
@@ -170,7 +176,7 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
     if (busyRef.current) return;
     busyRef.current = true;
     const r = run.current!;
-    setPhase("running"); setError(null); setGate(null); setFixNote(null); setManualPrompt(null);
+    setPhase("running"); setError(null); setGate(null); setFixNote(null); setManualPrompt(null); setAiBusy(null);
     let current = -1;
     try {
       draw();
@@ -246,6 +252,7 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
       if (s) { if (s.pr === "running") s.pr = "failed"; else s.merge = "failed"; }
       draw();
       setError((e as Error)?.message ?? "マージできませんでした。");
+      setAiBusy(e instanceof GithubApiError && e.aiBusy?.length ? e.aiBusy : null);
       if (e instanceof GithubApiError && e.precheck?.needsReason) { setGate(e.precheck); setPhase("reason"); }
       else setPhase("error");
     } finally {
@@ -258,11 +265,11 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
     if (busyRef.current) return;
     busyRef.current = true;
     const r = manyRun.current!;
-    setPhase("running"); setError(null); setGate(null); setFixNote(null); setManualPrompt(null);
+    setPhase("running"); setError(null); setGate(null); setFixNote(null); setManualPrompt(null); setAiBusy(null);
     try {
       const out = await runMany(r, { projectId, repo, finish: finishOf, sql, draw: redraw });
       setMerged(r.advanced);
-      if (out.phase === "error") setError(out.error);
+      if (out.phase === "error") { setError(out.error); setAiBusy(out.aiBusy ?? null); }
       if (out.phase === "reason") { setGate(out.gate); setReason(""); }
       setPhase(out.phase);
       const inNow = r.links.filter(l => l.into === finalInto && l.state === "merged");
@@ -540,10 +547,75 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
         {phase === "reason" && gate && (
           <CheckGateNotice rows={gate.results} repo={repo} needsReason reason={reason} onReasonChange={setReason} />
         )}
-        {error && phase === "error" && <Notice tone="red">{error}</Notice>}
+        {phase === "error" && aiBusy && (
+          <AiBusyPanel projectId={projectId} repo={repo} base={flow.base} tickets={aiBusy} onReleased={rest => { setAiBusy(rest); onChanged(); }} />
+        )}
+        {error && phase === "error" && !aiBusy && <Notice tone="red">{error}</Notice>}
       </div>
     </DialogShell>,
-    document.body,
+    modalRoot,
+  );
+}
+
+/**
+ * main へのマージを止めた、AIで実装中のチケット（KAIZEN202612-074）。
+ * 手順をコピーしただけで PR の無いもの（reserved）は、「予定を外す」でブランチから外せる。外したあと［もう一度試す］でマージできる
+ */
+function AiBusyPanel({ projectId, repo, base, tickets, onReleased }: {
+  projectId: string; repo: string; base: string; tickets: AiBusyTicket[];
+  /** 外したあとに残ったチケット */
+  onReleased: (rest: AiBusyTicket[]) => void;
+}) {
+  const [releasing, setReleasing] = useState(false);
+  // BUG-05 外す処理は await を含むので ref で二重送信を止める
+  const releasingRef = useRef(false);
+  const [note, setNote] = useState<{ tone: "ok" | "red"; text: string } | null>(null);
+  const reserved = tickets.filter(t => t.reserved);
+
+  const release = async () => {
+    if (releasingRef.current || !reserved.length) return;
+    releasingRef.current = true;
+    setReleasing(true); setNote(null);
+    try {
+      await releaseFlowReserve({ projectId, repo, items: reserved.map(t => ({ branch: t.branch, ticketId: t.id })) });
+      const rest = tickets.filter(t => !t.reserved);
+      setNote({ tone: "ok", text: `${reserved.map(t => t.wbs).join("・")} の予定を外しました。${rest.length ? "残りのチケットの実装が終わってからマージしてください。" : "［もう一度試す］を押すと、マージできます。"}外したチケットは、次に「AIで実装」するときに別のブランチを選び直してください。` });
+      onReleased(rest);
+    } catch (e) {
+      setNote({ tone: "red", text: (e as Error)?.message ?? "予定を外せませんでした。" });
+    } finally {
+      releasingRef.current = false;
+      setReleasing(false);
+    }
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      {tickets.length > 0 && <>
+        <Notice tone="red">AIで実装中のチケットがあるため、{code(base)} にマージしていません。実装が終わってからマージしてください。</Notice>
+        <div style={{ border: `1px solid ${C.line}`, borderRadius: 10, overflow: "hidden" }}>
+          {tickets.map((t, i) => (
+            <div key={t.id} style={{ padding: "8px 12px", borderTop: i ? `1px solid ${C.line}` : "none", fontSize: 12.5, color: C.text, lineHeight: 1.6, wordBreak: "break-word" }}>
+              <span style={{ fontFamily: MONO, fontWeight: 700, marginRight: 8 }}>{t.wbs}</span>{t.title}
+              <span style={{ display: "block", fontSize: 11, color: C.sub }}>
+                {t.reserved ? <>「AIで実装」で手順をコピーしたあと、まだ PR がありません（{code(t.branch)}）</> : <>{code(t.branch)} から環境への PR が開いたままです</>}
+              </span>
+            </div>
+          ))}
+        </div>
+        {reserved.length > 0 && (
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <BtnSecondary onClick={() => void release()} loading={releasing}>予定を外す</BtnSecondary>
+            <span style={{ fontSize: 11.5, color: C.sub, lineHeight: 1.6, flex: 1, minWidth: 200 }}>
+              使わなくなった予定（{reserved.map(t => t.wbs).join("・")}）をブランチから外します。PR があるチケットは外しません。
+            </span>
+          </div>
+        )}
+      </>}
+      {note && (
+        <p role="status" style={{ fontSize: 12, lineHeight: 1.7, color: note.tone === "ok" ? C.green : C.red, background: note.tone === "ok" ? C.greenBg : C.redBg, borderRadius: 8, padding: "8px 10px" }}>{note.text}</p>
+      )}
+    </div>
   );
 }
 

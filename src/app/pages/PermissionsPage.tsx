@@ -19,6 +19,7 @@ import { useOrg } from "@/app/contexts/OrgContext";
 import { OrgSelector } from "@/app/components/shared/OrgSelector";
 import { NotFoundView } from "@/app/components/shared/NotFoundView";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP, TAB_MODAL_TOP } from "@/app/components/shared/ModalLayer";
 
 // Project-level permission flags only (admin-level flags are in ロール設定)
 const PROJECT_PERM_FLAGS: { key: keyof UserPermissions; label: string; desc: string; color: string }[] = [
@@ -1515,10 +1516,10 @@ function GithubPermissionBlock({ value, onChange, divider = true }: {
  * ボタンだけは常に見えるよう、ヘッダー／フッターは flex で固定する。
  */
 const PERM_MODAL_SHELL = {
-  position: "fixed" as const, top: "50%", left: "50%", transform: "translate(-50%,-50%)",
+  position: "fixed" as const, top: MODAL_CENTER_TOP, left: "50%", transform: "translate(-50%,-50%)",
   zIndex: 401, background: "#FFF", borderRadius: 18, boxShadow: "0 24px 64px rgba(0,0,0,0.22)",
   // ドロップダウン（最大幅200px前後）とラベルが1行に収まる列幅になるよう逆算した値
-  width: "min(1180px, calc(100vw - 48px))", maxHeight: "calc(100vh - 48px)",
+  width: "min(1180px, calc(100vw - 48px))", maxHeight: `calc(100vh - 48px - ${TAB_MODAL_TOP})`,
   display: "flex" as const, flexDirection: "column" as const,
 };
 
@@ -1624,7 +1625,7 @@ function NewGroupModal({ onClose, onCreate }: { onClose: () => void; onCreate: (
 
   return (
     <>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 400, background: "rgba(10,14,12,0.45)", backdropFilter: "blur(4px)" }} />
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: 400, background: "rgba(10,14,12,0.45)", backdropFilter: "blur(4px)" }} />
       <div style={PERM_MODAL_SHELL}>
         <div style={{ padding: "20px 26px 14px", borderBottom: "1px solid rgba(26,23,20,0.07)", display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
           <div style={{ width: 30, height: 30, borderRadius: 9, background: "rgba(5,150,105,0.10)", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
@@ -1675,7 +1676,7 @@ function GroupSettingsModal({ group, onClose, onSave }: {
   const handleSave = async () => { setSaving(true); await onSave(groupName.trim() || group.name, local); setSaving(false); };
   return (
     <>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 400, background: "rgba(10,14,12,0.45)", backdropFilter: "blur(4px)" }} />
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: 400, background: "rgba(10,14,12,0.45)", backdropFilter: "blur(4px)" }} />
       <div style={PERM_MODAL_SHELL}>
         <div style={{ padding: "20px 26px 14px", borderBottom: "1px solid rgba(26,23,20,0.07)", display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
           <div style={{ width: 30, height: 30, borderRadius: 9, background: "rgba(5,150,105,0.10)", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
@@ -1779,7 +1780,7 @@ function IndividualMemberPermModal({ member, projectId, onClose }: {
 
   return (
     <>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 400, background: "rgba(10,14,12,0.45)", backdropFilter: "blur(4px)" }} />
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: 400, background: "rgba(10,14,12,0.45)", backdropFilter: "blur(4px)" }} />
       <div style={PERM_MODAL_SHELL}>
 
         {/* Header */}

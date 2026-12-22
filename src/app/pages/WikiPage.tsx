@@ -35,6 +35,7 @@ import { useCopyShareLink } from "@/app/hooks/useCopyShareLink";
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP } from "@/app/components/shared/ModalLayer";
 
 interface TreeNode extends WikiPageType {
   children: TreeNode[];
@@ -1136,8 +1137,8 @@ function GoogleDriveMoveModal({
 
   return (
     <>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 400, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(2px)" }} />
-      <div style={{ position: "fixed", top: "50%", left: "50%", transform: "translate(-50%, -50%)", width: "400px", background: "#FFFFFF", borderRadius: "14px", padding: "20px", zIndex: 401, boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.1)" }}>
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: 400, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(2px)" }} />
+      <div style={{ position: "fixed", top: MODAL_CENTER_TOP, left: "50%", transform: "translate(-50%, -50%)", width: "400px", background: "#FFFFFF", borderRadius: "14px", padding: "20px", zIndex: 401, boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.1)" }}>
         <div style={{ display: "flex", alignItems: "center", justifySelf: "space-between", marginBottom: "12px" }}>
           <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
             <FolderTree style={{ width: 16, height: 16, color: "#059669" }} />

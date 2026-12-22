@@ -25,6 +25,9 @@ const NAV_ITEMS: { id: Page; label: string; icon: ElementType; roles?: Role[]; p
   { id: "organization", label: "組織管理", icon: Globe, permission: "canAccessOrganization" },
 ];
 
+/** 左メニューの幅（KAIZEN202612-075 モーダルを開いている間に、左メニューの上の部分を暗くする範囲にも使う） */
+export const SIDEBAR_WIDTH = 64;
+
 export function Sidebar() {
   const { userRole, userPermissions, logout } = useAuth();
 
@@ -146,7 +149,7 @@ export function Sidebar() {
   };
 
   return (
-    <aside style={{ width: 64, background: "#FFFFFF", borderRight: "1px solid rgba(26,23,20,0.07)", display: "flex", flexDirection: "column", alignItems: "center", flexShrink: 0 }}>
+    <aside style={{ width: SIDEBAR_WIDTH, background: "#FFFFFF", borderRight: "1px solid rgba(26,23,20,0.07)", display: "flex", flexDirection: "column", alignItems: "center", flexShrink: 0 }}>
       <div style={{ padding: "20px 0 10px", display: "flex", flexDirection: "column", alignItems: "center" }}>
         <div title="Dev Ticket" style={{ width: 38, height: 38, borderRadius: 11, background: "linear-gradient(145deg, #34D399, #059669)", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 4px 12px rgba(5,150,105,0.35), inset 0 1px 0 rgba(255,255,255,0.30)" }}>
           <Ticket style={{ width: 17, height: 17, color: "#fff" }} />

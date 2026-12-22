@@ -2,6 +2,8 @@ import { createContext, useContext, useState, useRef, useCallback, useEffect, ty
 import type { Location, NavigationType } from "react-router";
 import { useToast } from "@/app/contexts/ToastContext";
 import { screenKeyForPath, isScreenEntry, PROJECT_SCREENS } from "@/app/lib/tabScreenKey";
+import { escStack } from "@/app/lib/escStack";
+import { tabModalState } from "@/app/components/shared/ModalLayer";
 
 // アプリ内タブ(Mac/iPad版・PCのブラウザ)の状態管理。
 //
@@ -31,10 +33,20 @@ type TabContextValue = {
   openTab: (path: string) => void;
   /** 同じ画面のタブがあればそこへ切り替え、無ければ新しいタブで開く */
   openOrFocus: (path: string) => OpenResult;
-  /** タブを閉じる */
-  closeTab: (id: string) => void;
-  /** タブをまとめて閉じる。全部閉じたらダッシュボードのタブを1枚開く */
-  closeTabs: (ids: string[]) => void;
+  /** タブを閉じる。閉じたら true（閉じずに止めた・確かめているときは false） */
+  closeTab: (id: string) => boolean;
+  /**
+   * タブをまとめて閉じる。全部閉じたらダッシュボードのタブを1枚開く。閉じたら true。
+   * KAIZEN202612-075 処理中のモーダルがあるタブは閉じずに知らせ、入力中のモーダルがあるタブは
+   * 閉じる前に確かめる（closeAsk に入れ、confirmClose で閉じる）
+   */
+  closeTabs: (ids: string[]) => boolean;
+  /** KAIZEN202612-075 入力中のモーダルがあるため、閉じてよいかを確かめているタブ（無ければ null） */
+  closeAsk: readonly string[] | null;
+  /** closeAsk のタブを閉じる */
+  confirmClose: () => void;
+  /** closeAsk のタブを閉じずに戻る */
+  cancelClose: () => void;
   /** 指定タブをアクティブ化する */
   activateTab: (id: string) => void;
   /** アクティブタブの中で遷移する(共有 navigate を呼ぶ) */
@@ -124,6 +136,9 @@ const PAGE_TITLES: Record<string, string> = {
   "/organization": "組織管理",
   "/bug-reports": "バグ報告",
 };
+
+/** KAIZEN202612-075 処理中のモーダルがあるタブを閉じようとしたときのお知らせ */
+const TAB_BUSY_MESSAGE = "処理中のため閉じられません";
 
 /** タブが上限のときに、別の画面へ移ったときのお知らせ */
 const TABS_FULL_MESSAGE = `タブが${MAX_TABS}枚のため、このタブの中で開きました`;
@@ -255,6 +270,12 @@ export function TabProvider({ children }: { children: ReactNode }) {
     }
   }
   const idCounter = useRef(initial.current.counter);
+  // KAIZEN202612-075 ESC を受けるモーダルを、表のタブのものに絞る（最初の描画から効かせる）
+  const escActiveInit = useRef(false);
+  if (escActiveInit.current === false) {
+    escActiveInit.current = true;
+    escStack.setActiveScope(initial.current.activeId);
+  }
 
   const makeTab = useCallback((path: string): Tab => {
     idCounter.current += 1;
@@ -282,7 +303,16 @@ export function TabProvider({ children }: { children: ReactNode }) {
   const tabsRef = useRef<Tab[]>(tabs);
   const activeIdRef = useRef(activeId);
   const setTabs = useCallback((next: Tab[]) => { tabsRef.current = next; setTabsState(next); }, []);
-  const setActiveId = useCallback((id: string) => { activeIdRef.current = id; setActiveIdState(id); }, []);
+  const setActiveId = useCallback((id: string) => {
+    activeIdRef.current = id;
+    escStack.setActiveScope(id);
+    setActiveIdState(id);
+  }, []);
+  // タブの部分を外したら（ログアウトなど）、ESC をタブで絞らない
+  useEffect(() => {
+    escStack.setActiveScope(activeIdRef.current);
+    return () => escStack.setActiveScope(null);
+  }, []);
 
   /** location.key → 決めたこと。同じ移動を2回扱わない */
   const decisions = useRef(new Map<string, Decision>());
@@ -353,7 +383,8 @@ export function TabProvider({ children }: { children: ReactNode }) {
     return "opened";
   }, [openTab, setTabs, showTab]);
 
-  const closeTabs = useCallback((ids: string[]) => {
+  /** 確かめずにタブを閉じる */
+  const closeTabsNow = useCallback((ids: readonly string[]) => {
     const prev = tabsRef.current;
     const closing = new Set(ids);
     const next = prev.filter((t) => !closing.has(t.id));
@@ -376,7 +407,40 @@ export function TabProvider({ children }: { children: ReactNode }) {
     }
   }, [makeTab, setTabs, showTab]);
 
+  // KAIZEN202612-075 モーダルを開いたまま別のタブへ移れるので、閉じる前にそのタブのモーダルを確かめる。
+  // 処理中（取り消しのできない処理の実行中）のモーダルがあれば閉じずに知らせ、
+  // 入力したモーダルが開いていれば、閉じてよいかを確かめる（TabbedShell が確認を出す）
+  const [closeAsk, setCloseAsk] = useState<readonly string[] | null>(null);
+  const closeTabs = useCallback((ids: string[]): boolean => {
+    const targets = ids.filter(id => tabsRef.current.some(t => t.id === id));
+    if (targets.length === 0) return false;
+    const states = targets.map(id => tabModalState(id));
+    if (states.some(s => s.busy)) {
+      toast(TAB_BUSY_MESSAGE, "error");
+      return false;
+    }
+    if (states.some(s => s.editing)) {
+      setCloseAsk(targets);
+      return false;
+    }
+    closeTabsNow(targets);
+    return true;
+  }, [closeTabsNow, toast]);
+
   const closeTab = useCallback((id: string) => closeTabs([id]), [closeTabs]);
+
+  const confirmClose = useCallback(() => {
+    const ids = closeAsk;
+    setCloseAsk(null);
+    if (!ids) return;
+    // 確かめている間に処理が始まっていたら閉じない
+    if (ids.some(id => tabModalState(id).busy)) {
+      toast(TAB_BUSY_MESSAGE, "error");
+      return;
+    }
+    closeTabsNow(ids);
+  }, [closeAsk, closeTabsNow, toast]);
+  const cancelClose = useCallback(() => setCloseAsk(null), []);
 
   const activateTab = useCallback((id: string) => {
     if (id === activeIdRef.current) return;
@@ -599,6 +663,9 @@ export function TabProvider({ children }: { children: ReactNode }) {
     openOrFocus,
     closeTab,
     closeTabs,
+    closeAsk,
+    confirmClose,
+    cancelClose,
     activateTab,
     navigateActive,
     setTabMeta,

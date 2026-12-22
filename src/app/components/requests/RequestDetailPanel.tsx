@@ -45,6 +45,7 @@ import type { SprintTicket } from "@/app/types";
 import { PeopleBoxes, type PeopleValue } from "./PeopleBoxes";
 import { ScheduleChip, ScheduleDialog, SendSplitButton } from "./ScheduleSend";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, TAB_MODAL_TOP } from "@/app/components/shared/ModalLayer";
 
 const MAX_TITLE_LENGTH = 200;
 const NO_ITEMS: never[] = [];
@@ -562,9 +563,9 @@ export function RequestDetailPanel({
   return (
     <>
       <style>{"@keyframes requestPanelIn{from{transform:translateX(102%)}to{transform:translateX(0)}}"}</style>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 300, background: "rgba(10,14,12,0.30)", backdropFilter: "blur(3px)" }} />
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: 300, background: "rgba(10,14,12,0.30)", backdropFilter: "blur(3px)" }} />
       <div data-request-detail={id}
-        style={{ position: "fixed", top: 0, right: 0, bottom: 0, width: "56%", minWidth: 520, background: "#FAFAF8", zIndex: 301, boxShadow: "-16px 0 60px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column", overflow: "hidden", animation: "requestPanelIn 0.28s cubic-bezier(0.16,1,0.3,1)" }}>
+        style={{ position: "fixed", top: TAB_MODAL_TOP, right: 0, bottom: 0, width: "56%", minWidth: 520, background: "#FAFAF8", zIndex: 301, boxShadow: "-16px 0 60px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column", overflow: "hidden", animation: "requestPanelIn 0.28s cubic-bezier(0.16,1,0.3,1)" }}>
 
         {/* 見出し */}
         <div style={{ padding: "16px 24px 14px", borderBottom: "1px solid rgba(26,23,20,0.07)", background: "#FFF", flexShrink: 0 }}>

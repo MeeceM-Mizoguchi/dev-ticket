@@ -50,6 +50,7 @@ import {
 import { ResearchMarkdown, stripSourcesSection } from "@/app/components/research/ResearchMarkdown";
 import { ApiIntegrationDialog } from "@/app/components/tickets/ApiIntegrationDialog";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs } from "@/app/components/shared/ModalLayer";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -611,7 +612,7 @@ export function ResearchPage() {
 
       {/* 処理中のモーダル（AI が research-start を送った時点で出る） */}
       {runningJob && (
-        <div style={{ position: "fixed", inset: 0, background: "rgba(26,23,20,0.35)", zIndex: 400, display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <div {...modalLayerAttrs()} style={{ ...MODAL_LAYER_POSITION, background: "rgba(26,23,20,0.35)", zIndex: 400, display: "flex", alignItems: "center", justifyContent: "center" }}>
           <div role="dialog" aria-modal="true" style={{ width: "min(92vw, 460px)", background: "#FFFFFF", borderRadius: 16, padding: "26px 26px 20px", boxShadow: "0 24px 80px rgba(0,0,0,0.22)", textAlign: "center" }}>
             <Loader2 className="animate-spin" style={{ width: 30, height: 30, color: PURPLE, margin: "0 auto" }} />
             <p style={{ fontSize: 15, fontWeight: 800, color: "#1A1714", marginTop: 14 }}>AI が調べています</p>
@@ -631,7 +632,7 @@ export function ResearchPage() {
 
       {/* キーが無いとき */}
       {keyConfirm && (
-        <div onClick={() => !issuing && setKeyConfirm(false)} style={{ position: "fixed", inset: 0, background: "rgba(26,23,20,0.35)", zIndex: 410, display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <div {...modalLayerAttrs()} onClick={() => !issuing && setKeyConfirm(false)} style={{ ...MODAL_LAYER_POSITION, background: "rgba(26,23,20,0.35)", zIndex: 410, display: "flex", alignItems: "center", justifyContent: "center" }}>
           <div onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" style={{ width: "min(92vw, 440px)", background: "#FFFFFF", borderRadius: 16, padding: 24, boxShadow: "0 24px 80px rgba(0,0,0,0.22)" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               <KeyRound style={{ width: 18, height: 18, color: PURPLE }} />
@@ -657,7 +658,7 @@ export function ResearchPage() {
 
       {/* クリップボードへ書き込めなかったとき */}
       {manualCopyText !== null && (
-        <div onClick={() => setManualCopyText(null)} style={{ position: "fixed", inset: 0, background: "rgba(26,23,20,0.35)", zIndex: 410, display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <div {...modalLayerAttrs()} onClick={() => setManualCopyText(null)} style={{ ...MODAL_LAYER_POSITION, background: "rgba(26,23,20,0.35)", zIndex: 410, display: "flex", alignItems: "center", justifyContent: "center" }}>
           <div onClick={e => e.stopPropagation()} style={{ width: "min(92vw, 560px)", background: "#FFFFFF", borderRadius: 16, padding: 22 }}>
             <p style={{ fontSize: 14, fontWeight: 800, color: "#1A1714" }}>自動でコピーできませんでした</p>
             <p style={{ fontSize: 12, color: "#6B6458", marginTop: 6 }}>下の欄を選んでコピーし、AI に貼ってください（調査は作成済みです）。</p>

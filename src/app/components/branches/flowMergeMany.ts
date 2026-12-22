@@ -7,7 +7,7 @@
 // 「まとめのブランチ → マージ先」の PR は中身が入るまで作れないので、その段の前に、もう一度確かめる。
 import type { ProgressStep } from "@/app/components/shared/StepProgress";
 import { GithubApiError, mergePullsBulk } from "@/app/lib/github";
-import { createFlowBundle, mergeFlowPull, prepareFlowPull, type FlowKind, type SqlPlan } from "@/app/lib/githubFlow";
+import { createFlowBundle, mergeFlowPull, prepareFlowPull, type AiBusyTicket, type FlowKind, type SqlPlan } from "@/app/lib/githubFlow";
 import type { GithubMergePrecheckResult } from "@/app/types";
 import type { MergeSql } from "./MergeSql";
 
@@ -56,7 +56,8 @@ export interface ManyRun {
 export type ManyOutcome =
   | { phase: "done" | "conflict" | "sql" }
   | { phase: "reason"; gate: GithubMergePrecheckResult }
-  | { phase: "error"; error: string };
+  /** aiBusy … AIで実装中のチケットがあるため、main へのマージを止めた（KAIZEN202612-074） */
+  | { phase: "error"; error: string; aiBusy?: AiBusyTicket[] };
 
 export interface ManyCtx {
   projectId: string; repo: string;
@@ -110,7 +111,7 @@ export async function runMany(run: ManyRun, ctx: ManyCtx): Promise<ManyOutcome> 
   try {
     return await go(run, ctx);
   } catch (e) {
-    return { phase: "error", error: messageOf(e) };
+    return { phase: "error", error: messageOf(e), ...(e instanceof GithubApiError && e.aiBusy?.length ? { aiBusy: e.aiBusy } : {}) };
   } finally {
     run.at = null;
     ctx.draw();
@@ -153,6 +154,8 @@ async function go(run: ManyRun, ctx: ManyCtx): Promise<ManyOutcome> {
         if (p.conflict) l.stop = { text: p.message ?? "コンフリクトしています。", fix: true };
         else l.state = "ready";
       } catch (e) {
+        // AIで実装中のチケットがあるときは、一覧と「予定を外す」を出すため、ここで止めずに画面へ返す（KAIZEN202612-074）
+        if (e instanceof GithubApiError && e.aiBusy?.length) throw e;
         l.stop = { text: messageOf(e), fix: false };
         return false;
       }
@@ -227,6 +230,7 @@ async function go(run: ManyRun, ctx: ManyCtx): Promise<ManyOutcome> {
         l.number = m.number; l.url = m.url; l.stop = { text: m.message, fix: true };
         return { phase: "conflict" };
       } catch (e) {
+        if (e instanceof GithubApiError && e.aiBusy?.length) throw e;
         const pre = precheckOf(e);
         // 前のマージでマージ先が進むと、GitHub が計算し直す。終わるまで待つ
         if (pre?.pending && tries < 5) { await new Promise(ok => setTimeout(ok, ctx.waitMs ?? 3000)); continue; }

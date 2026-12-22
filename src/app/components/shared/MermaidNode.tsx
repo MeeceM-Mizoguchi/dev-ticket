@@ -12,8 +12,11 @@ import { useEffect, useState } from "react";
 import { Pencil, Trash2, Maximize2, X } from "lucide-react";
 import { MermaidView } from "./MermaidView";
 import { MermaidEditModal } from "./MermaidEditModal";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh, useModalPortalTarget } from "@/app/components/shared/ModalLayer";
 
 function MermaidNodeView({ node, updateAttributes, deleteNode, editor }: NodeViewProps) {
+  // KAIZEN202612-075 body の直下ではなく、このタブの出し先へ出す（別のタブへ移ったら、いっしょに隠れる）
+  const modalRoot = useModalPortalTarget();
   const code = (node.attrs.code as string) ?? "";
   const isEditable = editor.isEditable;
   const [hovered, setHovered] = useState(false);
@@ -90,12 +93,12 @@ function MermaidNodeView({ node, updateAttributes, deleteNode, editor }: NodeVie
 
       {/* 拡大表示（ライトボックス） */}
       {zoom && createPortal(
-        <div
-          style={{ position: "fixed", inset: 0, zIndex: 10000, background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "center", justifyContent: "center", padding: 24, cursor: "zoom-out" }}
+        <div {...modalLayerAttrs()}
+          style={{ ...MODAL_LAYER_POSITION, zIndex: 10000, background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "center", justifyContent: "center", padding: 24, cursor: "zoom-out" }}
           onClick={() => setZoom(false)}
         >
           <div
-            style={{ background: "#fff", borderRadius: 10, padding: 24, maxWidth: "94vw", maxHeight: "92vh", overflow: "auto", cursor: "default" }}
+            style={{ background: "#fff", borderRadius: 10, padding: 24, maxWidth: "94vw", maxHeight: modalVh(92), overflow: "auto", cursor: "default" }}
             onClick={(e) => e.stopPropagation()}
           >
             <MermaidView code={code} align="center" minHeight={200} natural />
@@ -105,7 +108,7 @@ function MermaidNodeView({ node, updateAttributes, deleteNode, editor }: NodeVie
             <X style={{ width: 18, height: 18 }} />
           </button>
         </div>,
-        document.body
+        modalRoot
       )}
     </NodeViewWrapper>
   );

@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { X, Plus, ChevronDown, ChevronRight } from "lucide-react";
 import { useTabs, MAX_TABS, tabTitleParts, type Tab } from "@/app/contexts/TabContext";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
+import { TAB_BAR_HEIGHT } from "@/app/components/shared/ModalLayer";
 
 /** タブの帯の、タブどうしのすき間（flex の gap） */
 const TAB_GAP = 2;
@@ -103,7 +104,8 @@ export function TabBar() {
       return new Set([...prev].filter(id => !closing.has(id)));
     });
     if (anchorRef.current && closing.has(anchorRef.current)) anchorRef.current = null;
-    closeTabs(ids);
+    // KAIZEN202612-075 処理中・入力中のモーダルがあって閉じなかったときは、止めた幅を戻す
+    if (!closeTabs(ids)) setFrozen(null);
   };
 
   const onTabClick = (id: string, shift: boolean) => {
@@ -277,7 +279,7 @@ export function TabBar() {
         display: "flex",
         alignItems: "flex-end",
         gap: TAB_GAP,
-        height: 40,
+        height: TAB_BAR_HEIGHT,
         flexShrink: 0,
         padding: "0 8px",
         background: "#ECECEC",

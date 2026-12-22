@@ -9,6 +9,30 @@ import { TabProvider, useTabs } from "@/app/contexts/TabContext";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { PageLoader } from "@/app/components/shared/PageLoader";
 import { isNativeTabletApp } from "@/app/lib/platform";
+import { APP_SAFE_TOP, TAB_BAR_BOTTOM, activeTabModalDims, subscribeTabModals, type TabModalDim } from "@/app/components/shared/ModalLayer";
+import { DialogShell } from "@/app/components/shared/DialogShell";
+import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
+import { SIDEBAR_WIDTH } from "./Sidebar";
+
+/**
+ * KAIZEN202612-075 タブの中でモーダルを開いている間、左メニューの、タブの帯と同じ高さの部分を暗くする。
+ * モーダルの幕は帯の下から始まる（タブの帯は押せるように覆わない）ため、
+ * 左メニューの上の部分だけが幕の外に残る。そこを幕と同じ色で覆い、押せないようにする。
+ * 表のタブで開いているモーダルの幕と同じ色を、同じ枚数だけ重ねる（幕の色はモーダルごとに違うため）。
+ */
+function useTabModalDims(activeId: string): TabModalDim[] {
+  const [dims, setDims] = useState<TabModalDim[]>([]);
+  useEffect(() => {
+    const update = () => {
+      const next = activeTabModalDims();
+      setDims(prev => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+    };
+    update();
+    return subscribeTabModals(update);
+    // 表のタブが替わったら読み直す
+  }, [activeId]);
+  return dims;
+}
 
 /**
  * KAIZEN202612-009 ログインし直した直後に、ログインした人が分からないまま待てる長さ。
@@ -53,6 +77,7 @@ function TabbedShellInner() {
   const location = useLocation();
   const navigationType = useNavigationType();
   const tabbedOuterRef = useRef<HTMLDivElement>(null);
+  const modalDims = useTabModalDims(tabs.activeId);
 
   // 🌟 鉄壁の画面ブレ防止（TabbedShell版）:
   // タブシェル環境下においても、裏で発生するあらゆる不意の突き上げスクロールを
@@ -135,12 +160,47 @@ function TabbedShellInner() {
         {/* ENHA2-059-2 上の帯（検索・通知）はタブの外に1つだけ置く。タブを開くたびに作り直すと
             通知・お知らせを読み込み直し、30秒ごとの通知の読み込みもタブの枚数分走るため */}
         <Topbar />
-        <div style={{ flex: 1, position: "relative", overflow: "hidden" }}>
+        {/* KAIZEN202612-075 タブの中で開くモーダルの幕の上端（タブの帯の下端）。
+            ここにだけ置き、タブの外（左メニュー・上の帯）のモーダルは今のまま画面全体を覆う */}
+        <div style={{ flex: 1, position: "relative", overflow: "hidden", ["--tab-modal-top" as string]: TAB_BAR_BOTTOM }}>
           {tabs.tabs.map((t) => (
             <TabPane key={t.id} tab={t} active={t.id === tabs.activeId} live={t.id === liveTabId} />
           ))}
         </div>
       </div>
+      {/* KAIZEN202612-075 左メニューの上の部分と、帯の上の余白（safe-area）を、モーダルの幕と同じ色で覆う。
+          タブの帯の範囲だけは切り抜いて、帯を押せるようにする */}
+      {modalDims.map((d, i) => (
+        <div
+          key={i}
+          data-tab-modal-strip=""
+          aria-hidden
+          style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            right: 0,
+            height: TAB_BAR_BOTTOM,
+            zIndex: 300,
+            background: d.background,
+            backdropFilter: d.backdropFilter,
+            clipPath: `polygon(0 0, 100% 0, 100% ${APP_SAFE_TOP}, ${SIDEBAR_WIDTH}px ${APP_SAFE_TOP}, ${SIDEBAR_WIDTH}px 100%, 0 100%)`,
+          }}
+        />
+      ))}
+      {/* KAIZEN202612-075 入力中のモーダルがあるタブを閉じようとしたときの確認 */}
+      {tabs.closeAsk && (
+        <DialogShell title="タブを閉じる確認" size="sm" zIndex={1100} onClose={tabs.cancelClose}
+          footer={<>
+            <BtnSecondary onClick={tabs.cancelClose}>戻る</BtnSecondary>
+            <button type="button" onClick={tabs.confirmClose}
+              style={{ padding: "9px 20px", background: "#059669", color: "#fff", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "none", cursor: "pointer", boxShadow: "0 2px 8px rgba(5,150,105,0.30)" }}>
+              閉じる
+            </button>
+          </>}>
+          <p style={{ fontSize: 14, color: "#1A1714", lineHeight: 1.7 }}>入力中の内容は消えます。閉じますか？</p>
+        </DialogShell>
+      )}
     </div>
   );
 }

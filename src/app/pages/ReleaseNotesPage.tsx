@@ -23,6 +23,7 @@ import type { SprintTicket, Project, AccessLevel, UserPermissions, GithubDeployS
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs } from "@/app/components/shared/ModalLayer";
 
 interface ReleaseItem {
   ticket: SprintTicket;
@@ -647,7 +648,7 @@ export function ReleaseNotesPage() {
 
       {/* Ticket list panel (slide from right) — stays mounted while ticket detail is open to prevent re-animation */}
       {listPanelOpen && (
-        <div style={{ position: "fixed", inset: 0, zIndex: 290 }}>
+        <div {...modalLayerAttrs()} style={{ ...MODAL_LAYER_POSITION, zIndex: 290 }}>
           <div style={{ position: "absolute", inset: 0, background: "rgba(10,14,12,0.28)", backdropFilter: "blur(3px)" }} onClick={closeList} />
           <div style={{
             position: "absolute", top: 0, right: 0, bottom: 0, width: 420,

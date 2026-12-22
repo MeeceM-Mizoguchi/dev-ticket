@@ -5,24 +5,31 @@
 // チェックを付けて「依頼する」を押すと onSubmit を呼ぶ。1人も選んでいないときは押せない。
 // KAIZEN202612-037 「依頼先が直して OK できるようにする」（既定は付けない）。付けると、依頼先のうち
 // WBS を編集できる人が、案の値を直して OK できる。直した値は、ほかの依頼先にも見え、担当の行が変わった人は確認し直しになる。
+// KAIZEN202612-073 依頼が成功したら閉じずに「確認を依頼しました」に切り替え、依頼先に送る案の画面の URL とコピーのボタンを出す。
 import { useEffect, useRef, useState } from "react";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { MemberListSkeleton } from "@/app/components/shared/MemberListSkeleton";
 import { loadWbsReviewCandidates } from "@/app/lib/wbsService";
+import { useToast } from "@/app/contexts/ToastContext";
 
-export function WbsReviewRequestDialog({ proposalId, onSubmit, onClose }: {
+export function WbsReviewRequestDialog({ proposalId, requestUrl, onSubmit, onClose }: {
   proposalId: string;
-  /** 依頼する。成功したら true（ダイアログは呼び出し側が閉じる） */
+  /** 案の画面の URL（依頼を終えたあとに出す）。作れないとき（Mac・iPad のアプリ）は空 */
+  requestUrl: string;
+  /** 依頼する。成功したら true（ダイアログは閉じずに、依頼を終えたときの表示に切り替える） */
   onSubmit: (reviewerIds: string[], allowReviewerEdit: boolean) => Promise<boolean>;
   onClose: () => void;
 }) {
+  const { toast } = useToast();
   const [candidates, setCandidates] = useState<{ id: string; name: string }[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [allowEdit, setAllowEdit] = useState(false);
   const [sending, setSending] = useState(false);
+  /** 依頼を終えたときの人数（null … まだ依頼していない） */
+  const [doneCount, setDoneCount] = useState<number | null>(null);
   // BUG-05 依頼は await を含むので ref で二重送信を止める
   const sendingRef = useRef(false);
 
@@ -49,12 +56,50 @@ export function WbsReviewRequestDialog({ proposalId, onSubmit, onClose }: {
     setSending(true);
     try {
       // 候補の並び順（プロジェクトのメンバーの順）で送る
-      await onSubmit(all.filter(c => selected.has(c.id)).map(c => c.id), allowEdit);
+      const ids = all.filter(c => selected.has(c.id)).map(c => c.id);
+      if (await onSubmit(ids, allowEdit)) setDoneCount(ids.length);
     } finally {
       sendingRef.current = false;
       setSending(false);
     }
   };
+
+  const copyRequestUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(requestUrl);
+      toast("URLをコピーしました");
+    } catch {
+      toast("コピーできませんでした。URL を選んでコピーしてください", "error");
+    }
+  };
+
+  if (doneCount !== null) {
+    return (
+      <DialogShell title="確認を依頼しました" size="md" minHeight={0} onClose={onClose}
+        footer={<BtnSecondary onClick={onClose}>閉じる</BtnSecondary>}>
+        <p style={{ fontSize: 13, color: "#1A1714", lineHeight: 1.7 }}>
+          {doneCount}人に確認を依頼しました。全員が OK すると、自動で WBS に反映します。
+        </p>
+        <p style={{ fontSize: 12, color: "#6B6458", lineHeight: 1.7, marginTop: 8 }}>
+          案の画面の URL です。依頼先に送ると、この画面から OK か差し戻しを押してもらえます（ログインが必要です）。
+        </p>
+        {requestUrl ? (
+          <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+            <input readOnly value={requestUrl} onFocus={e => e.currentTarget.select()} aria-label="案の画面の URL"
+              style={{ flex: 1, minWidth: 0, height: 34, padding: "0 10px", fontSize: 12, border: "1px solid rgba(26,23,20,0.15)", borderRadius: 8, background: "#F8F9FB", color: "#1A1714" }} />
+            <button type="button" onClick={() => { void copyRequestUrl(); }}
+              style={{ height: 34, padding: "0 14px", fontSize: 12, fontWeight: 700, color: "#FFFFFF", background: "#7C3AED", border: "none", borderRadius: 8, cursor: "pointer", whiteSpace: "nowrap" }}>
+              コピー
+            </button>
+          </div>
+        ) : (
+          <p role="alert" style={{ fontSize: 12, color: "#B91C1C", lineHeight: 1.7, marginTop: 8 }}>
+            このアプリでは URL を作れません。ブラウザから開いてください。
+          </p>
+        )}
+      </DialogShell>
+    );
+  }
 
   return (
     <DialogShell title="確認依頼" size="md" minHeight={0} busy={sending} onClose={onClose}
