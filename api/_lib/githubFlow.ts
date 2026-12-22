@@ -780,6 +780,8 @@ export interface FlowView {
   live: { name: string; ticketIds: string[] }[];
   /** 直接入れた直しのうち、下の親に入っていないもの */
   pullDown: { name: string; into: string; number: number; url: string; ticketIds: string[]; missing: string[] }[];
+  /** 開発ブランチ → main（環境の先の親）にマージ済み・マージ中か（KAIZEN202612-074）。どちらでもないブランチは入れない */
+  baseMerge: Record<string, BaseMerge>;
 }
 
 /**
@@ -825,16 +827,22 @@ export function buildFlowView(rows: FlowRows, topo: FlowTopo, edges: FlowEdge[],
     };
   }
 
-  const branchNode = (name: string, into: string): FlowBranchNode => {
+  // main（環境の先の親）の木には、main に入ったチケットだけを並べ、数える（KAIZEN202612-074）。
+  // main にマージしたあとで開発ブランチに積まれたチケットまで、main の下に出さないため
+  const enteredBase = (id: string) => !!entriesOf.get(id)?.entries.has(topo.base);
+
+  const branchNode = (name: string, into: string, onlyBase = false): FlowBranchNode => {
     const e = latest(name, into);
     return {
       type: "branch", name, kind: kindOf.get(name) ?? "dev",
-      at: e?.at ?? null, pr: e?.number ?? null, url: e?.url ?? null, ticketIds: [...(own.get(name) ?? [])], children: [],
+      at: e?.at ?? null, pr: e?.number ?? null, url: e?.url ?? null,
+      ticketIds: (own.get(name) ?? []).filter(id => !onlyBase || enteredBase(id)), children: [],
     };
   };
   const trees: Record<string, FlowNode[]> = {};
   for (const p of parents) {
     const nodes = new Map<string, FlowNode>();
+    const onlyBase = !!topo.base && p === topo.base;
     for (const [ticketId, { branch, entries }] of entriesOf) {
       const en = entries.get(p);
       if (!en) continue;
@@ -853,12 +861,12 @@ export function buildFlowView(rows: FlowRows, topo: FlowTopo, edges: FlowEdge[],
         nodes.set(key, n);
       } else if (via && kindOf.get(via.source) === "bundle") {
         const key = `branch#${via.source}`;
-        const n = (nodes.get(key) ?? branchNode(via.source, p)) as FlowBranchNode;
-        if (!n.children.some(c => c.name === branch.name)) n.children.push(branchNode(branch.name, via.source));
-        n.ticketIds = Array.from(new Set([...n.ticketIds, ...(own.get(branch.name) ?? [])]));
+        const n = (nodes.get(key) ?? branchNode(via.source, p, onlyBase)) as FlowBranchNode;
+        if (!n.children.some(c => c.name === branch.name)) n.children.push(branchNode(branch.name, via.source, onlyBase));
+        n.ticketIds = Array.from(new Set([...n.ticketIds, ...(own.get(branch.name) ?? []).filter(id => !onlyBase || enteredBase(id))]));
         nodes.set(key, n);
       } else if (!nodes.has(`branch#${branch.name}`)) {
-        nodes.set(`branch#${branch.name}`, branchNode(branch.name, p));
+        nodes.set(`branch#${branch.name}`, branchNode(branch.name, p, onlyBase));
       }
     }
     trees[p] = Array.from(nodes.values())
@@ -881,12 +889,78 @@ export function buildFlowView(rows: FlowRows, topo: FlowTopo, edges: FlowEdge[],
   }
 
   return {
-    tickets, trees, pending, pullDown,
+    tickets, trees, pending, pullDown, baseMerge: baseMergeStates(rows, topo.base),
     live: rows.branches.filter(b => b.kind === "dev" && !b.deleted_at && !!b.head_sha)
       .map(b => ({ name: b.name, ticketIds: own.get(b.name) ?? [] })),
     bundles: rows.branches.filter(b => b.kind === "bundle" && !b.deleted_at)
       .map(b => ({ name: b.name, ticketIds: ticketIdsOf(rows, b.name) })),
   };
+}
+
+// ── main にマージ済み・マージ中の開発ブランチ（KAIZEN202612-074）──────
+
+/**
+ * merged … 開発ブランチ（またはそれを入れたまとめのブランチ）から main へのマージ済みの PR がある
+ * merging … main への PR が開いている（コンフリクトで止まっているものを含む）
+ * number … その PR の番号。via … PR を出したブランチ（まとめのブランチ経由なら、まとめのブランチ）
+ */
+export interface BaseMerge { state: "merged" | "merging"; number: number; via: string }
+
+/** 開発ブランチ name を入れた、まとめのブランチの名前 */
+export function bundlesOf(rows: FlowRows, name: string): string[] {
+  const b = rows.branches.find(x => x.name === name);
+  if (!b) return [];
+  const ids = new Set(rows.members.filter(m => m.branch_id === b.id).map(m => m.bundle_id));
+  return rows.branches.filter(x => ids.has(x.id)).map(x => x.name);
+}
+
+/** 開発ブランチ name の、base（main）へのマージの状態を PR の記録から求める。チケットの記録の有無・数には頼らない */
+export function baseMergeOf(rows: FlowRows, base: string, name: string): BaseMerge | null {
+  if (!base) return null;
+  const names = [name, ...bundlesOf(rows, name)];
+  const hits = rows.merges.filter(m => !m.pull_down && m.target_branch === base && names.includes(m.source_branch));
+  const merged = hits.filter(m => m.state === "merged");
+  if (merged.length) {
+    const m = merged[merged.length - 1];
+    return { state: "merged", number: m.pr_number, via: m.source_branch };
+  }
+  const open = hits.find(m => m.state === "open" || m.state === "conflict");
+  return open ? { state: "merging", number: open.pr_number, via: open.source_branch } : null;
+}
+
+/** 開発ブランチごとの、main へのマージの状態（マージ済み・マージ中のものだけ） */
+export function baseMergeStates(rows: FlowRows, base: string): Record<string, BaseMerge> {
+  const out: Record<string, BaseMerge> = {};
+  for (const b of rows.branches) {
+    if (b.kind !== "dev") continue;
+    const m = baseMergeOf(rows, base, b.name);
+    if (m) out[b.name] = m;
+  }
+  return out;
+}
+
+/**
+ * AIで実装中のチケット。source（開発ブランチ、またはまとめのブランチなら中の開発ブランチも）のうち、
+ *   reserved: true  … 「AIで実装」で手順をコピーした記録があり、PR がまだ無い（implemented_at が無い）
+ *   reserved: false … そのブランチから環境（dev など）への PR が開いたまま
+ * チケットのステータス（クローズ・取下を数えない）は、呼び出し側で見る
+ */
+export interface FlowBusy { ticketId: string; branch: string; reserved: boolean }
+export function aiBusyOf(rows: FlowRows, topo: Pick<FlowTopo, "envs">, source: string): FlowBusy[] {
+  const src = rows.branches.find(b => b.name === source);
+  if (!src || src.kind === "hotfix") return [];
+  const ids = new Set([src.id, ...(src.kind === "bundle" ? rows.members.filter(m => m.bundle_id === src.id).map(m => m.branch_id) : [])]);
+  const out = new Map<string, FlowBusy>();
+  for (const b of rows.branches.filter(x => ids.has(x.id))) {
+    for (const t of rows.tickets) {
+      if (t.branch_id === b.id && !t.implemented_at && !out.has(t.ticket_id)) out.set(t.ticket_id, { ticketId: t.ticket_id, branch: b.name, reserved: true });
+    }
+    for (const m of rows.merges) {
+      if (m.source_branch !== b.name || !topo.envs.includes(m.target_branch) || (m.state !== "open" && m.state !== "conflict")) continue;
+      for (const id of m.ticket_ids ?? []) if (!out.has(id)) out.set(id, { ticketId: id, branch: b.name, reserved: false });
+    }
+  }
+  return Array.from(out.values());
 }
 
 // ── GitHub の状態を読む ───────────────────────────────────────

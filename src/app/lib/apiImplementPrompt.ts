@@ -500,6 +500,7 @@ function flowBranchRules(flow: ImplementFlow, wbs: string): string[] {
   const fixedName = "- **ブランチ名は変えない。**Dev Ticket に、このチケットのブランチとして記録してある（リポジトリに命名の決まりがあっても、この名前を使う）。";
   if (!flow.hotfix && !flow.create) {
     return [
+      branchStateRule("start", name),
       `- 既にある開発ブランチ ${c(name)} で作業する: ${c("git fetch origin")} → ${c("git switch " + name)} → ${c("git pull --ff-only")}。`,
       "- このブランチには、ほかのチケットの変更も入っている。そのコミットは変えない（" + c("git rebase") + "・" + c("git commit --amend") + "・強制 push をしない）。",
       "- GitHub にこのブランチが無いときは、新しく作らずに、止まって利用者に確認する。",
@@ -514,6 +515,50 @@ function flowBranchRules(flow: ImplementFlow, wbs: string): string[] {
     ...(flow.hotfix
       ? ["- このブランチは、PRがマージされたあとに Dev Ticket が GitHub から消す（PRは残る）。AI は消さない。"]
       : [noParentRule(flow)]),
+  ];
+}
+
+/** 既にある開発ブランチに入れるか（KAIZEN202612-074） */
+const intoExisting = (flow: ImplementFlow | null) => !!flow && !flow.hotfix && !flow.create;
+
+/**
+ * 既にある開発ブランチに入れるとき、作業の前（start）と push の前（push）に、ブランチの状態を確かめさせる（KAIZEN202612-074）。
+ * main にマージ済み・マージ中のブランチに積むと、そのチケットだけが main に入らなくなるため
+ */
+function branchStateRule(when: "start" | "push", name: string): string {
+  const stop = `${c("state")} が ${c("merged")}（応答の ${c("base")} にマージ済み）か ${c("merging")}（${c("base")} へのマージ中）なら`;
+  return when === "start"
+    ? `- **作業を始める前に、下の「ブランチの状態の確認の仕様」の ${c("ticket-branch-state")} で、${c(name)} の状態を確かめる。**${stop}、このブランチには積まない。何も変えずに止まって、応答の ${c("message")} を利用者に伝える（新しい開発ブランチで実装するかは、利用者が「AIで実装」で選び直す）。`
+    : `- **push する前に、もう一度 ${c("ticket-branch-state")} で ${c(name)} の状態を確かめる**（作業の途中で main にマージされることがあるため）。${stop}、**push せずに止まり**、応答の ${c("message")} と、コミットはまだ手元にだけあることを利用者に伝える。`;
+}
+
+/** 「ブランチの状態の確認の仕様」の節（KAIZEN202612-074）。1件用・まとめて実装用で共用する */
+function branchStateApiSpec(ctx: { baseUrl: string; repo?: string | null }, exWbs: string, branch: string): string[] {
+  const repoField = ctx.repo ? `, "repo": "${ctx.repo}"` : "";
+  return [
+    "## ブランチの状態の確認の仕様",
+    "",
+    "既にある開発ブランチに入れるとき、作業を始める前と push の前に呼ぶ。そのブランチが main にマージ済み・マージ中だと、あとから積んだ変更は main に入らないため。",
+    "",
+    FENCE,
+    `POST ${ctx.baseUrl}/api/github/ticket-branch-state`,
+    "Authorization: Bearer <APIキー>",
+    "Content-Type: application/json",
+    "",
+    `{ "wbs": "${exWbs}", "branch": "${branch}"${repoField} }`,
+    FENCE,
+    "",
+    "応答:",
+    "",
+    FENCE + "json",
+    `{ "ok": true, "branch": "${branch}", "base": "main", "exists": true, "state": "ok" }`,
+    FENCE,
+    "",
+    `- ${c("state")} … ${c("ok")}（積んでよい）／${c("merged")}（${c("base")} にマージ済み）／${c("merging")}（${c("base")} への PR が開いている。コンフリクトで止まっているものを含む）。`,
+    `- ${c("merged")}・${c("merging")} のときは、利用者に伝える文（${c("message")}）と、その PR の ${c("number")}・${c("url")} が入る。`,
+    `- ${c("exists")} が ${c("false")} なら、GitHub にそのブランチが無い。新しく作らずに、止まって利用者に確認する。`,
+    "- エラー（401・404 など）が返ったら、内容を変えて再送せず、push もせずに止まって、エラー文をそのまま利用者に報告する。",
+    "",
   ];
 }
 
@@ -624,7 +669,7 @@ function pullApiSpec(
     "| 401 | APIキーが無効 |",
     "| 403 | APIキーの権限が「すべて」でない／キーを発行した人に GitHub のPR作成" + (sel.merge ? "・マージ" : "") + "の権限が無い |",
     "| 404 | チケットが無い |",
-    "| 409 | " + (sel.merge ? "コンフリクトしている／CIが失敗している／必須のチェックやレビュー承認が足りない／理由の入力が必要（人が画面からマージする）／" : "") + "同じブランチのPRが既にある |",
+    "| 409 | " + (sel.merge ? "コンフリクトしている／CIが失敗している／必須のチェックやレビュー承認が足りない／理由の入力が必要（人が画面からマージする）／" : "") + "同じブランチのPRが既にある" + (flow ? "／開発ブランチが main にマージ済み・マージ中（PRは作られない）" : "") + " |",
     "",
     "- " + NO_GH_FALLBACK,
     ...(sel.merge ? ["- 例外として、マージで「判定中」「CIが実行中」の 409 が返ったときだけ、1分ほど待ってから1回だけ送り直してよい。それでも 409 なら止まって報告する。"] : []),
@@ -904,6 +949,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
     );
 
     step("プルリクエストを作る",
+      ...(sel.branch && intoExisting(flow) ? [branchStateRule("push", flow!.branch ?? "")] : []),
       "- ブランチを push する: " + c("git push -u origin <ブランチ名>") + "。",
       `- **プルリクエストは、下の「PRの作成・マージの仕様」の ${c("ticket-pull-create")} で作る。${c("gh pr create")} は使わない。**マージ先は ${base}。`,
       `- **タイトルの先頭にチケット番号を書く**（例: ${c(`${ctx.wbs} ${ctx.title}`)}）。`,
@@ -993,6 +1039,9 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
       wbsNote: `${c(ctx.wbs)} のまま送る${hasChildren ? "（子チケットごとではなく、親チケットで1本のPRにする）" : ""}。`,
     }));
   }
+
+  // ── ブランチの状態の確認の仕様（KAIZEN202612-074） ──
+  if (sel.branch && intoExisting(flow)) add(...branchStateApiSpec(ctx, ctx.wbs, flow!.branch ?? ""));
 
   // ── コメント登録の仕様（BRU25-001） ──
   add(...commentApiSpec(ctx, ctx.wbs));
@@ -1328,6 +1377,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
     );
 
     step("プルリクエストを作る",
+      ...(intoExisting(flow) ? [branchStateRule("push", flow!.branch ?? "")] : []),
       "- ブランチを push する: " + c("git push -u origin <ブランチ名>") + "。",
       `- **プルリクエストは、下の「PRの作成・マージの仕様」の ${c("ticket-pull-create")} で作る${shared ? "（全部のチケットで1本）" : "（チケットごとに1本）"}。${c("gh pr create")} は使わない。**マージ先は ${base}。`,
       shared
@@ -1436,6 +1486,9 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
       wbsNote: shared ? "実装し終えたチケットのうち、最初の1件の WBS を送る（子チケットを持つ親のときは親の WBS）。" : "そのPRで実装した上の表のチケットの WBS を送る（子チケットを持つ親のときは、子チケットごとではなく親で1本のPRにする）。",
     }));
   }
+
+  // ── ブランチの状態の確認の仕様（KAIZEN202612-074） ──
+  if (intoExisting(flow)) add(...branchStateApiSpec(ctx, first, flow!.branch ?? ""));
 
   // ── コメント登録の仕様（BRU25-001） ──
   add(...commentApiSpec(ctx, first));

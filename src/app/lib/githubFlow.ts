@@ -94,6 +94,11 @@ export interface FlowState {
   /** GitHub に今ある開発ブランチ */
   live: { name: string; ticketIds: string[] }[];
   pullDown: { name: string; into: string; number: number; url: string; ticketIds: string[]; missing: string[] }[];
+  /**
+   * 開発ブランチ → main（base）にマージ済み・マージ中か（KAIZEN202612-074）。どちらでもないブランチは入らない。
+   * 「AIで実装」の「既にあるブランチに入れる」の候補から外す。古いサーバーの応答には無い
+   */
+  baseMerge?: Record<string, { state: "merged" | "merging"; number: number; via: string }>;
   stopped: FlowStopped[];
   /** 件数が多く、まだ読み切れていない（続けて読むと残りが埋まる） */
   partial: boolean;
@@ -352,6 +357,18 @@ export function fetchFlowEnvDb(p: FlowAt & { branch: string }) {
 /** 環境の設定をまとめて書き換える（オーナー・管理者だけ）。before … 画面で見ていた設定（ほかの人の変更を消さないため） */
 export function saveFlowEnvs(p: FlowAt & { envs: FlowEnv[]; before: FlowEnv[] }) {
   return callGithub<{ ok: true; envs: FlowEnv[] }>("flow-envs", { body: p });
+}
+
+/**
+ * AIで実装中のチケット（KAIZEN202612-074）。main へのマージを止めたときに、サーバーが返す。
+ * reserved … 「AIで実装」で手順をコピーしただけで、PR がまだ無い（「予定を外す」で外せる）。
+ * false なら、そのブランチから環境（dev など）への PR が開いたまま
+ */
+export interface AiBusyTicket { id: string; wbs: string; title: string; branch: string; reserved: boolean }
+
+/** 「AIで実装」で手順をコピーしただけの予定（PR がまだ無いもの）を外す（KAIZEN202612-074） */
+export function releaseFlowReserve(p: { projectId: string; repo: string; items: { branch: string; ticketId: string }[] }) {
+  return callGithub<{ ok: true; removed: number }>("flow-unreserve", { body: p });
 }
 
 /** AIで実装で選んだブランチと、そこで実装するチケットを記録する（GitHub には何も作らない） */

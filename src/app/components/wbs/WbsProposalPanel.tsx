@@ -35,6 +35,7 @@ import { applyWbsDiffEdits, buildWbsDiff, type WbsDiffEditPatch, type WbsDiffEdi
 import {
   decideWbsProposal, loadWbsEditVersion, loadWbsItemTickets, loadWbsItems, loadWbsProposal, loadWbsStatuses, shareWbsProposal, type WbsProposal,
   loadWbsProposalReview, requestWbsProposalReview, answerWbsProposalReview, cancelWbsProposalReview, wbsReviewFailText, type WbsProposalReview,
+  buildWbsProposalPath,
 } from "@/app/lib/wbsService";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
@@ -53,9 +54,11 @@ const ANSWER_STYLE: Record<string, { label: string; bg: string; color: string }>
 /** KAIZEN202612-037 担当の行が直され、確認し直しを待っている人 */
 const RECHECK_STYLE = { label: "確認し直し中", bg: "#FEF3C7", color: "#92400E" };
 
-export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, members, onDecided, onChanged, onClose }: {
+export function WbsProposalPanel({ sheet, proposalId, projectSlug, userId, canEdit, tickets, members, onDecided, onChanged, onClose }: {
   sheet: WbsSheet;
   proposalId: string;
+  /** KAIZEN202612-073 確認依頼のあとに出す、案の画面の URL を作るため */
+  projectSlug: string;
   /** KAIZEN202612-027 ログイン中の人の id（依頼した人・依頼された人かを見分ける） */
   userId: string;
   canEdit: boolean;
@@ -212,11 +215,10 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
         return;
       }
       done = true;
-      setRequesting(false);
+      // KAIZEN202612-073 ダイアログは閉じず、完了の表示（案の画面の URL）に切り替える。完了はダイアログに出すのでトーストも出さない
       setNotice(null);
       // 依頼の内容に入ったので、手元の直した値は消す（依頼中は依頼の内容を出す）
       setEdits({});
-      toast(`${reviewerIds.length}人に確認を依頼しました。全員が OK すると、自動で WBS に反映します`);
       await reloadReview();
     }, "request");
     return done;
@@ -498,7 +500,8 @@ export function WbsProposalPanel({ sheet, proposalId, userId, canEdit, tickets, 
       </DialogShell>
     )}
     {requesting && (
-      <WbsReviewRequestDialog proposalId={proposal.id} onSubmit={submitReviewRequest} onClose={() => setRequesting(false)} />
+      <WbsReviewRequestDialog proposalId={proposal.id} onSubmit={submitReviewRequest} onClose={() => setRequesting(false)}
+        requestUrl={appOrigin() && projectSlug ? `${appOrigin()}${buildWbsProposalPath(projectSlug, sheet.id, proposal.id)}` : ""} />
     )}
     {returnReason !== null && (
       <DialogShell title="差し戻し" size="md" minHeight={0} busy={reviewBusy} onClose={() => setReturnReason(null)}

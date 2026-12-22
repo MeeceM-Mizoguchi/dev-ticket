@@ -15,14 +15,13 @@ import { useGithubAccess } from "@/app/hooks/useGithubAccess";
 import { fetchProjectRepos, mainRepoOf, repoLabel } from "@/app/lib/githubRepos";
 import { getTicketStatusMeta } from "@/app/lib/helpers";
 import type { ProjectSettingsItem } from "@/app/lib/projectSettingsLink";
-import { flowLines, isOnVercel, prevParents, type FlowBranchNode, type FlowKind, type FlowNode, type FlowStopped } from "@/app/lib/githubFlow";
+import { flowLines, prevParents, type FlowBranchNode, type FlowKind, type FlowNode, type FlowStopped } from "@/app/lib/githubFlow";
 import type { ProjectGithubRepo, SprintTicket } from "@/app/types";
 import { FlowMergeDialog, type FlowMergeRequest } from "./FlowMergeDialog";
 import { MANY_MAX, type ManyPart } from "./flowMergeMany";
 import { C, Chip, LinkBtn, MONO, Notice, PrimaryBtn, SmallBtn, radioLabel } from "./parts";
 import { ProdUnknownDialog, prodHelpLabel } from "./ProdUnknownDialog";
 import { EnvAddDialog, EnvEditDialog } from "./EnvDialogs";
-import { EnvDbDialog, EnvDbLine } from "./EnvDbDialog";
 import { EnvUrlDialog } from "./EnvUrlDialog";
 import { ProdChangeDialog } from "./ProdChangeDialog";
 import { useFlowState } from "./useFlowState";
@@ -93,7 +92,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   repo: string; repos: ProjectGithubRepo[]; onRepo: (repo: string) => void;
 }) {
   const { toast } = useToast();
-  const { flow, status, error, reloading, load, applyUrls, applyDb } = useFlowState(projectId, repo, { auto: true });
+  const { flow, status, error, reloading, load, applyUrls } = useFlowState(projectId, repo, { auto: true });
   const perms = useGithubAccess(projectSlug).perms;
   const canMerge = perms?.merge === "write" && perms?.pull === "write";
   const canCreateBranch = perms?.branch === "write";
@@ -117,8 +116,6 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const [peek, setPeek] = useState(false);
   /** 環境の URL を登録・編集しているブランチ */
   const [urlOf, setUrlOf] = useState<string | null>(null);
-  /** つなぐ DB を選んでいる環境 */
-  const [dbOf, setDbOf] = useState<string | null>(null);
   const [prodChange, setProdChange] = useState(false);
   const [envDialog, setEnvDialog] = useState<"add" | "edit" | null>(null);
   const boardRef = useRef<HTMLDivElement>(null);
@@ -219,7 +216,8 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const known = (ids: string[]) => ids.map(id => byId.get(id)).filter((t): t is SprintTicket => !!t);
   const wbsOf = (ids: string[]) => known(ids).map(t => t.wbs);
   const bundleIds = new Map(flow.bundles.map(b => [b.name, b.ticketIds]));
-  const idsOf = (n: FlowBranchNode) => (n.kind === "bundle" ? bundleIds.get(n.name) ?? n.ticketIds : n.ticketIds);
+  // main（flow.base）の木の中では、main に入ったチケットだけを数える。サーバーがそのチケットだけを返す（KAIZEN202612-074）
+  const idsOf = (n: FlowBranchNode, into?: string) => (n.kind === "bundle" && into !== flow.base ? bundleIds.get(n.name) ?? n.ticketIds : n.ticketIds);
 
   // 左の「まだ入っていない」に出すもの
   const placed = new Set(parents.flatMap(p => (flow.trees[p] ?? []).flatMap(n => (n.type === "branch" ? [n.name] : []))));
@@ -379,6 +377,10 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
           </span>
           {conflict && <Chip tone="amber">{conflict.target} へのマージが停止中</Chip>}
           {o.side === "left" && L !== NONE && o.ids.length > 0 && rule.ok && (done ? <Chip tone="gray">{R} に済</Chip> : <Chip tone="amber">{R} に未</Chip>)}
+          {/* KAIZEN202612-074 main にマージ済みなのに main に未のチケットがある … main へのマージのあとに、GitHub で直接積まれた */}
+          {o.side === "left" && L !== NONE && o.ids.length > 0 && rule.ok && !done && R === flow.base && o.kind === "dev" && flow.baseMerge?.[o.name]?.state === "merged" && (
+            <span style={{ fontSize: 10.5, color: C.amber, flexShrink: 0 }}>{R} へのマージのあとに積まれたコミットがあります</span>
+          )}
           {drag && dragMark}
         </div>
       </div>
@@ -394,7 +396,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
 
   /** into の木の中の1本。まとめのブランチなら中に開発ブランチ、開発ブランチなら中にチケット */
   const branchNode = (n: FlowBranchNode, into: string, side: Side, top: boolean, hideDone: boolean): ReactNode => {
-    const ids = idsOf(n);
+    const ids = idsOf(n, into);
     if (hideDone && allIn(ids)) return null;
     const count = known(ids).length;
     return branchOf(`${into}-${n.name}`,
@@ -504,11 +506,8 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   );
 
   const parentOptions = parents.map(b => ({ value: b, label: b === flow.prod.branch ? `${b}（本番）` : b }));
-  // つなぐ DB を選べるのは、Vercel で動いている環境だけ。本番では変えられない。反映待ちの間は、今公開しているブランチも本番として扱う
-  const dbs = flow.vercel?.dbs;
-  const dbLine = (b: string) => (dbs && isOnVercel(flow, b) && b !== flow.prod.branch && b !== flow.prod.live
-    ? <EnvDbLine branch={b} db={dbs[b]} onChange={isAdmin && flow.vercel?.state === "ok" ? () => setDbOf(b) : undefined} /> : undefined);
-  const trunk = (b: string, children: ReactNode) => <Trunk name={b} prod={b === flow.prod.branch} url={flow.urls[b]} db={dbLine(b)} onEditUrl={flow.envUrls ? () => setUrlOf(b) : undefined}>{children}</Trunk>;
+  // 環境がつなぐ DB の確認・選択は、プロジェクトの設定の「インフラ」だけで行う（KAIZEN202612-070）
+  const trunk = (b: string, children: ReactNode) => <Trunk name={b} prod={b === flow.prod.branch} url={flow.urls[b]} onEditUrl={flow.envUrls ? () => setUrlOf(b) : undefined}>{children}</Trunk>;
 
   return (
     <div style={{ paddingBottom: 40 }} data-branch-board="">
@@ -632,9 +631,6 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
         <EnvUrlDialog projectId={projectId} repo={repo} branch={urlOf} saved={flow.envUrls[urlOf] ?? ""} shown={flow.urls[urlOf] ?? ""} auto={flow.vercel?.urls[urlOf] ?? ""}
           onClose={() => setUrlOf(null)} onSaved={applyUrls} />
       )}
-      {dbOf && dbs && (
-        <EnvDbDialog projectId={projectId} repo={repo} flow={flow} branch={dbOf} onClose={() => setDbOf(null)} onChanged={applyDb} onTargetsChanged={() => void load()} />
-      )}
       {envDialog && canEditEnvs && (() => {
         const Dialog = envDialog === "add" ? EnvAddDialog : EnvEditDialog;
         return <Dialog projectId={projectId} repo={repo} flow={flow} onClose={() => setEnvDialog(null)} onSaved={m => { toast(m); void load({ fresh: true }); }} />;
@@ -669,9 +665,9 @@ function Pane({ title, select, highlight, children, onDragOver, onDragLeave, onD
 }
 
 
-/** 親のブランチの幹：上にブランチ名と環境の URL・つないでいる DB、縦の線に沿って入っているもの */
-function Trunk({ name, prod, url, db, onEditUrl, children }: {
-  name: string; prod: boolean; url?: string; db?: ReactNode; children: ReactNode;
+/** 親のブランチの幹：上にブランチ名と環境の URL、縦の線に沿って入っているもの */
+function Trunk({ name, prod, url, onEditUrl, children }: {
+  name: string; prod: boolean; url?: string; children: ReactNode;
   /** 環境の URL の登録・編集。渡さなければ入口を出さない（DB の準備がまだ） */
   onEditUrl?: () => void;
 }) {
@@ -690,7 +686,6 @@ function Trunk({ name, prod, url, db, onEditUrl, children }: {
           </span>
         )}
       </div>
-      {db}
       <div style={{ marginLeft: 6, borderLeft: `2px solid ${prod ? "#D8C8F8" : "#CFCAC3"}`, paddingTop: 4 }}>{children}</div>
     </div>
   );

@@ -48,9 +48,9 @@ import crypto from "crypto";
 import dns from "dns";
 import { authenticateApiKey, SCOPE_LABEL, type ApiKeyRow } from "../_lib/apiKeyAuth.js";
 import {
-  addFlowTickets, commitsOf, edgesOf, enterError, envListError, loadFlowEnvs, FIX_BRANCH_RE, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, isParentName, knownInside, loadEnvUrls, loadFlowRows, lowerParents,
+  addFlowTickets, aiBusyOf, baseMergeOf, bundlesOf, commitsOf, edgesOf, enterError, envListError, loadFlowEnvs, FIX_BRANCH_RE, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, isParentName, knownInside, loadEnvUrls, loadFlowRows, lowerParents,
   markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
-  saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, vercelProdOf, walkEntries, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowTopo,
+  saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, vercelProdOf, walkEntries, type BaseMerge, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowRows, type FlowTopo,
 } from "../_lib/githubFlow.js";
 import { autoSetPlaces, decidedByUser, guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, placesBase, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
 import * as server from "../_lib/serverDeploy.js";
@@ -2443,7 +2443,7 @@ export default async function handler(req: any, res: any) {
   }
 
   // APIキーで bot 名義のPR作成・マージを行う入口（BRU21-001）。ログインのアクセストークンは受けない
-  if (resource === "ticket-pull-create" || resource === "ticket-merge" || resource === "ticket-sql-run") {
+  if (resource === "ticket-pull-create" || resource === "ticket-merge" || resource === "ticket-sql-run" || resource === "ticket-branch-state") {
     try {
       return await handleApiKeyAction(sb, resource, req, res);
     } catch (e) {
@@ -2506,6 +2506,7 @@ export default async function handler(req: any, res: any) {
       case "flow-env-db-status": return await handleFlowEnvDbStatus(sb, caller, req, res);
       case "flow-env-add": return await handleFlowEnvAdd(sb, caller, req, res);
       case "flow-reserve": return await handleFlowReserve(sb, caller, req, res);
+      case "flow-unreserve": return await handleFlowUnreserve(sb, caller, req, res);
       case "flow-bundle": return await handleFlowBundle(sb, caller, req, res);
       case "flow-pull":  return await handleFlowPull(sb, caller, req, res);
       case "flow-merge": return await handleFlowMerge(sb, caller, req, res);
@@ -5490,6 +5491,12 @@ async function handleApiKeyAction(sb: SupabaseClient, resource: string, req: any
   if (!auth.ok) return res.status(auth.status).json({ error: auth.error });
 
   const key = auth.key;
+  // ブランチの状態を読むだけなので、APIキーの権限は問わない（KAIZEN202612-074）
+  if (resource === "ticket-branch-state") {
+    const body = parseBody(req);
+    const ticket = await ticketForApiKey(sb, key.project_id, String(body.wbs ?? "").trim());
+    return handleTicketBranchState(sb, await callerFromApiKey(sb, key), key, ticket, body, res);
+  }
   const what = resource === "ticket-merge" ? "PRをマージ" : resource === "ticket-sql-run" ? "SQLを実行" : "PRを作成";
   if (key.scope !== "full") {
     throw new HttpError(403, `このAPIキー（権限: ${SCOPE_LABEL[key.scope]}）では${what}できません。権限が「すべて」のキーを発行して使ってください。`);
@@ -5526,6 +5533,16 @@ async function handleTicketPullCreate(
     throw new HttpError(400, `ブランチ名「${head}」にチケット番号「${ticket.wbs}」が入っていないため、PRを作成しません。ブランチ名に ${ticket.wbs} を含めてください。`);
   }
   const base = String(body.base ?? "").trim() || rec?.parent_branch || undefined;
+  // KAIZEN202612-074 main にマージ済み・マージ中の開発ブランチには積ませない（最後の砦）。環境（dev など）へ出す PR だけを見る
+  if (ready && base && (rec?.kind ?? (head.startsWith("hotfix/") ? "hotfix" : "dev")) === "dev") {
+    const token = await installationToken(ctx.installationId);
+    const f = repoGh(token, ctx.repo);
+    const topo = await readTopo(sb, f, ctx.id, ctx.repo, await defaultBranchOf(token, ctx.repo, ctx.defaultBranch));
+    if (topo.base && topo.envs.includes(base)) {
+      const m = await liveBaseMerge(ctx, f, await loadFlowRows(sb, ctx.id, ctx.repo), topo.base, head);
+      if (m) throw new HttpError(409, `${baseMergeMessage(head, topo.base, m)}PR は作っていません。`);
+    }
+  }
   const ticketIds = await ticketsForPull(sb, key.project_id, ticket, body.wbsList);
   // PRを作った時点の自動の紐付けに間に合うよう、先にブランチへ入れておく
   if (rec) await addFlowTickets(sb, ctx.id, rec.id, ticketIds);
@@ -6820,6 +6837,9 @@ async function handleFlowReserve(sb: SupabaseClient, caller: Caller, req: any, r
     const live = await readHead(f, name);
     if (mode === "existing") {
       if (!rec || rec.kind !== "dev" || !live) throw new HttpError(409, `開発ブランチ「${name}」が見つかりません。画面を開き直して選び直してください。`);
+      // KAIZEN202612-074 画面を開いたあとに main にマージされた（マージ中になった）ブランチには積ませない
+      const m = await liveBaseMerge(ctx, f, rows, topo.base, name);
+      if (m) throw new HttpError(409, baseMergeMessage(name, topo.base, m));
     } else if (mode === "new") {
       if (live || isParentName(topo, name) || rec?.kind === "bundle" || rec?.deleted_at) {
         throw new HttpError(409, `ブランチ「${name}」は既にあります（前に使った名前も使えません）。別の名前にするか、既にある開発ブランチから選んでください。`);
@@ -6841,6 +6861,111 @@ async function handleFlowReserve(sb: SupabaseClient, caller: Caller, req: any, r
   }
   await touchFlow(sb, ctx.id, ctx.repo);
   return res.status(200).json({ ready: true, target, branches: plan.map(p => p.name) });
+}
+
+// ── main にマージ済み・マージ中のブランチと、AIで実装中のチケット（KAIZEN202612-074） ──
+
+/**
+ * 開発ブランチ name の、main（環境の先の親 base）へのマージの状態。
+ * PR の記録に加えて GitHub の PR も読む（画面を開いたあとにマージされたもの・GitHub の画面でマージされたものも拾うため）。
+ * まとめのブランチ経由で main に入ったもの・入ろうとしているものも含む。チケットの記録の有無には頼らない
+ */
+async function liveBaseMerge(ctx: ProjectCtx, f: FlowGh, rows: FlowRows, base: string, name: string): Promise<BaseMerge | null> {
+  if (!base) return null;
+  const rec = baseMergeOf(rows, base, name);
+  if (rec?.state === "merged") return rec;
+  const owner = ctx.repo.split("/")[0];
+  let open: BaseMerge | null = rec;
+  for (const n of [name, ...bundlesOf(rows, name)]) {
+    const list = await f(`/pulls?state=all&head=${encodeURIComponent(`${owner}:${n}`)}&base=${encodeURIComponent(base)}&per_page=30`);
+    for (const p of Array.isArray(list) ? list : []) {
+      // fork からの PR は、同じ名前でも別のブランチなので混ぜない
+      if (p?.head?.ref !== n || p?.base?.ref !== base || String(p.head?.repo?.full_name ?? ctx.repo).toLowerCase() !== ctx.repo.toLowerCase()) continue;
+      if (p.merged_at) return { state: "merged", number: Number(p.number), via: n };
+      if (p.state === "open") open ??= { state: "merging", number: Number(p.number), via: n };
+    }
+  }
+  return open;
+}
+
+/** マージ済み・マージ中のブランチに積ませないときの文。次にすることが分かるように書く */
+function baseMergeMessage(name: string, base: string, m: BaseMerge): string {
+  return `開発ブランチ「${name}」は ${base} にマージ${m.state === "merged" ? "済み" : "中"}です（PR #${m.number}${m.via !== name ? `・まとめのブランチ「${m.via}」経由` : ""}）。新しい開発ブランチを作ってください。`;
+}
+
+/** AIで実装中のチケット（画面に並べる形）。reserved … 手順をコピーしただけで PR が無い（「予定を外す」で外せる） */
+interface AiBusyTicket { id: string; wbs: string; title: string; branch: string; reserved: boolean }
+
+/** source（まとめのブランチなら中の開発ブランチも）の、AIで実装中のチケット。クローズ・取下のチケットは数えない */
+async function aiBusyTickets(sb: SupabaseClient, rows: FlowRows, topo: FlowTopo, source: string): Promise<AiBusyTicket[]> {
+  const busy = aiBusyOf(rows, topo, source);
+  if (!busy.length) return [];
+  const { data, error } = await sb.from("sprint_tickets").select("id, wbs, title, status")
+    .in("id", busy.map(b => b.ticketId)).order("wbs", { ascending: true }).order("id", { ascending: true });
+  if (error) throw new Error(error.message);
+  const byId = new Map(((data ?? []) as any[]).map(t => [String(t.id), t]));
+  return busy.flatMap(b => {
+    const t = byId.get(b.ticketId);
+    if (!t || t.status === "closed" || t.status === "withdrawn") return [];
+    return [{ id: b.ticketId, wbs: String(t.wbs ?? ""), title: String(t.title ?? ""), branch: b.branch, reserved: b.reserved }];
+  }).sort((a, b) => a.wbs.localeCompare(b.wbs));
+}
+
+const aiBusyError = (base: string, busy: AiBusyTicket[]) => new HttpError(409,
+  `AIで実装中のチケットがあるため、${base} にマージしていません（${busy.map(b => b.wbs).join("・")}）。実装が終わってからマージしてください。`,
+  { aiBusy: busy });
+
+/**
+ * POST /api/github/flow-unreserve { projectId, repo?, items: [{ branch, ticketId }] }（KAIZEN202612-074）
+ * 「AIで実装」で手順をコピーしただけの予定（PR がまだ無い記録）を外す。PR を作ったもの（implemented_at があるもの）は消さない。
+ * 外したチケットは、次に「AIで実装」するときに別のブランチを選び直す
+ */
+async function handleFlowUnreserve(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const { body, ctx } = await flowContext(sb, caller, req, "create-pull");
+  const items = (Array.isArray(body.items) ? body.items : [])
+    .map((x: any) => ({ branch: String(x?.branch ?? "").trim(), ticketId: String(x?.ticketId ?? "").trim() }))
+    .filter((x: { branch: string; ticketId: string }) => x.branch && x.ticketId) as { branch: string; ticketId: string }[];
+  if (!items.length || items.length > 100) throw new HttpError(400, "外す予定は1〜100件で指定してください。");
+  const rows = await loadFlowRows(sb, ctx.id, ctx.repo);
+  let removed = 0;
+  for (const branch of new Set(items.map(x => x.branch))) {
+    const b = rows.branches.find(x => x.name === branch);
+    if (!b) continue;
+    const { data, error } = await sb.from("github_flow_branch_tickets").delete()
+      .eq("project_id", ctx.id).eq("branch_id", b.id).in("ticket_id", items.filter(x => x.branch === branch).map(x => x.ticketId))
+      .is("implemented_at", null).select("ticket_id");
+    if (error) throw new Error(error.message);
+    removed += (data ?? []).length;
+  }
+  await touchFlow(sb, ctx.id, ctx.repo);
+  return res.status(200).json({ ok: true, removed });
+}
+
+/**
+ * POST /api/github/ticket-branch-state { wbs, branch, repo? }（KAIZEN202612-074）
+ *
+ * 「AIで実装」で既にある開発ブランチに入れるとき、手順書が作業の前と push の前に呼ぶ。
+ * state … merged（main にマージ済み）／merging（main への PR が開いている）／ok（積める）
+ * exists … GitHub にそのブランチがあるか
+ */
+async function handleTicketBranchState(
+  sb: SupabaseClient, caller: Caller, key: ApiKeyRow, ticket: { id: string; wbs: string }, body: Record<string, any>, res: any,
+) {
+  const branch = String(body.branch ?? "").trim().replace(/^refs\/heads\//, "");
+  if (!branch) throw new HttpError(400, "branch（開発ブランチの名前）は必須です。");
+  const ctx = await projectContext(sb, caller, key.project_id, "view", { repo: body.repo });
+  if (!await flowReady(sb)) throw new HttpError(409, "ブランチ管理の準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。");
+  const token = await installationToken(ctx.installationId);
+  const f = repoGh(token, ctx.repo);
+  const defaultBranch = await defaultBranchOf(token, ctx.repo, ctx.defaultBranch);
+  const [topo, rows, head] = await Promise.all([
+    readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), loadFlowRows(sb, ctx.id, ctx.repo), readHead(f, branch),
+  ]);
+  const m = await liveBaseMerge(ctx, f, rows, topo.base, branch);
+  return res.status(200).json({
+    ok: true, wbs: ticket.wbs, branch, base: topo.base || null, exists: !!head, state: m ? m.state : "ok",
+    ...(m ? { number: m.number, url: `https://github.com/${ctx.repo}/pull/${m.number}`, message: baseMergeMessage(branch, topo.base, m) } : {}),
+  });
 }
 
 // ── ブランチどうしのマージ（ENHA2-061-5） ─────────────────────
@@ -7169,6 +7294,12 @@ async function handleFlowPull(sb: SupabaseClient, caller: Caller, req: any, res:
   if (!allowed) throw new HttpError(400, `「${source}」から「${target}」へは入れられません。`);
   const early = !pullDown && src && parents.includes(target) ? await enterError(f, rows, ctx.repo, topo, src, target) : null;
   if (early) throw new HttpError(400, early);
+  // KAIZEN202612-074 AIで実装中のチケットがあるブランチ（まとめのブランチなら中の開発ブランチ）は、main へ入れない。
+  // main へ入れるためのまとめのブランチに入れるときも、最初の段で止める（まとめたあとで止まらないように）
+  if (!pullDown && src && topo.base && (target === topo.base || (tgt?.kind === "bundle" && tgt.parent_branch === topo.base))) {
+    const busy = await aiBusyTickets(sb, rows, topo, source);
+    if (busy.length) throw aiBusyError(topo.base, busy);
+  }
 
   const sourceSha = await readHead(f, source);
   if (!sourceSha || !await readHead(f, target)) {
@@ -7246,6 +7377,14 @@ async function handleFlowMerge(sb: SupabaseClient, caller: Caller, req: any, res
   }
   if (before?.state !== "open") {
     throw new HttpError(409, `PR #${number} は GitHub で閉じられています。画面を読み直して、もう一度入れ直してください。`);
+  }
+  // KAIZEN202612-074 PR を用意したあとに「AIで実装」の予定が入ったときも、main へはマージしない
+  if (!rec.pull_down) {
+    const topo = await readTopo(sb, f, ctx.id, ctx.repo, defaultBranch);
+    if (topo.base && rec.target_branch === topo.base) {
+      const busy = await aiBusyTickets(sb, await loadFlowRows(sb, ctx.id, ctx.repo), topo, rec.source_branch);
+      if (busy.length) throw aiBusyError(topo.base, busy);
+    }
   }
   try {
     const r = await mergePull(sb, ctx, caller, number, "squash", overrideReason(body), { closeInSimple: true, heads: body.heads, checkOnly: body.checkOnly === true });
