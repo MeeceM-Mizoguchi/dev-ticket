@@ -2974,7 +2974,7 @@ export function TicketDetailPanel({
           sprintName={breadcrumbSprintName}
           projectId={projectId}
           projectName={breadcrumbProjName}
-          implementTicket={{ wbs: ticket.wbs, title: ticket.title, parentId: ticket.parentId, childCount: childTickets.length }}
+          implementTicket={{ id: ticket.id, wbs: ticket.wbs, title: ticket.title, parentId: ticket.parentId, childCount: childTickets.length }}
           // 子チケットの登録は、管理者・親チケット・一括作成が使えるプランのときだけ（渡さないとタブが出ない）
           parentTicket={canRegisterChildrenByApi ? { wbs: ticket.wbs, title: ticket.title } : undefined}
           zIndexBase={310}
