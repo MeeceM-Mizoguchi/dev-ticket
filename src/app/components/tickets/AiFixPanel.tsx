@@ -12,7 +12,7 @@
 // main にマージ済み・マージ中か、GitHub にあるかは、fetchFlowState（baseMerge・live）で確かめる。
 // 手順書の中身は src/app/lib/apiImplementPrompt.ts の buildFixPrompt が持つ。
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Copy, Loader2, ChevronRight, ChevronDown, Terminal, KeyRound, AlertTriangle } from "lucide-react";
+import { Loader2, ChevronRight, ChevronDown, Terminal, KeyRound, AlertTriangle } from "lucide-react";
 import { isSupabaseEnabled, supabase } from "@/lib/supabase";
 import { copyText as copyToClipboard } from "@/lib/clipboard";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
@@ -27,6 +27,7 @@ import { buildFixPrompt } from "@/app/lib/apiImplementPrompt";
 import { fetchFlowState, reachesProd, type FlowState } from "@/app/lib/githubFlow";
 import { submitOnModEnter } from "@/app/lib/submitKey";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { CopyPromptButton } from "@/app/components/shared/CopyPromptButton";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -289,6 +290,8 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
             : keyProblem ? keyProblem
               : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
                 : null;
+  /** 押せない理由が読み込みの待ち（ブランチの状態・キー）か。ボタンにぐるぐるを出す（KAIZEN202612-080） */
+  const copyWaiting = !blocked && (flowLoading || (!!target && (keysLoading || revealing)));
 
   const [promptOpen, setPromptOpen] = useState(false);
   const [manualCopyText, setManualCopyText] = useState<string | null>(null);
@@ -506,15 +509,8 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
 
       {/* 手順をコピーするボタン（いちばん下） */}
       <div>
-        <button type="button" onClick={() => void handleCopy()} disabled={!!blockedReason}
-          style={{
-            display: "inline-flex", alignItems: "center", gap: 6, padding: "10px 18px",
-            fontSize: 12.5, fontWeight: 700, color: "#FFFFFF", background: GREEN, border: "none", borderRadius: 9,
-            cursor: blockedReason ? "not-allowed" : "pointer", opacity: blockedReason ? 0.45 : 1, whiteSpace: "nowrap",
-          }}>
-          <Copy style={{ width: 13, height: 13 }} />
-          {keyEmbedded ? "手順書をコピー（APIキー入り）" : "手順書をコピー"}
-        </button>
+        <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason} waiting={copyWaiting}
+          label={keyEmbedded ? "手順書をコピー（APIキー入り）" : "手順書をコピー"} />
         {blockedReason && !blocked && !revealError && !keyProblem && (
           <p style={{ fontSize: 11, color: "#9E9690", marginTop: 7, lineHeight: 1.7, display: "flex", alignItems: "center", gap: 6 }}>
             {(flowLoading || keysLoading || revealing) && <Loader2 className="animate-spin" style={{ width: 12, height: 12, color: PURPLE }} />}

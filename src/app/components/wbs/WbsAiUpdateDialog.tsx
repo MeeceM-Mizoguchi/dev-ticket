@@ -8,7 +8,7 @@
 // キーの選び方と平文の取り出しは「AIで実装」（src/app/components/tickets/AiImplementDialog.tsx）と同じ仕組み。
 // 書き込みに使うので、選べるのは権限が「すべて」のキーだけ。手順書の中身は src/app/lib/apiWbsPrompt.ts。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Sparkles, Copy, Loader2, ChevronRight, ChevronDown, KeyRound, Terminal, X } from "lucide-react";
+import { Sparkles, Loader2, ChevronRight, ChevronDown, KeyRound, Terminal, X } from "lucide-react";
 import { isSupabaseEnabled } from "@/lib/supabase";
 import { copyText as copyToClipboard } from "@/lib/clipboard";
 import { escStack } from "@/app/lib/escStack";
@@ -18,6 +18,7 @@ import { listApiKeys, createApiKey, revealApiKey, isActiveKey, maskedKey, scopeL
 import { buildWbsUpdatePrompt } from "@/app/lib/apiWbsPrompt";
 import type { WbsSheet } from "@/app/types";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { CopyPromptButton } from "@/app/components/shared/CopyPromptButton";
 import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh } from "@/app/components/shared/ModalLayer";
 
 const GREEN = "#059669";
@@ -256,15 +257,9 @@ export function WbsAiUpdateDialog({ sheet, projectId, projectName, onClose }: {
           </div>
 
           <div>
-            <button type="button" onClick={() => void handleCopy()} disabled={!!blockedReason}
-              style={{
-                display: "inline-flex", alignItems: "center", gap: 6, padding: "10px 18px",
-                fontSize: 12.5, fontWeight: 700, color: "#FFFFFF", background: GREEN, border: "none", borderRadius: 9,
-                cursor: blockedReason ? "not-allowed" : "pointer", opacity: blockedReason ? 0.45 : 1, whiteSpace: "nowrap",
-              }}>
-              <Copy style={{ width: 13, height: 13 }} />
-              {keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"}
-            </button>
+            {/* キーの読み込み中は、ボタンにぐるぐるを出す（KAIZEN202612-080） */}
+            <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason} waiting={loading || revealing}
+              label={keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"} />
             {blockedReason && <p style={{ fontSize: 11, color: "#9E9690", marginTop: 7, lineHeight: 1.7 }}>{blockedReason}</p>}
           </div>
 

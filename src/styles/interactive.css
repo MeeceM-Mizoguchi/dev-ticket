@@ -76,6 +76,12 @@ button:disabled,
   cursor: not-allowed !important;
 }
 
+/* AI系の「手順をコピー」ボタンが、読み込みを待っているせいで押せない間は、待っていると分かるカーソルにする
+   （shared/CopyPromptButton.tsx。KAIZEN202612-080） */
+button:disabled[data-copy-waiting] {
+  cursor: progress !important;
+}
+
 @media (hover: hover) and (pointer: fine) {
   /* --- 1. ホバーの膜 ------------------------------------------------------ */
   :is(

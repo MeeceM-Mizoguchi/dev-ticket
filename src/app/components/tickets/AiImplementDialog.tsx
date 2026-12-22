@@ -48,6 +48,7 @@ import { AiSqlOption, AiSqlOptionCompact, aiSqlHeightKey, useAiSql } from "@/app
 import { LoadingField, knownFieldHeight } from "@/app/components/branches/parts";
 import { FlowFinalNote, FlowMergeNote, FlowTargetField, useFlowTarget } from "@/app/components/branches/useFlowTarget";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { CopyPromptButton } from "@/app/components/shared/CopyPromptButton";
 import { HelpPopover } from "@/app/components/shared/HelpPopover";
 import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP, modalVh, useModalPortalTarget } from "@/app/components/shared/ModalLayer";
 
@@ -324,6 +325,11 @@ export function AiImplementPanel({
         : keyProblem ? keyProblem
           : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
             : null;
+  /** 押せない理由が読み込みの待ち（キー・ブランチ・SQL の実行先）か。ボタンにぐるぐるを出す（KAIZEN202612-080） */
+  const copyWaiting = !!selection.implement && (
+    loading || revealing
+    || (selection.branch && branchTarget.problem ? branchTarget.loading : aiSql.loading)
+  );
 
   /** 動作確認の印を保存する親チケット。子チケットはクローズにならないので外す */
   const parentWbsList = useMemo(
@@ -504,15 +510,8 @@ export function AiImplementPanel({
 
   /** 手順をコピーするボタン（モーダルではフッター、API連携のタブでは本文のいちばん下に置く。KAIZEN202612-065） */
   const copyButton = (
-      <button type="button" onClick={() => void handleCopy()} disabled={!!blockedReason || reserving}
-        style={{
-          display: "inline-flex", alignItems: "center", gap: 6, padding: "10px 18px",
-          fontSize: 12.5, fontWeight: 700, color: "#FFFFFF", background: GREEN, border: "none", borderRadius: 9,
-          cursor: blockedReason ? "not-allowed" : "pointer", opacity: blockedReason ? 0.45 : 1, whiteSpace: "nowrap",
-        }}>
-        <Copy style={{ width: 13, height: 13 }} />
-        {keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"}{reserving && <BtnSpinner inFlex />}
-      </button>
+      <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason} waiting={copyWaiting} busy={reserving}
+        label={keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"} />
   );
   const introText = (oneBranch: boolean) => (
         <p style={{ fontSize: 12.5, color: "#4B4640", lineHeight: 1.8 }}>

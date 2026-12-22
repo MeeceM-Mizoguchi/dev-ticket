@@ -45,6 +45,7 @@ import { AiImplementPanel } from "@/app/components/tickets/AiImplementDialog";
 import { AiFixPanel, useFixBranches } from "@/app/components/tickets/AiFixPanel";
 import { MD_STATUS_LABELS, MD_PRIORITY_LABELS } from "@/app/lib/mdTickets/parse";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { CopyPromptButton } from "@/app/components/shared/CopyPromptButton";
 import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP, modalVh, modalTopVh } from "@/app/components/shared/ModalLayer";
 
 const GREEN = "#059669";
@@ -300,15 +301,10 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
       </div>
 
       <div>
-        <button type="button" onClick={() => void handleCopy()} disabled={!!blockedReason}
-          style={{
-            display: "inline-flex", alignItems: "center", gap: 6, padding: "10px 18px",
-            fontSize: 12.5, fontWeight: 700, color: "#FFFFFF", background: GREEN, border: "none", borderRadius: 9,
-            cursor: blockedReason ? "not-allowed" : "pointer", opacity: blockedReason ? 0.45 : 1, whiteSpace: "nowrap",
-          }}>
-          <Copy style={{ width: 13, height: 13 }} />
-          {keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"}
-        </button>
+        {/* キー・担当者や分類の候補の読み込み中は、ボタンにぐるぐるを出す（KAIZEN202612-080） */}
+        <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason}
+          waiting={loading || revealing || (!isChild && candidatesLoading)}
+          label={keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"} />
         {blockedReason && !revealError && (
           <p style={{ fontSize: 11, color: "#9E9690", marginTop: 7, lineHeight: 1.7 }}>{!isChild && candidatesLoading ? <InlineLoading label={blockedReason} size={11} /> : blockedReason}</p>
         )}
