@@ -45,6 +45,7 @@ import { AiImplementPanel } from "@/app/components/tickets/AiImplementDialog";
 import { AiFixPanel, useFixBranches } from "@/app/components/tickets/AiFixPanel";
 import { MD_STATUS_LABELS, MD_PRIORITY_LABELS } from "@/app/lib/mdTickets/parse";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { CopyPromptButton } from "@/app/components/shared/CopyPromptButton";
 import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP, modalVh, modalTopVh } from "@/app/components/shared/ModalLayer";
 
 const GREEN = "#059669";
@@ -300,15 +301,10 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
       </div>
 
       <div>
-        <button type="button" onClick={() => void handleCopy()} disabled={!!blockedReason}
-          style={{
-            display: "inline-flex", alignItems: "center", gap: 6, padding: "10px 18px",
-            fontSize: 12.5, fontWeight: 700, color: "#FFFFFF", background: GREEN, border: "none", borderRadius: 9,
-            cursor: blockedReason ? "not-allowed" : "pointer", opacity: blockedReason ? 0.45 : 1, whiteSpace: "nowrap",
-          }}>
-          <Copy style={{ width: 13, height: 13 }} />
-          {keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"}
-        </button>
+        {/* キー・担当者や分類の候補の読み込み中は、ボタンにぐるぐるを出す（KAIZEN202612-080） */}
+        <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason}
+          waiting={loading || revealing || (!isChild && candidatesLoading)}
+          label={keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"} />
         {blockedReason && !revealError && (
           <p style={{ fontSize: 11, color: "#9E9690", marginTop: 7, lineHeight: 1.7 }}>{!isChild && candidatesLoading ? <InlineLoading label={blockedReason} size={11} /> : blockedReason}</p>
         )}
@@ -1345,9 +1341,11 @@ export function ApiIntegrationDialog({
     <>
       <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
 
+      {/* 「AIで実装」タブの間は、一覧から開く「AIで実装」のモーダル（AiImplementDialog）と同じ幅・高さの上限にし、左右2列で出す。
+          ほかのタブは今までの幅のまま（KAIZEN202612-079） */}
       <div style={{
-        position: "fixed", top: modalTopVh(5), left: "50%", transform: "translateX(-50%)",
-        width: "min(94vw, 640px)", maxHeight: modalVh(90),
+        position: "fixed", top: showImplement ? modalTopVh(3) : modalTopVh(5), left: "50%", transform: "translateX(-50%)",
+        width: showImplement ? "min(96vw, 1040px)" : "min(94vw, 640px)", maxHeight: showImplement ? modalVh(94) : modalVh(90),
         background: "#FAFAF8", zIndex: zIndexBase + 1, borderRadius: 16,
         boxShadow: "0 24px 80px rgba(0,0,0,0.22)",
         display: "flex", flexDirection: "column", overflow: "hidden",
@@ -1399,23 +1397,26 @@ export function ApiIntegrationDialog({
           </div>
         )}
 
-        {/* 本文 */}
-        <div style={{ padding: "18px 24px 20px", overflowY: "auto", flex: 1 }}>
-          {/* 「AIで実装」はキーの読み込みを自分で持つので、下の読み込み中の表示を待たない。
-              タブを切り替えてもチェックの状態が消えないよう、外さずに隠すだけにする */}
-          {implementTicket && projectId && (
-            <div style={{ display: showImplement ? "block" : "none" }}>
-              <AiImplementPanel
-                ticket={{ wbs: implementTicket.wbs, title: implementTicket.title, parentId: implementTicket.parentId }}
-                childCount={implementTicket.childCount}
-                projectId={projectId}
-                projectName={projectName}
-                zIndexBase={zIndexBase}
-                keysRevision={keysRevision}
-                onKeyIssued={handleImplementKeyIssued}
-              />
-            </div>
-          )}
+        {/* 「AIで実装」は、一覧から開くモーダルと同じ左右2列とフッター（閉じる・手順をコピー）で、本体が出す（KAIZEN202612-079）。
+            キーの読み込みを自分で持つので、下の読み込み中の表示を待たない。
+            タブを切り替えてもチェックの状態が消えないよう、外さずに隠すだけにする */}
+        {implementTicket && projectId && (
+          <div data-api-implement="" style={{ display: showImplement ? "flex" : "none", flexDirection: "column", flex: "1 1 auto", minHeight: 0 }}>
+            <AiImplementPanel
+              ticket={{ wbs: implementTicket.wbs, title: implementTicket.title, parentId: implementTicket.parentId }}
+              childCount={implementTicket.childCount}
+              projectId={projectId}
+              projectName={projectName}
+              zIndexBase={zIndexBase}
+              keysRevision={keysRevision}
+              onKeyIssued={handleImplementKeyIssued}
+              split={{ onClose }}
+            />
+          </div>
+        )}
+
+        {/* 本文（「AIで実装」の間は隠す。ほかのタブの中身は外さずに残す） */}
+        <div style={{ padding: "18px 24px 20px", overflowY: "auto", flex: 1, display: showImplement ? "none" : undefined }}>
           {/* 「AIで修正」もキーの読み込みを自分で持つ。タブを切り替えても選んだキーが残るよう、隠すだけにする */}
           {implementTicket && projectId && (
             <div style={{ display: showUpdate ? "block" : "none" }}>
@@ -1479,12 +1480,12 @@ export function ApiIntegrationDialog({
           )}
         </div>
 
-        {/* フッター */}
-        <div style={{ padding: "13px 24px", borderTop: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", display: "flex", justifyContent: "flex-end", gap: 8, flexShrink: 0 }}>
+        {/* フッター（「AIで実装」の間は、本体が出すフッターと二重にならないよう出さない） */}
+        {!showImplement && <div style={{ padding: "13px 24px", borderTop: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", display: "flex", justifyContent: "flex-end", gap: 8, flexShrink: 0 }}>
           {issuedKey
             ? <Btn onClick={() => { setIssuedKey(null); setTab(initialTab); }}>コピーしました。閉じる</Btn>
             : <Btn tone="ghost" onClick={onClose}>閉じる</Btn>}
-        </div>
+        </div>}
       </div>
 
       {/* 失効の確認 */}
