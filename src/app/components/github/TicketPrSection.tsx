@@ -49,6 +49,7 @@ import type {
   GithubAccessLevel, GithubMergeMethod, GithubPerms, TicketStatus, ProjectGithubRepo,
 } from "@/app/types";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { useModalPortalTarget } from "@/app/components/shared/ModalLayer";
 
 const BLACK = "#1F2328";
 
@@ -102,6 +103,8 @@ export function TicketPrSection({
   /** PRを作成・紐付けした直後。一覧側のアラートを取り直させる */
   onLinked?: () => void;
 }) {
+  // KAIZEN202612-075 body の直下ではなく、このタブの出し先へ出す（別のタブへ移ったら、いっしょに隠れる）
+  const modalRoot = useModalPortalTarget();
   const { userName } = useAuth();
   const { toast } = useToast();
   /** 「PRを見直す」でこのプロジェクトのGitHub画面へ移るために使う（BRU14-007） */
@@ -856,7 +859,7 @@ export function TicketPrSection({
       {preparingMerge !== null && createPortal(
         <div style={{ position: "relative", zIndex: 340 }}>
           <MergePrepDialog number={preparingMerge.number} waitNote={mergeWaitNote} onCancel={cancelMerge} />
-        </div>, document.body)}
+        </div>, modalRoot)}
 
       {/* 紐付け候補の選択（BRU20-006）。以前は枠の一番下に一覧を出していて、押しても変化が見えなかった */}
       {picking && createPortal(
@@ -871,12 +874,12 @@ export function TicketPrSection({
             onLink={p => void handleLink(p)}
             onClose={() => setPicking(false)}
           />
-        </div>, document.body)}
+        </div>, modalRoot)}
 
       {prep && createPortal(
         <div style={{ position: "relative", zIndex: 340 }}>
           <CreatePullPrepDialog state={prep} onCancel={cancelPrep} />
-        </div>, document.body)}
+        </div>, modalRoot)}
 
       {branchTarget && createPortal(
         <div style={{ position: "relative", zIndex: 340 }}>
@@ -896,7 +899,7 @@ export function TicketPrSection({
               await load();
             }}
           />
-        </div>, document.body)}
+        </div>, modalRoot)}
 
       {createTarget && createPortal(
         <div style={{ position: "relative", zIndex: 340 }}>
@@ -911,7 +914,7 @@ export function TicketPrSection({
             onClose={() => setCreateTarget(null)}
             onCreated={created => handleCreated(created, multiRepo ? createTarget.repo : undefined)}
           />
-        </div>, document.body)}
+        </div>, modalRoot)}
 
       {/* 他にもオープンなPRがあったときだけ挟まる確認（BRU14-007）。
           ここで「まとめて／単体」を選び終えてから、実際のマージ確認へ進む */}
@@ -939,7 +942,7 @@ export function TicketPrSection({
               navigate(`/${projectSlug || projectId}/github`);
             }}
           />
-        </div>, document.body)}
+        </div>, modalRoot)}
 
       {bulkTargets && bulkTargets.length > 0 && createPortal(
         <div style={{ position: "relative", zIndex: 340 }}>
@@ -957,7 +960,7 @@ export function TicketPrSection({
               onLinked?.();
             }}
           />
-        </div>, document.body)}
+        </div>, modalRoot)}
 
       {mergeTarget && createPortal(
         <div style={{ position: "relative", zIndex: 340 }}>
@@ -970,7 +973,7 @@ export function TicketPrSection({
             onPrecheck={n => precheckMerge(projectId, [n], mergeTarget.repo || undefined)}
             onMerge={handleMerge}
           />
-        </div>, document.body)}
+        </div>, modalRoot)}
     </div>
   );
 }

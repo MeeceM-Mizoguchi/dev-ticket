@@ -14,6 +14,7 @@ import { SKILL_LAYERS } from "@/app/lib/skills";
 import { fetchSkills, createSkill, deleteSkill, runSkillAnalysis } from "@/app/lib/skillsApi";
 import { useToast } from "@/app/contexts/ToastContext";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh } from "@/app/components/shared/ModalLayer";
 
 export function SkillMasterDialog({ orgId, onClose, onChanged }: {
   orgId: string;
@@ -100,10 +101,10 @@ export function SkillMasterDialog({ orgId, onClose, onChanged }: {
   };
 
   return (
-    <div style={{ position: "fixed", inset: 0, background: "rgba(26,23,20,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 300, padding: 20 }}
+    <div {...modalLayerAttrs()} style={{ ...MODAL_LAYER_POSITION, background: "rgba(26,23,20,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 300, padding: 20 }}
       onClick={onClose}>
       <div onClick={e => e.stopPropagation()}
-        style={{ background: "#FFFFFF", borderRadius: 16, width: 620, maxWidth: "100%", maxHeight: "88vh", display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.25)" }}>
+        style={{ background: "#FFFFFF", borderRadius: 16, width: 620, maxWidth: "100%", maxHeight: modalVh(88), display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.25)" }}>
         <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
 
         <div style={{ padding: "18px 22px", borderBottom: "1px solid rgba(26,23,20,0.08)", display: "flex", alignItems: "center", justifyContent: "space-between" }}>

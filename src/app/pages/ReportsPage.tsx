@@ -24,6 +24,7 @@ import {
 import type { HoldCommentLike } from "@/app/lib/holdHours";
 import type { SprintTicket, SprintStatus } from "@/app/types";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs } from "@/app/components/shared/ModalLayer";
 
 // ── 定数 ─────────────────────────────────────────────────────────────────────
 const TERMINAL_STATUSES = ["done", "closed", "waiting-release", "released", "withdrawn"];
@@ -558,7 +559,7 @@ export function ReportsPage() {
 
       {/* PDF生成中オーバーレイ（裏で描画中のスライドを隠す） */}
       {pdfBusy && (
-        <div style={{ position: "fixed", inset: 0, zIndex: 2147483647, background: "rgba(255,255,255,0.94)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 16 }}>
+        <div {...modalLayerAttrs(true)} style={{ ...MODAL_LAYER_POSITION, zIndex: 2147483647, background: "rgba(255,255,255,0.94)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 16 }}>
           <Loader2 className="rep-spin" style={{ width: 40, height: 40, color: "#059669" }} />
           <p style={{ fontSize: 15, fontWeight: 700, color: "#374151" }}>
             PDFを生成しています{pdfProgress.total ? `（${pdfProgress.current}/${pdfProgress.total}）` : ""}

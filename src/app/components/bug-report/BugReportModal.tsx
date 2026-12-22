@@ -11,6 +11,7 @@ import { emitLinkItemsChanged } from "@/app/lib/linkSuggestSync";
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import type { BugCategory, BugSeverity, BugReport } from "@/app/types";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh } from "@/app/components/shared/ModalLayer";
 
 const CATEGORY_OPTIONS: { value: BugCategory; label: string }[] = [
   { value: "login",   label: "ログイン・認証" },
@@ -265,13 +266,13 @@ export function BugReportModal({ onClose }: Props) {
         }
       `}</style>
 
-      <div
-        style={{ position:"fixed", inset:0, zIndex:1000, background:"rgba(0,0,0,0.45)", display:"flex", alignItems:"center", justifyContent:"center", padding:16 }}
+      <div {...modalLayerAttrs()}
+        style={{ ...MODAL_LAYER_POSITION, zIndex:1000, background:"rgba(0,0,0,0.45)", display:"flex", alignItems:"center", justifyContent:"center", padding:16 }}
         onClick={phase === "success" ? undefined : onClose}
       >
         <div
           style={{
-            width:"min(520px, 100%)", height:"min(680px, 90vh)",
+            width:"min(520px, 100%)", height:`min(680px, ${modalVh(90)})`,
             background: phase === "success" ? "#052E16" : "#FFFFFF",
             borderRadius:16, boxShadow:"0 24px 64px rgba(0,0,0,0.25)",
             display:"flex", flexDirection:"column", overflow:"hidden", position:"relative",

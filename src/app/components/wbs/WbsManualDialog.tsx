@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, ChevronLeft, ChevronRight, Lightbulb, X } from "lucide-react";
 import { escStack } from "@/app/lib/escStack";
 import { WBS_MANUAL } from "./wbsManualContent";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh } from "@/app/components/shared/ModalLayer";
 
 /** 手順の先頭に書く、図の番号と対応する文字 */
 const CIRCLED = "①②③④⑤⑥⑦⑧⑨";
@@ -38,10 +39,10 @@ export function WbsManualDialog({ canEdit, onClose }: {
   } as const);
 
   return (
-    <div style={{ position: "fixed", inset: 0, zIndex: 300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+    <div {...modalLayerAttrs()} style={{ ...MODAL_LAYER_POSITION, zIndex: 300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
       <div style={{ position: "absolute", inset: 0, background: "rgba(10,14,12,0.45)", backdropFilter: "blur(4px)" }} onClick={onClose} />
       <div role="dialog" aria-modal="true" aria-label="WBS マニュアル"
-        style={{ position: "relative", zIndex: 10, display: "flex", flexDirection: "column", width: "min(1100px, 92vw)", height: "min(760px, 88vh)", background: "#FFFFFF", borderRadius: 20, overflow: "hidden", boxShadow: "0 24px 80px rgba(0,0,0,0.22), 0 4px 16px rgba(0,0,0,0.08)" }}>
+        style={{ position: "relative", zIndex: 10, display: "flex", flexDirection: "column", width: "min(1100px, 92vw)", height: `min(760px, ${modalVh(88)})`, background: "#FFFFFF", borderRadius: 20, overflow: "hidden", boxShadow: "0 24px 80px rgba(0,0,0,0.22), 0 4px 16px rgba(0,0,0,0.08)" }}>
         <div style={{ flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "space-between", padding: "18px 22px", background: "linear-gradient(135deg, #059669 0%, #047857 60%, #065F46 100%)" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <BookOpen style={{ width: 18, height: 18, color: "#FFFFFF" }} />

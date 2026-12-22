@@ -11,6 +11,7 @@ import { escStack } from "@/app/lib/escStack";
 import { insertBulkTickets, type BulkInsertTicket } from "@/app/lib/bulkTicketInsert";
 import { isImeComposing } from "@/app/lib/submitKey";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh, modalTopVh } from "@/app/components/shared/ModalLayer";
 
 registerAllModules();
 
@@ -1085,7 +1086,7 @@ export function BulkTicketCreateDialog({
   return (
     <>
       <style>{HOT_CSS}</style>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 300, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: 300, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
 
       <div
         onKeyDown={e => {
@@ -1097,8 +1098,8 @@ export function BulkTicketCreateDialog({
           if (!editorActiveRef.current && cellOverlayRef.current === null) onClose();
         }}
         style={{
-          position: "fixed", top: "5vh", left: "50%", transform: "translateX(-50%)",
-          width: "min(96vw, 1160px)", height: "90vh",
+          position: "fixed", top: modalTopVh(5), left: "50%", transform: "translateX(-50%)",
+          width: "min(96vw, 1160px)", height: modalVh(90),
           background: "#FAFAF8", zIndex: 301,
           borderRadius: 16, boxShadow: "0 24px 80px rgba(0,0,0,0.22)",
           display: "flex", flexDirection: "column", overflow: "hidden",

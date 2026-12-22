@@ -25,6 +25,7 @@ import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { PlanTooltip } from "@/app/components/shared/PlanTooltip";
 import { BtnSpinner, PageLoader } from "@/app/components/shared/PageLoader";
 import { rememberProjectArchive } from "@/app/lib/projectArchive";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP } from "@/app/components/shared/ModalLayer";
 
 const CACHE_STATUS_KEY = "projects_page_status_filter";
 const CACHE_TAGS_KEY = "projects_page_multiple_tags_filter";
@@ -651,8 +652,8 @@ function ProjectTagsEditDialog({ project, allTags, onClose, onUpdated }: { proje
 
   return (
     <>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 300, background: "rgba(10,14,12,0.30)", backdropFilter: "blur(2px)" }} />
-      <div style={{ position: "fixed", top: "50%", left: "50%", transform: "translate(-50%, -50%)", width: "440px", background: "#FFFFFF", borderRadius: "14px", padding: "22px", zIndex: 301, boxShadow: "0 2px 8px rgba(5,150,105,0.25)", transition: "background 0.15s" }}>
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: 300, background: "rgba(10,14,12,0.30)", backdropFilter: "blur(2px)" }} />
+      <div style={{ position: "fixed", top: MODAL_CENTER_TOP, left: "50%", transform: "translate(-50%, -50%)", width: "440px", background: "#FFFFFF", borderRadius: "14px", padding: "22px", zIndex: 301, boxShadow: "0 2px 8px rgba(5,150,105,0.25)", transition: "background 0.15s" }}>
         <h3 style={{ fontSize: "15px", fontWeight: 700, color: "#1A1714", marginBottom: "4px" }}>プロジェクトのタグ編集</h3>
         <p style={{ fontSize: "12px", color: "#A09790", marginBottom: "18px" }}>「{project.name}」の属性タグを設定します。</p>
 

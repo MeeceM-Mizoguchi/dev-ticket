@@ -15,6 +15,7 @@ import { overlayMount } from "@/app/lib/whiteboardPortal";
 import { MermaidView } from "../shared/MermaidView";
 import { isSubmitShortcut } from "@/app/lib/submitKey";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh, useModalPortalTarget } from "@/app/components/shared/ModalLayer";
 
 const BTN_ID = "wb-mermaid-tool";
 
@@ -51,6 +52,8 @@ function selectElements(api: any, els: any[]) {
 }
 
 export function MermaidToolButton({ api, containerRef }: { api: any; containerRef: React.RefObject<HTMLDivElement | null> }) {
+  // KAIZEN202612-075 全画面でないときは、body の直下ではなくこのタブの出し先へ出す（別のタブへ移ったら、いっしょに隠れる）
+  const modalRoot = useModalPortalTarget();
   const [open, setOpen] = useState(false);
   const [code, setCode] = useState(DEFAULT_CODE);
   const [generating, setGenerating] = useState(false);
@@ -118,12 +121,12 @@ export function MermaidToolButton({ api, containerRef }: { api: any; containerRe
   if (!open) return null;
 
   return createPortal(
-    <div
+    <div {...modalLayerAttrs()}
       data-wbc-ui data-wbc-modal
-      style={{ position: "fixed", inset: 0, zIndex: 4000, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
+      style={{ ...MODAL_LAYER_POSITION, zIndex: 4000, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
       onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}
     >
-      <div style={{ width: "min(920px, 96vw)", maxHeight: "90vh", background: "#fff", borderRadius: 12, boxShadow: "0 24px 80px rgba(0,0,0,0.35)", display: "flex", flexDirection: "column", overflow: "hidden" }}>
+      <div style={{ width: "min(920px, 96vw)", maxHeight: modalVh(90), background: "#fff", borderRadius: 12, boxShadow: "0 24px 80px rgba(0,0,0,0.35)", display: "flex", flexDirection: "column", overflow: "hidden" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 16px", borderBottom: "1px solid rgba(0,0,0,0.08)" }}>
           <div style={{ fontWeight: 700, fontSize: 14, color: "#1A1714" }}>Mermaid図を作成</div>
           <button type="button" onClick={close} disabled={generating}
@@ -178,6 +181,6 @@ export function MermaidToolButton({ api, containerRef }: { api: any; containerRe
       </div>
     </div>,
     // 全画面中は body 直下だと描画されないので、全画面要素の中へ取り付ける（BRU7-056-9）
-    overlayMount()
+    overlayMount(modalRoot)
   );
 }

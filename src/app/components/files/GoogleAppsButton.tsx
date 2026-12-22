@@ -15,6 +15,7 @@ import {
 } from "@/app/lib/googleDrive";
 import { pickGoogleFiles, parseGoogleFileUrl } from "@/app/lib/googlePicker";
 import { GOOGLE_CREATE_LABEL, KIND_COLOR, type GoogleCreateKind } from "@/app/lib/projectFiles";
+import { useModalPortalTarget } from "@/app/components/shared/ModalLayer";
 
 // ファイルボックスの「Googleアプリ」ボタン（docs/google-drive-integration-design.md 5.1）
 //
@@ -70,6 +71,8 @@ interface Props {
 }
 
 export function GoogleAppsButton({ projectId, parentId, drive, userId, onCreated, toast }: Props) {
+  // KAIZEN202612-075 body の直下ではなく、このタブの出し先へ出す（別のタブへ移ったら、いっしょに隠れる）
+  const modalRoot = useModalPortalTarget();
   const [open, setOpen] = useState(false);
   const [creating, setCreating] = useState<GoogleCreateKind | null>(null);
   const [importing, setImporting] = useState(false);
@@ -360,7 +363,7 @@ export function GoogleAppsButton({ projectId, parentId, drive, userId, onCreated
         </div>
       )}
 
-      {/* ★ ダイアログは document.body へポータルで描く。
+      {/* ★ ダイアログはポータルで、ファイルボックスの外（タブの中の出し先。タブの外では document.body）へ描く。
           このボタンはファイルボックス上部の固定ヘッダー（position: sticky; z-index: 200）の中にあり、
           その中に描くと、ダイアログの z-index(300) はその塊の中でしか効かない。
           アプリ上部のバー(Topbar, z-index 250)が塊より上に来て、グレーの幕の上に乗ってしまう。
@@ -400,10 +403,10 @@ export function GoogleAppsButton({ projectId, parentId, drive, userId, onCreated
             フォルダの URL（https://drive.google.com/drive/folders/…）を貼ると、そのフォルダをリンクとして追加します。
           </p>
         </DialogShell>,
-        document.body,
+        modalRoot,
       )}
 
-      {/* 追加のしかたを選ぶ（BRU20-002）。上の URL ダイアログと同じ理由で document.body へ描く */}
+      {/* 追加のしかたを選ぶ（BRU20-002）。上の URL ダイアログと同じ理由でポータルで描く */}
       {chooseFor && createPortal(
         <DialogShell title="追加のしかたを選ぶ" size="sm" minHeight={0} onClose={closeChoose}
           footer={<>
@@ -451,10 +454,10 @@ export function GoogleAppsButton({ projectId, parentId, drive, userId, onCreated
             })}
           </div>
         </DialogShell>,
-        document.body,
+        modalRoot,
       )}
 
-      {/* 上の URL ダイアログと同じ理由で document.body へ描く */}
+      {/* 上の URL ダイアログと同じ理由でポータルで描く */}
       {pending && createPortal(
         <DialogShell title="個人のGoogleドライブに保存されます" size="sm" minHeight={0}
           onClose={() => setPending(null)}
@@ -482,7 +485,7 @@ export function GoogleAppsButton({ projectId, parentId, drive, userId, onCreated
             次回以降表示しない
           </label>
         </DialogShell>,
-        document.body,
+        modalRoot,
       )}
     </div>
   );

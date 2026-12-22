@@ -1,9 +1,10 @@
-import { memo, useContext, useEffect, useRef, useState } from "react";
+import { memo, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { UNSAFE_LocationContext, UNSAFE_RouteContext, parsePath } from "react-router";
 import { ProtectedRoutes } from "./AppRoutes";
 import { useTabs, type Tab } from "@/app/contexts/TabContext";
 import { useRefresh } from "@/app/contexts/RefreshContext";
 import { PageLoader } from "@/app/components/shared/PageLoader";
+import { TabScopeContext, markTabModalsEdited } from "@/app/components/shared/ModalLayer";
 
 type LocationCtx = React.ContextType<typeof UNSAFE_LocationContext>;
 type RouteCtx = React.ContextType<typeof UNSAFE_RouteContext>;
@@ -76,6 +77,12 @@ export function TabPane({ tab, active, live }: { tab: Tab; active: boolean; live
   else if (!frozenRef.current || pathOf(frozenRef.current) !== tab.path) frozenRef.current = frozenLocation(tab.path);
   const locationCtx = live ? realLocation : frozenRef.current;
 
+  // KAIZEN202612-075 このタブで開くモーダルの出し先。body の直下に出していたモーダルをここへ出し、
+  // タブを切り替えたら裏のタブといっしょに隠す（visibility: hidden・inert を受け継ぐ）。
+  // main の外に置き、画面の中の重なりの単位（transform・z-index）の影響を受けないようにする
+  const [portalEl, setPortalEl] = useState<HTMLDivElement | null>(null);
+  const scope = useMemo(() => ({ tabId: tab.id, portal: portalEl }), [tab.id, portalEl]);
+
   // はじめて表に出たときに組み立てる（再読み込みで戻したタブ・新しく開いたタブ）。
   // 先に読み込み中の表示を1度描いてから（requestAnimationFrame を2回待って）画面を組み立て、
   // 押してすぐタブが出て、待っていることが分かるようにする
@@ -92,6 +99,20 @@ export function TabPane({ tab, active, live }: { tab: Tab; active: boolean; live
     if (mounted) setTabLoading(tab.id, false);
   }, [mounted, tab.id, setTabLoading]);
 
+  // KAIZEN202612-075 モーダルを開いている間に入力したら、そのモーダルに印を付ける
+  // （タブを × で閉じるときに「入力中の内容は消えます。閉じますか？」を出す）
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const onEdit = () => markTabModalsEdited(el);
+    el.addEventListener("input", onEdit, true);
+    el.addEventListener("change", onEdit, true);
+    return () => {
+      el.removeEventListener("input", onEdit, true);
+      el.removeEventListener("change", onEdit, true);
+    };
+  }, []);
+
   // 非アクティブペインは inert にして、誤フォーカス・ESC/モーダルの
   // 誤発火を防ぐ(visibility:hidden でも操作不可)。
   useEffect(() => {
@@ -104,6 +125,9 @@ export function TabPane({ tab, active, live }: { tab: Tab; active: boolean; live
   return (
     <div
       ref={ref}
+      // KAIZEN202612-075 タブを閉じる前の確認（tabModalState）と、左メニューの上を暗くする判定に使う
+      data-tab-pane={tab.id}
+      data-tab-active={active ? "" : undefined}
       aria-hidden={!active}
       style={{
         position: "absolute",
@@ -119,11 +143,15 @@ export function TabPane({ tab, active, live }: { tab: Tab; active: boolean; live
       }}
     >
       {/* scrollbarGutter については AppShell の <main> と同じ（位置ずれ防止） */}
-      <main style={{ flex: 1, overflow: "auto", scrollbarGutter: "stable" }}>
-        {mounted
-          ? <TabContent locationCtx={locationCtx} routeCtx={stableRouteCtx} refreshNonce={refreshNonce} live={live} />
-          : <PageLoader />}
-      </main>
+      <TabScopeContext.Provider value={scope}>
+        <main style={{ flex: 1, overflow: "auto", scrollbarGutter: "stable" }}>
+          {mounted
+            ? <TabContent locationCtx={locationCtx} routeCtx={stableRouteCtx} refreshNonce={refreshNonce} live={live} />
+            : <PageLoader />}
+        </main>
+      </TabScopeContext.Provider>
+      {/* KAIZEN202612-075 モーダルの出し先（中身は position: fixed なので、大きさを持たない） */}
+      <div ref={setPortalEl} data-tab-modal-root="" />
     </div>
   );
 }
