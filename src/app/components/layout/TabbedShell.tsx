@@ -9,7 +9,7 @@ import { TabProvider, useTabs } from "@/app/contexts/TabContext";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { PageLoader } from "@/app/components/shared/PageLoader";
 import { isNativeTabletApp } from "@/app/lib/platform";
-import { APP_SAFE_TOP, TAB_BAR_BOTTOM, activeTabModalDims, subscribeTabModals, type TabModalDim } from "@/app/components/shared/ModalLayer";
+import { APP_SAFE_TOP, TAB_BAR_BOTTOM, TAB_MODAL_STRIP_Z, activeTabModalDims, subscribeTabModals, type TabModalDim } from "@/app/components/shared/ModalLayer";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { SIDEBAR_WIDTH } from "./Sidebar";
@@ -18,6 +18,7 @@ import { SIDEBAR_WIDTH } from "./Sidebar";
  * KAIZEN202612-075 タブの中でモーダルを開いている間、左メニューの、タブの帯と同じ高さの部分を暗くする。
  * モーダルの幕は帯の下から始まる（タブの帯は押せるように覆わない）ため、
  * 左メニューの上の部分だけが幕の外に残る。そこを幕と同じ色で覆い、押せないようにする。
+ * KAIZEN202612-078 帯も同じ色で覆う（覆いはクリックを通す）。
  * 表のタブで開いているモーダルの幕と同じ色を、同じ枚数だけ重ねる（幕の色はモーダルごとに違うため）。
  */
 function useTabModalDims(activeId: string): TabModalDim[] {
@@ -156,7 +157,7 @@ function TabbedShellInner() {
     >
       <Sidebar />
       <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden", position: "relative" }}>
-        <TabBar />
+        <TabBar modalOpen={modalDims.length > 0} />
         {/* ENHA2-059-2 上の帯（検索・通知）はタブの外に1つだけ置く。タブを開くたびに作り直すと
             通知・お知らせを読み込み直し、30秒ごとの通知の読み込みもタブの枚数分走るため */}
         <Topbar />
@@ -168,8 +169,9 @@ function TabbedShellInner() {
           ))}
         </div>
       </div>
-      {/* KAIZEN202612-075 左メニューの上の部分と、帯の上の余白（safe-area）を、モーダルの幕と同じ色で覆う。
-          タブの帯の範囲だけは切り抜いて、帯を押せるようにする */}
+      {/* KAIZEN202612-078 左メニューの上の部分・帯の上の余白（safe-area）・タブの帯を、まとめてモーダルの幕と同じ色で覆う。
+          帯だけが明るく浮いて見えないように、帯も同じ暗さにする。覆いはクリックを通す（帯のタブ・「＋」は今までどおり押せる）。
+          マウスを乗せたタブは、TabBar が覆いの上に出して明るく見せる */}
       {modalDims.map((d, i) => (
         <div
           key={i}
@@ -181,13 +183,29 @@ function TabbedShellInner() {
             left: 0,
             right: 0,
             height: TAB_BAR_BOTTOM,
-            zIndex: 300,
+            zIndex: TAB_MODAL_STRIP_Z,
             background: d.background,
             backdropFilter: d.backdropFilter,
-            clipPath: `polygon(0 0, 100% 0, 100% ${APP_SAFE_TOP}, ${SIDEBAR_WIDTH}px ${APP_SAFE_TOP}, ${SIDEBAR_WIDTH}px 100%, 0 100%)`,
+            pointerEvents: "none",
           }}
         />
       ))}
+      {/* KAIZEN202612-075 左メニューの上の部分と、帯の上の余白（safe-area）は、今までどおり押せないようにする（見た目は上の覆い）。
+          タブの帯の範囲だけは切り抜いて、帯を押せるようにする */}
+      {modalDims.length > 0 && (
+        <div
+          aria-hidden
+          style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            right: 0,
+            height: TAB_BAR_BOTTOM,
+            zIndex: TAB_MODAL_STRIP_Z,
+            clipPath: `polygon(0 0, 100% 0, 100% ${APP_SAFE_TOP}, ${SIDEBAR_WIDTH}px ${APP_SAFE_TOP}, ${SIDEBAR_WIDTH}px 100%, 0 100%)`,
+          }}
+        />
+      )}
       {/* KAIZEN202612-075 入力中のモーダルがあるタブを閉じようとしたときの確認 */}
       {tabs.closeAsk && (
         <DialogShell title="タブを閉じる確認" size="sm" zIndex={1100} onClose={tabs.cancelClose}
