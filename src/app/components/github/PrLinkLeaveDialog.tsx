@@ -7,6 +7,7 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, GitPullRequest, X } from "lucide-react";
 import { escStack } from "@/app/lib/escStack";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs } from "@/app/components/shared/ModalLayer";
 
 export function PrLinkLeaveDialog({ wbs, title, onLink, onWaive, onLeave, onCancel }: {
   wbs: string;
@@ -39,7 +40,7 @@ export function PrLinkLeaveDialog({ wbs, title, onLink, onWaive, onLeave, onCanc
   };
 
   return (
-    <div style={{ position: "fixed", inset: 0, zIndex: 360, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+    <div {...modalLayerAttrs()} style={{ ...MODAL_LAYER_POSITION, zIndex: 360, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
       <div style={{ position: "absolute", inset: 0, background: "rgba(10,14,12,0.50)", backdropFilter: "blur(4px)" }} onClick={onCancel} />
 
       <div style={{ position: "relative", zIndex: 10, width: "100%", maxWidth: 480, background: "#FFFFFF", borderRadius: 20, boxShadow: "0 24px 80px rgba(0,0,0,0.26), 0 4px 16px rgba(0,0,0,0.10)", overflow: "hidden" }}>

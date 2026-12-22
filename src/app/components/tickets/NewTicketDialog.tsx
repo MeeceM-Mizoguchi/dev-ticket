@@ -29,6 +29,7 @@ import { uploadTicketAttachment, MAX_ATTACHMENT_BYTES } from "@/app/lib/ticketAt
 import { fetchSkills } from "@/app/lib/skillsApi";
 import { Sparkles } from "lucide-react";
 import { isArchivedRow } from "@/app/lib/projectArchive";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, TAB_MODAL_TOP } from "@/app/components/shared/ModalLayer";
 
 // 優先度の選択肢と色を定義
 const PRIORITY_OPTIONS: SelectOption[] = [
@@ -707,8 +708,8 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
   return (
     <>
       <style>{`@keyframes slideInPanel{from{transform:translateX(102%)}to{transform:translateX(0)}}`}</style>
-      <div onClick={handleInterceptClose} style={{ position: "fixed", inset: 0, zIndex: zIndexBase, background: "rgba(10,14,12,0.30)", backdropFilter: "blur(3px)" }} />
-      <div style={{ position: "fixed", top: 0, right: 0, bottom: 0, width: "min(100vw, max(48vw, 1040px))", background: "#FAFAF8", zIndex: zIndexBase + 1, boxShadow: "-16px 0 60px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column", animation: "slideInPanel 0.28s cubic-bezier(0.16,1,0.3,1)" }}>
+      <div {...modalLayerAttrs()} onClick={handleInterceptClose} style={{ ...MODAL_LAYER_POSITION, zIndex: zIndexBase, background: "rgba(10,14,12,0.30)", backdropFilter: "blur(3px)" }} />
+      <div style={{ position: "fixed", top: TAB_MODAL_TOP, right: 0, bottom: 0, width: "min(100vw, max(48vw, 1040px))", background: "#FAFAF8", zIndex: zIndexBase + 1, boxShadow: "-16px 0 60px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column", animation: "slideInPanel 0.28s cubic-bezier(0.16,1,0.3,1)" }}>
 
         <div style={{ padding: "22px 24px 18px", borderBottom: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", flexShrink: 0 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>

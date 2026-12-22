@@ -8,8 +8,9 @@
 // position:fixed の座標計算は取り付け先が変わっても影響を受けない（transform / filter /
 // backdrop-filter を持つ祖先が無い限り、fixed はビューポート基準のまま）ので、
 // 呼び出し側のレイアウト計算は変更不要。
-export function overlayMount(): HTMLElement {
+// KAIZEN202612-075 fallback … 全画面でないときの取り付け先（モーダルはタブの中の出し先を渡す）
+export function overlayMount(fallback: HTMLElement = document.body): HTMLElement {
   const fs = (document.fullscreenElement
     || (document as any).webkitFullscreenElement) as HTMLElement | null;
-  return fs ?? document.body;
+  return fs ?? fallback;
 }

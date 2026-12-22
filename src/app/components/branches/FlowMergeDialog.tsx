@@ -25,6 +25,7 @@ import { afterDrop, dropStopped, droppable, isIn, manyLinks, manySteps, newManyR
 import { ManyOrder, ManyStatus, ManyUnfinished } from "./FlowMergeManyParts";
 import { SqlAfterMerge, useMergeSql } from "./MergeSql";
 import { C, MONO, Notice, PrimaryBtn, radioLabel } from "./parts";
+import { useModalPortalTarget } from "@/app/components/shared/ModalLayer";
 
 /** 1段のマージ。number … 止まっていた PR をもう一度マージするとき */
 export interface FlowLink { from: string; into: string; pullDown?: boolean; number?: number }
@@ -71,6 +72,8 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
   /** GitHub の状態が変わったとき（画面とチケットを読み直す） */
   onChanged: () => void;
 }) {
+  // KAIZEN202612-075 body の直下ではなく、このタブの出し先へ出す（別のタブへ移ったら、いっしょに隠れる）
+  const modalRoot = useModalPortalTarget();
   const bundles = flow.bundles;
   const pullDown = !!request.links[0].pullDown;
   // 取り込む環境。はじめはどれも選ばない（自動では取り込まない）。main へ戻す分は選ばせず、いつも先に行う
@@ -550,7 +553,7 @@ export function FlowMergeDialog({ projectId, repo, flow, request, canCreateBranc
         {error && phase === "error" && !aiBusy && <Notice tone="red">{error}</Notice>}
       </div>
     </DialogShell>,
-    document.body,
+    modalRoot,
   );
 }
 

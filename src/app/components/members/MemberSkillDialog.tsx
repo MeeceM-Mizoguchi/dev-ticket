@@ -28,6 +28,7 @@ import { MlBatchLogView, BatchLogFilter } from "@/app/components/members/MlBatch
 import { SkillRestoreDialog } from "@/app/components/members/SkillRestoreDialog";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh } from "@/app/components/shared/ModalLayer";
 
 interface Row {
   skillId: string;
@@ -229,10 +230,10 @@ export function MemberSkillDialog({ member, orgId, canRestore, onClose, onSaved 
   };
 
   return (
-    <div style={{ position: "fixed", inset: 0, background: "rgba(26,23,20,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 300, padding: 20 }}
+    <div {...modalLayerAttrs()} style={{ ...MODAL_LAYER_POSITION, background: "rgba(26,23,20,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 300, padding: 20 }}
       onClick={onClose}>
       <div onClick={e => e.stopPropagation()}
-        style={{ background: "#FFFFFF", borderRadius: 16, width: 640, maxWidth: "100%", maxHeight: "88vh", display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.25)" }}>
+        style={{ background: "#FFFFFF", borderRadius: 16, width: 640, maxWidth: "100%", maxHeight: modalVh(88), display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.25)" }}>
 
         {/* ヘッダー */}
         <div style={{ padding: "18px 22px 0", borderBottom: "1px solid rgba(26,23,20,0.08)" }}>

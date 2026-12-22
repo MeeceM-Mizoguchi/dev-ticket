@@ -16,6 +16,7 @@ import { MD_TICKET_TEMPLATE, MD_CHILD_TICKET_TEMPLATE, buildMdTicketPrompt } fro
 import type { ParsedTicket, ParseWarning } from "@/app/lib/mdTickets/types";
 import { insertBulkTickets, type BulkInsertTicket } from "@/app/lib/bulkTicketInsert";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh, modalTopVh } from "@/app/components/shared/ModalLayer";
 
 const PRIORITY_STYLES: Record<string, { label: string; color: string; bg: string }> = {
   high:   { label: "高", color: "#DC2626", bg: "#FEF2F2" },
@@ -442,15 +443,15 @@ export function MdBulkCreateDialog({
   return (
     <>
       <style>{`@keyframes md-bulk-spin { to { transform: rotate(360deg); } }`}</style>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
 
       <div
         onDragOver={e => { e.preventDefault(); setDragOver(true); }}
         onDragLeave={e => { if (e.currentTarget === e.target) setDragOver(false); }}
         onDrop={e => { e.preventDefault(); setDragOver(false); void handleFiles(e.dataTransfer.files); }}
         style={{
-          position: "fixed", top: "5vh", left: "50%", transform: "translateX(-50%)",
-          width: "min(94vw, 720px)", maxHeight: "90vh",
+          position: "fixed", top: modalTopVh(5), left: "50%", transform: "translateX(-50%)",
+          width: "min(94vw, 720px)", maxHeight: modalVh(90),
           background: "#FAFAF8", zIndex: zIndexBase + 1, borderRadius: 16,
           boxShadow: "0 24px 80px rgba(0,0,0,0.22)",
           display: "flex", flexDirection: "column", overflow: "hidden",

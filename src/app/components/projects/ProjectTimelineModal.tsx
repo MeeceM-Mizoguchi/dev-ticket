@@ -10,6 +10,7 @@ import { escStack } from "@/app/lib/escStack";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { PageLoader } from "@/app/components/shared/PageLoader";
 import { ProjectTimelineChart, type TimelineScale } from "@/app/components/projects/ProjectTimelineChart";
+import { MODAL_LAYER_POSITION, modalLayerAttrs } from "@/app/components/shared/ModalLayer";
 
 // BRU11-020 プロジェクト推移
 // プロジェクトカードの3点メニューから開く読み取り専用のガント。
@@ -110,7 +111,7 @@ export function ProjectTimelineModal({ project, onClose }: { project: Project; o
   const showSpinner = loading && !initializedRef.current;
 
   return (
-    <div style={{ position: "fixed", inset: 0, zIndex: 300, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+    <div {...modalLayerAttrs()} style={{ ...MODAL_LAYER_POSITION, zIndex: 300, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
       <div onClick={onClose} style={{ position: "absolute", inset: 0, background: "rgba(10,14,12,0.45)", backdropFilter: "blur(4px)" }} />
 
       <div style={{ position: "relative", zIndex: 10, width: "min(1280px, 94vw)", height: "86vh", background: "#FFFFFF", borderRadius: 16, boxShadow: "0 24px 80px rgba(0,0,0,0.22), 0 4px 16px rgba(0,0,0,0.08)", display: "flex", flexDirection: "column", overflow: "hidden" }}>

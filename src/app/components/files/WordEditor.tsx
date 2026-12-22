@@ -16,6 +16,7 @@ import type { DocxLook } from "@/app/lib/docxLook";
 import { WordToolbar } from "./WordToolbar";
 import type { EditorHandle } from "./ExcelEditor";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
+import { MODAL_LAYER_POSITION, modalLayerAttrs } from "@/app/components/shared/ModalLayer";
 
 // ENHA2-035 Word(.docx) 画面内エディタ
 //
@@ -156,8 +157,8 @@ export const WordEditor = forwardRef<EditorHandle, Props>(function WordEditor({ 
 
       {/* 🌟 グリーンボタンデザインの確認モーダル */}
       {confirmOpen && (
-        <div style={{
-          position: "fixed", inset: 0, zIndex: 9999, display: "flex", alignItems: "center", justifyContent: "center",
+        <div {...modalLayerAttrs()} style={{
+          ...MODAL_LAYER_POSITION, zIndex: 9999, display: "flex", alignItems: "center", justifyContent: "center",
           background: "rgba(0,0,0,0.4)", backdropFilter: "blur(2px)"
         }}>
           <div style={{

@@ -11,6 +11,7 @@ import { WordEditor } from "./WordEditor";
 import { FileCommentLayer } from "./FileCommentLayer";
 import { PRIVATE_BG, PRIVATE_BORDER, PRIVATE_COLOR } from "@/app/components/whiteboard/PrivateBadge";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh, useModalPortalTarget } from "@/app/components/shared/ModalLayer";
 
 // ENHA2-035 自前ファイルビューア
 // 署名付きURLからブラウザが直接ファイルを取得し、レンダリングもすべてブラウザ内で行う。
@@ -114,6 +115,8 @@ function formatDateTime(iso: string): string {
 }
 
 export function FileViewerModal({ file, onClose, onDownload, onOpenInApp, onSaved, focusCommentId, focusReplyId, versions, onRestored }: Props) {
+  // KAIZEN202612-075 body の直下ではなく、このタブの出し先へ出す（別のタブへ移ったら、いっしょに隠れる）
+  const modalRoot = useModalPortalTarget();
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [editing, setEditing] = useState(false);
@@ -265,11 +268,11 @@ export function FileViewerModal({ file, onClose, onDownload, onOpenInApp, onSave
   return createPortal(
     // data-file-viewer は「ビューアが開いている」ことの目印。裏でホワイトボードが開いていても
     // 「c」キーをこちらのコメントモードだけが拾えるよう、CommentLayer がこれを見て降りる。
-    <div data-file-viewer style={{ position: "fixed", inset: 0, zIndex: 9999, background: "rgba(0,0,0,0.55)", display: "flex" }}
+    <div {...modalLayerAttrs()} data-file-viewer style={{ ...MODAL_LAYER_POSITION, zIndex: 9999, background: "rgba(0,0,0,0.55)", display: "flex" }}
       onClick={attemptClose}>
       {/* 図面やシートを見るため全画面。閉じるのは右上の×か Esc */}
       <div onClick={e => e.stopPropagation()}
-        style={{ width: "100vw", height: "100vh", background: "#FFFFFF", display: "flex", flexDirection: "column", overflow: "hidden" }}>
+        style={{ width: "100vw", height: modalVh(100), background: "#FFFFFF", display: "flex", flexDirection: "column", overflow: "hidden" }}>
         <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
         <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "12px 16px", borderBottom: "1px solid rgba(26,23,20,0.07)", flexShrink: 0 }}>
           <div style={{ flex: 1, minWidth: 0 }}>
@@ -418,8 +421,8 @@ export function FileViewerModal({ file, onClose, onDownload, onOpenInApp, onSave
 
       {/* 過去バージョンへ戻す確認 */}
       {restoreTarget && (
-        <div onClick={e => e.stopPropagation()}
-          style={{ position: "fixed", inset: 0, zIndex: 13000, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <div {...modalLayerAttrs()} onClick={e => e.stopPropagation()}
+          style={{ ...MODAL_LAYER_POSITION, zIndex: 13000, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center" }}>
           <div style={{ width: 400, maxWidth: "90vw", background: "#fff", borderRadius: 14, padding: "22px 24px", boxShadow: "0 12px 40px rgba(0,0,0,0.25)" }}>
             <p style={{ margin: "0 0 6px", fontSize: 15, fontWeight: 700, color: "#1A1714" }}>v{restoreTarget.version} に戻しますか？</p>
             <p style={{ margin: "0 0 14px", fontSize: 13, color: "#6B6458", lineHeight: 1.6 }}>
@@ -445,8 +448,8 @@ export function FileViewerModal({ file, onClose, onDownload, onOpenInApp, onSave
 
       {/* 未保存の確認 */}
       {closeConfirm && (
-        <div onClick={e => e.stopPropagation()}
-          style={{ position: "fixed", inset: 0, zIndex: 13000, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <div {...modalLayerAttrs()} onClick={e => e.stopPropagation()}
+          style={{ ...MODAL_LAYER_POSITION, zIndex: 13000, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center" }}>
           <div style={{ width: 380, maxWidth: "90vw", background: "#fff", borderRadius: 14, padding: "22px 24px", boxShadow: "0 12px 40px rgba(0,0,0,0.25)" }}>
             <p style={{ margin: "0 0 6px", fontSize: 15, fontWeight: 700, color: "#1A1714" }}>保存されていない変更があります</p>
             <p style={{ margin: "0 0 18px", fontSize: 13, color: "#6B6458", lineHeight: 1.6 }}>編集内容を保存してから閉じますか？</p>
@@ -468,6 +471,6 @@ export function FileViewerModal({ file, onClose, onDownload, onOpenInApp, onSave
         </div>
       )}
     </div>,
-    document.body
+    modalRoot
   );
 }

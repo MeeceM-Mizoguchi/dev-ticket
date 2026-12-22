@@ -25,6 +25,7 @@ import {
   ContextMenuSub, ContextMenuSubTrigger, ContextMenuSubContent,
 } from "@/app/components/ui/context-menu";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP } from "@/app/components/shared/ModalLayer";
 
 /** ツリーが必要とする最小の形。実データ(議事録/バックログ)はこれを満たしていればよい */
 export interface DocTreeItem {
@@ -484,8 +485,8 @@ export function FolderMoveModal({
 
   return (
     <>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 400, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(2px)" }} />
-      <div style={{ position: "fixed", top: "50%", left: "50%", transform: "translate(-50%, -50%)", width: 400, background: "#FFFFFF", borderRadius: 14, padding: 20, zIndex: 401, boxShadow: "0 20px 25px -5px rgba(0,0,0,0.1)" }}>
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: 400, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(2px)" }} />
+      <div style={{ position: "fixed", top: MODAL_CENTER_TOP, left: "50%", transform: "translate(-50%, -50%)", width: 400, background: "#FFFFFF", borderRadius: 14, padding: 20, zIndex: 401, boxShadow: "0 20px 25px -5px rgba(0,0,0,0.1)" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <FolderTree style={{ width: 16, height: 16, color: "#059669" }} />

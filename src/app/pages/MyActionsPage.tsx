@@ -16,6 +16,7 @@ import { TICKET_STATUSES } from "@/app/lib/helpers";
 import type { SprintTicket, ActionMemo, ActionMemoCategory, TicketStatus } from "@/app/types";
 import { isImeComposing } from "@/app/lib/submitKey";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs } from "@/app/components/shared/ModalLayer";
 
 interface ActionTicket extends SprintTicket {
   projectSlug: string;
@@ -577,8 +578,8 @@ function MemoDetailModal({
   return (
     <>
       {/* オーバーレイ */}
-      <div
-        style={{ position: "fixed", inset: 0, zIndex: 290, background: "rgba(0,0,0,0.06)" }}
+      <div {...modalLayerAttrs()}
+        style={{ ...MODAL_LAYER_POSITION, zIndex: 290, background: "rgba(0,0,0,0.06)" }}
         onClick={onClose}
       />
       {/* ウィンドウ本体 */}

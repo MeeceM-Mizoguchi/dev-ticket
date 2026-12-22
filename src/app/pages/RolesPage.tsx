@@ -12,6 +12,7 @@ const MEECE_ORG_NAME = "Meece株式会社";
 import { useToast } from "@/app/contexts/ToastContext";
 import { escStack } from "@/app/lib/escStack";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP, modalVh } from "@/app/components/shared/ModalLayer";
 
 const DEFAULT_PERMS: UserPermissions = {
   // 🌟 追加: プロジェクト作成権限のデフォルトフラグ
@@ -306,8 +307,8 @@ function RoleModal({
 
   return (
     <>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 400, background: "rgba(0,0,0,0.40)", backdropFilter: "blur(4px)" }} />
-      <div style={{ position: "fixed", top: "50%", left: "50%", transform: "translate(-50%,-50%)", zIndex: 401, background: "#FFF", borderRadius: 16, boxShadow: "0 24px 64px rgba(0,0,0,0.20)", width: "min(880px, calc(100vw - 48px))", maxHeight: "92vh", overflow: "auto" }}>
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: 400, background: "rgba(0,0,0,0.40)", backdropFilter: "blur(4px)" }} />
+      <div style={{ position: "fixed", top: MODAL_CENTER_TOP, left: "50%", transform: "translate(-50%,-50%)", zIndex: 401, background: "#FFF", borderRadius: 16, boxShadow: "0 24px 64px rgba(0,0,0,0.20)", width: "min(880px, calc(100vw - 48px))", maxHeight: modalVh(92), overflow: "auto" }}>
 
         {/* Header */}
         <div style={{ padding: "20px 24px 16px", borderBottom: "1px solid #F3F4F6", display: "flex", alignItems: "center", gap: 10, position: "sticky" as const, top: 0, background: "#FFF", zIndex: 1 }}>
@@ -433,8 +434,8 @@ function DeleteConfirmModal({ role, onClose, onConfirm }: {
 
   return (
     <>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 400, background: "rgba(0,0,0,0.40)", backdropFilter: "blur(4px)" }} />
-      <div style={{ position: "fixed", top: "50%", left: "50%", transform: "translate(-50%,-50%)", zIndex: 401, background: "#FFF", borderRadius: 16, boxShadow: "0 24px 64px rgba(0,0,0,0.20)", width: 380 }}>
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: 400, background: "rgba(0,0,0,0.40)", backdropFilter: "blur(4px)" }} />
+      <div style={{ position: "fixed", top: MODAL_CENTER_TOP, left: "50%", transform: "translate(-50%,-50%)", zIndex: 401, background: "#FFF", borderRadius: 16, boxShadow: "0 24px 64px rgba(0,0,0,0.20)", width: 380 }}>
         <div style={{ padding: "24px 24px 20px" }}>
           <div style={{ width: 40, height: 40, borderRadius: 10, background: "#FEF2F2", display: "flex", alignItems: "center", justifyContent: "center", marginBottom: 14 }}>
             <Trash2 style={{ width: 18, height: 18, color: "#DC2626" }} />

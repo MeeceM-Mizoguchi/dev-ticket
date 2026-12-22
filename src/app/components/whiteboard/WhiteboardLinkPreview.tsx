@@ -17,6 +17,7 @@ import { buildWhiteboardPath } from "@/app/lib/whiteboardLink";
 import { PrivateBadge } from "./PrivateBadge";
 import type { AccessLevel } from "@/app/types";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
+import { TAB_MODAL_TOP } from "@/app/components/shared/ModalLayer";
 
 const WhiteboardCanvas = lazy(() => import("@/app/components/whiteboard/WhiteboardCanvas"));
 
@@ -166,7 +167,8 @@ export function WhiteboardLinkPreview({ boardId, elementId, commentId = null, re
     <div
       ref={panelRef}
       style={{
-        position: "fixed", top: 0, right: 0, bottom: 0, width: panelWidth, zIndex: 901,
+        // KAIZEN202612-075 タブの中では、タブの帯の下から出す（帯を覆わない）
+        position: "fixed", top: TAB_MODAL_TOP, right: 0, bottom: 0, width: panelWidth, zIndex: 901,
         background: "#FFFFFF", boxShadow: "-8px 0 40px rgba(0,0,0,0.16)",
         display: "flex", flexDirection: "column",
       }}

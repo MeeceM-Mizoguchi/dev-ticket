@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X, ChevronLeft, ChevronRight, Copy, CheckCheck } from "lucide-react";
 import { escStack } from "@/app/lib/escStack";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh, useModalPortalTarget } from "@/app/components/shared/ModalLayer";
 
 // マウスを止めてからコントロールを隠すまでの時間
 const IDLE_MS = 3000;
@@ -23,6 +24,8 @@ interface Props {
  * コントロール（矢印・閉じる・コピー・枚数）はマウスを動かすと現れ、3秒動かないと消える。
  */
 export function ImageLightbox({ images, index, onIndexChange, onClose, zIndex = 9999, showCopy = true }: Props) {
+  // KAIZEN202612-075 body の直下ではなく、このタブの出し先へ出す（別のタブへ移ったら、いっしょに隠れる）
+  const modalRoot = useModalPortalTarget();
   const [controlsVisible, setControlsVisible] = useState(true);
   const [copied, setCopied] = useState(false);
   const idleTimerRef = useRef<number | null>(null);
@@ -124,7 +127,7 @@ export function ImageLightbox({ images, index, onIndexChange, onClose, zIndex = 
   });
 
   return createPortal(
-    <div
+    <div {...modalLayerAttrs()}
       onClick={onClose}
       // タッチ環境（iPad/Macアプリ）ではマウスが動かないので、タップでコントロールを出しスワイプで送る
       onTouchStart={e => {
@@ -141,10 +144,10 @@ export function ImageLightbox({ images, index, onIndexChange, onClose, zIndex = 
         const dy = t.clientY - start.y;
         if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) go(dx < 0 ? 1 : -1);
       }}
-      style={{ position: "fixed", inset: 0, zIndex, background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}
+      style={{ ...MODAL_LAYER_POSITION, zIndex, background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}
     >
       <img src={src} alt="" onClick={e => e.stopPropagation()}
-        style={{ maxWidth: "90vw", maxHeight: "90vh", objectFit: "contain", borderRadius: 8, boxShadow: "0 24px 80px rgba(0,0,0,0.6)", cursor: "default" }} />
+        style={{ maxWidth: "90vw", maxHeight: modalVh(90), objectFit: "contain", borderRadius: 8, boxShadow: "0 24px 80px rgba(0,0,0,0.6)", cursor: "default" }} />
 
       {showCopy && (
         <button onClick={e => { e.stopPropagation(); void copyImage(); }} title="画像をコピー"
@@ -182,7 +185,7 @@ export function ImageLightbox({ images, index, onIndexChange, onClose, zIndex = 
         </>
       )}
     </div>,
-    document.body
+    modalRoot
   );
 }
 

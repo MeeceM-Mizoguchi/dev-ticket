@@ -25,6 +25,7 @@ import { syncProjectStatusBySprintId } from "@/app/lib/syncProjectStatus";
 import { escStack } from "@/app/lib/escStack";
 import { submitOnModEnter } from "@/app/lib/submitKey";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh } from "@/app/components/shared/ModalLayer";
 
 const DRAG_TYPE = "SPRINT_TICKET";
 
@@ -521,7 +522,7 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
 
       {/* ── Validation error / skip modal ── */}
       {pendingError && (
-        <div style={{ position: "fixed", inset: 0, zIndex: 400, background: "rgba(10,14,12,0.40)", backdropFilter: "blur(4px)", display: "flex", alignItems: "center", justifyContent: "center" }}
+        <div {...modalLayerAttrs()} style={{ ...MODAL_LAYER_POSITION, zIndex: 400, background: "rgba(10,14,12,0.40)", backdropFilter: "blur(4px)", display: "flex", alignItems: "center", justifyContent: "center" }}
           onClick={e => { if (e.target === e.currentTarget) setPendingError(null); }}>
           <div style={{ background: "#FFF", borderRadius: 16, padding: "28px 28px 24px", width: 420, boxShadow: "0 20px 60px rgba(0,0,0,0.20)" }}>
             <div style={{ display: "flex", alignItems: "flex-start", gap: 14, marginBottom: 22 }}>
@@ -560,9 +561,9 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
 
       {/* ── Review modal ── */}
       {pendingDrop && modalMeta && (
-        <div style={{ position: "fixed", inset: 0, zIndex: 400, background: "rgba(10,14,12,0.40)", backdropFilter: "blur(4px)", display: "flex", alignItems: "center", justifyContent: "center" }}
+        <div {...modalLayerAttrs()} style={{ ...MODAL_LAYER_POSITION, zIndex: 400, background: "rgba(10,14,12,0.40)", backdropFilter: "blur(4px)", display: "flex", alignItems: "center", justifyContent: "center" }}
           onClick={e => { if (e.target === e.currentTarget) cancelModal(); }}>
-          <div style={{ background: "#FFFFFF", borderRadius: 16, padding: "28px 28px 24px", width: 500, maxHeight: "90vh", overflowY: "auto", boxShadow: "0 20px 60px rgba(0,0,0,0.20)" }}>
+          <div style={{ background: "#FFFFFF", borderRadius: 16, padding: "28px 28px 24px", width: 500, maxHeight: modalVh(90), overflowY: "auto", boxShadow: "0 20px 60px rgba(0,0,0,0.20)" }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 18 }}>
               <div>
                 <h3 style={{ fontSize: 15, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)" }}>{modalMeta.title}</h3>

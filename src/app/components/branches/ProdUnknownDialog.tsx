@@ -8,6 +8,7 @@ import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import type { FlowProdHelp } from "@/app/lib/githubFlow";
 import { C, Code, MONO, PrimaryBtn } from "./parts";
+import { useModalPortalTarget } from "@/app/components/shared/ModalLayer";
 
 /** リンクに出す文言。直せるなら「設定のしかた」、直せないなら「理由」 */
 export const prodHelpLabel = (help: FlowProdHelp | null) => (help?.kind === "workflow" ? "設定のしかたを見る" : "理由を見る");
@@ -76,6 +77,8 @@ export function ProdUnknownDialog({ repo, help, releaseBranch, reloading, onRelo
   onReload: () => void;
   onClose: () => void;
 }) {
+  // KAIZEN202612-075 body の直下ではなく、このタブの出し先へ出す（別のタブへ移ったら、いっしょに隠れる）
+  const modalRoot = useModalPortalTarget();
   const reloadable = RELOADABLE.has(help.kind);
   const title = help.kind === "workflow" ? "本番のブランチの設定のしかた"
     : reloadable ? "本番のブランチがまだ分かりません" : "本番のブランチを設定できません";
@@ -92,6 +95,6 @@ export function ProdUnknownDialog({ repo, help, releaseBranch, reloading, onRelo
         </div>
       </div>
     </DialogShell>,
-    document.body,
+    modalRoot,
   );
 }

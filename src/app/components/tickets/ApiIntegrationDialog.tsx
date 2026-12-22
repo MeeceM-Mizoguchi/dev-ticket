@@ -42,6 +42,7 @@ import {
 import { AiImplementPanel } from "@/app/components/tickets/AiImplementDialog";
 import { MD_STATUS_LABELS, MD_PRIORITY_LABELS } from "@/app/lib/mdTickets/parse";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP, modalVh, modalTopVh } from "@/app/components/shared/ModalLayer";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -1333,11 +1334,11 @@ export function ApiIntegrationDialog({
 
   return (
     <>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
 
       <div style={{
-        position: "fixed", top: "5vh", left: "50%", transform: "translateX(-50%)",
-        width: "min(94vw, 640px)", maxHeight: "90vh",
+        position: "fixed", top: modalTopVh(5), left: "50%", transform: "translateX(-50%)",
+        width: "min(94vw, 640px)", maxHeight: modalVh(90),
         background: "#FAFAF8", zIndex: zIndexBase + 1, borderRadius: 16,
         boxShadow: "0 24px 80px rgba(0,0,0,0.22)",
         display: "flex", flexDirection: "column", overflow: "hidden",
@@ -1467,9 +1468,9 @@ export function ApiIntegrationDialog({
       {/* 失効の確認 */}
       {revokeTarget && (
         <>
-          <div onClick={() => setRevokeTarget(null)} style={{ position: "fixed", inset: 0, zIndex: zIndexBase + 20, background: "rgba(10,14,12,0.35)" }} />
+          <div {...modalLayerAttrs()} onClick={() => setRevokeTarget(null)} style={{ ...MODAL_LAYER_POSITION, zIndex: zIndexBase + 20, background: "rgba(10,14,12,0.35)" }} />
           <div style={{
-            position: "fixed", top: "50%", left: "50%", transform: "translate(-50%,-50%)",
+            position: "fixed", top: MODAL_CENTER_TOP, left: "50%", transform: "translate(-50%,-50%)",
             width: "min(92vw, 420px)", background: "#FFFFFF", zIndex: zIndexBase + 21, borderRadius: 14,
             boxShadow: "0 24px 80px rgba(0,0,0,0.24)", padding: "20px 22px",
           }}>

@@ -48,6 +48,7 @@ import { submitOnModEnter } from "@/app/lib/submitKey";
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs } from "@/app/components/shared/ModalLayer";
 
 const PHASE_LABEL: Record<KnowledgeImportProgress["phase"], string> = {
   reading: "読み込み中", chunking: "分割中", saving: "保存中",
@@ -1488,7 +1489,7 @@ export function KnowledgePage() {
       </div>
 
       {progress && (
-        <div style={{ position: "fixed", inset: 0, background: "rgba(26,23,20,0.35)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000 }}>
+        <div {...modalLayerAttrs(true)} style={{ ...MODAL_LAYER_POSITION, background: "rgba(26,23,20,0.35)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000 }}>
           <div style={{ background: "#fff", borderRadius: 14, padding: 26, width: 380, boxShadow: "0 12px 48px rgba(0,0,0,0.18)" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
               <Loader2 style={{ width: 16, height: 16, color: "#059669", animation: "spin 1s linear infinite" }} />

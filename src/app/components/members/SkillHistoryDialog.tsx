@@ -15,6 +15,7 @@ import type { Member, Skill, SkillUpdateKind, MlBatchRun, MlBatchTrigger } from 
 import { fetchSkills, fetchSkillHistory, fetchMlBatchLogs, type SkillHistoryEntry } from "@/app/lib/skillsApi";
 import { SkillHistoryView } from "@/app/components/members/SkillHistoryView";
 import { MlBatchLogView, BatchLogFilter } from "@/app/components/members/MlBatchLogView";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh } from "@/app/components/shared/ModalLayer";
 
 const FILTERS: { key: SkillUpdateKind | "all"; label: string }[] = [
   { key: "all",     label: "すべて" },
@@ -74,10 +75,10 @@ export function SkillHistoryDialog({ orgId, members, onClose }: {
   const shown = filter === "all" ? entries : entries.filter(e => e.run.kind === filter);
 
   return (
-    <div style={{ position: "fixed", inset: 0, background: "rgba(26,23,20,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 300, padding: 20 }}
+    <div {...modalLayerAttrs()} style={{ ...MODAL_LAYER_POSITION, background: "rgba(26,23,20,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 300, padding: 20 }}
       onClick={onClose}>
       <div onClick={e => e.stopPropagation()}
-        style={{ background: "#FFFFFF", borderRadius: 16, width: 760, maxWidth: "100%", maxHeight: "88vh", display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.25)" }}>
+        style={{ background: "#FFFFFF", borderRadius: 16, width: 760, maxWidth: "100%", maxHeight: modalVh(88), display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.25)" }}>
 
         <div style={{ padding: "18px 22px 0", borderBottom: "1px solid rgba(26,23,20,0.08)" }}>
           <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between" }}>

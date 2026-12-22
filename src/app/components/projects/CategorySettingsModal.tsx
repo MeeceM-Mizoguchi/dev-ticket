@@ -5,6 +5,7 @@ import type { TicketCategory } from "@/app/types";
 import { mapTicketCategory } from "@/app/lib/mappers";
 import { escStack } from "@/app/lib/escStack";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP } from "@/app/components/shared/ModalLayer";
 
 export function CategorySettingsModal({
   projectId, projectName, onClose,
@@ -85,8 +86,8 @@ export function CategorySettingsModal({
 
   return (
     <>
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 300, background: "rgba(10,14,12,0.40)", backdropFilter: "blur(4px)" }} />
-      <div style={{ position: "fixed", top: "50%", left: "50%", transform: "translate(-50%, -50%)", zIndex: 301, width: "min(460px, 92vw)", background: "#FFF", borderRadius: 18, boxShadow: "0 24px 80px rgba(0,0,0,0.22), 0 4px 16px rgba(0,0,0,0.10)", overflow: "hidden" }}>
+      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: 300, background: "rgba(10,14,12,0.40)", backdropFilter: "blur(4px)" }} />
+      <div style={{ position: "fixed", top: MODAL_CENTER_TOP, left: "50%", transform: "translate(-50%, -50%)", zIndex: 301, width: "min(460px, 92vw)", background: "#FFF", borderRadius: 18, boxShadow: "0 24px 80px rgba(0,0,0,0.22), 0 4px 16px rgba(0,0,0,0.10)", overflow: "hidden" }}>
         {/* Header */}
         <div style={{ padding: "20px 24px 16px", borderBottom: "1px solid rgba(26,23,20,0.07)", background: "linear-gradient(135deg, #ECFDF5 0%, #F0FDF4 100%)" }}>
           <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between" }}>

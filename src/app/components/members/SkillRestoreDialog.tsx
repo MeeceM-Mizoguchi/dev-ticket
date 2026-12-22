@@ -14,6 +14,7 @@ import { previewSkillRestore, restoreMemberSkills } from "@/app/lib/skillsApi";
 import { layerMeta } from "@/app/lib/skills";
 import { useToast } from "@/app/contexts/ToastContext";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
+import { MODAL_LAYER_POSITION, modalLayerAttrs } from "@/app/components/shared/ModalLayer";
 
 export function SkillRestoreDialog({ profileId, memberName, at, skills, actorProfileId, onClose, onRestored }: {
   profileId: string;
@@ -68,7 +69,7 @@ export function SkillRestoreDialog({ profileId, memberName, at, skills, actorPro
     // ★ stopPropagation を必ず付ける ★
     //   このダイアログは親モーダル（スキル編集）の中に描画される。付けないと背景クリックが
     //   親まで伝わって、親モーダルごと閉じてしまう。
-    <div style={{ position: "fixed", inset: 0, background: "rgba(26,23,20,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 400, padding: 20 }}
+    <div {...modalLayerAttrs()} style={{ ...MODAL_LAYER_POSITION, background: "rgba(26,23,20,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 400, padding: 20 }}
       onClick={e => { e.stopPropagation(); onClose(); }}>
       <div onClick={e => e.stopPropagation()}
         style={{ background: "#FFFFFF", borderRadius: 16, width: 480, maxWidth: "100%", maxHeight: "82vh", display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.25)" }}>

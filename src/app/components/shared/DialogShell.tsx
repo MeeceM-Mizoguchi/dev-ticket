@@ -2,6 +2,7 @@ import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { X } from "lucide-react";
 import { escStack } from "@/app/lib/escStack";
 import { BtnSecondary } from "./BtnSecondary";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, useTabScopeId } from "./ModalLayer";
 
 type DialogSize = "sm" | "md" | "lg" | "xl" | "xxl";
 
@@ -45,6 +46,8 @@ export function DialogShell({ title, onClose, children, footer, size = "md", zIn
   const [askingClose, setAskingClose] = useState(false);
   // 実行が始まったら確認は出さない（busy 中は閉じられないので、確認だけ残っても意味がない）
   const confirming = askingClose && !busy;
+  // KAIZEN202612-075 ESC は、このダイアログを開いたタブが表にあるときだけ受ける
+  const tabScope = useTabScopeId();
 
   const requestClose = useCallback(() => {
     if (confirmClose) setAskingClose(true);
@@ -57,9 +60,9 @@ export function DialogShell({ title, onClose, children, footer, size = "md", zIn
   useEffect(() => {
     if (confirming) return;
     const handler = busy ? () => {} : requestClose;
-    escStack.push(handler);
+    escStack.push(handler, tabScope);
     return () => escStack.pop(handler);
-  }, [requestClose, busy, confirming]);
+  }, [requestClose, busy, confirming, tabScope]);
 
   // タブ・ウィンドウを閉じようとしたら引き止める。
   // 閉じても処理そのものはサーバー側で走り切るが、結果を見ないまま離れると
@@ -73,7 +76,8 @@ export function DialogShell({ title, onClose, children, footer, size = "md", zIn
 
   return (
     <>
-    <div style={{ position: "fixed", inset: 0, zIndex, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+    {/* KAIZEN202612-075 幕の上端はタブの帯の下端（タブの外では画面全体）。busy の間は、そのタブを × で閉じられない */}
+    <div {...modalLayerAttrs(busy)} style={{ ...MODAL_LAYER_POSITION, zIndex, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
       {/* 実行中は背景クリックでも閉じない */}
       <div style={{ position: "absolute", inset: 0, background: "rgba(10,14,12,0.45)", backdropFilter: "blur(4px)" }}
         onClick={busy ? undefined : requestClose} />
