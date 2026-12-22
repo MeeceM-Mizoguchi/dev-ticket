@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { X, Plus, ChevronDown, ChevronRight } from "lucide-react";
 import { useTabs, MAX_TABS, tabTitleParts, type Tab } from "@/app/contexts/TabContext";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
-import { TAB_BAR_HEIGHT } from "@/app/components/shared/ModalLayer";
+import { TAB_BAR_HEIGHT, TAB_MODAL_STRIP_Z } from "@/app/components/shared/ModalLayer";
 
 /** タブの帯の、タブどうしのすき間（flex の gap） */
 const TAB_GAP = 2;
@@ -40,9 +40,14 @@ function groupTabs(list: Tab[]): BarItem[] {
 const headKey = (project: string) => `group:${project}`;
 
 // アプリ内タブバー（Mac/iPad 版・PCのブラウザ）。ブラウザのタブを模した見た目。
-export function TabBar() {
+export function TabBar({ modalOpen = false }: {
+  /** KAIZEN202612-078 表のタブでモーダルを開いている（帯が幕と同じ色の覆いで暗くなっている） */
+  modalOpen?: boolean;
+} = {}) {
   const tabs = useTabs();
   const tabEls = useRef(new Map<string, HTMLElement>());
+  /** KAIZEN202612-078 マウスを乗せているタブ。モーダルを開いている間は、覆いの上に出して明るく見せる */
+  const [hoverId, setHoverId] = useState<string | null>(null);
   /** Shift＋クリックで選んでいるタブ（選択の起点のタブを含む） */
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   /** 前にクリックしたタブ（Shift＋クリックの起点） */
@@ -132,6 +137,10 @@ export function TabBar() {
     const frozenWidth = frozen?.widths.get(t.id);
     const closeIds = isSelected ? [...selected] : [t.id];
     const restBg = isSelected ? "#ECFDF5" : "transparent";
+    // KAIZEN202612-078 モーダルを開いている間にマウスを乗せたタブは、覆いの上に出す。
+    // 下の帯は暗いままなので、背景は透けない色にする（ふだんの半透明の白を帯の色に重ねた色）
+    const lifted = modalOpen && hoverId === t.id;
+    const hoverBg = isSelected ? "#D1FAE5" : modalOpen ? "#F6F6F6" : "rgba(255,255,255,0.55)";
     return (
       <div
         key={t.id}
@@ -159,7 +168,7 @@ export function TabBar() {
           height: 32,
           padding: "0 8px 0 12px",
           borderRadius: "10px 10px 0 0",
-          background: active ? "#FFFFFF" : restBg,
+          background: active ? "#FFFFFF" : lifted ? hoverBg : restBg,
           border: active ? "1px solid rgba(26,23,20,0.10)" : "1px solid transparent",
           borderBottom: "none",
           // 選んだタブは上の端に緑の線
@@ -167,11 +176,14 @@ export function TabBar() {
           cursor: "pointer",
           userSelect: "none",
           transition: "background 0.12s",
+          ...(lifted ? { position: "relative" as const, zIndex: TAB_MODAL_STRIP_Z + 1 } : {}),
         }}
         onMouseEnter={(e) => {
-          if (!active) (e.currentTarget as HTMLElement).style.background = isSelected ? "#D1FAE5" : "rgba(255,255,255,0.55)";
+          setHoverId(t.id);
+          if (!active) (e.currentTarget as HTMLElement).style.background = hoverBg;
         }}
         onMouseLeave={(e) => {
+          setHoverId(cur => (cur === t.id ? null : cur));
           if (!active) (e.currentTarget as HTMLElement).style.background = restBg;
         }}
       >
