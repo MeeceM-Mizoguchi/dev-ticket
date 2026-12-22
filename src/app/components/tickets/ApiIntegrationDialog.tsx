@@ -47,6 +47,7 @@ import { MD_STATUS_LABELS, MD_PRIORITY_LABELS } from "@/app/lib/mdTickets/parse"
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 import { CopyPromptButton } from "@/app/components/shared/CopyPromptButton";
 import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP, modalVh, modalTopVh } from "@/app/components/shared/ModalLayer";
+import { SplitColumns, ViewButton, ContentViewer, PromptViewer } from "@/app/components/tickets/ApiDialogSplit";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -95,8 +96,12 @@ const UPDATE_KEY_DAYS = 90;
  * AI はチケットを読み取り（GET /api/v1/ticket）、頼まれた項目だけを POST /api/v1/ticket-update で直す。
  * キーの読み込み・復号・その場での発行は「AIで実装」（AiImplementPanel）と同じ作り。
  */
-function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssued, memberNames, categoryNames, candidatesLoading }: {
+function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssued, memberNames, categoryNames, candidatesLoading, split = false, zIndexBase = 310 }: {
   ticket: { wbs: string; title: string; parentId?: string | null };
+  /** 左右2列で出す（チケット詳細から開いたとき。KAIZEN202612-079） */
+  split?: boolean;
+  /** 「手順の中身を見る」の枠を重ねる高さ */
+  zIndexBase?: number;
   projectId: string;
   projectName: string;
   keysRevision: number;
@@ -231,8 +236,11 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
     </button>
   );
 
+  const promptText = revealedKey ? prompt.split(revealedKey).join(`${maskedKey(selectedKey?.keyPrefix ?? "")}（コピー時は実際のキーが入ります）`) : prompt;
+
+  // 2列のとき：左に説明とAIでできること、右にキー・コピー・貼り付け先・手順の中身（KAIZEN202612-079）
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 17 }}>
+    <SplitColumns split={split} gap={17} left={<>
       <p style={{ fontSize: 12.5, color: "#4B4640", lineHeight: 1.8 }}>
         手順をコピーしてAIに貼り、<strong>そのあとに直したい内容を書き足してください</strong>
         （例：「期限日を11/25にして、優先度を高に」「本文の受入条件に〜を足して」）。
@@ -254,7 +262,7 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
           画像・添付ファイルの追加、スプリントの移動、親の変更、削除はできません。画面から操作してください。
         </p>
       </div>
-
+    </>} right={<>
       <div>
         <p style={sectionTitle}>使用するAPIキー（権限「すべて」のキーだけ使えます）</p>
         {loading ? (
@@ -321,21 +329,29 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
         </p>
       </div>
 
-      <div>
-        <button type="button" onClick={() => setPromptOpen(v => !v)}
-          style={{ display: "flex", alignItems: "center", gap: 5, background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, fontWeight: 600, color: GREEN }}>
-          {promptOpen ? <ChevronDown style={{ width: 13, height: 13 }} /> : <ChevronRight style={{ width: 13, height: 13 }} />}
-          手順の中身を表示
-        </button>
-        {promptOpen && (
-          <pre style={{
-            marginTop: 8, padding: "12px 14px", maxHeight: 280, overflow: "auto",
-            background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
-            fontSize: 10.5, lineHeight: 1.65, fontFamily: "var(--font-mono)",
-            color: "#4B4640", whiteSpace: "pre-wrap", wordBreak: "break-word",
-          }}>{revealedKey ? prompt.split(revealedKey).join(`${maskedKey(selectedKey?.keyPrefix ?? "")}（コピー時は実際のキーが入ります）`) : prompt}</pre>
-        )}
-      </div>
+      {split ? (
+        // 2列のときはボタンにし、押すと大きな枠で中身を出す（列の高さを一定にする。「AIで実装」と同じ）
+        <div>
+          <ViewButton onClick={() => setPromptOpen(true)}>手順の中身を見る</ViewButton>
+          {promptOpen && <PromptViewer title="手順の中身" text={promptText} zIndexBase={zIndexBase} onClose={() => setPromptOpen(false)} />}
+        </div>
+      ) : (
+        <div>
+          <button type="button" onClick={() => setPromptOpen(v => !v)}
+            style={{ display: "flex", alignItems: "center", gap: 5, background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, fontWeight: 600, color: GREEN }}>
+            {promptOpen ? <ChevronDown style={{ width: 13, height: 13 }} /> : <ChevronRight style={{ width: 13, height: 13 }} />}
+            手順の中身を表示
+          </button>
+          {promptOpen && (
+            <pre style={{
+              marginTop: 8, padding: "12px 14px", maxHeight: 280, overflow: "auto",
+              background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
+              fontSize: 10.5, lineHeight: 1.65, fontFamily: "var(--font-mono)",
+              color: "#4B4640", whiteSpace: "pre-wrap", wordBreak: "break-word",
+            }}>{promptText}</pre>
+          )}
+        </div>
+      )}
 
       {manualCopyText && (
         <div>
@@ -353,7 +369,7 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
           />
         </div>
       )}
-    </div>
+    </>} />
   );
 }
 
@@ -389,6 +405,9 @@ export function ApiIntegrationDialog({
   const { toast } = useToast();
 
   const canManage = userRole === "admin" || userRole === "owner";
+  // チケット詳細から開いたときは、どのタブも「AIで実装」と同じ横長の枠で、左右2列に出す（KAIZEN202612-079）。
+  // スプリント・バックログ・高度検索から開いたときは、今までどおりの幅・1列
+  const wide = !!implementTicket;
 
   // 「AIで手直し」の元のブランチ（KAIZEN202612-077）。記録が無いチケットではタブを出さない
   const fixBranches = useFixBranches(implementTicket ? projectId : undefined, implementTicket?.id, implementTicket?.parentId);
@@ -421,6 +440,8 @@ export function ApiIntegrationDialog({
   const [sampleKind, setSampleKind] = useState<SampleKind>("create");
   /** バックログ画面から開いたときのサンプルの種類 */
   const [backlogSampleKind, setBacklogSampleKind] = useState<BacklogSampleKind>("backlog-create");
+  /** 2列のときの「組み込み」タブで、大きな枠で開いている一覧（KAIZEN202612-079） */
+  const [embedView, setEmbedView] = useState<null | "endpoints" | "fields" | "limits">(null);
   /** 「AIで実装」タブにキーの一覧を読み直させる（この画面で発行・失効したとき） */
   const [keysRevision, setKeysRevision] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -749,15 +770,16 @@ export function ApiIntegrationDialog({
     const prompt = buildPrompt(revealedKey ?? undefined, promptPrLinkWaived);
     const keyEmbedded = !!revealedKey;
 
+    // 2列のとき（チケット詳細から開いたとき）：左に説明と貼り付け先、右にキー・PR不要・コピー・プロンプトの中身（KAIZEN202612-079）
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <SplitColumns split={wide} gap={16} left={<>
         <p style={{ fontSize: 12.5, color: "#4B4640", lineHeight: 1.8 }}>
           {isBacklog
             ? <>下のプロンプトをAIに渡すと、{backlogFolderName
               ? <>バックログの <strong>「{backlogFolderName}」フォルダ</strong> に</>
               : <><strong>バックログ</strong> に</>}直接項目を登録できます（親子の項目もまとめて登録できます）。</>
             : parentTicket
-              ? <>下のプロンプトをAIに渡すと、<strong>{parentTicket.wbs}</strong> の子チケットとして直接登録できます。
+              ? <>{wide ? "右" : "下"}のプロンプトをAIに渡すと、<strong>{parentTicket.wbs}</strong> の子チケットとして直接登録できます。
                 親チケットをAIに別に伝える必要はありません。</>
               : <>下のプロンプトをAIに渡すと、<strong>{sprintName}</strong> に直接チケットを登録できます。</>}
           MDファイルの書き出しと取り込みは不要です。
@@ -773,7 +795,7 @@ export function ApiIntegrationDialog({
           <p style={{ fontSize: 11.5, color: "#4B4640", lineHeight: 1.85 }}>
             <strong>Claude Code</strong>（デスクトップアプリの「Code」タブ / ターミナル）、
             <strong>Cursor</strong>、<strong>Gemini CLI</strong> などに、
-            上のキー入りプロンプトを貼るだけで登録されます。設定は要りません。
+            {wide ? "右" : "上"}のキー入りプロンプトを貼るだけで登録されます。設定は要りません。
           </p>
 
           <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px solid ${GREEN}1A`, display: "flex", gap: 6 }}>
@@ -787,7 +809,7 @@ export function ApiIntegrationDialog({
             </p>
           </div>
         </div>
-
+      </>} right={<>
         <div>
           <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 6 }}>使用するキー</p>
           <select
@@ -848,21 +870,29 @@ export function ApiIntegrationDialog({
           )}
         </div>
 
-        <div>
-          <button type="button" onClick={() => setPromptOpen(v => !v)}
-            style={{ display: "flex", alignItems: "center", gap: 5, background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, fontWeight: 600, color: GREEN }}>
-            {promptOpen ? <ChevronDown style={{ width: 13, height: 13 }} /> : <ChevronRight style={{ width: 13, height: 13 }} />}
-            プロンプトの中身を表示
-          </button>
-          {promptOpen && (
-            <pre style={{
-              marginTop: 8, padding: "12px 14px", maxHeight: 260, overflow: "auto",
-              background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
-              fontSize: 10.5, lineHeight: 1.65, fontFamily: "var(--font-mono)",
-              color: "#4B4640", whiteSpace: "pre-wrap", wordBreak: "break-word",
-            }}>{prompt}</pre>
-          )}
-        </div>
+        {wide ? (
+          // 2列のときはボタンにし、押すと大きな枠で中身を出す（列の高さを一定にする。「AIで実装」と同じ）
+          <div>
+            <ViewButton onClick={() => setPromptOpen(true)}>プロンプトの中身を見る</ViewButton>
+            {promptOpen && <PromptViewer title="プロンプトの中身" text={prompt} zIndexBase={zIndexBase} onClose={() => setPromptOpen(false)} />}
+          </div>
+        ) : (
+          <div>
+            <button type="button" onClick={() => setPromptOpen(v => !v)}
+              style={{ display: "flex", alignItems: "center", gap: 5, background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, fontWeight: 600, color: GREEN }}>
+              {promptOpen ? <ChevronDown style={{ width: 13, height: 13 }} /> : <ChevronRight style={{ width: 13, height: 13 }} />}
+              プロンプトの中身を表示
+            </button>
+            {promptOpen && (
+              <pre style={{
+                marginTop: 8, padding: "12px 14px", maxHeight: 260, overflow: "auto",
+                background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
+                fontSize: 10.5, lineHeight: 1.65, fontFamily: "var(--font-mono)",
+                color: "#4B4640", whiteSpace: "pre-wrap", wordBreak: "break-word",
+              }}>{prompt}</pre>
+            )}
+          </div>
+        )}
 
         <div style={{ borderTop: "1px solid rgba(26,23,20,0.07)", paddingTop: 13, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
           <span style={{ fontSize: 11.5, color: "#9E9690" }}>キーの発行・失効はこちら</span>
@@ -871,7 +901,7 @@ export function ApiIntegrationDialog({
             キーを管理する →
           </button>
         </div>
-      </div>
+      </>} />
     );
   };
 
@@ -948,8 +978,7 @@ export function ApiIntegrationDialog({
         { k: "pullRequests", req: false, v: "登録と同時に紐づける作成済みのPRの配列。1件は { url, number, title, state }。url（https://github.com/<owner>/<repo>/pull/<番号>）・number・title は必須、state は open / merged / closed。プロジェクトに登録したリポジトリのPRで、number と URL の番号が一致するものだけが紐づき、合わないものは warnings に理由が出る（チケットは登録される）。親・子・parentWbs 付きのどれにも書ける", def: "なし（state は省略で open）" },
       ];
 
-    return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 15 }}>
+    const necessarySection = (
         <div style={{ padding: "13px 15px", background: "#F0FDF4", border: `1px solid ${GREEN}22`, borderRadius: 11 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 7 }}>
             <ShieldCheck style={{ width: 14, height: 14, color: GREEN, flexShrink: 0 }} />
@@ -961,15 +990,18 @@ export function ApiIntegrationDialog({
             MCPサーバーやSDKの導入は不要です。
           </p>
         </div>
+    );
 
-        {/* 組み込みの流れ。サンプルを写すだけでは動かないので、前後にやることを先に示す */}
+    const flowSection = (
+        // 組み込みの流れ。サンプルを写すだけでは動かないので、前後にやることを先に示す
         <div>
           <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 }}>組み込みの流れ</p>
-          <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+          {/* 2列のときは 2×2 に並べ、左の列の高さを抑える（KAIZEN202612-079） */}
+          <div style={wide ? { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "9px 12px" } : { display: "flex", flexDirection: "column", gap: 7 }}>
             {[
               { n: 1, t: "APIキーを発行する", d: "「APIキー」タブで発行します。発行は最初の1回だけです" },
               { n: 2, t: "キーを自分のシステムに設定する", d: "環境変数に入れます。この画面に毎回入力するのではありません" },
-              { n: 3, t: `自分のデータを ${isBacklog ? "items" : "tickets"} の形に変換する`, d: "下の「送れる項目」を見て、自社データの項目を対応づけます" },
+              { n: 3, t: `自分のデータを ${isBacklog ? "items" : "tickets"} の形に変換する`, d: `${wide ? "「送れる項目」のボタン" : "下の「送れる項目」"}を見て、自社データの項目を対応づけます` },
               { n: 4, t: "POST する", d: isBacklog ? "登録されると id（B-001 形式のバックログ番号）が返ります" : "登録されると wbs（チケット番号）が返ります" },
             ].map(s => (
               <div key={s.n} style={{ display: "flex", gap: 9, alignItems: "flex-start" }}>
@@ -985,10 +1017,12 @@ export function ApiIntegrationDialog({
             ))}
           </div>
         </div>
+    );
 
-        {/* エンドポイント */}
+    const endpointsSection = (
+        // エンドポイント
         <div>
-          <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 }}>エンドポイント</p>
+          {!wide && <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 }}>エンドポイント</p>}
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             {endpoints.map(e => (
               <div key={`${e.m} ${e.path}`} style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 11px", background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.07)", borderRadius: 8 }}>
@@ -1007,8 +1041,10 @@ export function ApiIntegrationDialog({
                 （このスプリントは <code style={{ fontFamily: "var(--font-mono)", color: "#4B4640" }}>{sprintId}</code>）。</>}
           </p>
         </div>
+    );
 
-        {/* キーの置き場所。「画面に入力するのか？」という誤解が起きやすいので明示する */}
+    const keyPlaceSection = (
+        // キーの置き場所。「画面に入力するのか？」という誤解が起きやすいので明示する
         <div>
           <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 }}>APIキーの置き場所</p>
           <p style={{ fontSize: 11.5, color: "#4B4640", lineHeight: 1.85, marginBottom: 8 }}>
@@ -1027,9 +1063,12 @@ export function ApiIntegrationDialog({
             </Btn>
           </div>
         </div>
+    );
 
-        {/* サンプルコード。登録だけでなく、読み取り・ステータス更新・PR紐づけ・PR作成・マージも外部のシステムから使える */}
-        <div>
+    const sampleSection = (
+        // サンプルコード。登録だけでなく、読み取り・ステータス更新・PR紐づけ・PR作成・マージも外部のシステムから使える。
+        // 2列のときは、右の列の残りの高さにコードの枠を伸ばす（コードは枠の中でスクロールする）
+        <div style={wide ? { display: "flex", flexDirection: "column", flex: "1 1 auto", minHeight: 0 } : undefined}>
           <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 }}>サンプルコード</p>
           <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 9 }}>
             {kinds.map(k => (
@@ -1072,8 +1111,9 @@ export function ApiIntegrationDialog({
             </div>
           </div>
 
-          <pre style={{
-            padding: "12px 14px", maxHeight: 300, overflow: "auto",
+          <pre className={wide ? "apidlg-fill" : undefined} data-embed-sample="" style={{
+            padding: "12px 14px", overflow: "auto", margin: 0,
+            ...(wide ? { flex: "1 1 0", minHeight: 0 } : { maxHeight: 300 }),
             background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
             fontSize: 10.5, lineHeight: 1.7, fontFamily: "var(--font-mono)",
             color: "#4B4640", whiteSpace: "pre", wordBreak: "normal",
@@ -1092,14 +1132,16 @@ export function ApiIntegrationDialog({
                   : selectedKey && revealedKey && !keyFits
                     ? `選択中のキー（権限: ${scopeLabel(selectedKey.scope)}）ではこの操作ができません。キーの部分を権限が「${kindInfo.permission}」のキーに差し替えてください`
                     : "キーの部分は自分で差し替えてください")
-                : "このコードにキーは含まれません。上の「APIキーの置き場所」で環境変数に設定してください"}
+                : `このコードにキーは含まれません。${wide ? "左" : "上"}の「APIキーの置き場所」で環境変数に設定してください`}
             </span>
           </div>
         </div>
+    );
 
-        {/* 送れる項目。このプロジェクトの実際の分類名・メンバー名を出すので、そのまま写せる */}
+    const fieldsSection = (
+        // 送れる項目。このプロジェクトの実際の分類名・メンバー名を出すので、そのまま写せる
         <div>
-          <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 3 }}>送れる項目</p>
+          {!wide && <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 3 }}>送れる項目</p>}
           <p style={{ fontSize: 10.5, color: "#9E9690", lineHeight: 1.7, marginBottom: 8 }}>
             {isBacklog ? "items" : "tickets"} 配列の1要素に指定できるキーです。<strong>title 以外はすべて任意</strong>で、
             省略すると「未指定のとき」の値になります。判断材料が無い項目は、空文字を入れずに
@@ -1128,8 +1170,10 @@ export function ApiIntegrationDialog({
             （エラーにはなりません）。表に無いキーは送っても無視されます。
           </p>
         </div>
+    );
 
-        {/* 制限と注意 */}
+    const limitsSection = (
+        // 制限と注意
         <div>
           <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 }}>制限</p>
           <ul style={{ margin: 0, paddingLeft: 17, fontSize: 11.5, color: "#4B4640", lineHeight: 1.9 }}>
@@ -1141,7 +1185,9 @@ export function ApiIntegrationDialog({
             <li>一覧（GET）は1回に {API_LIMITS.listMaxLimit} 件まで（既定 {API_LIMITS.listDefaultLimit} 件）</li>
           </ul>
         </div>
+    );
 
+    const idempotencySection = (
         <div style={{ display: "flex", gap: 7, padding: "11px 13px", background: "#FFFBEB", border: "1px solid rgba(217,119,6,0.18)", borderRadius: 10 }}>
           <AlertTriangle style={{ width: 14, height: 14, color: "#D97706", flexShrink: 0, marginTop: 1 }} />
           <p style={{ fontSize: 11, color: "#6B6458", lineHeight: 1.8 }}>
@@ -1151,13 +1197,42 @@ export function ApiIntegrationDialog({
             登録済みかを確認してから判断してください。
           </p>
         </div>
-      </div>
+    );
+
+    if (!wide) {
+      return (
+        <div style={{ display: "flex", flexDirection: "column", gap: 15 }}>
+          {necessarySection}{flowSection}{endpointsSection}{keyPlaceSection}{sampleSection}{fieldsSection}{limitsSection}{idempotencySection}
+        </div>
+      );
+    }
+
+    // 2列のとき（チケット詳細から開いたとき。KAIZEN202612-079）：左に流れとキーの置き場所、右に「必要なのはAPIキーだけ」とサンプルコード。
+    // 長い一覧（エンドポイント・送れる項目・制限と注意）は、ボタンで開く大きな枠に出し、画面の中でスクロールさせない
+    return (
+      <>
+        <SplitColumns split gap={15} fillRight left={<>
+          {flowSection}{keyPlaceSection}
+          <div data-embed-views="" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <ViewButton onClick={() => setEmbedView("endpoints")}>エンドポイントの一覧</ViewButton>
+            <ViewButton onClick={() => setEmbedView("fields")}>送れる項目</ViewButton>
+            <ViewButton onClick={() => setEmbedView("limits")}>制限と注意</ViewButton>
+          </div>
+        </>} right={<>{necessarySection}{sampleSection}</>} />
+        {embedView === "endpoints" && <ContentViewer title="エンドポイント" zIndexBase={zIndexBase} onClose={() => setEmbedView(null)} label="endpoints">{endpointsSection}</ContentViewer>}
+        {embedView === "fields" && <ContentViewer title="送れる項目" zIndexBase={zIndexBase} onClose={() => setEmbedView(null)} label="fields">{fieldsSection}</ContentViewer>}
+        {embedView === "limits" && (
+          <ContentViewer title="制限と注意" zIndexBase={zIndexBase} onClose={() => setEmbedView(null)} label="limits">
+            <div style={{ display: "flex", flexDirection: "column", gap: 15 }}>{limitsSection}{idempotencySection}</div>
+          </ContentViewer>
+        )}
+      </>
     );
   };
 
   // ── APIキータブ ───────────────────────────────────────────────
-  const renderKeys = () => (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+  const renderKeys = () => {
+    const issueSection = <>
       {!canManage && (
         <div style={{ display: "flex", gap: 9, padding: "11px 14px", background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10 }}>
           <ShieldCheck style={{ width: 15, height: 15, color: "#9E9690", flexShrink: 0, marginTop: 1 }} />
@@ -1252,8 +1327,11 @@ export function ApiIntegrationDialog({
           </div>
         </div>
       )}
+    </>;
 
-      {keys.length === 0 && !formOpen && (
+    const listSection = <>
+      {/* 2列のときは発行の欄が左にあるので、欄を開いていても「まだありません」を出す */}
+      {keys.length === 0 && (!formOpen || wide) && (
         <p style={{ fontSize: 12, color: "#9E9690", textAlign: "center", padding: "20px 0" }}>
           このプロジェクトにはまだAPIキーがありません
         </p>
@@ -1319,7 +1397,9 @@ export function ApiIntegrationDialog({
           </div>
         );
       })}
+    </>;
 
+    const handlingSection = (
       <div style={{ borderTop: "1px solid rgba(26,23,20,0.07)", paddingTop: 13 }}>
         <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 6 }}>⚠ キーの取り扱い</p>
         <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11, color: "#9E9690", lineHeight: 1.9 }}>
@@ -1329,8 +1409,18 @@ export function ApiIntegrationDialog({
           <li>1本のキーにつき1分あたり60リクエストまでです</li>
         </ul>
       </div>
-    </div>
-  );
+    );
+
+    if (!wide) {
+      return (
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {issueSection}{listSection}{handlingSection}
+        </div>
+      );
+    }
+    // 2列のとき（チケット詳細から開いたとき。KAIZEN202612-079）：左に発行と取り扱いの注意、右にキーの一覧
+    return <SplitColumns split gap={14} left={<>{issueSection}{handlingSection}</>} right={listSection} />;
+  };
 
   // ── 描画 ──────────────────────────────────────────────────────
   const showImplement = !!implementTicket && tab === "implement" && !issuedKey;
@@ -1341,11 +1431,11 @@ export function ApiIntegrationDialog({
     <>
       <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
 
-      {/* 「AIで実装」タブの間は、一覧から開く「AIで実装」のモーダル（AiImplementDialog）と同じ幅・高さの上限にし、左右2列で出す。
-          ほかのタブは今までの幅のまま（KAIZEN202612-079） */}
-      <div style={{
-        position: "fixed", top: showImplement ? modalTopVh(3) : modalTopVh(5), left: "50%", transform: "translateX(-50%)",
-        width: showImplement ? "min(96vw, 1040px)" : "min(94vw, 640px)", maxHeight: showImplement ? modalVh(94) : modalVh(90),
+      {/* チケット詳細から開いたときは、どのタブも一覧から開く「AIで実装」のモーダル（AiImplementDialog）と同じ幅・高さの上限にし、左右2列で出す。
+          タブを切り替えても枠の幅は変わらない（KAIZEN202612-079）。スプリント・バックログ・高度検索から開いたときは今までの幅のまま */}
+      <div data-api-dialog="" style={{
+        position: "fixed", top: wide ? modalTopVh(3) : modalTopVh(5), left: "50%", transform: "translateX(-50%)",
+        width: wide ? "min(96vw, 1040px)" : "min(94vw, 640px)", maxHeight: wide ? modalVh(94) : modalVh(90),
         background: "#FAFAF8", zIndex: zIndexBase + 1, borderRadius: 16,
         boxShadow: "0 24px 80px rgba(0,0,0,0.22)",
         display: "flex", flexDirection: "column", overflow: "hidden",
@@ -1429,6 +1519,8 @@ export function ApiIntegrationDialog({
                 memberNames={memberNames}
                 categoryNames={categoryNames}
                 candidatesLoading={loading}
+                split={wide}
+                zIndexBase={zIndexBase}
               />
             </div>
           )}
@@ -1442,6 +1534,8 @@ export function ApiIntegrationDialog({
                 branches={fixBranches}
                 keysRevision={keysRevision}
                 onKeyIssued={handleImplementKeyIssued}
+                split={wide}
+                zIndexBase={zIndexBase}
               />
             </div>
           )}
