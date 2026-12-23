@@ -61,6 +61,14 @@ const PURPLE = "#7C3AED";
 const QUICK_KEY_NAME = "AIで実装用";
 const QUICK_KEY_DAYS = 90;
 
+/**
+ * 2列のときの「実装するチケット」の一覧の最低の高さ（KAIZEN202612-083）。
+ * 1行 34px（上下の余白 8px ＋ 文字）×2行 ＋ 行の区切りの線 1px ＋ 枠の上下の線 2px。
+ * BULK_TITLE_HEIGHT は、見出し（文字 11px の行の高さ 16px ＋ 下の余白 7px）
+ */
+const BULK_LIST_MIN_HEIGHT = 34 * 2 + 1 + 2;
+const BULK_TITLE_HEIGHT = 16 + 7;
+
 /** 幅の狭い画面では、2列をやめて1列に並べ、本文全体をスクロールする（KAIZEN202612-065） */
 const SPLIT_CSS = `@media (max-width: 760px) {
   .aiimpl-split { flex-direction: column !important; overflow-y: auto; }
@@ -530,11 +538,13 @@ export function AiImplementPanel({
   const intro = split ? null : introText(!!flow && !flow.hotfix);
   const ticketList = <>
         {/* 実装するチケット（複数選んだときだけ）。この順に実装させる */}
-        {/* 2列のときは、枠の高さ（shared/AiDialogFrame。どのタブも同じ）に入りきらない分だけ一覧を縮め、一覧の中でスクロールさせる（左の列はスクロールさせない） */}
+        {/* 2列のときは、枠の高さ（shared/AiDialogFrame。どのタブも同じ）に入りきらない分だけ一覧を縮め、一覧の中でスクロールさせる。
+            縮めるのは2行分（BULK_LIST_MIN_HEIGHT）まで。包む div の最低の高さも見出し＋2行分にして、一覧が下の「反映するリポジトリ」に重ならないようにする。
+            それでも左の列に入りきらないときは、左の列がスクロールする（KAIZEN202612-083） */}
         {bulk && (
-          <div style={split ? { display: "flex", flexDirection: "column", flex: "0 1 auto", minHeight: 0 } : undefined}>
+          <div style={split ? { display: "flex", flexDirection: "column", flex: "0 1 auto", minHeight: BULK_LIST_MIN_HEIGHT + BULK_TITLE_HEIGHT } : undefined}>
             <p style={sectionTitle}>実装するチケット（上から順に）</p>
-            <div data-aiimpl-tickets="" style={{ border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, background: "#FFFFFF", maxHeight: split ? 100 : 180, overflowY: "auto", ...(split ? { flex: "0 1 auto", minHeight: 52 } : {}) }}>
+            <div data-aiimpl-tickets="" style={{ border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, background: "#FFFFFF", maxHeight: split ? 100 : 180, overflowY: "auto", ...(split ? { flex: "0 1 auto", minHeight: BULK_LIST_MIN_HEIGHT } : {}) }}>
               {bulk.map((t, i) => (
                 <div key={t.wbs} style={{ display: "flex", alignItems: "center", gap: 9, padding: "8px 14px", borderTop: i === 0 ? "none" : "1px solid rgba(26,23,20,0.06)", minWidth: 0 }}>
                   <span style={{ fontSize: 10.5, color: "#B0A9A4", width: 16, flexShrink: 0, textAlign: "right" }}>{i + 1}</span>
