@@ -41,7 +41,7 @@ import {
 } from "@/app/lib/apiKeys";
 import {
   IMPLEMENT_STEPS, EMPTY_SELECTION, toggleStep, lockedReason, statusPlan, buildImplementPrompt,
-  bulkStatusPlan, buildBulkImplementPrompt, FINAL_STATUSES, finalStatusLockedReason, setFinalStatus, setNotProd,
+  bulkStatusPlan, buildBulkImplementPrompt, FINAL_STATUSES, finalStatusLockedReason, setFinalStatus, setNotProd, deployOf,
   type ImplementSelection, type ImplementStep, type BulkImplementTicket, type FinalStatus,
 } from "@/app/lib/apiImplementPrompt";
 import { AiSqlOption, AiSqlOptionCompact, aiSqlHeightKey, useAiSql } from "@/app/components/branches/AiSqlOption";
@@ -164,6 +164,8 @@ export function AiImplementPanel({
     projectId, repo, enabled: selection.merge && !branchTarget.loading,
     base: flow?.target ?? defaultBranch,
   });
+  // マージ先の環境のデプロイの仕方（KAIZEN202612-082）。ブランチを読み込めなかったときは null（手順書に「読み込めなかった」と書く）
+  const deploy = selection.merge ? deployOf(branchTarget.flow, flow?.target ?? defaultBranch ?? "") : null;
 
   const [issuing, setIssuing] = useState(false);
   const issuingRef = useRef(false);
@@ -304,15 +306,15 @@ export function AiImplementPanel({
   // ── 手順書 ────────────────────────────────────────────────────
   const prompt = useMemo(() => bulk
     ? buildBulkImplementPrompt({
-      baseUrl, projectName, tickets: bulk, selection, repo, defaultBranch, flow, sql: aiSql.sql,
+      baseUrl, projectName, tickets: bulk, selection, repo, defaultBranch, flow, sql: aiSql.sql, deploy,
       plainKey: revealedKey ?? undefined,
     })
     : buildImplementPrompt({
       baseUrl, projectName, wbs: ticket?.wbs ?? "", title: ticket?.title ?? "",
-      target, selection, repo, defaultBranch, flow, sql: aiSql.sql,
+      target, selection, repo, defaultBranch, flow, sql: aiSql.sql, deploy,
       plainKey: revealedKey ?? undefined,
-      // flow は描画のたびに作り直されるので、中身で比べる
-    }), [bulk, baseUrl, projectName, ticket?.wbs, ticket?.title, target, selection, repo, defaultBranch, JSON.stringify(flow), JSON.stringify(aiSql.sql), revealedKey]);
+      // flow・deploy は描画のたびに作り直されるので、中身で比べる
+    }), [bulk, baseUrl, projectName, ticket?.wbs, ticket?.title, target, selection, repo, defaultBranch, JSON.stringify(flow), JSON.stringify(aiSql.sql), JSON.stringify(deploy), revealedKey]);
 
   const keyEmbedded = !!revealedKey && !keyProblem;
   /**

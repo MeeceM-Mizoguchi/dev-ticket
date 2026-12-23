@@ -52,7 +52,7 @@ import {
   markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
   saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, vercelProdOf, walkEntries, type BaseMerge, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowRows, type FlowTopo,
 } from "../_lib/githubFlow.js";
-import { autoSetPlaces, decidedByUser, guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, placesBase, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
+import { actionsWorkflowOf, autoSetPlaces, decidedByUser, guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, placesBase, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
 import * as server from "../_lib/serverDeploy.js";
 import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, relayOf, relayReady, relayTemplateOf, releaseEnvDb, saveRelayStep, saveTarget, sqlReady, sqlUrlOf, type DbTarget, type EnvDb, type Place as DbPlace } from "../_lib/vercelDb.js";
 import { relayCheck, relayNameOf, relayRun } from "../_lib/sqlRelay.js";
@@ -5670,6 +5670,7 @@ async function prodBranchOf(
  * vercel.dbs … 環境ごとに選んだ DB の接続先（名前と進み具合だけ。値は入れない）。null なら DB の準備がまだ
  * vercel  … Vercel 連携（ENHA2-063）。結びつけていなければ null。state が ok 以外なら、画面に「つなぎ直してください」を出す
  * places  … 環境ごとの場所（KAIZEN202612-050）。未設定の環境は null。places そのものが null なら DB の準備がまだ（今までどおりに出す）
+ * deploys … 環境ごとのメモと、GitHub Actions から自動でセットした環境のワークフロー名（KAIZEN202612-082）。places と同じく、DB の準備がまだなら null
  * prod.pending … 本番のブランチを変えたあとで、まだ公開されていない（公開しているのは prod.live）
  * prod.branch が null … デプロイの記録からは分からない。判定には既定ブランチを使い（releaseBranch）、
  *                       画面は prod.help から直し方か理由を出す
@@ -5704,6 +5705,12 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
     envSettings: topo.ready ? topo.settings : null,
     vercel: vercel && { state: vercel.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel, dbs },
     places: places && Object.fromEntries(topo.parents.map(b => [b, placeOf(places, vercel, b).place])),
+    // 「AIで実装」「AIで手直し」の手順書のデプロイの手順に使う（KAIZEN202612-082）。
+    // memo … インフラのメモ（デプロイの手順）／workflow … GitHub Actions から自動でセットした環境のワークフロー名
+    deploys: places && Object.fromEntries(topo.parents.map(b => {
+      const p = placeOf(places, vercel, b);
+      return [b, { memo: p.memo, workflow: actionsWorkflowOf(p) }];
+    })),
     // 本番のブランチに入ったあと、反映を確かめてからクローズにするか（層B）
     layerB: ctx.deployCheckMode === "gate",
     ...flow.view, stopped: flow.stopped, partial: flow.partial,

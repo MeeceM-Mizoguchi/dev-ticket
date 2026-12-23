@@ -23,7 +23,7 @@ import {
   isActiveKey, maskedKey, scopeLabel, canReadTickets, canUpdateStatus,
   type ApiKeyRow,
 } from "@/app/lib/apiKeys";
-import { buildFixPrompt } from "@/app/lib/apiImplementPrompt";
+import { buildFixPrompt, deployOf } from "@/app/lib/apiImplementPrompt";
 import { fetchFlowState, reachesProd, type FlowState } from "@/app/lib/githubFlow";
 import { submitOnModEnter } from "@/app/lib/submitKey";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
@@ -284,6 +284,8 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
     repo: branch?.repo ?? "", branch: branch?.name ?? "", target,
     isProd: !!flow && !!target && reachesProd(flow, target), prodBranch: flow?.releaseBranch ?? target,
     targetIsBase, merge, request, plainKey: revealedKey ?? undefined,
+    // マージ先の環境のデプロイの仕方（KAIZEN202612-082）。ブランチの状態を読めなかったときは null
+    deploy: merge ? deployOf(flow, target) : null,
   }), [baseUrl, projectName, ticket.wbs, ticket.title, ticket.parentId, branch?.repo, branch?.name, target, flow, targetIsBase, merge, request, revealedKey]);
   const keyEmbedded = !!revealedKey && !keyProblem;
 

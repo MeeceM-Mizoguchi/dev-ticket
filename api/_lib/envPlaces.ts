@@ -163,6 +163,16 @@ export function workflowBranches(yaml: string): string[] | null {
   return listed ? out : null;
 }
 
+/**
+ * GitHub Actions のワークフローから自動でセットした環境なら、そのファイル名（KAIZEN202612-082）。
+ * 「AIで実装」の手順書で、マージで自動デプロイが始まる環境かを決めるのに使う。
+ * 根拠の文は guessPlaces の basis（「GitHub Actions の〈名前〉から自動でセットしました」）。人が選んだ環境は null
+ */
+export function actionsWorkflowOf(p: EnvPlace): string | null {
+  if (p.by !== "auto" || !p.place) return null;
+  return /^GitHub Actions の (.+) から自動でセットしました$/.exec(p.reason ?? "")?.[1] ?? null;
+}
+
 /** 直下にあると、載せる先の手がかりになるファイル */
 const FILES: [Place, RegExp][] = [
   ["vercel", /^vercel\.json$/i],
