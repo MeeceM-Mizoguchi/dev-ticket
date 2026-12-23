@@ -1257,7 +1257,29 @@ export function RichEditor({
         return;
       }
 
+      // 種類の分かるメンション（$ のバックログ・Wiki・議事録、% のファイル）は、下の WBS 形式の推測より先に振り分ける。
+      // 推測を先にすると、バックログの ID（backlog:B-027）の「B-027」をチケット番号と取り違え、
+      // 無いチケットへ移って詳細が閉じる（KAIZEN202612-081）
+      const typedMatch = rawId.match(/^(backlog|wiki|minute):([\s\S]*)$/);
+      const isFile = mentionEl.classList.contains("file-mention") || rawId.startsWith("file:");
+      if (typedMatch || isFile) {
+        const id = (isFile
+          ? (rawId.startsWith("file:") ? rawId.slice("file:".length) : rawId)
+          : typedMatch![2]) || innerText.replace(/^[#$%]/, "").trim();
+        const open = isFile ? onFileClick
+          : typedMatch![1] === "backlog" ? onBacklogClick
+          : typedMatch![1] === "wiki" ? onWikiClick
+          : onMinuteClick;
+        if (open && id) {
+          e.preventDefault();
+          e.stopPropagation();
+          open(id);
+        }
+        return;
+      }
+
       // 1. テキストまたは data-id 内から WBS形式 (例: BRU-048, TT-001) を最優先で抽出
+      //    ここに来るのは # のチケットのメンションと、種類の付いていない古い形の data-id だけ
       //    #BRU-048 や $BRU-048 など、先頭記号やクラス名に関わらず確実にチケットとしてヒットさせる
       const wbsInText = innerText.match(/([A-Za-z0-9]+-\d+)/);
       const wbsInId = rawId.match(/([A-Za-z0-9]+-\d+)/);

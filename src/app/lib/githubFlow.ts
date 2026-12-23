@@ -85,6 +85,11 @@ export interface FlowState {
   } | null;
   /** 環境（親のブランチ）ごとに動いている場所。未設定は null。places そのものが null なら DB の準備がまだ（KAIZEN202612-050） */
   places?: Record<string, Place | null> | null;
+  /**
+   * 環境（親のブランチ）ごとのインフラのメモと、GitHub Actions から自動でセットした環境のワークフロー名（KAIZEN202612-082）。
+   * 「AIで実装」「AIで手直し」の手順書のデプロイの手順に使う。DB の準備がまだなら null。古いサーバーの応答には無い
+   */
+  deploys?: Record<string, { memo: string; workflow: string | null }> | null;
   layerB: boolean;
   /** キーはチケットの id */
   tickets: Record<string, FlowTicketState>;
