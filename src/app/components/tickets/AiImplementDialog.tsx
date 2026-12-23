@@ -24,7 +24,7 @@
 // 依存関係と手順書の中身は src/app/lib/apiImplementPrompt.ts が持つ。
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Sparkles, Copy, AlertTriangle, Loader2, ChevronRight, ChevronDown, Terminal, KeyRound, Lock, FileText } from "lucide-react";
+import { Sparkles, Copy, AlertTriangle, Loader2, ChevronRight, ChevronDown, Terminal, KeyRound, Lock } from "lucide-react";
 import { isSupabaseEnabled, supabase } from "@/lib/supabase";
 import { copyText as copyToClipboard, copyTextWhenReady } from "@/lib/clipboard";
 import { escStack } from "@/app/lib/escStack";
@@ -50,7 +50,9 @@ import { FlowFinalNote, FlowMergeNote, FlowTargetField, useFlowTarget } from "@/
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
 import { CopyPromptButton } from "@/app/components/shared/CopyPromptButton";
 import { HelpPopover } from "@/app/components/shared/HelpPopover";
-import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP, modalVh, useModalPortalTarget } from "@/app/components/shared/ModalLayer";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP, useModalPortalTarget } from "@/app/components/shared/ModalLayer";
+import { AiDialogFrame, AiDialogFooter } from "@/app/components/shared/AiDialogFrame";
+import { PromptFill } from "@/app/components/tickets/ApiDialogSplit";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -526,10 +528,11 @@ export function AiImplementPanel({
   const intro = split ? null : introText(!!flow && !flow.hotfix);
   const ticketList = <>
         {/* 実装するチケット（複数選んだときだけ）。この順に実装させる */}
+        {/* 2列のときは、枠の高さ（shared/AiDialogFrame。どのタブも同じ）に入りきらない分だけ一覧を縮め、一覧の中でスクロールさせる（左の列はスクロールさせない） */}
         {bulk && (
-          <div>
+          <div style={split ? { display: "flex", flexDirection: "column", flex: "0 1 auto", minHeight: 0 } : undefined}>
             <p style={sectionTitle}>実装するチケット（上から順に）</p>
-            <div style={{ border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, background: "#FFFFFF", maxHeight: split ? 100 : 180, overflowY: "auto" }}>
+            <div data-aiimpl-tickets="" style={{ border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, background: "#FFFFFF", maxHeight: split ? 100 : 180, overflowY: "auto", ...(split ? { flex: "0 1 auto", minHeight: 52 } : {}) }}>
               {bulk.map((t, i) => (
                 <div key={t.wbs} style={{ display: "flex", alignItems: "center", gap: 9, padding: "8px 14px", borderTop: i === 0 ? "none" : "1px solid rgba(26,23,20,0.06)", minWidth: 0 }}>
                   <span style={{ fontSize: 10.5, color: "#B0A9A4", width: 16, flexShrink: 0, textAlign: "right" }}>{i + 1}</span>
@@ -829,16 +832,8 @@ export function AiImplementPanel({
       </>;
   const promptText = revealedKey ? prompt.split(revealedKey).join(`${maskedKey(selectedKey?.keyPrefix ?? "")}（コピー時は実際のキーが入ります）`) : prompt;
   const promptSection = split ? (
-        // 2列のときはボタンにし、押すと大きな枠で中身を出す（右の列の高さを一定にする。KAIZEN202612-065）
-        <div data-aiimpl-prompt="">
-          <button type="button" onClick={() => setPromptOpen(true)}
-            style={{
-              display: "inline-flex", alignItems: "center", gap: 6, padding: "7px 14px", fontSize: 12, fontWeight: 700,
-              color: GREEN, background: "#FFFFFF", border: `1px solid ${GREEN}55`, borderRadius: 9, cursor: "pointer",
-            }}>
-            <FileText style={{ width: 13, height: 13 }} />手順の中身を見る
-          </button>
-        </div>
+        // 2列のときは、右の列の残りの高さいっぱいに中身を出す。「大きく表示」で大きな枠でも見られる（KAIZEN202612-065。枠の高さはどのタブでも同じ）
+        <PromptFill title="手順の中身" text={promptText} onExpand={() => setPromptOpen(true)} />
       ) : <>
         <div>
           <button type="button" onClick={() => setPromptOpen(v => !v)}
@@ -961,16 +956,9 @@ export function AiImplementPanel({
             </div>
           </div>
         </div>
-        <div data-aiimpl-footer="" style={{ padding: "12px 24px", borderTop: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10, flexWrap: "wrap", flexShrink: 0 }}>
-          {(reserveError || blockedReason) && (
-            <p data-copy-blocked="" role="status" style={{ flex: "1 1 240px", minWidth: 0, fontSize: 11, lineHeight: 1.6, color: reserveError || keyProblem ? "#DC2626" : "#9E9690" }}>{reserveError ?? blockedReason}</p>
-          )}
-          <button type="button" onClick={split.onClose}
-            style={{ padding: "9px 16px", fontSize: 12.5, fontWeight: 700, color: "#6B6458", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 9, cursor: "pointer" }}>
-            閉じる
-          </button>
+        <AiDialogFooter note={reserveError ?? blockedReason} noteError={!!(reserveError || keyProblem)} onClose={split.onClose}>
           {copyButton}
-        </div>
+        </AiDialogFooter>
         {mergeConfirmDialog}
         {promptViewer}
       </>
@@ -1005,41 +993,16 @@ export function AiImplementDialog({
   const zIndexBase = panel.zIndexBase ?? 310;
   useEffect(() => { escStack.push(onClose); return () => escStack.pop(onClose); }, [onClose]);
 
+  // 枠は「API連携」（ApiIntegrationDialog）と共通。どちらから開いても同じ位置・同じ大きさになる
   return (
-    <>
-      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
-
-      <div style={{
-        position: "fixed", top: MODAL_CENTER_TOP, left: "50%", transform: "translate(-50%,-50%)",
-        // 高さは中身（左の列）に合わせる。左の列はチェックを付け外ししても高さが変わらず、右の列は高さに数えないので、
-        // 付け外しで枠の下端とフッターのボタンは動かない。下に空きも残さない（KAIZEN202612-065）
-        width: "min(96vw, 1040px)", maxHeight: modalVh(94),
-        background: "#FAFAF8", zIndex: zIndexBase + 1, borderRadius: 16,
-        boxShadow: "0 24px 80px rgba(0,0,0,0.22)",
-        display: "flex", flexDirection: "column", overflow: "hidden",
-      }}>
-        {/* ヘッダー */}
-        <div style={{ padding: "18px 24px 14px", borderBottom: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-            <div style={{ width: 32, height: 32, borderRadius: 9, background: "#F5F3FF", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-              <Sparkles style={{ width: 16, height: 16, color: PURPLE }} />
-            </div>
-            <div style={{ minWidth: 0 }}>
-              <p style={{ fontSize: 14, fontWeight: 800, color: "#1A1714", letterSpacing: "-0.01em" }}>AIで実装</p>
-              <p style={{ fontSize: 11, color: "#9E9690", marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {panel.tickets && panel.tickets.length > 0
-                  ? `選択中のチケット ${panel.tickets.length} 件`
-                  : `${panel.ticket?.wbs ?? ""} ／ ${panel.ticket?.title ?? ""}`}
-              </p>
-            </div>
-          </div>
-          <button type="button" onClick={onClose}
-            style={{ width: 28, height: 28, borderRadius: 8, border: "1px solid rgba(26,23,20,0.10)", background: "#FFFFFF", cursor: "pointer", color: "#9E9690", flexShrink: 0, fontSize: 15, lineHeight: 1 }}>×</button>
-        </div>
-
-        {/* 本文（左右2列）とフッター（閉じる・手順をコピー）は、本体が出す（KAIZEN202612-065） */}
-        <AiImplementPanel {...panel} zIndexBase={zIndexBase} split={{ onClose }} />
-      </div>
-    </>
+    <AiDialogFrame zIndexBase={zIndexBase} onClose={onClose}
+      icon={<Sparkles style={{ width: 16, height: 16, color: PURPLE }} />}
+      title="AIで実装"
+      subtitle={panel.tickets && panel.tickets.length > 0
+        ? `選択中のチケット ${panel.tickets.length} 件`
+        : `${panel.ticket?.wbs ?? ""} ／ ${panel.ticket?.title ?? ""}`}>
+      {/* 本文（左右2列）とフッター（閉じる・手順をコピー）は、本体が出す（KAIZEN202612-065） */}
+      <AiImplementPanel {...panel} zIndexBase={zIndexBase} split={{ onClose }} />
+    </AiDialogFrame>
   );
 }

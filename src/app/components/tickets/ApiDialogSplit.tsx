@@ -1,49 +1,70 @@
-// チケット詳細の「API連携」（ApiIntegrationDialog）の、「AIで実装」以外のタブを左右2列で出すための部品（KAIZEN202612-079）。
-// 「AIで実装」のタブ（AiImplementPanel の split）と同じく、横長の枠に左右2列で並べ、画面の中でスクロールしない高さに収める。
-// 長い中身（手順の中身・送れる項目の表など）は、ボタンで開く大きな枠（ContentViewer）に出す。
+// 「API連携」（ApiIntegrationDialog）の、「AIで実装」以外のタブを左右2列で出すための部品（KAIZEN202612-079）。
+// 「AIで実装」のタブ（AiImplementPanel の split）と同じく、共通の枠（shared/AiDialogFrame）の高さいっぱいに左右2列で並べる。
+// 枠の高さはどのタブでも同じなので、右の列の「手順の中身」（PromptFill）を残りの高さいっぱいに広げ、下に空きを作らない。
+// 長い一覧（送れる項目の表など）は、ボタンで開く大きな枠（ContentViewer）に出す。
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { FileText } from "lucide-react";
+import { FileText, Maximize2 } from "lucide-react";
 import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP, useModalPortalTarget } from "@/app/components/shared/ModalLayer";
 
 const GREEN = "#059669";
 
-/** 幅の狭い画面では、2列をやめて1列に並べる（「AIで実装」の SPLIT_CSS と同じ境目） */
+/** 幅の狭い画面では、2列をやめて1列に並べ、全体をスクロールさせる（「AIで実装」の SPLIT_CSS と同じ境目） */
 const SPLIT_CSS = `@media (max-width: 760px) {
   .apidlg-split { flex-direction: column !important; }
-  .apidlg-split > .apidlg-col { flex: none !important; padding: 0 !important; }
-  .apidlg-split > .apidlg-right { border-left: none !important; border-top: 1px solid rgba(26,23,20,0.07); padding-top: 16px !important; margin-top: 16px; }
-  .apidlg-right-inner { position: static !important; padding-left: 0 !important; }
-  .apidlg-fill { flex: none !important; max-height: 300px; }
+  .apidlg-split > .apidlg-col { flex: none !important; overflow: visible !important; }
+  .apidlg-split > .apidlg-right { border-left: none !important; border-top: 1px solid rgba(26,23,20,0.07); }
+  .apidlg-right-inner { position: static !important; }
+  .apidlg-fill { flex: none !important; height: 300px; }
 }`;
 
 /**
- * 左右2列に並べる。split が false のときは、今までどおり1列（left → right の順）に並べる。
- * fillRight を付けると、右の列は本文の高さに数えない（高さは左の列で決まり、右の列は残りに収める。中の長いものは自分でスクロールさせる）。
+ * 左右2列に並べ、枠の残りの高さいっぱいに広げる（「AIで実装」の左右2列と同じ余白・同じ境目の線）。
+ * 右の列は高さに数えず、列の高さいっぱいに置く。中の「手順の中身」（PromptFill）やサンプルコード（apidlg-fill）が残りの高さを使う。
+ * どちらの列も、中身が入りきらないときだけ、その列の中でスクロールする
  */
-export function SplitColumns({ split, left, right, gap = 16, fillRight = false }: {
-  split: boolean;
+export function SplitColumns({ left, right, gap = 16 }: {
   left: ReactNode;
   right: ReactNode;
   gap?: number;
-  fillRight?: boolean;
 }) {
-  if (!split) {
-    return <div style={{ display: "flex", flexDirection: "column", gap }}>{left}{right}</div>;
-  }
   const column = { display: "flex", flexDirection: "column", gap } as const;
   return (
     <>
       <style>{SPLIT_CSS}</style>
-      <div className="apidlg-split" data-apidlg-split="" style={{ display: "flex", alignItems: "stretch" }}>
-        <div className="apidlg-col" data-apidlg-left="" style={{ ...column, flex: "1.15 1 0", minWidth: 0, paddingRight: 22 }}>{left}</div>
-        <div className="apidlg-col apidlg-right" style={{ flex: "1 1 0", minWidth: 0, paddingLeft: 22, borderLeft: "1px solid rgba(26,23,20,0.07)", position: fillRight ? "relative" : undefined }}>
-          {fillRight
-            ? <div className="apidlg-right-inner" data-apidlg-right="" style={{ ...column, position: "absolute", inset: 0, paddingLeft: 22 }}>{right}</div>
-            : <div data-apidlg-right="" style={column}>{right}</div>}
+      <div className="apidlg-split" data-apidlg-split="" style={{ display: "flex", flex: "1 1 auto", minHeight: 0, overflowY: "auto" }}>
+        <div className="apidlg-col" data-apidlg-left="" style={{ ...column, flex: "1.15 1 0", minWidth: 0, overflowY: "auto", padding: "16px 22px 16px 24px" }}>{left}</div>
+        <div className="apidlg-col apidlg-right" style={{ flex: "1 1 0", minWidth: 0, position: "relative", borderLeft: "1px solid rgba(26,23,20,0.07)" }}>
+          <div className="apidlg-right-inner" data-apidlg-right="" style={{ ...column, position: "absolute", inset: 0, overflowY: "auto", padding: "16px 24px 16px 22px" }}>{right}</div>
         </div>
       </div>
     </>
+  );
+}
+
+/**
+ * 手順・プロンプトの中身を、右の列の残りの高さいっぱいに出す。中身は枠の中でスクロールする。
+ * 「大きく表示」で、大きな枠（PromptViewer）でも見られる
+ */
+export function PromptFill({ title, text, onExpand }: { title: string; text: string; onExpand: () => void }) {
+  return (
+    <div data-prompt-fill="" style={{ display: "flex", flexDirection: "column", flex: "1 1 0", minHeight: 120 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
+        <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", display: "flex", alignItems: "center", gap: 5 }}>
+          <FileText style={{ width: 12, height: 12, color: GREEN }} />{title}
+        </p>
+        <button type="button" onClick={onExpand}
+          style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11, fontWeight: 700, color: GREEN }}>
+          <Maximize2 style={{ width: 11, height: 11 }} />大きく表示
+        </button>
+      </div>
+      <pre className="apidlg-fill" style={{
+        flex: "1 1 0", minHeight: 0, margin: 0, padding: "11px 13px", overflow: "auto",
+        background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
+        fontSize: 10.5, lineHeight: 1.65, fontFamily: "var(--font-mono)",
+        color: "#4B4640", whiteSpace: "pre-wrap", wordBreak: "break-word",
+      }}>{text}</pre>
+    </div>
   );
 }
 
