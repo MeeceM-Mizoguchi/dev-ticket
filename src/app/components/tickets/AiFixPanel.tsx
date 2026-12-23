@@ -12,7 +12,7 @@
 // main にマージ済み・マージ中か、GitHub にあるかは、fetchFlowState（baseMerge・live）で確かめる。
 // 手順書の中身は src/app/lib/apiImplementPrompt.ts の buildFixPrompt が持つ。
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Copy, Loader2, ChevronRight, ChevronDown, Terminal, KeyRound, AlertTriangle } from "lucide-react";
+import { Loader2, Terminal, KeyRound, AlertTriangle } from "lucide-react";
 import { isSupabaseEnabled, supabase } from "@/lib/supabase";
 import { copyText as copyToClipboard } from "@/lib/clipboard";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
@@ -23,10 +23,13 @@ import {
   isActiveKey, maskedKey, scopeLabel, canReadTickets, canUpdateStatus,
   type ApiKeyRow,
 } from "@/app/lib/apiKeys";
-import { buildFixPrompt } from "@/app/lib/apiImplementPrompt";
+import { buildFixPrompt, deployOf } from "@/app/lib/apiImplementPrompt";
 import { fetchFlowState, reachesProd, type FlowState } from "@/app/lib/githubFlow";
 import { submitOnModEnter } from "@/app/lib/submitKey";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
+import { CopyPromptButton } from "@/app/components/shared/CopyPromptButton";
+import { SplitColumns, PromptFill, PromptViewer } from "@/app/components/tickets/ApiDialogSplit";
+import { AiDialogFooter } from "@/app/components/shared/AiDialogFrame";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -146,8 +149,12 @@ function branchBlock(b: FixBranch, flow: FlowState | null, target: string): stri
   return null;
 }
 
-export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevision = 0, onKeyIssued }: {
+export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevision = 0, onKeyIssued, onClose, zIndexBase = 310 }: {
   ticket: { wbs: string; title: string; parentId?: string | null };
+  /** フッターの「閉じる」 */
+  onClose: () => void;
+  /** 「大きく表示」の枠を重ねる高さ */
+  zIndexBase?: number;
   projectId: string;
   projectName: string;
   /** 元のブランチ（useFixBranches の結果。1本以上） */
@@ -277,6 +284,8 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
     repo: branch?.repo ?? "", branch: branch?.name ?? "", target,
     isProd: !!flow && !!target && reachesProd(flow, target), prodBranch: flow?.releaseBranch ?? target,
     targetIsBase, merge, request, plainKey: revealedKey ?? undefined,
+    // マージ先の環境のデプロイの仕方（KAIZEN202612-082）。ブランチの状態を読めなかったときは null
+    deploy: merge ? deployOf(flow, target) : null,
   }), [baseUrl, projectName, ticket.wbs, ticket.title, ticket.parentId, branch?.repo, branch?.name, target, flow, targetIsBase, merge, request, revealedKey]);
   const keyEmbedded = !!revealedKey && !keyProblem;
 
@@ -289,6 +298,8 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
             : keyProblem ? keyProblem
               : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
                 : null;
+  /** 押せない理由が読み込みの待ち（ブランチの状態・キー）か。ボタンにぐるぐるを出す（KAIZEN202612-080） */
+  const copyWaiting = !blocked && (flowLoading || (!!target && (keysLoading || revealing)));
 
   const [promptOpen, setPromptOpen] = useState(false);
   const [manualCopyText, setManualCopyText] = useState<string | null>(null);
@@ -327,8 +338,11 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
     </button>
   );
 
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 17 }}>
+  const promptText = revealedKey ? prompt.split(revealedKey).join(`${maskedKey(selectedKey?.keyPrefix ?? "")}（コピー時は実際のキーが入ります）`) : prompt;
+
+  // 左に説明・ブランチ・直してほしい内容、右にマージ・キー・貼り付け先・手順の中身、フッターに手順書をコピー（KAIZEN202612-079。枠は shared/AiDialogFrame）
+  return (<>
+    <SplitColumns gap={16} left={<>
       <p style={{ fontSize: 12.5, color: "#4B4640", lineHeight: 1.8 }}>
         実装済みのチケットを、<strong>元のブランチのまま</strong>AIに直させる手順をコピーします。
         直してほしい内容を書いてコピーし、AIに貼り付けてください。AIは新しいブランチを作らずに元のブランチへ直しを積み、
@@ -391,14 +405,14 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
           onChange={e => setRequest(e.target.value)}
           onKeyDown={submitOnModEnter(() => void handleCopy(), { enabled: !blockedReason })}
           placeholder={"例：UATで、一覧の並び順が登録の新しい順になっていなかった。新しい順に直してほしい。\n（空のままでもコピーできます。そのときはチケットの最新のコメントを読んで直します）"}
-          rows={5}
+          rows={4}
           style={{
             width: "100%", padding: "10px 12px", fontSize: 12.5, lineHeight: 1.7, color: "#1A1714",
             background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.14)", borderRadius: 9, resize: "vertical", fontFamily: "inherit",
           }}
         />
       </div>
-
+    </>} right={<>
       {/* マージ */}
       <label style={{ display: "flex", alignItems: "flex-start", gap: 9, cursor: "pointer", userSelect: "none" }}>
         <input type="checkbox" checked={merge} onChange={e => setMerge(e.target.checked)}
@@ -471,21 +485,8 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
         </p>
       </div>
 
-      <div>
-        <button type="button" onClick={() => setPromptOpen(v => !v)}
-          style={{ display: "flex", alignItems: "center", gap: 5, background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, fontWeight: 600, color: GREEN }}>
-          {promptOpen ? <ChevronDown style={{ width: 13, height: 13 }} /> : <ChevronRight style={{ width: 13, height: 13 }} />}
-          手順の中身を表示
-        </button>
-        {promptOpen && (
-          <pre style={{
-            marginTop: 8, padding: "12px 14px", maxHeight: 280, overflow: "auto",
-            background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
-            fontSize: 10.5, lineHeight: 1.65, fontFamily: "var(--font-mono)",
-            color: "#4B4640", whiteSpace: "pre-wrap", wordBreak: "break-word",
-          }}>{revealedKey ? prompt.split(revealedKey).join(`${maskedKey(selectedKey?.keyPrefix ?? "")}（コピー時は実際のキーが入ります）`) : prompt}</pre>
-        )}
-      </div>
+      <PromptFill title="手順の中身" text={promptText} onExpand={() => setPromptOpen(true)} />
+      {promptOpen && <PromptViewer title="手順の中身" text={promptText} zIndexBase={zIndexBase} onClose={() => setPromptOpen(false)} />}
 
       {manualCopyText && (
         <div>
@@ -503,25 +504,17 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
           />
         </div>
       )}
-
-      {/* 手順をコピーするボタン（いちばん下） */}
-      <div>
-        <button type="button" onClick={() => void handleCopy()} disabled={!!blockedReason}
-          style={{
-            display: "inline-flex", alignItems: "center", gap: 6, padding: "10px 18px",
-            fontSize: 12.5, fontWeight: 700, color: "#FFFFFF", background: GREEN, border: "none", borderRadius: 9,
-            cursor: blockedReason ? "not-allowed" : "pointer", opacity: blockedReason ? 0.45 : 1, whiteSpace: "nowrap",
-          }}>
-          <Copy style={{ width: 13, height: 13 }} />
-          {keyEmbedded ? "手順書をコピー（APIキー入り）" : "手順書をコピー"}
-        </button>
-        {blockedReason && !blocked && !revealError && !keyProblem && (
-          <p style={{ fontSize: 11, color: "#9E9690", marginTop: 7, lineHeight: 1.7, display: "flex", alignItems: "center", gap: 6 }}>
+    </>} />
+    {/* 手順書をコピーするボタン（フッターの右下。ほかのAIのタブと同じ） */}
+    <AiDialogFooter onClose={onClose}
+      note={blockedReason && !blocked && !revealError && !keyProblem
+        ? <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
             {(flowLoading || keysLoading || revealing) && <Loader2 className="animate-spin" style={{ width: 12, height: 12, color: PURPLE }} />}
             {blockedReason}
-          </p>
-        )}
-      </div>
-    </div>
-  );
+          </span>
+        : null}>
+      <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason} waiting={copyWaiting}
+        label={keyEmbedded ? "手順書をコピー（APIキー入り）" : "手順書をコピー"} />
+    </AiDialogFooter>
+  </>);
 }

@@ -22,7 +22,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   KeyRound, Plus, Copy, Trash2, AlertTriangle, Sparkles, Loader2,
-  ChevronRight, ChevronDown, ShieldCheck, Ban, Terminal, Globe, GitBranch,
+  ShieldCheck, Ban, Terminal, Globe, GitBranch,
 } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { copyText as copyToClipboard } from "@/lib/clipboard";
@@ -45,7 +45,11 @@ import { AiImplementPanel } from "@/app/components/tickets/AiImplementDialog";
 import { AiFixPanel, useFixBranches } from "@/app/components/tickets/AiFixPanel";
 import { MD_STATUS_LABELS, MD_PRIORITY_LABELS } from "@/app/lib/mdTickets/parse";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
-import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP, modalVh, modalTopVh } from "@/app/components/shared/ModalLayer";
+import { CopyPromptButton } from "@/app/components/shared/CopyPromptButton";
+import { MODAL_LAYER_POSITION, modalLayerAttrs, MODAL_CENTER_TOP } from "@/app/components/shared/ModalLayer";
+import { AiDialogFrame, AiDialogFooter } from "@/app/components/shared/AiDialogFrame";
+import { CustomSelect } from "@/app/components/shared/CustomSelect";
+import { SplitColumns, ViewButton, ContentViewer, PromptViewer, PromptFill } from "@/app/components/tickets/ApiDialogSplit";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -94,8 +98,12 @@ const UPDATE_KEY_DAYS = 90;
  * AI はチケットを読み取り（GET /api/v1/ticket）、頼まれた項目だけを POST /api/v1/ticket-update で直す。
  * キーの読み込み・復号・その場での発行は「AIで実装」（AiImplementPanel）と同じ作り。
  */
-function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssued, memberNames, categoryNames, candidatesLoading }: {
+function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssued, memberNames, categoryNames, candidatesLoading, onClose, zIndexBase = 310 }: {
   ticket: { wbs: string; title: string; parentId?: string | null };
+  /** フッターの「閉じる」 */
+  onClose: () => void;
+  /** 「大きく表示」の枠を重ねる高さ */
+  zIndexBase?: number;
   projectId: string;
   projectName: string;
   keysRevision: number;
@@ -230,8 +238,11 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
     </button>
   );
 
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 17 }}>
+  const promptText = revealedKey ? prompt.split(revealedKey).join(`${maskedKey(selectedKey?.keyPrefix ?? "")}（コピー時は実際のキーが入ります）`) : prompt;
+
+  // 左に説明・AIでできること・貼り付け先、右に使用するキー・手順の中身、フッターに手順をコピー（KAIZEN202612-079。枠は shared/AiDialogFrame）
+  return (<>
+    <SplitColumns gap={16} left={<>
       <p style={{ fontSize: 12.5, color: "#4B4640", lineHeight: 1.8 }}>
         手順をコピーしてAIに貼り、<strong>そのあとに直したい内容を書き足してください</strong>
         （例：「期限日を11/25にして、優先度を高に」「本文の受入条件に〜を足して」）。
@@ -254,6 +265,17 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
         </p>
       </div>
 
+      <div style={{ padding: "12px 14px", background: "#F0FDF4", border: `1px solid ${GREEN}22`, borderRadius: 10 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
+          <Terminal style={{ width: 14, height: 14, color: GREEN, flexShrink: 0 }} />
+          <p style={{ fontSize: 12, fontWeight: 800, color: "#1A1714" }}>貼り付け先：コマンドを実行できるAI</p>
+        </div>
+        <p style={{ fontSize: 11.5, color: "#4B4640", lineHeight: 1.85 }}>
+          <strong>Claude Code</strong>・<strong>Cursor</strong>・<strong>Gemini CLI</strong> などに貼り付けてください。
+          ブラウザ版のAI（Claude.ai・ChatGPT など）は外部へ通信できないため動きません。
+        </p>
+      </div>
+    </>} right={<>
       <div>
         <p style={sectionTitle}>使用するAPIキー（権限「すべて」のキーだけ使えます）</p>
         {loading ? (
@@ -275,19 +297,11 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
           </div>
         ) : (
           <div>
-            <select
+            <CustomSelect
               value={selectedKeyId}
-              onChange={e => setSelectedKeyId(e.target.value)}
-              style={{
-                width: "100%", padding: "10px 12px", fontSize: 12.5, color: "#1A1714",
-                background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.14)", borderRadius: 9, cursor: "pointer",
-              }}>
-              {keys.map(k => (
-                <option key={k.id} value={k.id}>
-                  {maskedKey(k.keyPrefix)}（{k.name}） ／ 権限: {scopeLabel(k.scope)}
-                </option>
-              ))}
-            </select>
+              onChange={setSelectedKeyId}
+              options={keys.map(k => ({ value: k.id, label: `${maskedKey(k.keyPrefix)}（${k.name}） ／ 権限: ${scopeLabel(k.scope)}` }))}
+            />
             <p style={{ fontSize: 10.5, marginTop: 6, lineHeight: 1.7, color: revealError ? "#DC2626" : keyEmbedded ? GREEN : "#B0A9A4", display: "flex", alignItems: "flex-start", gap: 5 }}>
               {revealing
                 ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます</>
@@ -299,47 +313,8 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
         )}
       </div>
 
-      <div>
-        <button type="button" onClick={() => void handleCopy()} disabled={!!blockedReason}
-          style={{
-            display: "inline-flex", alignItems: "center", gap: 6, padding: "10px 18px",
-            fontSize: 12.5, fontWeight: 700, color: "#FFFFFF", background: GREEN, border: "none", borderRadius: 9,
-            cursor: blockedReason ? "not-allowed" : "pointer", opacity: blockedReason ? 0.45 : 1, whiteSpace: "nowrap",
-          }}>
-          <Copy style={{ width: 13, height: 13 }} />
-          {keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"}
-        </button>
-        {blockedReason && !revealError && (
-          <p style={{ fontSize: 11, color: "#9E9690", marginTop: 7, lineHeight: 1.7 }}>{!isChild && candidatesLoading ? <InlineLoading label={blockedReason} size={11} /> : blockedReason}</p>
-        )}
-      </div>
-
-      <div style={{ padding: "12px 14px", background: "#F0FDF4", border: `1px solid ${GREEN}22`, borderRadius: 10 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
-          <Terminal style={{ width: 14, height: 14, color: GREEN, flexShrink: 0 }} />
-          <p style={{ fontSize: 12, fontWeight: 800, color: "#1A1714" }}>貼り付け先：コマンドを実行できるAI</p>
-        </div>
-        <p style={{ fontSize: 11.5, color: "#4B4640", lineHeight: 1.85 }}>
-          <strong>Claude Code</strong>・<strong>Cursor</strong>・<strong>Gemini CLI</strong> などに貼り付けてください。
-          ブラウザ版のAI（Claude.ai・ChatGPT など）は外部へ通信できないため動きません。
-        </p>
-      </div>
-
-      <div>
-        <button type="button" onClick={() => setPromptOpen(v => !v)}
-          style={{ display: "flex", alignItems: "center", gap: 5, background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, fontWeight: 600, color: GREEN }}>
-          {promptOpen ? <ChevronDown style={{ width: 13, height: 13 }} /> : <ChevronRight style={{ width: 13, height: 13 }} />}
-          手順の中身を表示
-        </button>
-        {promptOpen && (
-          <pre style={{
-            marginTop: 8, padding: "12px 14px", maxHeight: 280, overflow: "auto",
-            background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
-            fontSize: 10.5, lineHeight: 1.65, fontFamily: "var(--font-mono)",
-            color: "#4B4640", whiteSpace: "pre-wrap", wordBreak: "break-word",
-          }}>{revealedKey ? prompt.split(revealedKey).join(`${maskedKey(selectedKey?.keyPrefix ?? "")}（コピー時は実際のキーが入ります）`) : prompt}</pre>
-        )}
-      </div>
+      <PromptFill title="手順の中身" text={promptText} onExpand={() => setPromptOpen(true)} />
+      {promptOpen && <PromptViewer title="手順の中身" text={promptText} zIndexBase={zIndexBase} onClose={() => setPromptOpen(false)} />}
 
       {manualCopyText && (
         <div>
@@ -357,8 +332,15 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
           />
         </div>
       )}
-    </div>
-  );
+    </>} />
+    {/* キー・担当者や分類の候補の読み込み中は、ボタンにぐるぐるを出す（KAIZEN202612-080）。ボタンはフッターの右下（ほかのAIのタブと同じ） */}
+    <AiDialogFooter onClose={onClose}
+      note={blockedReason && !revealError ? (!isChild && candidatesLoading ? <InlineLoading label={blockedReason} size={11} /> : blockedReason) : null}>
+      <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason}
+        waiting={loading || revealing || (!isChild && candidatesLoading)}
+        label={keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"} />
+    </AiDialogFooter>
+  </>);
 }
 
 export function ApiIntegrationDialog({
@@ -393,6 +375,8 @@ export function ApiIntegrationDialog({
   const { toast } = useToast();
 
   const canManage = userRole === "admin" || userRole === "owner";
+  // どこから開いても（チケット詳細・スプリント・バックログ・高度検索）、どのタブも共通の枠（shared/AiDialogFrame）で、
+  // 「AIで実装」と同じ横長・同じ高さ・左右2列に出す（KAIZEN202612-079 をスプリント・バックログにも広げる）
 
   // 「AIで手直し」の元のブランチ（KAIZEN202612-077）。記録が無いチケットではタブを出さない
   const fixBranches = useFixBranches(implementTicket ? projectId : undefined, implementTicket?.id, implementTicket?.parentId);
@@ -425,6 +409,8 @@ export function ApiIntegrationDialog({
   const [sampleKind, setSampleKind] = useState<SampleKind>("create");
   /** バックログ画面から開いたときのサンプルの種類 */
   const [backlogSampleKind, setBacklogSampleKind] = useState<BacklogSampleKind>("backlog-create");
+  /** 2列のときの「組み込み」タブで、大きな枠で開いている一覧（KAIZEN202612-079） */
+  const [embedView, setEmbedView] = useState<null | "endpoints" | "fields" | "limits">(null);
   /** 「AIで実装」タブにキーの一覧を読み直させる（この画面で発行・失効したとき） */
   const [keysRevision, setKeysRevision] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -584,6 +570,9 @@ export function ApiIntegrationDialog({
       parentTicket: parentWbs ? { wbs: parentWbs, title: parentTitle } : undefined,
       prLinkWaived,
     }), [isBacklog, backlogFolderId, backlogFolderName, baseUrl, projectName, sprintId, sprintName, memberNames, categoryNames, today, parentWbs, parentTitle]);
+
+  /** 「AIから使う」「AIで子チケット登録」でコピーするプロンプト（選んだキーを埋め込む） */
+  const usagePrompt = buildPrompt(revealedKey ?? undefined, promptPrLinkWaived);
 
   // ── 発行 ──────────────────────────────────────────────────────
   const handleIssue = async () => {
@@ -749,25 +738,27 @@ export function ApiIntegrationDialog({
       );
     }
 
-    const selected = activeKeys.find(k => k.id === selectedKeyId) ?? activeKeys[0];
-    const prompt = buildPrompt(revealedKey ?? undefined, promptPrLinkWaived);
     const keyEmbedded = !!revealedKey;
+    const selected = activeKeys.find(k => k.id === selectedKeyId) ?? activeKeys[0];
+    // 画面に出す中身ではキーを伏せる（コピーするときは実際のキーが入る。「AIで実装」と同じ）
+    const promptText = revealedKey ? usagePrompt.split(revealedKey).join(`${maskedKey(selected?.keyPrefix ?? "")}（コピー時は実際のキーが入ります）`) : usagePrompt;
 
+    // 左に説明・貼り付け先・使用するキー・PR不要、右にプロンプトの中身。コピーのボタンはフッターの右下（ほかのAIのタブと同じ）
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <SplitColumns gap={16} left={<>
         <p style={{ fontSize: 12.5, color: "#4B4640", lineHeight: 1.8 }}>
           {isBacklog
-            ? <>下のプロンプトをAIに渡すと、{backlogFolderName
+            ? <>プロンプトをAIに渡すと、{backlogFolderName
               ? <>バックログの <strong>「{backlogFolderName}」フォルダ</strong> に</>
               : <><strong>バックログ</strong> に</>}直接項目を登録できます（親子の項目もまとめて登録できます）。</>
             : parentTicket
-              ? <>下のプロンプトをAIに渡すと、<strong>{parentTicket.wbs}</strong> の子チケットとして直接登録できます。
+              ? <>プロンプトをAIに渡すと、<strong>{parentTicket.wbs}</strong> の子チケットとして直接登録できます。
                 親チケットをAIに別に伝える必要はありません。</>
-              : <>下のプロンプトをAIに渡すと、<strong>{sprintName}</strong> に直接チケットを登録できます。</>}
+              : <>プロンプトをAIに渡すと、<strong>{sprintName}</strong> に直接チケットを登録できます。</>}
           MDファイルの書き出しと取り込みは不要です。
         </p>
 
-        {/* 貼り付け先を誤ると必ず失敗するため、コピーボタンより前に置く。
+        {/* 貼り付け先を誤ると必ず失敗するため、キーとコピーより前に置く。
             ブラウザで動くAIはサンドボックスの外へ通信できず、プロンプトだけでは動かない。 */}
         <div style={{ padding: "13px 15px", background: "#F0FDF4", border: `1px solid ${GREEN}22`, borderRadius: 11 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
@@ -777,7 +768,7 @@ export function ApiIntegrationDialog({
           <p style={{ fontSize: 11.5, color: "#4B4640", lineHeight: 1.85 }}>
             <strong>Claude Code</strong>（デスクトップアプリの「Code」タブ / ターミナル）、
             <strong>Cursor</strong>、<strong>Gemini CLI</strong> などに、
-            上のキー入りプロンプトを貼るだけで登録されます。設定は要りません。
+            キー入りのプロンプトを貼るだけで登録されます。設定は要りません。
           </p>
 
           <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px solid ${GREEN}1A`, display: "flex", gap: 6 }}>
@@ -793,20 +784,19 @@ export function ApiIntegrationDialog({
         </div>
 
         <div>
-          <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 6 }}>使用するキー</p>
-          <select
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 6 }}>
+            <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458" }}>使用するキー</p>
+            {/* キーの発行・失効は「APIキー」タブで行う */}
+            <button type="button" onClick={() => setTab("keys")}
+              style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11, fontWeight: 700, color: GREEN }}>
+              キーを管理する →
+            </button>
+          </div>
+          <CustomSelect
             value={selected?.id ?? ""}
-            onChange={e => setSelectedKeyId(e.target.value)}
-            style={{
-              width: "100%", padding: "10px 12px", fontSize: 12.5, color: "#1A1714",
-              background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.14)", borderRadius: 9, cursor: "pointer",
-            }}>
-            {activeKeys.map(k => (
-              <option key={k.id} value={k.id}>
-                {maskedKey(k.keyPrefix)}（{k.name}） ／ 最終利用 {formatRelative(k.lastUsedAt)}
-              </option>
-            ))}
-          </select>
+            onChange={setSelectedKeyId}
+            options={activeKeys.map(k => ({ value: k.id, label: `${maskedKey(k.keyPrefix)}（${k.name}） ／ 最終利用 ${formatRelative(k.lastUsedAt)}` }))}
+          />
           {/* 選ばれたキーの平文をサーバーで復号し、そのままプロンプトへ埋め込む。
               利用者がキーを控えて貼り直す必要はない。 */}
           <p style={{ fontSize: 10.5, marginTop: 6, lineHeight: 1.7, color: revealError ? "#DC2626" : keyEmbedded ? GREEN : "#B0A9A4", display: "flex", alignItems: "center", gap: 5 }}>
@@ -817,7 +807,7 @@ export function ApiIntegrationDialog({
                   ? "⚠ このキーは以前の方式で発行されているため、プロンプトへ埋め込めません。「APIキー」タブで新しく発行し直してください。"
                   : `⚠ ${revealError.message}`)
                 : keyEmbedded
-                  ? "✅ 選択中のキーを埋め込んだ状態でコピーされます。AIに貼るだけで使えます。"
+                  ? "✅ 選択中のキーを埋め込んだ状態でコピーされます（文章の先頭の「## APIキー」）。キーを別にコピーして貼る必要はありません。"
                   : "キーを読み込めませんでした。"}
           </p>
         </div>
@@ -834,48 +824,10 @@ export function ApiIntegrationDialog({
             </span>
           </span>
         </label>}
-
-        <div>
-          {/* 復号中に押されるとキー無しのプロンプトがコピーされるため、終わるまで押させない */}
-          <Btn onClick={() => void copy(prompt, "プロンプト")} disabled={revealing}>
-            <Sparkles style={{ width: 13, height: 13 }} />
-            {keyEmbedded ? "プロンプトをコピー（APIキー入り）" : "プロンプトをコピー"}{revealing && <BtnSpinner inFlex />}
-          </Btn>
-          {/* 「キーも一緒にコピーされている」ことが分からず、キーを別途コピーして貼る手間が
-              生まれていたため、何がコピーされたのかをボタンの直下で明示する。 */}
-          {keyEmbedded && (
-            <p style={{ fontSize: 11, color: "#4B4640", marginTop: 8, lineHeight: 1.8 }}>
-              コピーした文章の先頭に <strong>「## APIキー」</strong> の項目があり、
-              そこに <code style={{ fontFamily: "var(--font-mono)", color: "#6B6458" }}>{maskedKey(selected?.keyPrefix ?? "")}</code> の平文が入っています。
-              <strong style={{ color: GREEN }}>APIキーを別にコピーして貼る必要はありません。</strong>
-            </p>
-          )}
-        </div>
-
-        <div>
-          <button type="button" onClick={() => setPromptOpen(v => !v)}
-            style={{ display: "flex", alignItems: "center", gap: 5, background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, fontWeight: 600, color: GREEN }}>
-            {promptOpen ? <ChevronDown style={{ width: 13, height: 13 }} /> : <ChevronRight style={{ width: 13, height: 13 }} />}
-            プロンプトの中身を表示
-          </button>
-          {promptOpen && (
-            <pre style={{
-              marginTop: 8, padding: "12px 14px", maxHeight: 260, overflow: "auto",
-              background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
-              fontSize: 10.5, lineHeight: 1.65, fontFamily: "var(--font-mono)",
-              color: "#4B4640", whiteSpace: "pre-wrap", wordBreak: "break-word",
-            }}>{prompt}</pre>
-          )}
-        </div>
-
-        <div style={{ borderTop: "1px solid rgba(26,23,20,0.07)", paddingTop: 13, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-          <span style={{ fontSize: 11.5, color: "#9E9690" }}>キーの発行・失効はこちら</span>
-          <button type="button" onClick={() => setTab("keys")}
-            style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, fontWeight: 700, color: GREEN }}>
-            キーを管理する →
-          </button>
-        </div>
-      </div>
+      </>} right={<>
+        <PromptFill title="プロンプトの中身" text={promptText} onExpand={() => setPromptOpen(true)} />
+        {promptOpen && <PromptViewer title="プロンプトの中身" text={promptText} zIndexBase={zIndexBase} onClose={() => setPromptOpen(false)} />}
+      </>} />
     );
   };
 
@@ -952,8 +904,7 @@ export function ApiIntegrationDialog({
         { k: "pullRequests", req: false, v: "登録と同時に紐づける作成済みのPRの配列。1件は { url, number, title, state }。url（https://github.com/<owner>/<repo>/pull/<番号>）・number・title は必須、state は open / merged / closed。プロジェクトに登録したリポジトリのPRで、number と URL の番号が一致するものだけが紐づき、合わないものは warnings に理由が出る（チケットは登録される）。親・子・parentWbs 付きのどれにも書ける", def: "なし（state は省略で open）" },
       ];
 
-    return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 15 }}>
+    const necessarySection = (
         <div style={{ padding: "13px 15px", background: "#F0FDF4", border: `1px solid ${GREEN}22`, borderRadius: 11 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 7 }}>
             <ShieldCheck style={{ width: 14, height: 14, color: GREEN, flexShrink: 0 }} />
@@ -965,15 +916,18 @@ export function ApiIntegrationDialog({
             MCPサーバーやSDKの導入は不要です。
           </p>
         </div>
+    );
 
-        {/* 組み込みの流れ。サンプルを写すだけでは動かないので、前後にやることを先に示す */}
+    const flowSection = (
+        // 組み込みの流れ。サンプルを写すだけでは動かないので、前後にやることを先に示す
         <div>
           <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 }}>組み込みの流れ</p>
-          <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+          {/* 2×2 に並べ、左の列の高さを抑える（KAIZEN202612-079） */}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "9px 12px" }}>
             {[
               { n: 1, t: "APIキーを発行する", d: "「APIキー」タブで発行します。発行は最初の1回だけです" },
               { n: 2, t: "キーを自分のシステムに設定する", d: "環境変数に入れます。この画面に毎回入力するのではありません" },
-              { n: 3, t: `自分のデータを ${isBacklog ? "items" : "tickets"} の形に変換する`, d: "下の「送れる項目」を見て、自社データの項目を対応づけます" },
+              { n: 3, t: `自分のデータを ${isBacklog ? "items" : "tickets"} の形に変換する`, d: "「送れる項目」のボタンを見て、自社データの項目を対応づけます" },
               { n: 4, t: "POST する", d: isBacklog ? "登録されると id（B-001 形式のバックログ番号）が返ります" : "登録されると wbs（チケット番号）が返ります" },
             ].map(s => (
               <div key={s.n} style={{ display: "flex", gap: 9, alignItems: "flex-start" }}>
@@ -989,10 +943,11 @@ export function ApiIntegrationDialog({
             ))}
           </div>
         </div>
+    );
 
-        {/* エンドポイント */}
+    const endpointsSection = (
+        // エンドポイント
         <div>
-          <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 }}>エンドポイント</p>
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             {endpoints.map(e => (
               <div key={`${e.m} ${e.path}`} style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 11px", background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.07)", borderRadius: 8 }}>
@@ -1011,10 +966,19 @@ export function ApiIntegrationDialog({
                 （このスプリントは <code style={{ fontFamily: "var(--font-mono)", color: "#4B4640" }}>{sprintId}</code>）。</>}
           </p>
         </div>
+    );
 
-        {/* キーの置き場所。「画面に入力するのか？」という誤解が起きやすいので明示する */}
+    const keyPlaceSection = (
+        // キーの置き場所。「画面に入力するのか？」という誤解が起きやすいので明示する
         <div>
-          <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 }}>APIキーの置き場所</p>
+          {/* 見出しの行の右にコピーを置き、左の列をスクロールしない高さに収める */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 7 }}>
+            <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458" }}>APIキーの置き場所</p>
+            <button type="button" onClick={() => void copy(buildKeySetupSnippet(revealedKey ?? "dvt_live_ここにAPIキー"), "設定例")}
+              style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11, fontWeight: 700, color: GREEN }}>
+              <Copy style={{ width: 11, height: 11 }} />設定例をコピー
+            </button>
+          </div>
           <p style={{ fontSize: 11.5, color: "#4B4640", lineHeight: 1.85, marginBottom: 8 }}>
             キーはこの画面で発行して、<strong>自分のシステム側の環境変数に設定します</strong>。
             Dev Ticket の画面に毎回入力するものではありません。
@@ -1025,15 +989,13 @@ export function ApiIntegrationDialog({
             background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
             fontSize: 10.5, lineHeight: 1.7, fontFamily: "var(--font-mono)", color: "#4B4640", whiteSpace: "pre",
           }}>{buildKeySetupSnippet(revealedKey ?? "dvt_live_ここにAPIキー")}</pre>
-          <div style={{ marginTop: 7 }}>
-            <Btn onClick={() => void copy(buildKeySetupSnippet(revealedKey ?? "dvt_live_ここにAPIキー"), "設定例")} tone="ghost">
-              <Copy style={{ width: 13, height: 13 }} />設定例をコピー
-            </Btn>
-          </div>
         </div>
+    );
 
-        {/* サンプルコード。登録だけでなく、読み取り・ステータス更新・PR紐づけ・PR作成・マージも外部のシステムから使える */}
-        <div>
+    const sampleSection = (
+        // サンプルコード。登録だけでなく、読み取り・ステータス更新・PR紐づけ・PR作成・マージも外部のシステムから使える。
+        // 右の列の残りの高さにコードの枠を伸ばす（コードは枠の中でスクロールする）
+        <div style={{ display: "flex", flexDirection: "column", flex: "1 1 auto", minHeight: 160 }}>
           <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 }}>サンプルコード</p>
           <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 9 }}>
             {kinds.map(k => (
@@ -1076,8 +1038,8 @@ export function ApiIntegrationDialog({
             </div>
           </div>
 
-          <pre style={{
-            padding: "12px 14px", maxHeight: 300, overflow: "auto",
+          <pre className="apidlg-fill" data-embed-sample="" style={{
+            padding: "12px 14px", overflow: "auto", margin: 0, flex: "1 1 0", minHeight: 0,
             background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 9,
             fontSize: 10.5, lineHeight: 1.7, fontFamily: "var(--font-mono)",
             color: "#4B4640", whiteSpace: "pre", wordBreak: "normal",
@@ -1096,14 +1058,15 @@ export function ApiIntegrationDialog({
                   : selectedKey && revealedKey && !keyFits
                     ? `選択中のキー（権限: ${scopeLabel(selectedKey.scope)}）ではこの操作ができません。キーの部分を権限が「${kindInfo.permission}」のキーに差し替えてください`
                     : "キーの部分は自分で差し替えてください")
-                : "このコードにキーは含まれません。上の「APIキーの置き場所」で環境変数に設定してください"}
+                : "このコードにキーは含まれません。左の「APIキーの置き場所」で環境変数に設定してください"}
             </span>
           </div>
         </div>
+    );
 
-        {/* 送れる項目。このプロジェクトの実際の分類名・メンバー名を出すので、そのまま写せる */}
+    const fieldsSection = (
+        // 送れる項目。このプロジェクトの実際の分類名・メンバー名を出すので、そのまま写せる
         <div>
-          <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 3 }}>送れる項目</p>
           <p style={{ fontSize: 10.5, color: "#9E9690", lineHeight: 1.7, marginBottom: 8 }}>
             {isBacklog ? "items" : "tickets"} 配列の1要素に指定できるキーです。<strong>title 以外はすべて任意</strong>で、
             省略すると「未指定のとき」の値になります。判断材料が無い項目は、空文字を入れずに
@@ -1132,8 +1095,10 @@ export function ApiIntegrationDialog({
             （エラーにはなりません）。表に無いキーは送っても無視されます。
           </p>
         </div>
+    );
 
-        {/* 制限と注意 */}
+    const limitsSection = (
+        // 制限と注意
         <div>
           <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 }}>制限</p>
           <ul style={{ margin: 0, paddingLeft: 17, fontSize: 11.5, color: "#4B4640", lineHeight: 1.9 }}>
@@ -1145,7 +1110,9 @@ export function ApiIntegrationDialog({
             <li>一覧（GET）は1回に {API_LIMITS.listMaxLimit} 件まで（既定 {API_LIMITS.listDefaultLimit} 件）</li>
           </ul>
         </div>
+    );
 
+    const idempotencySection = (
         <div style={{ display: "flex", gap: 7, padding: "11px 13px", background: "#FFFBEB", border: "1px solid rgba(217,119,6,0.18)", borderRadius: 10 }}>
           <AlertTriangle style={{ width: 14, height: 14, color: "#D97706", flexShrink: 0, marginTop: 1 }} />
           <p style={{ fontSize: 11, color: "#6B6458", lineHeight: 1.8 }}>
@@ -1155,13 +1122,34 @@ export function ApiIntegrationDialog({
             登録済みかを確認してから判断してください。
           </p>
         </div>
-      </div>
+    );
+
+    // 左に流れとキーの置き場所、右に「必要なのはAPIキーだけ」とサンプルコード（KAIZEN202612-079）。
+    // 長い一覧（エンドポイント・送れる項目・制限と注意）は、ボタンで開く大きな枠に出し、画面の中でスクロールさせない
+    return (
+      <>
+        <SplitColumns gap={15} left={<>
+          {flowSection}{keyPlaceSection}
+          <div data-embed-views="" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <ViewButton onClick={() => setEmbedView("endpoints")}>エンドポイントの一覧</ViewButton>
+            <ViewButton onClick={() => setEmbedView("fields")}>送れる項目</ViewButton>
+            <ViewButton onClick={() => setEmbedView("limits")}>制限と注意</ViewButton>
+          </div>
+        </>} right={<>{necessarySection}{sampleSection}</>} />
+        {embedView === "endpoints" && <ContentViewer title="エンドポイント" zIndexBase={zIndexBase} onClose={() => setEmbedView(null)} label="endpoints">{endpointsSection}</ContentViewer>}
+        {embedView === "fields" && <ContentViewer title="送れる項目" zIndexBase={zIndexBase} onClose={() => setEmbedView(null)} label="fields">{fieldsSection}</ContentViewer>}
+        {embedView === "limits" && (
+          <ContentViewer title="制限と注意" zIndexBase={zIndexBase} onClose={() => setEmbedView(null)} label="limits">
+            <div style={{ display: "flex", flexDirection: "column", gap: 15 }}>{limitsSection}{idempotencySection}</div>
+          </ContentViewer>
+        )}
+      </>
     );
   };
 
   // ── APIキータブ ───────────────────────────────────────────────
-  const renderKeys = () => (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+  const renderKeys = () => {
+    const issueSection = <>
       {!canManage && (
         <div style={{ display: "flex", gap: 9, padding: "11px 14px", background: "#F7F6F4", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10 }}>
           <ShieldCheck style={{ width: 15, height: 15, color: "#9E9690", flexShrink: 0, marginTop: 1 }} />
@@ -1171,19 +1159,20 @@ export function ApiIntegrationDialog({
         </div>
       )}
 
-      {canManage && !formOpen && (
-        <div><Btn onClick={() => { setFormOpen(true); setFormError(null); }}><Plus style={{ width: 13, height: 13 }} />新規発行</Btn></div>
-      )}
-
-      {canManage && formOpen && (
-        <div style={{ padding: "15px 16px", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.10)", borderRadius: 12, display: "flex", flexDirection: "column", gap: 13 }}>
+      {/* 発行の入力欄は、管理者にははじめから開いて出す（ボタンを押す手間を省き、左の列の下に空きを作らない）。
+          formOpen は「AIから使う」の「APIキーを発行する」から来たときの印で、用途名の欄に入力の位置を置く */}
+      {canManage && (
+        <div style={{ padding: "14px 16px", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.10)", borderRadius: 12, display: "flex", flexDirection: "column", gap: 12 }}>
+          <p style={{ fontSize: 12.5, fontWeight: 800, color: "#1A1714", display: "flex", alignItems: "center", gap: 6 }}>
+            <Plus style={{ width: 13, height: 13, color: GREEN }} />新しいキーを発行する
+          </p>
           <div>
             <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 5 }}>このキーの用途名</label>
             <input
               value={formName}
               onChange={e => setFormName(e.target.value)}
               placeholder="例: Claude Code用"
-              autoFocus
+              autoFocus={formOpen}
               style={{ width: "100%", padding: "9px 11px", fontSize: 12.5, border: "1px solid rgba(26,23,20,0.14)", borderRadius: 8, color: "#1A1714" }}
             />
             <p style={{ fontSize: 10.5, color: "#B0A9A4", marginTop: 5 }}>
@@ -1215,17 +1204,11 @@ export function ApiIntegrationDialog({
 
           <div>
             <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 6 }}>権限</label>
-            <select
+            <CustomSelect
               value={formScope}
-              onChange={e => setFormScope(e.target.value as ApiKeyScope)}
-              style={{
-                width: "100%", padding: "9px 11px", fontSize: 12.5, color: "#1A1714",
-                background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.14)", borderRadius: 8, cursor: "pointer",
-              }}>
-              {API_KEY_SCOPES.map(s => (
-                <option key={s.value} value={s.value}>{s.label} — {s.description}</option>
-              ))}
-            </select>
+              onChange={v => setFormScope(v as ApiKeyScope)}
+              options={API_KEY_SCOPES.map(sc => ({ value: sc.value, label: `${sc.label} — ${sc.description}` }))}
+            />
             <p style={{ fontSize: 10.5, color: formScope === "full" ? "#D97706" : "#B0A9A4", marginTop: 5, lineHeight: 1.7 }}>
               {formScope === "full"
                 ? "AIにチケットを読み取らせて実装し、ステータスも進めさせる場合や、既存チケットを修正させる場合に選びます。このキーが漏れると、チケットの中身を読まれ、書き換えられます。"
@@ -1235,20 +1218,15 @@ export function ApiIntegrationDialog({
             </p>
           </div>
 
-          <div>
-            <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 4 }}>対象プロジェクト</p>
-            <p style={{ fontSize: 12, color: "#1A1714" }}>{projectName}</p>
-            <p style={{ fontSize: 10.5, color: "#B0A9A4", marginTop: 4, lineHeight: 1.7 }}>
-              このキーで操作できるのはこのプロジェクトだけです。他のプロジェクトには一切アクセスできません。
-            </p>
-          </div>
+          <p style={{ fontSize: 10.5, color: "#B0A9A4", lineHeight: 1.7 }}>
+            対象プロジェクト：<strong style={{ color: "#1A1714" }}>{projectName}</strong>。このキーで操作できるのはこのプロジェクトだけです。他のプロジェクトには一切アクセスできません。
+          </p>
 
           {formError && (
             <p style={{ fontSize: 11.5, color: "#DC2626", lineHeight: 1.7 }}>{formError}</p>
           )}
 
           <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-            <Btn tone="ghost" onClick={() => { setFormOpen(false); setFormError(null); }}>キャンセル</Btn>
             <Btn onClick={() => void handleIssue()} disabled={issuing || !formName.trim()}>
               <KeyRound style={{ width: 13, height: 13 }} />
               発行する{issuing && <BtnSpinner inFlex />}
@@ -1256,8 +1234,11 @@ export function ApiIntegrationDialog({
           </div>
         </div>
       )}
+    </>;
 
-      {keys.length === 0 && !formOpen && (
+    const listSection = <>
+      {/* 発行の欄は左にあるので、欄を開いていても「まだありません」を出す */}
+      {keys.length === 0 && (
         <p style={{ fontSize: 12, color: "#9E9690", textAlign: "center", padding: "20px 0" }}>
           このプロジェクトにはまだAPIキーがありません
         </p>
@@ -1323,7 +1304,9 @@ export function ApiIntegrationDialog({
           </div>
         );
       })}
+    </>;
 
+    const handlingSection = (
       <div style={{ borderTop: "1px solid rgba(26,23,20,0.07)", paddingTop: 13 }}>
         <p style={{ fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 6 }}>⚠ キーの取り扱い</p>
         <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11, color: "#9E9690", lineHeight: 1.9 }}>
@@ -1333,47 +1316,32 @@ export function ApiIntegrationDialog({
           <li>1本のキーにつき1分あたり60リクエストまでです</li>
         </ul>
       </div>
-    </div>
-  );
+    );
+
+    // 左に発行の入力欄、右にキーの一覧と取り扱いの注意（KAIZEN202612-079。発行の欄をはじめから開くので、注意は右の列に置く）
+    return <SplitColumns gap={14} left={issueSection} right={<>{listSection}{handlingSection}</>} />;
+  };
 
   // ── 描画 ──────────────────────────────────────────────────────
   const showImplement = !!implementTicket && tab === "implement" && !issuedKey;
   const showUpdate = !!implementTicket && tab === "update" && !issuedKey;
   const showFix = !!implementTicket && tab === "fix" && !issuedKey && !!fixBranches && fixBranches.length > 0;
 
+  // 「AIから使う」「AIで子チケット登録」でプロンプトをコピーできるとき（コピーのボタンはフッターに置く）
+  const usageReady = !loadError && !loading && !issuedKey && tab === "usage" && activeKeys.length > 0;
+  /** 本文を左右2列（SplitColumns）で出しているか。列の側で余白を持つので、本文の枠には余白を付けない */
+  const splitBody = !loadError && !loading && !issuedKey && (tab === "embed" || tab === "keys" || usageReady);
+
   return (
     <>
-      <div {...modalLayerAttrs()} onClick={onClose} style={{ ...MODAL_LAYER_POSITION, zIndex: zIndexBase, background: "rgba(10,14,12,0.35)", backdropFilter: "blur(3px)" }} />
-
-      <div style={{
-        position: "fixed", top: modalTopVh(5), left: "50%", transform: "translateX(-50%)",
-        width: "min(94vw, 640px)", maxHeight: modalVh(90),
-        background: "#FAFAF8", zIndex: zIndexBase + 1, borderRadius: 16,
-        boxShadow: "0 24px 80px rgba(0,0,0,0.22)",
-        display: "flex", flexDirection: "column", overflow: "hidden",
-      }}>
-        {/* ヘッダー */}
-        <div style={{ padding: "18px 24px 14px", borderBottom: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-            <div style={{ width: 32, height: 32, borderRadius: 9, background: "#F5F3FF", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-              <KeyRound style={{ width: 16, height: 16, color: PURPLE }} />
-            </div>
-            <div style={{ minWidth: 0 }}>
-              <p style={{ fontSize: 14, fontWeight: 800, color: "#1A1714", letterSpacing: "-0.01em" }}>
-                {issuedKey ? "APIキーを発行しました" : "API連携"}
-              </p>
-              <p style={{ fontSize: 11, color: "#9E9690", marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {keysOnly ? `${projectName} ／ APIキー管理`
-                  : implementTicket ? `${implementTicket.wbs} ／ ${implementTicket.title}`
-                  : isBacklog ? `${projectName} ／ バックログ${backlogFolderName ? ` ／ ${backlogFolderName}` : ""}`
-                    : `${projectName} ／ ${sprintName}`}
-              </p>
-            </div>
-          </div>
-          <button type="button" onClick={onClose}
-            style={{ width: 28, height: 28, borderRadius: 8, border: "1px solid rgba(26,23,20,0.10)", background: "#FFFFFF", cursor: "pointer", color: "#9E9690", flexShrink: 0, fontSize: 15, lineHeight: 1 }}>×</button>
-        </div>
-
+      {/* どこから開いても、どのタブでも、一覧から開く「AIで実装」（AiImplementDialog）と同じ枠（位置・幅・高さ）で出す */}
+      <AiDialogFrame zIndexBase={zIndexBase} onClose={onClose} frameAttrs={{ "data-api-dialog": "" }}
+        icon={<KeyRound style={{ width: 16, height: 16, color: PURPLE }} />}
+        title={issuedKey ? "APIキーを発行しました" : "API連携"}
+        subtitle={keysOnly ? `${projectName} ／ APIキー管理`
+          : implementTicket ? `${implementTicket.wbs} ／ ${implementTicket.title}`
+          : isBacklog ? `${projectName} ／ バックログ${backlogFolderName ? ` ／ ${backlogFolderName}` : ""}`
+            : `${projectName} ／ ${sprintName}`}>
         {/* 登録先の親チケット。チケット詳細から開いたときの「使い方」タブだけに出し、何をコピーするのかを先に見せる */}
         {parentTicket && tab === "usage" && !issuedKey && (
           <div style={{ padding: "11px 24px", background: "#F5F3FF", borderBottom: "1px solid rgba(124,58,237,0.12)", flexShrink: 0, display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
@@ -1399,93 +1367,109 @@ export function ApiIntegrationDialog({
           </div>
         )}
 
-        {/* 本文 */}
-        <div style={{ padding: "18px 24px 20px", overflowY: "auto", flex: 1 }}>
-          {/* 「AIで実装」はキーの読み込みを自分で持つので、下の読み込み中の表示を待たない。
-              タブを切り替えてもチェックの状態が消えないよう、外さずに隠すだけにする */}
-          {implementTicket && projectId && (
-            <div style={{ display: showImplement ? "block" : "none" }}>
-              <AiImplementPanel
-                ticket={{ wbs: implementTicket.wbs, title: implementTicket.title, parentId: implementTicket.parentId }}
-                childCount={implementTicket.childCount}
-                projectId={projectId}
-                projectName={projectName}
-                zIndexBase={zIndexBase}
-                keysRevision={keysRevision}
-                onKeyIssued={handleImplementKeyIssued}
-              />
-            </div>
-          )}
-          {/* 「AIで修正」もキーの読み込みを自分で持つ。タブを切り替えても選んだキーが残るよう、隠すだけにする */}
-          {implementTicket && projectId && (
-            <div style={{ display: showUpdate ? "block" : "none" }}>
-              <AiUpdatePanel
-                ticket={{ wbs: implementTicket.wbs, title: implementTicket.title, parentId: implementTicket.parentId }}
-                projectId={projectId}
-                projectName={projectName}
-                keysRevision={keysRevision}
-                onKeyIssued={handleImplementKeyIssued}
-                memberNames={memberNames}
-                categoryNames={categoryNames}
-                candidatesLoading={loading}
-              />
-            </div>
-          )}
-          {/* 「AIで手直し」もキーの読み込みを自分で持つ。タブを切り替えても書いた内容が残るよう、隠すだけにする（KAIZEN202612-077） */}
-          {implementTicket && projectId && fixBranches && fixBranches.length > 0 && (
-            <div style={{ display: showFix ? "block" : "none" }}>
-              <AiFixPanel
-                ticket={{ wbs: implementTicket.wbs, title: implementTicket.title, parentId: implementTicket.parentId }}
-                projectId={projectId}
-                projectName={projectName}
-                branches={fixBranches}
-                keysRevision={keysRevision}
-                onKeyIssued={handleImplementKeyIssued}
-              />
-            </div>
-          )}
-          {!showImplement && !showUpdate && !showFix && (loadError
-            ? <p style={{ fontSize: 12, color: "#DC2626" }}>{loadError}</p>
-            : loading
-              ? (
-                <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10, padding: "40px 0" }}>
-                  <Loader2 className="animate-spin" style={{ width: 22, height: 22, color: GREEN }} />
-                  <p style={{ fontSize: 12, color: "#9E9690" }}>APIキーを読み込んでいます</p>
-                </div>
-              )
-              : issuedKey
-                ? renderIssued()
-                : tab === "usage" ? renderUsage()
-                  : tab === "embed" ? renderEmbed()
-                    : renderKeys())}
+        {/* 「AIで実装」は、一覧から開くモーダルと同じ左右2列とフッター（閉じる・手順をコピー）で、本体が出す（KAIZEN202612-079）。
+            キーの読み込みを自分で持つので、下の読み込み中の表示を待たない。
+            タブを切り替えてもチェックの状態が消えないよう、外さずに隠すだけにする */}
+        {implementTicket && projectId && (
+          <div data-api-implement="" style={{ display: showImplement ? "flex" : "none", flexDirection: "column", flex: "1 1 auto", minHeight: 0 }}>
+            <AiImplementPanel
+              ticket={{ wbs: implementTicket.wbs, title: implementTicket.title, parentId: implementTicket.parentId }}
+              childCount={implementTicket.childCount}
+              projectId={projectId}
+              projectName={projectName}
+              zIndexBase={zIndexBase}
+              keysRevision={keysRevision}
+              onKeyIssued={handleImplementKeyIssued}
+              split={{ onClose }}
+            />
+          </div>
+        )}
 
-          {manualCopyText && (
-            <div style={{ marginTop: 14 }}>
-              <p style={{ fontSize: 11, fontWeight: 700, color: "#D97706", marginBottom: 5 }}>
-                下のテキストを選択してコピーしてください
-              </p>
-              <textarea
-                readOnly
-                value={manualCopyText}
-                onFocus={e => e.currentTarget.select()}
-                autoFocus
-                style={{
-                  width: "100%", height: 140, padding: "10px 12px", fontSize: 11,
-                  fontFamily: "var(--font-mono)", border: "1px solid rgba(26,23,20,0.14)",
-                  borderRadius: 9, color: "#4B4640", resize: "vertical",
-                }}
-              />
-            </div>
-          )}
-        </div>
+        {/* 「AIで修正」「AIで手直し」も、本文（左右2列）とフッター（閉じる・手順をコピー）を本体が出す。
+            キーの読み込みを自分で持ち、タブを切り替えても選んだキー・書いた内容が残るよう、外さずに隠すだけにする */}
+        {implementTicket && projectId && (
+          <div data-api-update="" style={{ display: showUpdate ? "flex" : "none", flexDirection: "column", flex: "1 1 auto", minHeight: 0 }}>
+            <AiUpdatePanel
+              ticket={{ wbs: implementTicket.wbs, title: implementTicket.title, parentId: implementTicket.parentId }}
+              projectId={projectId}
+              projectName={projectName}
+              keysRevision={keysRevision}
+              onKeyIssued={handleImplementKeyIssued}
+              memberNames={memberNames}
+              categoryNames={categoryNames}
+              candidatesLoading={loading}
+              onClose={onClose}
+              zIndexBase={zIndexBase}
+            />
+          </div>
+        )}
+        {/* KAIZEN202612-077 */}
+        {implementTicket && projectId && fixBranches && fixBranches.length > 0 && (
+          <div data-api-fix="" style={{ display: showFix ? "flex" : "none", flexDirection: "column", flex: "1 1 auto", minHeight: 0 }}>
+            <AiFixPanel
+              ticket={{ wbs: implementTicket.wbs, title: implementTicket.title, parentId: implementTicket.parentId }}
+              projectId={projectId}
+              projectName={projectName}
+              branches={fixBranches}
+              keysRevision={keysRevision}
+              onKeyIssued={handleImplementKeyIssued}
+              onClose={onClose}
+              zIndexBase={zIndexBase}
+            />
+          </div>
+        )}
 
-        {/* フッター */}
-        <div style={{ padding: "13px 24px", borderTop: "1px solid rgba(26,23,20,0.07)", background: "#FFFFFF", display: "flex", justifyContent: "flex-end", gap: 8, flexShrink: 0 }}>
+        {/* ほかのタブ（AIから使う・AIで子チケット登録・システムに組み込む・APIキー・発行直後）の本文とフッター */}
+        {!showImplement && !showUpdate && !showFix && <>
+          <div style={{ flex: "1 1 auto", minHeight: 0, display: "flex", flexDirection: "column", overflowY: "auto", padding: splitBody ? 0 : "18px 24px 20px" }}>
+            {loadError
+              ? <p style={{ fontSize: 12, color: "#DC2626" }}>{loadError}</p>
+              : loading
+                ? (
+                  <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10, padding: "40px 0" }}>
+                    <Loader2 className="animate-spin" style={{ width: 22, height: 22, color: GREEN }} />
+                    <p style={{ fontSize: 12, color: "#9E9690" }}>APIキーを読み込んでいます</p>
+                  </div>
+                )
+                : issuedKey
+                  ? renderIssued()
+                  : tab === "usage" ? renderUsage()
+                    : tab === "embed" ? renderEmbed()
+                      : renderKeys()}
+
+            {manualCopyText && (
+              <div style={{ margin: splitBody ? "0 24px 14px" : "14px 0 0", flexShrink: 0 }}>
+                <p style={{ fontSize: 11, fontWeight: 700, color: "#D97706", marginBottom: 5 }}>
+                  下のテキストを選択してコピーしてください
+                </p>
+                <textarea
+                  readOnly
+                  value={manualCopyText}
+                  onFocus={e => e.currentTarget.select()}
+                  autoFocus
+                  style={{
+                    width: "100%", height: 120, padding: "10px 12px", fontSize: 11,
+                    fontFamily: "var(--font-mono)", border: "1px solid rgba(26,23,20,0.14)",
+                    borderRadius: 9, color: "#4B4640", resize: "vertical",
+                  }}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* フッター。プロンプトのコピーは右下（ほかのAIのタブと同じ）。復号中に押されるとキー無しでコピーされるため、終わるまで押させない */}
           {issuedKey
-            ? <Btn onClick={() => { setIssuedKey(null); setTab(initialTab); }}>コピーしました。閉じる</Btn>
-            : <Btn tone="ghost" onClick={onClose}>閉じる</Btn>}
-        </div>
-      </div>
+            ? <AiDialogFooter><Btn onClick={() => { setIssuedKey(null); setTab(initialTab); }}>コピーしました。閉じる</Btn></AiDialogFooter>
+            : (
+              <AiDialogFooter onClose={onClose} note={usageReady && revealing ? "キーを読み込んでいます" : null}>
+                {usageReady && (
+                  <CopyPromptButton onClick={() => void copy(usagePrompt, "プロンプト")} disabled={revealing} waiting={revealing}
+                    label={revealedKey ? "プロンプトをコピー（APIキー入り）" : "プロンプトをコピー"} />
+                )}
+              </AiDialogFooter>
+            )}
+        </>}
+      </AiDialogFrame>
 
       {/* 失効の確認 */}
       {revokeTarget && (

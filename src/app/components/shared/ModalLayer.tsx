@@ -27,6 +27,12 @@ export const TAB_BAR_BOTTOM = `calc(${APP_SAFE_TOP} + ${TAB_BAR_HEIGHT}px)`;
 /** モーダルの幕の上端。タブの外では 0（画面全体を覆う） */
 export const TAB_MODAL_TOP = "var(--tab-modal-top, 0px)";
 
+/**
+ * KAIZEN202612-078 モーダルを開いている間、左メニューの上の部分とタブの帯を覆う、幕と同じ色の覆いの重なり順（TabbedShell）。
+ * マウスを乗せたタブは、これより1つ上に出して明るく見せる（TabBar）
+ */
+export const TAB_MODAL_STRIP_Z = 300;
+
 /** モーダルの幕の位置。position: "fixed", inset: 0 の代わりに使う */
 export const MODAL_LAYER_POSITION: CSSProperties = { position: "fixed", top: TAB_MODAL_TOP, right: 0, bottom: 0, left: 0 };
 
