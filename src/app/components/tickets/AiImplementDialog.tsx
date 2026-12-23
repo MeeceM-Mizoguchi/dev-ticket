@@ -673,7 +673,9 @@ export function AiImplementPanel({
       ) : null;
   const stepsSection = <>
         {/* どこまでやるか */}
-        <div>
+        {/* 2列のときは、左の列の残りの高さいっぱいまでこの枠を伸ばし、伸びた分を6行に同じだけ分けて行間を広げる（下に余白を作らない。KAIZEN202612-084）。
+            縮めはしない（flex-shrink: 0）。入りきらないときは「実装するチケット」の一覧が縮む。行の高さは残りの高さだけで決まり、チェックの付け外しでは変わらない */}
+        <div style={split ? { flex: "1 0 auto", display: "flex", flexDirection: "column" } : undefined}>
           {compactSteps ? (
             // 一括操作から2列で開いたときは、各行の説明文を「？」の中にまとめて出し、6行を1行ずつにする（左の列をスクロールさせないため。KAIZEN202612-084）
             <p style={{ ...sectionTitle, display: "flex", alignItems: "center", gap: 4 }}>
@@ -693,14 +695,15 @@ export function AiImplementPanel({
           ) : (
             <p style={sectionTitle}>どこまでやりますか（選んだものだけを実行します）</p>
           )}
-          <div style={{ border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, overflow: "hidden", background: "#FFFFFF" }}>
+          <div style={{ border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, overflow: "hidden", background: "#FFFFFF", ...(split ? { flex: "1 0 auto", display: "flex", flexDirection: "column" } : {}) }}>
             {IMPLEMENT_STEPS.map((s, i) => {
               const checked = selection[s.id];
               const locked = !checked ? lockedReason(s.id, selection) : null;
               return (
                 <Fragment key={s.id}>
                 <label style={{
-                  display: "flex", alignItems: "flex-start", gap: 11, padding: split ? "8px 14px" : "11px 14px",
+                  display: "flex", alignItems: split ? "center" : "flex-start", gap: 11, padding: split ? "8px 14px" : "11px 14px",
+                  ...(split ? { flex: "1 0 auto" } : {}),
                   borderTop: i === 0 ? "none" : "1px solid rgba(26,23,20,0.06)",
                   cursor: locked ? "not-allowed" : "pointer",
                   background: checked ? "#F0FDF4" : "#FFFFFF",
