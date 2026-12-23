@@ -69,8 +69,14 @@ const QUICK_KEY_DAYS = 90;
 const BULK_LIST_MIN_HEIGHT = 34 * 2 + 1 + 2;
 const BULK_TITLE_HEIGHT = 16 + 7;
 
-/** 幅の狭い画面では、2列をやめて1列に並べ、本文全体をスクロールする（KAIZEN202612-065） */
-const SPLIT_CSS = `@media (max-width: 760px) {
+/**
+ * 幅の狭い画面では、2列をやめて1列に並べ、本文全体をスクロールする（KAIZEN202612-065）。
+ * 「どこまでやりますか」の各行の説明文は、一覧の一括操作から2列で開いたときは「？」の中だけに出し、1列のときは今までどおり行の中に出す（KAIZEN202612-084）
+ */
+const SPLIT_CSS = `.aiimpl-step-desc { display: none; }
+@media (max-width: 760px) {
+  .aiimpl-step-desc { display: block; }
+  .aiimpl-steps-help { display: none !important; }
   .aiimpl-split { flex-direction: column !important; overflow-y: auto; }
   .aiimpl-split > .aiimpl-col { flex: none !important; overflow: visible !important; }
   .aiimpl-right-inner { position: static !important; }
@@ -129,6 +135,9 @@ export function AiImplementPanel({
   // KAIZEN202612-075 body の直下ではなく、このタブの出し先へ出す（別のタブへ移ったら、いっしょに隠れる）
   const modalRoot = useModalPortalTarget();
   const bulk = tickets && tickets.length > 0 ? tickets : null;
+  // 一覧の一括操作から2列で開いたとき（1件だけ選んだときも）は、「どこまでやりますか」の各行の説明文を「？」の中へ移して1行ずつにする。
+  // 「実装するチケット」の一覧の分だけ左の列が高くなり、説明文があると入りきらないため（KAIZEN202612-084）。1つのチケットから開いたときは今までどおり
+  const compactSteps = !!split && !!bulk;
   const { userRole } = useAuth();
   const { toast } = useToast();
   const canManage = userRole === "admin" || userRole === "owner";
@@ -539,8 +548,8 @@ export function AiImplementPanel({
   const ticketList = <>
         {/* 実装するチケット（複数選んだときだけ）。この順に実装させる */}
         {/* 2列のときは、枠の高さ（shared/AiDialogFrame。どのタブも同じ）に入りきらない分だけ一覧を縮め、一覧の中でスクロールさせる。
-            縮めるのは2行分（BULK_LIST_MIN_HEIGHT）まで。包む div の最低の高さも見出し＋2行分にして、一覧が下の「反映するリポジトリ」に重ならないようにする。
-            それでも左の列に入りきらないときは、左の列がスクロールする（KAIZEN202612-083） */}
+            縮めるのは2行分（BULK_LIST_MIN_HEIGHT）まで。包む div の最低の高さも見出し＋2行分にして、一覧が下の「反映するリポジトリ」に重ならないようにする（KAIZEN202612-083）。
+            左の列はスクロールさせない。入りきらない分は、この一覧の高さで吸収する（KAIZEN202612-065・KAIZEN202612-084） */}
         {bulk && (
           <div style={split ? { display: "flex", flexDirection: "column", flex: "0 1 auto", minHeight: BULK_LIST_MIN_HEIGHT + BULK_TITLE_HEIGHT } : undefined}>
             <p style={sectionTitle}>実装するチケット（上から順に）</p>
@@ -664,16 +673,37 @@ export function AiImplementPanel({
       ) : null;
   const stepsSection = <>
         {/* どこまでやるか */}
-        <div>
-          <p style={sectionTitle}>どこまでやりますか（選んだものだけを実行します）</p>
-          <div style={{ border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, overflow: "hidden", background: "#FFFFFF" }}>
+        {/* 2列のときは、左の列の残りの高さいっぱいまでこの枠を伸ばし、伸びた分を6行に同じだけ分けて行間を広げる（下に余白を作らない。KAIZEN202612-084）。
+            縮めはしない（flex-shrink: 0）。入りきらないときは「実装するチケット」の一覧が縮む。行の高さは残りの高さだけで決まり、チェックの付け外しでは変わらない */}
+        <div style={split ? { flex: "1 0 auto", display: "flex", flexDirection: "column" } : undefined}>
+          {compactSteps ? (
+            // 一括操作から2列で開いたときは、各行の説明文を「？」の中にまとめて出し、6行を1行ずつにする（左の列をスクロールさせないため。KAIZEN202612-084）
+            <p style={{ ...sectionTitle, display: "flex", alignItems: "center", gap: 4 }}>
+              どこまでやりますか（選んだものだけを実行します）
+              <span className="aiimpl-steps-help" style={{ display: "inline-flex" }}>
+              <HelpPopover title="どこまでやりますか">
+                <ul style={{ margin: 0, paddingLeft: 0, listStyle: "none", display: "flex", flexDirection: "column", gap: 6 }}>
+                  {IMPLEMENT_STEPS.map(s => (
+                    <li key={s.id} data-step-help={s.id}>
+                      <b>{s.label}</b>：{s.id === "branch" && branchTarget.multi ? "入れ先を選び、そこへ入れるためのブランチを作る（既にある開発ブランチに入れることもできる）" : s.description}
+                    </li>
+                  ))}
+                </ul>
+              </HelpPopover>
+              </span>
+            </p>
+          ) : (
+            <p style={sectionTitle}>どこまでやりますか（選んだものだけを実行します）</p>
+          )}
+          <div style={{ border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, overflow: "hidden", background: "#FFFFFF", ...(split ? { flex: "1 0 auto", display: "flex", flexDirection: "column" } : {}) }}>
             {IMPLEMENT_STEPS.map((s, i) => {
               const checked = selection[s.id];
               const locked = !checked ? lockedReason(s.id, selection) : null;
               return (
                 <Fragment key={s.id}>
                 <label style={{
-                  display: "flex", alignItems: "flex-start", gap: 11, padding: split ? "8px 14px" : "11px 14px",
+                  display: "flex", alignItems: split ? "center" : "flex-start", gap: 11, padding: split ? "8px 14px" : "11px 14px",
+                  ...(split ? { flex: "1 0 auto" } : {}),
                   borderTop: i === 0 ? "none" : "1px solid rgba(26,23,20,0.06)",
                   cursor: locked ? "not-allowed" : "pointer",
                   background: checked ? "#F0FDF4" : "#FFFFFF",
@@ -703,7 +733,8 @@ export function AiImplementPanel({
                           <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{locked ?? "\u00A0"}</span>
                         </span>
                       </p>
-                      <p style={{ fontSize: 11, color: "#9E9690", marginTop: 2, lineHeight: 1.65 }}>
+                      {/* 一括操作から2列で開いたときは、説明文を出さない（見出しの「？」の中に出す）。1列のとき（幅 760px 以下）は出す（SPLIT_CSS。KAIZEN202612-084） */}
+                      <p className={compactSteps ? "aiimpl-step-desc" : undefined} style={{ fontSize: 11, color: "#9E9690", marginTop: 2, lineHeight: 1.65 }}>
                         {s.description}
                       </p>
                     </div>
