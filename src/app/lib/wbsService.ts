@@ -615,7 +615,7 @@ type WbsApiResult<T> = { ok: true; data: T } | { ok: false; error: string; code?
  * Vite の開発サーバーは api/ を実行しないため、`npm run dev` ではHTMLが返る（その旨を伝える）。
  */
 async function postWbsApi<T>(action: "snapshot" | "restore" | "archive" | "unarchive" | "purge" | "proposal-apply" | "proposal-reject" | "apply-ops" | "delete" | "undelete" | "proposal-share"
-  | "proposal-review-candidates" | "proposal-review-request" | "proposal-review-answer" | "proposal-review-cancel", body: unknown): Promise<WbsApiResult<T>> {
+  | "proposal-review-candidates" | "proposal-review-request" | "proposal-review-answer" | "proposal-review-cancel" | "proposal-review-resolve", body: unknown): Promise<WbsApiResult<T>> {
   if (!isSupabaseEnabled) return { ok: false, error: "Supabase が設定されていません" };
   const { data: { session } } = await supabase!.auth.getSession();
   if (!session?.access_token) return { ok: false, error: "ログインが必要です" };
@@ -782,14 +782,75 @@ export async function loadWbsProposal(id: string): Promise<WbsProposal | null> {
 }
 
 /**
- * 案を反映する／取り消す。押した人の権限で、DB が版の番号を比べてから反映する。
- * conflict … 案のあとに WBS が変わった（反映していない）
- * ops … KAIZEN202612-005 比べる画面で直した値を重ねた操作。渡したときは、案の ops の代わりにこれを反映する
+ * KAIZEN202612-085 反映のときに、案が変える項目を今の値と比べてぶつかった項目（DB の wbs_proposal_prepare_ops が返す形）。
+ *   field … name / assignee / start_date / end_date / progress / status_id / note / position（並べ替え。値は親の行の id）/
+ *           insert（行の追加）/ row（行への変更）/ log（行のログ）
+ *   kind  … value（値がぶつかった。「案の値にする／今の値を残す」を選べる）/ parent_deleted（親の行が消された）/ row_deleted（行が消された）
+ *   base … 案を作ったときの値、current … 今の値、proposed … 案の値（DB の列の値の文字。空は null）
+ *   token … 選んだ答えに入れて送り返す（反映の時点で今の値が変わっていないかを、DB が確かめる）
  */
-export async function decideWbsProposal(id: string, action: "apply" | "reject", ops?: WbsDiffOp[]): Promise<{ ok: true } | { ok: false; error: string; code?: string }> {
-  const body = action === "apply" && ops ? { proposalId: id, ops } : { proposalId: id };
+export interface WbsProposalConflict {
+  key: string;
+  id: string;
+  name: string;
+  field: string;
+  kind: "value" | "parent_deleted" | "row_deleted";
+  choosable: boolean;
+  base: string | null;
+  current: string | null;
+  proposed: string | null;
+  token: string;
+}
+
+/** ぶつかった項目の選択。key → { choice: 案の値にする（proposal）／今の値を残す（current）, token } */
+export type WbsConflictResolutions = Record<string, { choice: "proposal" | "current"; token: string }>;
+
+type WbsApplyFailure = { ok: false; error: string; code?: string; conflicts?: WbsProposalConflict[] };
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapWbsConflicts(v: any): WbsProposalConflict[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return v.map((c: any) => ({
+    key: String(c?.key ?? ""), id: String(c?.id ?? ""), name: String(c?.name ?? ""), field: String(c?.field ?? ""),
+    kind: c?.kind === "parent_deleted" || c?.kind === "row_deleted" ? c.kind : "value",
+    choosable: c?.choosable === true,
+    base: c?.base === null || c?.base === undefined ? null : String(c.base),
+    current: c?.current === null || c?.current === undefined ? null : String(c.current),
+    proposed: c?.proposed === null || c?.proposed === undefined ? null : String(c.proposed),
+    token: String(c?.token ?? ""),
+  })).filter(c => c.key);
+}
+
+/**
+ * 案を反映する／取り消す。押した人の権限で、DB が案の変える項目を今の値と比べてから反映する（KAIZEN202612-085）。
+ * 失敗の code … conflicts（ぶつかった項目がある。conflicts に一覧）/ stale（前の値を持たない案で、画面を開いたあとに WBS が変わった）/
+ *               conflict（SQL を流す前の環境で、案のあとに WBS が変わった）
+ * ops … KAIZEN202612-005 比べる画面で直した値を重ねた操作。渡したときは、案の ops の代わりにこれを反映する
+ * opts.expectedVersion … 画面を開いたときの版の番号。opts.resolutions … ぶつかった項目の選択
+ */
+export async function decideWbsProposal(id: string, action: "apply" | "reject", ops?: WbsDiffOp[], opts?: {
+  expectedVersion?: number | null; resolutions?: WbsConflictResolutions;
+}): Promise<{ ok: true } | WbsApplyFailure> {
+  const body: Record<string, unknown> = { proposalId: id };
+  if (action === "apply") {
+    if (ops) body.ops = ops;
+    if (opts?.expectedVersion !== undefined && opts.expectedVersion !== null) body.expectedVersion = opts.expectedVersion;
+    if (opts?.resolutions && Object.keys(opts.resolutions).length > 0) body.resolutions = opts.resolutions;
+  }
   const r = await postWbsApi(action === "apply" ? "proposal-apply" : "proposal-reject", body);
-  return r.ok ? { ok: true } : { ok: false, error: r.error, code: r.code };
+  return r.ok ? { ok: true } : { ok: false, error: r.error, code: r.code, conflicts: mapWbsConflicts(r.detail?.conflicts) };
+}
+
+/**
+ * KAIZEN202612-085 確認依頼の全員 OK でぶつかった項目があり、自動で反映しなかった依頼を、依頼した人が選んで反映する。
+ * 反映するのは依頼の内容（直して OK の値を含む）。失敗の code は decideWbsProposal と同じ
+ */
+export async function resolveWbsProposalReview(reviewId: string, resolutions: WbsConflictResolutions, expectedVersion: number | null): Promise<{ ok: true } | WbsApplyFailure> {
+  const body: Record<string, unknown> = { reviewId, resolutions };
+  if (expectedVersion !== null) body.expectedVersion = expectedVersion;
+  const r = await postWbsApi("proposal-review-resolve", body);
+  return r.ok ? { ok: true } : { ok: false, error: r.error, code: r.code, conflicts: mapWbsConflicts(r.detail?.conflicts) };
 }
 
 /**
@@ -986,13 +1047,13 @@ export async function requestWbsProposalReview(proposalId: string, reviewerIds: 
 export async function answerWbsProposalReview(reviewId: string, answer: "ok" | "returned", reason?: string, opts?: {
   version?: number | null; ops?: WbsDiffOp[]; edits?: WbsDiffEdits;
 }): Promise<
-  { ok: true; result: string; failText: string | null } | { ok: false; error: string; code?: string; items?: string[] }
+  { ok: true; result: string; failText: string | null; reason: string | null } | { ok: false; error: string; code?: string; items?: string[] }
 > {
   const body: Record<string, unknown> = { reviewId, answer, reason: reason ?? "" };
   if (opts?.version !== undefined && opts.version !== null) body.version = opts.version;
   if (answer === "ok" && opts?.ops) { body.ops = opts.ops; body.edits = opts.edits ?? {}; }
-  const r = await postWbsApi<{ result: string; failText: string | null }>("proposal-review-answer", body);
-  if (r.ok) return { ok: true, result: String(r.data.result ?? ""), failText: r.data.failText ?? null };
+  const r = await postWbsApi<{ result: string; failText: string | null; reason: string | null }>("proposal-review-answer", body);
+  if (r.ok) return { ok: true, result: String(r.data.result ?? ""), failText: r.data.failText ?? null, reason: r.data.reason ?? null };
   const items = Array.isArray(r.detail?.items) ? (r.detail!.items as unknown[]).map(v => String(v)) : undefined;
   return { ok: false, error: r.error, code: r.code, items };
 }
@@ -1048,7 +1109,8 @@ export function buildWbsProposalPath(projectSlug: string, sheetId: string, propo
 /** 自動で反映できなかった理由（DB の reason）を、画面に出す文にする */
 export function wbsReviewFailText(reason: string): string {
   switch (reason) {
-    case "conflict": return "案を作ったあとに WBS が変わっていたため";
+    // KAIZEN202612-085 依頼した人が、ぶつかった項目を選んで反映できる
+    case "conflict": return "案が変える項目を、ほかの人が別の値に変えていたため";
     case "locked": return "WBS がロック中のため";
     case "archived": return "WBS がアーカイブ済みのため";
     case "forbidden": return "依頼した人に WBS を編集する権限が無いため";

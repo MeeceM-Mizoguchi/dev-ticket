@@ -403,6 +403,18 @@ export function createWbsHandlers(opts: { appOrigin: () => string }) {
       loadItems(sb, sheet.id), loadStatuses(sb, sheet.id), loadLinks(sb, sheet.id), loadMembers(sb, key.project_id),
     ]);
     const state = new Map(items.map(i => [i.id, { ...i }]));
+    // KAIZEN202612-085 案を作った時点の行の値（update の操作に「前の値」として入れる）。state は操作のたびに書き換わるので別に持つ
+    const origById = new Map(items.map(i => [i.id, i]));
+    /** 変える列ごとの、案を作った時点の値。この案で足す行には付けない（反映のときは比べない） */
+    const beforeOf = (id: string, cols: string[]): Record<string, unknown> | null => {
+      const o = origById.get(id);
+      if (!o) return null;
+      const value: Record<string, unknown> = {
+        name: o.name, assignee: o.assignee, start_date: o.startDate, end_date: o.endDate, progress: o.progress,
+        status_id: o.statusId, note: o.note, parent_id: o.parentId, sort_order: o.sortOrder,
+      };
+      return Object.fromEntries(cols.filter(c => c in value).map(c => [c, value[c]]));
+    };
     // KAIZEN2611-017 warnings に「No.◯」を出すための、画面と同じ並びの番号
     const noById = new Map(orderRows(items, levels).map(r => [r.item.id, r.no]));
     const linkState = new Map([...links].map(([k, v]) => [k, new Set(v.map(l => l.ticketId))]));
@@ -640,7 +652,9 @@ export function createWbsHandlers(opts: { appOrigin: () => string }) {
           if (parts.length === 0) return;
           const label = labelOf(it);
           Object.assign(it, f);
-          sqlOps.push({ t: "update", id: it.id, set });
+          // KAIZEN202612-085 反映のときに、案が変える項目だけを今の値と比べるため、前の値を一緒に持つ（wbs_api_apply は読まない）
+          const before = beforeOf(it.id, Object.keys(set));
+          sqlOps.push({ t: "update", id: it.id, set, ...(before ? { before } : {}) });
           changes.push(`${label}：${parts.join("、")}`);
           return;
         }
@@ -672,7 +686,9 @@ export function createWbsHandlers(opts: { appOrigin: () => string }) {
           changes.push(`並べ替え：${labelOf(it)}${parentChanged ? `（親 ${nameOf(it.parentId)} → ${nameOf(parentId)}）` : ""}`);
           it.parentId = parentId;
           it.sortOrder = sortOrder;
-          sqlOps.push({ t: "update", id: it.id, set });
+          // KAIZEN202612-085 並べ替えは、親を変えないときも前の親を持つ（ほかの人が別の親へ移していないかを比べる）
+          const before = beforeOf(it.id, ["parent_id", "sort_order"]);
+          sqlOps.push({ t: "update", id: it.id, set, ...(before ? { before } : {}) });
           return;
         }
 

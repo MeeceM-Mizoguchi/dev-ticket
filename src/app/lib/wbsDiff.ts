@@ -15,7 +15,8 @@ export type WbsDiffOp =
     t: "insert"; id: string; parent_id: string | null; level: number; name: string; assignee?: string;
     start_date?: string | null; end_date?: string | null; progress?: number; status_id?: string | null; note?: string; sort_order: number;
   }
-  | { t: "update"; id: string; set: Record<string, unknown> }
+  // KAIZEN202612-085 before … 変える項目ごとの「前の値」（案を作った・直したときの WBS の値）。反映のときに今の値と比べる（wbs_api_apply は読まない）
+  | { t: "update"; id: string; set: Record<string, unknown>; before?: Record<string, unknown> }
   | { t: "link" | "unlink"; item_id: string; ticket_id: string; ticket_wbs?: string };
 
 export const WBS_DIFF_FIELDS = ["name", "assignee", "startDate", "endDate", "progress", "status", "tickets", "note"] as const;
@@ -71,6 +72,8 @@ function sameAsItem(it: WbsItem, f: WbsDiffEditField, v: unknown): boolean {
  *   ・AI が足す行 … insert の値を、直した値に書き換える
  *   ・今ある行   … 直した項目を update から外し、今の値と違うときだけ update に入れ直す
  *                   （今の値と同じに戻すと、その項目の AI の変更も無くなる）。中身が空になった update は送らない
+ *   KAIZEN202612-085 直した項目には、直したときの WBS の値（items の値）を「前の値」（before）として入れる。
+ *   直していない項目の前の値は、元の操作のまま残す
  */
 export function applyWbsDiffEdits(items: WbsItem[], ops: WbsDiffOp[], edits: WbsDiffEdits): WbsDiffOp[] {
   const ids = Object.keys(edits).filter(id => Object.keys(edits[id] ?? {}).length > 0);
@@ -89,12 +92,17 @@ export function applyWbsDiffEdits(items: WbsItem[], ops: WbsDiffOp[], edits: Wbs
     if (op.t === "update" && edits[op.id] && current.has(op.id)) {
       const it = current.get(op.id)!;
       const set = { ...(op.set ?? {}) };
+      const before = { ...(op.before ?? {}) };
       for (const [f, v] of Object.entries(edits[op.id]) as [WbsDiffEditField, unknown][]) {
         delete set[EDIT_COLUMN[f]];
-        if (!sameAsItem(it, f, v)) set[EDIT_COLUMN[f]] = editColumnValue(f, v);
+        delete before[EDIT_COLUMN[f]];
+        if (!sameAsItem(it, f, v)) {
+          set[EDIT_COLUMN[f]] = editColumnValue(f, v);
+          before[EDIT_COLUMN[f]] = editColumnValue(f, it[f]);
+        }
       }
       handled.add(op.id);
-      if (Object.keys(set).length > 0) out.push({ t: "update", id: op.id, set });
+      if (Object.keys(set).length > 0) out.push({ t: "update", id: op.id, set, ...(Object.keys(before).length > 0 ? { before } : {}) });
       continue;
     }
     out.push(op);
@@ -105,10 +113,14 @@ export function applyWbsDiffEdits(items: WbsItem[], ops: WbsDiffOp[], edits: Wbs
     const it = current.get(id);
     if (!it) continue;
     const set: Record<string, unknown> = {};
+    const before: Record<string, unknown> = {};
     for (const [f, v] of Object.entries(edits[id]) as [WbsDiffEditField, unknown][]) {
-      if (!sameAsItem(it, f, v)) set[EDIT_COLUMN[f]] = editColumnValue(f, v);
+      if (!sameAsItem(it, f, v)) {
+        set[EDIT_COLUMN[f]] = editColumnValue(f, v);
+        before[EDIT_COLUMN[f]] = editColumnValue(f, it[f]);
+      }
     }
-    if (Object.keys(set).length > 0) out.push({ t: "update", id, set });
+    if (Object.keys(set).length > 0) out.push({ t: "update", id, set, before });
   }
   return out;
 }
