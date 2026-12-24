@@ -300,6 +300,7 @@ function FileRow({ projectId, repo, f, top, after, nameOnly }: { projectId: stri
           </div>
           <SqlTickets f={f} nameOnly={nameOnly} />
           {f.stop && <p style={{ fontSize: 11.5, color: C.amber }}>{f.stop}</p>}
+          {!f.stop && f.raw && <p style={{ fontSize: 11.5, color: C.amber }}>{f.raw}途中の文で失敗すると、それより前の文は DB に残ります。</p>}
           {f.failed && <p style={{ fontSize: 11.5, color: C.red, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>前に失敗しました：{f.failed}</p>}
         </div>
         <SmallBtn onClick={toggle}>{open ? "閉じる" : "中身を見る"}</SmallBtn>

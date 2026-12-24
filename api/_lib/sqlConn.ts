@@ -13,6 +13,7 @@ import net from "net";
 import tls from "tls";
 import type { Client } from "pg";
 import { ConnError, hostError, publicAddress } from "./serverConn.js";
+import { splitSql, type SqlStatement } from "./sqlScan.js";
 
 /**
  * format … 形がおかしい／address … つないではいけない／connect … つながらない／closed … 外からの接続を断っている見込み（KAIZEN202612-060）／
@@ -205,8 +206,19 @@ export async function withDb<T>(url: string, fn: (db: Client) => Promise<T>): Pr
 /** 1回の実行にかける時間の上限。これを超えたら取り消す（関数そのものの上限が 60 秒のため） */
 export const SQL_RUN_MAX_MS = 42_000;
 
-/** busy … 同じ DB に、ほかの実行がある（何もしていない） */
-export type SqlOutcome = { state: "success" | "busy" } | { state: "failed" | "unknown"; error: string };
+/**
+ * busy … 同じ DB に、ほかの実行がある（何もしていない）。
+ * bad … DB が SQL の失敗として返した（SQL の書き方が原因。通信の失敗・DB の側の都合は除く。KAIZEN202612-086）
+ */
+export type SqlOutcome = { state: "success" | "busy" } | { state: "failed" | "unknown"; error: string; bad?: boolean };
+
+/**
+ * DB の側の都合で流せなかった失敗（SQL の書き方は正しい。KAIZEN202612-086）。
+ * 55P03 待ちきれなかった・57014 時間切れ・40 デッドロックなど・53 DB の資源が足りない
+ */
+export const dbSideCode = (code: unknown) => /^(55P03|57014|40|53)/.test(String(code ?? ""));
+/** DB が SQL の失敗として返したもの（通信の失敗・DB の側の都合を除く） */
+export const isSqlFault = (e: any) => !!e?.severity && !/^(57P|08)/.test(String(e.code)) && !dbSideCode(e.code);
 
 export const TIMEOUT = (ms: number) => `${Math.round(ms / 1000)}秒で終わらなかったので、取り消しました。DB は変わっていません。時間のかかる SQL は、手で実行して「実行済み」の印を付けてください。`;
 const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
@@ -218,13 +230,13 @@ export const RUN_TEXT = {
   commit: "SQL は最後まで流れましたが、確定の返事が来る前に、DB との接続が切れました。DB を見て、変わっているかを確かめてください。",
 };
 
-/** DB が返した失敗の文。何行目かを付ける */
-export function sqlErrorText(e: any, text: string, ms: number): string {
+/** DB が返した失敗の文。何行目かを付ける。offset … 流した文が、ファイルの中で始まる位置（1文ずつ流したとき。KAIZEN202612-086） */
+export function sqlErrorText(e: any, text: string, ms: number, offset = 0): string {
   // 番号（SQLSTATE）の無い失敗は、DB ではなく通信の失敗
   if (!e?.severity || /^(57P|08)/.test(String(e.code))) return "途中で DB との接続が切れました。この SQL は取り消されていて、DB は変わっていません。";
   if (e.code === "57014") return TIMEOUT(ms);
   if (e.code === "55P03") return "ほかの処理がテーブルを使っているため、待ちきれずに取り消しました。DB は変わっていません。少し待ってから、もう一度お試しください。";
-  const line = Number(e.position) > 0 ? `${text.slice(0, Number(e.position)).split("\n").length}行目：` : "";
+  const line = Number(e.position) > 0 ? `${text.slice(0, offset + Number(e.position)).split("\n").length}行目：` : "";
   return cut([`${line}${e.message}`, e.detail, e.hint && `（${e.hint}）`].filter(Boolean).join("\n"), 1500)
     + (e.code === "25001" ? "\nトランザクションの中で流せない SQL です。手で実行して、「実行済み」の印を付けてください。" : "");
 }
@@ -266,11 +278,112 @@ export async function runSqlText(url: string, raw: string, maxMs = SQL_RUN_MAX_M
         if (committing && (!e?.severity || /^(57P|08)/.test(String(e.code)))) {
           return { state: "unknown", error: RUN_TEXT.commit };
         }
-        return { state: "failed", error: late ? TIMEOUT(maxMs) : sqlErrorText(e, text, maxMs) };
+        return { state: "failed", error: late ? TIMEOUT(maxMs) : sqlErrorText(e, text, maxMs), ...(!late && isSqlFault(e) ? { bad: true } : {}) };
       } finally {
         clearTimeout(timer);
       }
     });
+  } catch (e) {
+    if (e instanceof SqlConnError) return { state: "failed", error: e.message };
+    throw e;
+  }
+}
+
+// ── トランザクションで包まずに流す（KAIZEN202612-086） ─────────
+
+/**
+ * 包まずに1文ずつ流したときの結果（中継役も同じ形で返す）。at … 何文目か（0 から）。
+ * done … 先頭から何文目までが DB に残ったか（SQL の中の begin のあとで、commit の前の文は数えない）。
+ * failed … DB が失敗を返した／lost … その文の途中で接続が切れた（その文が残ったかが分からない）／
+ * open … 最後まで流れたが、begin のあとに commit が無いまま終わった（取り消した）
+ */
+export type RawRun =
+  | { state: "success" }
+  | { state: "busy" }
+  | { state: "failed"; at: number; done: number; pg: any }
+  | { state: "lost"; at: number; done: number }
+  | { state: "open"; done: number };
+
+const pgOf = (e: any) => ({ severity: e.severity, code: e.code, message: e.message, detail: e.detail, hint: e.hint, position: e.position });
+
+/** 包まずに流す1文に使える時間が、これより短ければ流さない */
+const RAW_MIN_MS = 500;
+
+/**
+ * 文を1つずつ、トランザクションで包まずに流す。begin・commit を書いた SQL は、書かれたとおりに流れる。
+ * 途中の文で失敗したら、そこで止める（それより前に確定した文は残る）。
+ * 文ごとの時間の上限は、残りの時間（全体で maxMs）。ほかの実行と重ならないよう、包んで流すときと同じ印（advisory lock）を取る。
+ * export しているのは検証用（つないだ DB を渡して、直接呼べるようにするため）
+ */
+export async function runStatements(db: Client, stmts: string[], maxMs: number): Promise<RawRun> {
+  // DB が返す「今トランザクションの中か」（I … 外／T … 中／E … 中で失敗した）
+  let status = "I";
+  (db as any).connection?.on("readyForQuery", (m: any) => { if (m?.status) status = String(m.status); });
+  const until = Date.now() + maxMs;
+  await db.query("set client_connection_check_interval = 2000").catch(() => {});
+  await db.query("set lock_timeout = 15000");
+  if (!(await db.query("select pg_try_advisory_lock(hashtext('dev-ticket'), hashtext('sql')) as ok")).rows[0].ok) return { state: "busy" };
+  let done = 0, late = false;
+  // 文ごとの上限で止まらなかったとき（DB が返事をしない など）の、最後の止め
+  const timer = setTimeout(() => { late = true; (db as any).connection?.stream?.destroy(); }, maxMs + 3000);
+  try {
+    for (let i = 0; i < stmts.length; i++) {
+      const left = Math.floor(until - Date.now());
+      if (left < RAW_MIN_MS) {
+        if (status !== "I") await db.query("rollback").catch(() => {});
+        return { state: "failed", at: i, done, pg: { severity: "ERROR", code: "57014", message: "canceling statement due to statement timeout" } };
+      }
+      try {
+        await db.query(`set statement_timeout = ${left}`);
+        await db.query(stmts[i]);
+      } catch (e: any) {
+        if (late || !e?.severity || /^(57P|08)/.test(String(e.code))) return { state: "lost", at: i, done };
+        if (status !== "I") await db.query("rollback").catch(() => {});
+        return { state: "failed", at: i, done, pg: pgOf(e) };
+      }
+      if (status === "I") done = i + 1;
+    }
+    if (status !== "I") {
+      await db.query("rollback").catch(() => {});
+      return { state: "open", done };
+    }
+    return { state: "success" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 包まずに流した結果を、利用者に見せる文にする（中継役の結果にも使う） */
+export function rawOutcome(r: RawRun, stmts: SqlStatement[], text: string, maxMs: number): SqlOutcome {
+  if (r.state === "success") return { state: "success" };
+  if (r.state === "busy") return { state: "busy" };
+  const total = stmts.length;
+  const range = (a: number, b: number) => (a === b ? `${a}文目` : `${a}〜${b}文目`);
+  const head = `トランザクションで包まずに、1文ずつ流しました（全${total}文）。`;
+  const kept = r.done ? `${range(1, r.done)}は DB に残っています` : "DB に残った文はありません";
+  if (r.state === "open") {
+    return { state: "failed", bad: true, error: `${head}SQL の中の begin のあとに commit が無いまま終わったので、begin からあとの文（${range(r.done + 1, total)}）は取り消しました。${kept}。begin に合う commit を書いてください。` };
+  }
+  const s = stmts[r.at];
+  const line = text.slice(0, s.start + Math.max(0, s.text.search(/\S/))).split("\n").length;
+  const at = `${r.at + 1}文目（${line}行目から）`;
+  if (r.state === "lost") {
+    return { state: "unknown", error: `${head}${at}の途中で DB との接続が切れたため、その文が DB に残ったかが分かりません。${kept}（${at}より前）。DB を見て、確かめてください。` };
+  }
+  const undone = r.at > r.done ? `${range(r.done + 1, r.at)}は、SQL の中の begin（とそのあと）だったので取り消されました。` : "";
+  const code = String(r.pg?.code ?? "");
+  const detail = code === "57014" ? `時間内（${Math.round(maxMs / 1000)}秒）に終わらなかったので、この文は取り消しました。時間のかかる SQL は、手で実行して「実行済み」の印を付けてください。`
+    : code === "55P03" ? "ほかの処理がテーブルを使っているため、待ちきれずにこの文を取り消しました。少し待ってから、もう一度お試しください。"
+    : sqlErrorText(r.pg, text, maxMs, s.start);
+  return { state: "failed", error: `${head}${at}で失敗したので、そこで止めました。${kept}。${undone}\n${detail}`, ...(isSqlFault(r.pg) ? { bad: true } : {}) };
+}
+
+/** SQL のファイル1本を、トランザクションで包まずに1文ずつ流す（KAIZEN202612-086）。結果の決め方は rawOutcome */
+export async function runSqlTextRaw(url: string, raw: string, maxMs = SQL_RUN_MAX_MS): Promise<SqlOutcome> {
+  const text = raw.replace(/^\uFEFF/, "");
+  const stmts = splitSql(text);
+  try {
+    return rawOutcome(await withDb(url, db => runStatements(db, stmts.map(s => s.text), maxMs)), stmts, text, maxMs);
   } catch (e) {
     if (e instanceof SqlConnError) return { state: "failed", error: e.message };
     throw e;
