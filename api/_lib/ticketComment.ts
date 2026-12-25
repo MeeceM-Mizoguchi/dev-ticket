@@ -7,6 +7,8 @@
 //   子チケットで起票者が空なら、親チケットの起票者へ知らせる
 // ・プランのコメント件数の上限を超えるときは登録しない（画面と同じく comment_type = comment の件数で数える）
 // ・質問で止まるときは、pauseTicket でステータスを「実装中断（コメントあり）」にする（KAIZEN202612-091）
+// ・宛先（to）で知らせる相手を選べる（KAIZEN202612-092）。author … 起票者（既定）／executor … 実行者（APIキーを発行した人）。
+//   止まった知らせ・続けるかの判断は、決める人が実行者なので、起票者ではなく実行者に届ける
 // ============================================================
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { ApiKeyRow } from "./apiKeyAuth.js";
@@ -23,18 +25,23 @@ const newCommentId = () => `CMT-${Date.now()}-${Math.random().toString(36).slice
 
 export interface CommentTicket { id: string; wbs: string; title: string; status: string; parent_id: string | null; created_by: string | null }
 
+/** 知らせる相手（KAIZEN202612-092）。author … 起票者／executor … 実行者（APIキーを発行した人） */
+export type CommentRecipient = "author" | "executor";
+
 export type PostCommentResult =
   | { ok: true; commentId: string; url: string | null; warnings: string[] }
   | { ok: false; status: number; error: string };
 
 /**
- * コメントを登録して、起票者へ知らせる。
- * via … 先頭の「@起票者名」に続ける文（例：AIからの確認（API連携（キー名）））。HTML の文字はこちらで逃がす
+ * コメントを登録して、起票者（to が executor なら実行者）へ知らせる。
+ * via … 先頭の「@相手の名前」に続ける文（例：AIからの確認（API連携（キー名）））。HTML の文字はこちらで逃がす
  * html … 本文（HTML。呼ぶ側で安全な形にしておく）／plain … Slack に載せる抜き書きの元の文
  * notifyTitle … ベル・Slack の見出し（actor … 投稿者の名前）
+ * to … 知らせる相手。省くと起票者（今までの呼び方はそのまま動く）
  */
 export async function postTicketComment(sb: SupabaseClient, p: {
   key: ApiKeyRow; ticket: CommentTicket; via: string; html: string; plain: string; notifyTitle: (actor: string) => string;
+  to?: CommentRecipient;
 }): Promise<PostCommentResult> {
   const { key, ticket: row } = p;
   const warnings: string[] = [];
@@ -64,9 +71,12 @@ export async function postTicketComment(sb: SupabaseClient, p: {
     }
   }
 
-  // 知らせる相手：起票者。子チケットで空なら親チケットの起票者
-  let recipient = String(row.created_by ?? "").trim();
-  if (!recipient && row.parent_id) {
+  // 知らせる相手：起票者。子チケットで空なら親チケットの起票者。
+  // 実行者宛て（KAIZEN202612-092）のときは、APIキーを発行した人
+  const toExecutor = p.to === "executor";
+  const recipientLabel = toExecutor ? "実行者" : "起票者";
+  let recipient = String((toExecutor ? key.created_by : row.created_by) ?? "").trim();
+  if (!toExecutor && !recipient && row.parent_id) {
     const { data: parent } = await sb
       .from("sprint_tickets").select("created_by").eq("id", row.parent_id).maybeSingle();
     recipient = String(parent?.created_by ?? "").trim();
@@ -93,7 +103,7 @@ export async function postTicketComment(sb: SupabaseClient, p: {
 
   // コメントは登録済みなので、通知の失敗で応答を落とさず warnings に入れる
   if (!recipient) {
-    warnings.push("起票者が不明のため通知していません");
+    warnings.push(`${recipientLabel}が不明のため通知していません`);
   } else {
     const title = p.notifyTitle(actor);
     const { error: notifyError } = await sb.from("notifications").insert({
@@ -103,7 +113,7 @@ export async function postTicketComment(sb: SupabaseClient, p: {
       ticket_id: row.id, ticket_wbs: row.wbs, ticket_title: row.title,
       project_slug: slug || null, is_read: false,
     });
-    if (notifyError) warnings.push(`起票者への通知に失敗しました: ${notifyError.message}`);
+    if (notifyError) warnings.push(`${recipientLabel}への通知に失敗しました: ${notifyError.message}`);
 
     // Slack はプロジェクトで有効なときだけ。プロジェクトの組織の人だけをメンション
     if (project?.slack_notifications_enabled && project?.slack_channel && project?.slack_access_token) {
