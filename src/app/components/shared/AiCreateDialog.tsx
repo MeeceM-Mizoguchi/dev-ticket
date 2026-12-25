@@ -261,7 +261,10 @@ export function AiCreateDialog({ target, keyProjects, zIndexBase = 320, onClose 
                 </p>
                 <p style={{ fontSize: 11.5, color: "#6B6458", marginTop: 5, lineHeight: 1.8 }}>
                   {canManage
-                    ? "取り込みには、権限が「登録のみ」か「すべて」のキーが要ります。"
+                    ? (keyProjects.length === 0
+                      // APIキーはプロジェクトごとに作る。クライアントのメモは、その会社をクライアントに持つプロジェクトのキーを使う
+                      ? "APIキーはプロジェクトごとに作ります。この会社をクライアントに持つプロジェクトが無いため、キーを用意できません。キーの欄を空にしたプロンプトがコピーされます。"
+                      : "取り込みには、権限が「登録のみ」か「すべて」のキーが要ります。")
                     : "キーの欄を空にしたプロンプトがコピーされます。AIに貼り付けたあと、管理者から受け取ったキーに置き換えてください。"}
                 </p>
                 {canManage && issueButton && <div style={{ marginTop: 10 }}>{issueButton}</div>}
