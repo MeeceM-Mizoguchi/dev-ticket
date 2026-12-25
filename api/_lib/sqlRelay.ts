@@ -12,7 +12,7 @@
 // ============================================================
 import crypto from "crypto";
 import { RELAY_CODE } from "./relayCode.js";
-import { CHECK_BROKEN, connectError, isRdsHost, isSqlFault, judgeCheck, parseSqlUrl, rawOutcome, RUN_TEXT, sqlErrorText, SqlConnError, TIMEOUT, type PgTarget, type SqlOutcome } from "./sqlConn.js";
+import { CHECK_BROKEN, connectError, countFailure, countValue, isRdsHost, isSqlFault, judgeCheck, parseSqlUrl, rawOutcome, RUN_TEXT, sqlErrorText, SqlConnError, TIMEOUT, type CountOutcome, type PgTarget, type SqlOutcome } from "./sqlConn.js";
 import { splitSql } from "./sqlScan.js";
 
 /**
@@ -172,6 +172,7 @@ const RELAY_TEXT = {
   noAnswer: "中継役から返事がありませんでした。時間をおいて、もう一度お試しください。",
   old: "中継役が依頼を読めませんでした。設定ファイルを作り直し、AWS の CloudFormation で、スタックを新しいファイルで更新してください。",
   oldRaw: "この SQL は、トランザクションで包まずに流す必要がありますが、中継役がその流し方に対応していません（2026年12月25日より前に作った中継役）。接続先の画面で設定ファイルを作り直し、AWS の CloudFormation で、スタックを新しいファイルで更新してください。",
+  oldCount: "中継役が、件数を読む命令に対応していません（2026年12月26日より前に作った中継役）。接続先の画面で設定ファイルを作り直し、AWS の CloudFormation で、スタックを新しいファイルで更新してください。件数は読んでいません。",
   runUnknown: "中継役の返事が途中で切れたため、SQL が DB に残ったかが分かりません。DB を見て、変わっているかを確かめてください。",
 };
 
@@ -285,4 +286,28 @@ export async function relayRunRaw(ref: RelayRef, name: string, url: string, raw:
     case "failed": if (at(b.at) && ok(b.done)) return rawOutcome({ state: "failed", at: b.at, done: b.done, pg: b.pg ?? {} }, stmts, text, maxMs); break;
   }
   return { state: "unknown", error: RELAY_TEXT.runUnknown };
+}
+
+/**
+ * 件数を読む（countSqlText と同じ結果を返す。KAIZEN202612-089）。包んだ SQL を、中継役が読み取り専用・1文だけで流し、必ず取り消す。
+ * この命令を知らない古い中継役は、依頼を読めずに断る（何も流れない）
+ */
+export async function relayCount(ref: RelayRef, name: string, url: string, c: { sql: string; wrapped: string }, maxMs: number): Promise<CountOutcome> {
+  let t: PgTarget;
+  try { t = parseSqlUrl(url); } catch (e) { return { state: "failed", kind: "conn", error: (e as Error).message }; }
+  const a = await post(ref, { op: "count", url: relaySqlUrl(t, t.password), sql: c.wrapped, maxMs }, maxMs + 16_000);
+  if ("lost" in a) return { state: "failed", kind: "conn", error: a.lost === "unreached" ? RELAY_TEXT.unreached : RELAY_TEXT.noAnswer };
+  if (a.status === 400) return { state: "failed", kind: "conn", error: RELAY_TEXT.oldCount };
+  const failed = relayFailure(a, name);
+  if (failed) return { state: "failed", kind: "conn", error: failed.message };
+  const b = a.body ?? {};
+  switch (b.state) {
+    case "counted": return countValue(b.count);
+    case "connect": return { state: "failed", kind: "conn", error: connectError(b.err ?? {}, t, true).message };
+    case "failed":
+      if (b.why === "late") return countFailure(null, c.sql, maxMs, true);
+      if (b.why === "lost") return countFailure(null, c.sql, maxMs);
+      return countFailure(b.pg ?? {}, c.sql, maxMs);
+    default: return { state: "failed", kind: "conn", error: RELAY_TEXT.old };
+  }
 }
