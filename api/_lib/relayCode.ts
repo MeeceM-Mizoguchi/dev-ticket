@@ -5,7 +5,7 @@
 //
 // ・Node.js の実行環境には PostgreSQL のつなぎ方が入っていないので、標準の機能（net・tls・crypto）だけで書いている
 // ・RDS の発行元の証明書は、Lambda の環境変数 NODE_EXTRA_CA_CERTS=/var/runtime/ca-cert.pem で読み込む（Node.js 20 以降）
-// ・Dev Ticket の側の流れ（runSqlText・checkSqlUrl）と同じ順に SQL を送る。流れを変えたら、こちらも合わせる
+// ・Dev Ticket の側の流れ（runSqlText・checkSqlUrl・countSqlText）と同じ順に SQL を送る。流れを変えたら、こちらも合わせる
 // ・この中では、バッククォートと「ドル記号＋波かっこ」を使わない（テンプレート文字列に入れているため）
 // ============================================================
 export const RELAY_CODE = String.raw`'use strict';
@@ -112,6 +112,20 @@ class Conn {
   /** 簡易な問い合わせ。行は列名 → 文字列。失敗は DB の失敗（severity つき）で投げる */
   async query(sql) {
     this.send('Q', cstr(sql));
+    return this.collect();
+  }
+  /** 1文だけしか流せない問い合わせ（extended の問い合わせ。KAIZEN202612-089）。文が2つ以上あると DB が断る */
+  async queryOne(sql) {
+    const int16 = n => { const b = Buffer.alloc(2); b.writeInt16BE(n); return b; };
+    this.send('P', Buffer.concat([cstr(''), cstr(sql), int16(0)]));
+    this.send('B', Buffer.concat([cstr(''), cstr(''), int16(0), int16(0), int16(0)]));
+    this.send('D', Buffer.concat([Buffer.from('P'), cstr('')]));
+    this.send('E', Buffer.concat([cstr(''), int32(0)]));
+    this.send('S', Buffer.alloc(0));
+    return this.collect();
+  }
+  /** 問い合わせの返事を、準備完了（Z）まで読む */
+  async collect() {
     let names = [], rows = [], command = '', error = null;
     for (;;) {
       const m = await this.next();
@@ -302,6 +316,33 @@ async function runRaw(t, sqls, maxMs) {
   }
 }
 
+/**
+ * 件数を読む（Dev Ticket の countSqlText と同じ流れ。KAIZEN202612-089）。
+ * 包んだ SQL は Dev Ticket が送る。読み取り専用のトランザクションで、1文だけしか流せない流し方で流し、必ず取り消す
+ */
+async function count(t, sql, maxMs) {
+  let c;
+  try { c = await connect(t); } catch (e) { return { state: 'connect', err: connError(e) }; }
+  let timer, late = false;
+  try {
+    await c.query('set client_connection_check_interval = 2000').catch(() => {});
+    await c.query('begin read only');
+    await c.query('set local statement_timeout = ' + maxMs);
+    timer = setTimeout(() => { late = true; c.sock.destroy(); }, maxMs + 2000);
+    const r = await c.queryOne(sql);
+    clearTimeout(timer);
+    const row = r.rows[0] || {};
+    return { state: 'counted', count: row.count === undefined ? null : row.count };
+  } catch (e) {
+    if (late) return { state: 'failed', why: 'late' };
+    return lost(e) ? { state: 'failed', why: 'lost' } : { state: 'failed', pg: pgOf(e) };
+  } finally {
+    clearTimeout(timer);
+    if (!late) await c.query('rollback').catch(() => {});
+    c.end();
+  }
+}
+
 /** つないで、テーブルを変えられるユーザーかを見る。何も書き込まない */
 async function check(t) {
   let c;
@@ -331,6 +372,7 @@ exports.handler = async ev => {
     if (req.op === 'check') out = await check(t);
     else if (req.op === 'run' && typeof req.sql === 'string') out = await run(t, req.sql.replace(/^\uFEFF/, ''), Math.max(1000, Math.min(Number(req.maxMs) || 42000, 50000)));
     else if (req.op === 'raw' && Array.isArray(req.sqls) && req.sqls.every(x => typeof x === 'string')) out = await runRaw(t, req.sqls, Math.max(1000, Math.min(Number(req.maxMs) || 42000, 50000)));
+    else if (req.op === 'count' && typeof req.sql === 'string') out = await count(t, req.sql, Math.max(1000, Math.min(Number(req.maxMs) || 10000, 20000)));
     else return reply(400, {});
   } catch (e) {
     console.log('error', req.op);

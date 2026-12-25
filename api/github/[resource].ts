@@ -23,11 +23,12 @@
 //   POST /api/github/ticket-merge       { wbs, number, repo? }                   … APIキーで、チケットに紐づいたPRを bot 名義で Squash マージする
 //                                                                                  （dev・stg のあるリポジトリのブランチどうしはマージコミット。ENHA2-061-5）
 //   POST /api/github/ticket-sql-run     { wbs, number, productionDb, repo? }     … APIキーで、チケットに紐づいたPRのマージ先の環境が今見ている DB に、まだ流していない SQL を流す（KAIZEN202612-054）
+//   POST /api/github/ticket-sql-count   { wbs, base, productionDb, sql, repo? }  … APIキーで、入れ先のブランチの環境が今見ている DB の件数（数字）だけを読む（KAIZEN202612-089）
 //     repo（"owner/name"）を省略したらメインのリポジトリ。登録していないリポジトリは 400（KAIZEN202612-013）
 //
 // 認証は「ログイン中ユーザーの Supabase アクセストークン」。
 //   Authorization: Bearer <supabase access_token>
-// ticket-pull-create / ticket-merge / ticket-sql-run だけは Dev Ticket の APIキー（権限「すべて」）で認証する（BRU21-001）。
+// ticket-pull-create / ticket-merge / ticket-sql-run / ticket-sql-count だけは Dev Ticket の APIキー（権限「すべて」）で認証する（BRU21-001）。
 //   Authorization: Bearer dvt_live_xxxxx
 //   「AIで実装」で AI が gh pr create / gh pr merge を使うと、PRとマージコミットが個人アカウント名義になり、
 //   Vercel のプロジェクトに権限の無いアカウントだと本番デプロイが「Deployment was blocked」で止まる。
@@ -55,8 +56,8 @@ import {
 import { actionsWorkflowOf, autoSetPlaces, decidedByUser, guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, placesBase, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
 import * as server from "../_lib/serverDeploy.js";
 import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, relayOf, relayReady, relayTemplateOf, releaseEnvDb, saveRelayStep, saveTarget, sqlReady, sqlUrlOf, type DbTarget, type EnvDb, type Place as DbPlace } from "../_lib/vercelDb.js";
-import { relayCheck, relayNameOf, relayRun, relayRunRaw } from "../_lib/sqlRelay.js";
-import { checkSqlUrl, kindProblem, parseDbKind, parseSqlUrl, runSqlText, runSqlTextRaw, SQL_RUN_MAX_MS, SqlConnError, type SqlOutcome } from "../_lib/sqlConn.js";
+import { relayCheck, relayCount, relayNameOf, relayRun, relayRunRaw } from "../_lib/sqlRelay.js";
+import { checkSqlUrl, COUNT_ONLY_SELECT, countSqlOf, countSqlText, kindProblem, parseDbKind, parseSqlUrl, runSqlText, runSqlTextRaw, SQL_COUNT_MAX_MS, SQL_RUN_MAX_MS, SqlConnError, type CountOutcome, type SqlOutcome } from "../_lib/sqlConn.js";
 import { escHtml, postTicketComment } from "../_lib/ticketComment.js";
 import { loadDbHome, saveSqlEnv, type DbHome } from "../_lib/dbSettings.js";
 import { addedInfo, inAddedOrder, listSqlFiles, parseSqlFolder, readSqlTexts, type AddedInfo, type Gql } from "../_lib/sqlFiles.js";
@@ -2444,7 +2445,7 @@ export default async function handler(req: any, res: any) {
   }
 
   // APIキーで bot 名義のPR作成・マージを行う入口（BRU21-001）。ログインのアクセストークンは受けない
-  if (resource === "ticket-pull-create" || resource === "ticket-merge" || resource === "ticket-sql-run" || resource === "ticket-branch-state") {
+  if (resource === "ticket-pull-create" || resource === "ticket-merge" || resource === "ticket-sql-run" || resource === "ticket-sql-count" || resource === "ticket-branch-state") {
     try {
       return await handleApiKeyAction(sb, resource, req, res);
     } catch (e) {
@@ -5498,7 +5499,7 @@ async function handleApiKeyAction(sb: SupabaseClient, resource: string, req: any
     const ticket = await ticketForApiKey(sb, key.project_id, String(body.wbs ?? "").trim());
     return handleTicketBranchState(sb, await callerFromApiKey(sb, key), key, ticket, body, res);
   }
-  const what = resource === "ticket-merge" ? "PRをマージ" : resource === "ticket-sql-run" ? "SQLを実行" : "PRを作成";
+  const what = resource === "ticket-merge" ? "PRをマージ" : resource === "ticket-sql-run" ? "SQLを実行" : resource === "ticket-sql-count" ? "DB の件数を読むことが" : "PRを作成";
   if (key.scope !== "full") {
     throw new HttpError(403, `このAPIキー（権限: ${SCOPE_LABEL[key.scope]}）では${what}できません。権限が「すべて」のキーを発行して使ってください。`);
   }
@@ -5508,6 +5509,7 @@ async function handleApiKeyAction(sb: SupabaseClient, resource: string, req: any
 
   return resource === "ticket-merge" ? handleTicketMerge(sb, caller, key, ticket, body, res)
     : resource === "ticket-sql-run" ? handleTicketSqlRun(sb, caller, key, ticket, body, res)
+    : resource === "ticket-sql-count" ? handleTicketSqlCount(sb, caller, key, ticket, body, res)
       : handleTicketPullCreate(sb, caller, key, ticket, body, res);
 }
 
@@ -6607,6 +6609,71 @@ async function handleTicketSqlRun(sb: SupabaseClient, caller: Caller, key: ApiKe
       ...(heads.length ? { headSha: heads[0].sha } : {}),
       ...(plan.changed.length ? { warnings: [`流したあとに、中身が変わっている SQL があります（もう一度は流していません）：${plan.changed.map(name).join("、")}`] } : {}),
     });
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
+
+/**
+ * POST /api/github/ticket-sql-count { wbs, base, productionDb, sql, repo? }（KAIZEN202612-089）
+ *
+ * 「AIで実装」の AI が、データを消す・書き換える SQL を書く前に呼ぶ。入れ先のブランチ（base）の環境が、今見ている DB の件数を読む。
+ * ・読む DB は ticket-sql-run と同じ決め方（sqlEnvOf）。PR はまだ無くてよい
+ * ・返すのは件数（数字）だけ。送られた SQL を select count(*) from (…) の形に包んで流す（sqlConn.ts の countSqlText）
+ * ・読み取り専用のトランザクションで、1文だけしか流せない流し方で流し、必ず取り消す。1回 10 秒まで
+ * ・ticket-sql-run の「同じ DB に同時に1本だけ」の印は取らない（SQL を流している途中でも読めるように）
+ * ・select の誤りは sqlFault にしない。起票者へのコメントも入れない
+ * productionDb … 手順書をコピーしたときに「本番の DB」だったか。今と違えば、読まずに止める（ticket-sql-run と同じ）
+ */
+async function handleTicketSqlCount(sb: SupabaseClient, caller: Caller, key: ApiKeyRow, ticket: { id: string; wbs: string }, body: Record<string, any>, res: any) {
+  if (typeof body.productionDb !== "boolean") throw new HttpError(400, "productionDb（手順書をコピーしたときに、本番の DB だったか）は true か false で指定してください。");
+  const base = String(body.base ?? "").trim();
+  if (!base) throw new HttpError(400, "base（入れ先のブランチ）は必須です。");
+  const ctx = await projectContext(sb, caller, key.project_id, "merge", { repo: body.repo });
+  const counted = countSqlOf(body.sql);
+  if (!counted.ok) throw new HttpError(409, sqlRunText(`件数は読んでいません。${counted.error}`));
+  try {
+    const token = await installationToken(ctx.installationId);
+    const r = await sqlRepoOf(sb, ctx, token);
+    const env = r && await sqlEnvOf(r, base);
+    if (!r || !env) {
+      throw new HttpError(409, sqlRunText(`入れ先の「${base}」に、データベースが決まっていなかったので、件数は読んでいません。プロジェクトの設定の「インフラ」で、「${base}」のデータベースを決めてください。`));
+    }
+    // 読むだけなので、「自動で流す」がオフ・実行済みを確かめていない環境でも読む（どの DB を見ているかは決まっている）
+    if (env.reason && !(env.target && (env.reason.code === "off" || env.reason.code === "unconfirmed"))) {
+      throw new HttpError(409, sqlRunText(`件数は読んでいません。${env.reason.text}`));
+    }
+    const info = { wbs: ticket.wbs, database: String(env.target.name), base, productionDb: env.sqlFirst };
+    if (env.sqlFirst !== body.productionDb) {
+      throw new HttpError(409, sqlRunText(env.sqlFirst
+        ? `手順書をコピーしたあとに、入れ先の「${base}」が使うデータベースが、本番のデータベース「${env.target.name}」に変わりました。そのため、件数は読んでいません。「AIで実装」で手順書をコピーし直してください。`
+        : `手順書をコピーしたあとに、入れ先の「${base}」が使うデータベースが、本番ではないデータベース「${env.target.name}」に変わりました。そのため、件数は読んでいません。「AIで実装」で手順書をコピーし直してください。`), info);
+    }
+    const url = sqlUrlOf(env.target);
+    const relay = relayOf(env.target);
+    const name = `${base} → ${env.target.name}`;
+    // 誰が・いつ・どの SQL を読んだかを残す（ticket-sql-run とは種類を分ける。記録の文は 500 文字まで）
+    await writeLog(sb, ctx, caller, "count_sql", 0, "start", `${ticket.wbs} / ${name} / ${counted.sql}`);
+    let out: CountOutcome;
+    try {
+      out = relay
+        ? await relayCount(relay, relayNameOf(String(env.target.id)), url, counted, SQL_COUNT_MAX_MS)
+        : await countSqlText(url, counted, SQL_COUNT_MAX_MS);
+    } catch (e) {
+      console.error("[sql count]", (e as any)?.code ?? "", (e as Error)?.name ?? "");
+      out = { state: "failed", kind: "conn", error: "件数を読む途中で、思いがけない失敗が起きました。少し待ってから、もう一度お試しください。" };
+    }
+    await writeLog(sb, ctx, caller, "count_sql", 0, out.state === "counted" ? "ok" : "error",
+      `${ticket.wbs} / ${name} / ${out.state === "counted" ? `${out.count}件` : out.error}`);
+    if (out.state !== "counted") {
+      const plain = out.kind === "sql"
+        ? `データベース「${info.database}」が、送られた SQL を受け付けなかったので、件数は読んでいません。${COUNT_ONLY_SELECT}データベースが返したこと：${out.error}`
+        : out.kind === "timeout"
+          ? `データベース「${info.database}」で、件数を読むのに時間がかかりすぎたので、取り消しました。${out.error}`
+          : `データベース「${info.database}」の件数を読めませんでした。${out.error}`;
+      throw new HttpError(409, sqlRunText(plain), info);
+    }
+    return res.status(200).json({ ok: true, count: out.count, ...info });
   } catch (e) {
     throw vercelHttpError(e);
   }

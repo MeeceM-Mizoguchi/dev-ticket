@@ -390,6 +390,111 @@ export async function runSqlTextRaw(url: string, raw: string, maxMs = SQL_RUN_MA
   }
 }
 
+// ── 件数を読む（KAIZEN202612-089） ─────────────────────────────
+//
+// 「AIで実装」の AI が、データを消す・書き換える SQL を書く前に、対象の件数を確かめるためのもの。
+// 返すのは件数（数字）だけ。送られた SQL を select count(*) from (…) の形に包んで流し、行の中身は返さない。
+// 書き換えられないように、①読み取り専用のトランザクションで流し、終わったら必ず取り消す（rollback）
+// ②1文だけしか流せない流し方（値つきの問い合わせ＝extended の問い合わせ）で流す。
+// DB のユーザーはテーブルを変えられるユーザーのままなので、②が無いと「commit; delete …」で読み取り専用から抜けられる。
+// ほかの人の接続を切る関数（pg_terminate_backend など）は、これでは止まらない（チケットで受け入れると決めた危険）。
+
+/** 件数を読む1回の時間の上限 */
+export const SQL_COUNT_MAX_MS = 10_000;
+/** 送ってよい SQL の長さ */
+export const SQL_COUNT_TEXT_MAX = 20_000;
+/** 送られた SQL を包む前後。後ろを改行から始めるのは、最後の行の -- のコメントで閉じかっこが消えないようにするため */
+const COUNT_HEAD = "select pg_catalog.count(*)::pg_catalog.text as count from (\n";
+const COUNT_TAIL = "\n) as dev_ticket_count";
+export const COUNT_ONLY_SELECT = "読むだけの select を1つだけ送ってください（select か with で始まる文を1つ。最後の ; は無くてもかまいません）。";
+
+/** 先頭の空白とコメントを飛ばす（select・with で始まるかを見るため） */
+function skipLead(s: string): string {
+  let t = s;
+  for (;;) {
+    t = t.replace(/^\s+/, "");
+    if (t.startsWith("--")) { const i = t.indexOf("\n"); t = i < 0 ? "" : t.slice(i + 1); continue; }
+    if (t.startsWith("/*")) { const i = t.indexOf("*/"); t = i < 0 ? "" : t.slice(i + 2); continue; }
+    return t;
+  }
+}
+
+export type CountSql = { ok: true; sql: string; wrapped: string } | { ok: false; error: string };
+
+/** 送られた SQL を確かめて、件数の形に包む。最後の ; は取り除く。select・with で始まらなければ、理由を返す */
+export function countSqlOf(raw: unknown): CountSql {
+  if (typeof raw !== "string") return { ok: false, error: `sql が入っていません。${COUNT_ONLY_SELECT}` };
+  const sql = raw.replace(/^\uFEFF/, "").trim().replace(/[\s;]+$/, "");
+  if (!sql) return { ok: false, error: `sql が空です。${COUNT_ONLY_SELECT}` };
+  if (sql.length > SQL_COUNT_TEXT_MAX) return { ok: false, error: `sql が長すぎます（${SQL_COUNT_TEXT_MAX} 文字まで）。` };
+  if (!/^(select|with)\b/i.test(skipLead(sql))) return { ok: false, error: COUNT_ONLY_SELECT };
+  return { ok: true, sql, wrapped: `${COUNT_HEAD}${sql}${COUNT_TAIL}` };
+}
+
+/** timeout … 時間切れ／sql … DB が SQL の失敗を返した／conn … つながらない・切れた・中継役に届かない */
+export type CountOutcome = { state: "counted"; count: number } | { state: "failed"; kind: "timeout" | "sql" | "conn"; error: string };
+
+/** 件数を読むときの失敗の文（中継役の結果にも使う）。pg … DB が返した失敗。late … こちらで時間切れにした */
+export function countFailure(pg: any, sql: string, ms: number, late = false): CountOutcome {
+  if (late || pg?.code === "57014") {
+    return { state: "failed", kind: "timeout", error: `${Math.round(ms / 1000)}秒で終わらなかったので、取り消しました。DB は変わっていません。数える範囲を絞った select にしてください。` };
+  }
+  if (!pg?.severity || /^(57P|08)/.test(String(pg.code))) {
+    return { state: "failed", kind: "conn", error: "途中で DB との接続が切れたので、件数を読めませんでした。DB は変わっていません。少し待ってから、もう一度お試しください。" };
+  }
+  // DB が返す位置は包んだ SQL の中の位置なので、送られた SQL の中の位置に直す（包んだ部分の失敗なら位置は付けない）
+  const p = Number(pg.position);
+  const position = p > COUNT_HEAD.length && p <= COUNT_HEAD.length + sql.length ? p - COUNT_HEAD.length : null;
+  // pg の失敗は Error なので、message は ... では写らない。項目を1つずつ写す
+  return { state: "failed", kind: "sql", error: sqlErrorText({ severity: pg.severity, code: pg.code, message: pg.message, detail: pg.detail, hint: pg.hint, position }, sql, ms) };
+}
+
+/** 包んだ SQL が返した件数（文字）を数字にする */
+export function countValue(v: unknown): CountOutcome {
+  const s = String(v ?? "");
+  const n = Number(s);
+  return /^\d+$/.test(s) && Number.isSafeInteger(n)
+    ? { state: "counted", count: n }
+    : { state: "failed", kind: "conn", error: "件数を読めませんでした。少し待ってから、もう一度お試しください。" };
+}
+
+/**
+ * つないだ DB で、countSqlOf で包んだ SQL を流して、件数を返す。
+ * 読み取り専用のトランザクションで流し、終わったら必ず取り消す。1文だけしか流せない流し方で流す（上の説明）。
+ * ほかの実行の印（advisory lock）は取らない（SQL を流している途中でも読めるように）。
+ * export しているのは検証用（つないだ DB を渡して、直接呼べるようにするため。runStatements と同じ）
+ */
+export async function countOn(db: Client, c: { sql: string; wrapped: string }, maxMs: number): Promise<CountOutcome> {
+  let timer: ReturnType<typeof setTimeout> | undefined, late = false;
+  try {
+    await db.query("set client_connection_check_interval = 2000").catch(() => {});
+    await db.query("begin read only");
+    await db.query(`set local statement_timeout = ${maxMs}`);
+    // statement_timeout で止まらなかったとき（DB が返事をしない など）の、最後の止め
+    timer = setTimeout(() => { late = true; (db as any).connection?.stream?.destroy(); }, maxMs + 2000);
+    // queryMode: "extended" … 1文だけしか流せない流し方。文が2つ以上あると DB が断る
+    const r = await db.query({ text: c.wrapped, queryMode: "extended" } as any);
+    clearTimeout(timer);
+    return countValue(r.rows[0]?.count);
+  } catch (e: any) {
+    return countFailure(e, c.sql, maxMs, late);
+  } finally {
+    clearTimeout(timer);
+    // 読むだけでも、必ず取り消す（接続が切れていたら、DB の側で取り消される）
+    if (!late) await db.query("rollback").catch(() => {});
+  }
+}
+
+/** 登録した接続文字列の DB で、件数を読む（countOn） */
+export async function countSqlText(url: string, c: { sql: string; wrapped: string }, maxMs = SQL_COUNT_MAX_MS): Promise<CountOutcome> {
+  try {
+    return await withDb(url, db => countOn(db, c, maxMs));
+  } catch (e) {
+    if (e instanceof SqlConnError) return { state: "failed", kind: "conn", error: e.message };
+    throw e;
+  }
+}
+
 /**
  * 接続を確かめる。つないで、テーブルを変えられるユーザーかを見る。何も書き込まない。
  * 変えられないテーブルが一部だけのときは、その数を返す
