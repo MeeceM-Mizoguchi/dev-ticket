@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
-import { ChevronRight, ChevronDown, Plus, FileText, Trash2, BookOpen, Folder, FolderOpen, FolderPlus, GripVertical, FolderTree, X, Pencil, Search, MoreVertical, Download, FileUp, Upload, Loader2, Link2 } from "lucide-react";
+import { ChevronRight, ChevronDown, Plus, FileText, Trash2, BookOpen, Folder, FolderOpen, FolderPlus, GripVertical, FolderTree, X, Pencil, Search, MoreVertical, Download, FileUp, Upload, Loader2, Link2, Sparkles } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
@@ -31,6 +31,7 @@ import { TicketDetailPanel } from "@/app/components/tickets/TicketDetailPanel";
 import { useLinkSuggestions } from "@/app/hooks/useLinkSuggestions";
 import { emitLinkItemsChanged } from "@/app/lib/linkSuggestSync";
 import { readWikiMarkdownFiles, WIKI_MD_ACCEPT } from "@/app/lib/wikiMdImport";
+import { AiCreateDialog } from "@/app/components/shared/AiCreateDialog";
 import { useCopyShareLink } from "@/app/hooks/useCopyShareLink";
 import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
@@ -58,13 +59,18 @@ function buildTree(pages: WikiPageType[]): TreeNode[] {
 }
 
 function TreeItem({
-  node, depth, selectedId, onSelectPage, onSelectFolder, onAddChild, onImportMd, onDelete, onMoveNode, onOpenMoveModal, onRename, onExport, onCopyLink, canEdit, highlightIds, scrollToId,
+  node, depth, selectedId, onSelectPage, onSelectFolder, onAddChild, onImportMd, onAiCreate, onDelete, onMoveNode, onOpenMoveModal, onRename, onExport, onCopyLink, canEdit, highlightIds, scrollToId,
 }: {
   node: TreeNode; depth: number; selectedId: string | null;
   onSelectPage: (id: string) => void;
   onSelectFolder: (id: string) => void;
   onAddChild: (parentId: string, isFolder: boolean) => void;
   onImportMd: (parentId: string, multiple: boolean) => void;
+  /**
+   * 「MDから追加」の中の「AIで作成」（KAIZEN202612-090-4）。
+   * フォルダの行はフォルダの中に、ページの行はそのページの子ページとして取り込む（KAIZEN202612-090 手直し。画面の「MDから追加」と同じ）
+   */
+  onAiCreate?: (parentId: string) => void;
   onDelete: (node: WikiPageType) => void;
   onMoveNode: (draggedId: string, targetParentId: string | null) => Promise<void>;
   onOpenMoveModal: (node: WikiPageType) => void;
@@ -196,6 +202,9 @@ function TreeItem({
             <P.SubContent>
               <P.Item onSelect={() => onImportMd(node.id, false)}><FileUp style={menuIconStyle} />MDファイルから作成</P.Item>
               <P.Item onSelect={() => onImportMd(node.id, true)}><Upload style={menuIconStyle} />一括MD取り込み</P.Item>
+              {onAiCreate && (
+                <P.Item onSelect={() => onAiCreate(node.id)}><Sparkles style={menuIconStyle} />AIで作成</P.Item>
+              )}
             </P.SubContent>
           </P.Sub>
           <P.Item onSelect={() => onOpenMoveModal(node)}><FolderTree style={menuIconStyle} />移動</P.Item>
@@ -323,7 +332,7 @@ function TreeItem({
       </ContextMenu>
       {(isFolder || hasChildren) && expanded && node.children.map(c => (
         <TreeItem key={c.id} node={c} depth={depth + 1} selectedId={selectedId}
-          onSelectPage={onSelectPage} onSelectFolder={onSelectFolder} onAddChild={onAddChild} onImportMd={onImportMd} onDelete={onDelete} onMoveNode={onMoveNode} onOpenMoveModal={onOpenMoveModal} onRename={onRename} onExport={onExport} onCopyLink={onCopyLink} canEdit={canEdit}
+          onSelectPage={onSelectPage} onSelectFolder={onSelectFolder} onAddChild={onAddChild} onImportMd={onImportMd} onAiCreate={onAiCreate} onDelete={onDelete} onMoveNode={onMoveNode} onOpenMoveModal={onOpenMoveModal} onRename={onRename} onExport={onExport} onCopyLink={onCopyLink} canEdit={canEdit}
           highlightIds={highlightIds} scrollToId={scrollToId} />
       ))}
     </div>
@@ -404,6 +413,9 @@ export function WikiPage() {
 
   // MD取り込みの進捗（null=非実行中）。一括取り込み中は「+ 新規ページ」を進捗表示に差し替える。
   const [mdImportProgress, setMdImportProgress] = useState<{ done: number; total: number } | null>(null);
+  // KAIZEN202612-090-4 「AIで作成」を開いている間の取り込み先（folder=null はいちばん上）。
+  // parentPage はページの行から開いたとき（そのページの子ページとして取り込む。KAIZEN202612-090 手直し）
+  const [aiCreateFor, setAiCreateFor] = useState<{ folder: { id: string; name: string } | null; parentPage?: { id: string; name: string } | null } | null>(null);
   const singleMdInputRef = useRef<HTMLInputElement>(null);
   const bulkMdInputRef = useRef<HTMLInputElement>(null);
   // 取り込み先の親。サイドバーのボタンから開いたときは null（＝ルート直下）
@@ -905,6 +917,9 @@ export function WikiPage() {
                   <DropdownMenuItem onSelect={() => handleOpenMdPicker(null, true)}>
                     <Upload style={{ width: 14, height: 14 }} />一括MD取り込み
                   </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setAiCreateFor({ folder: null })}>
+                    <Sparkles style={{ width: 14, height: 14 }} />AIで作成
+                  </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
               <button onClick={() => handleAddItem(null, true)} disabled={creating !== null}
@@ -959,6 +974,11 @@ export function WikiPage() {
               onSelectFolder={handleSelectFolder}
               onAddChild={canEdit ? handleAddItem : () => { }}
               onImportMd={canEdit ? handleOpenMdPicker : () => { }}
+              onAiCreate={canEdit ? id => {
+                const node = pages.find(p => p.id === id);
+                const place = { id, name: node?.title || (node?.isFolder ? "無題のフォルダ" : "無題のページ") };
+                setAiCreateFor(node?.isFolder ? { folder: place } : { folder: null, parentPage: place });
+              } : undefined}
               onDelete={canEdit ? setDeleteTarget : () => { }}
               onMoveNode={handleMoveNode}
               onOpenMoveModal={setMovingNodeTarget}
@@ -1095,6 +1115,15 @@ export function WikiPage() {
           onClose={() => setSelectedTicket(null)}
           onUpdated={load}
           onSelectTicket={t => handleSelectTicketByWbs(t.wbs)}
+        />
+      )}
+
+      {/* KAIZEN202612-090-4 「AIで作成」。AI が MD を作り、API で取り込み先のフォルダ（またはページの子ページ）に入れる */}
+      {aiCreateFor && project && canEdit && (
+        <AiCreateDialog
+          keyProjects={[{ id: project.id, name: project.name }]}
+          target={{ kind: "wiki", projectName: project.name, folder: aiCreateFor.folder, parentPage: aiCreateFor.parentPage ?? null }}
+          onClose={() => setAiCreateFor(null)}
         />
       )}
     </div>

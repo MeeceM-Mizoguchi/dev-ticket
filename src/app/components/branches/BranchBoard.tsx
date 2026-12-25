@@ -318,7 +318,9 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
     const f = flow.tickets[t.id];
     if (closed(t)) return <Chip tone="gray">クローズ</Chip>;
     if (t.status === "waiting-release") return <Chip tone="prod">リリース待ち</Chip>;
-    if (f) return <Chip tone="blue">開発中 ({f.in[f.in.length - 1] ?? f.branch})</Chip>;
+    // 実装中断（コメントあり）は回答待ちなので、どのブランチに入っていても先に出す（KAIZEN202612-091）
+    if (t.status === "paused") return <Chip tone="gray">{getTicketStatusMeta(t.status).label}</Chip>;
+    if (f) return <Chip tone="blue">実装完了 ({f.in[f.in.length - 1] ?? f.branch})</Chip>;
     return <Chip tone="gray">{getTicketStatusMeta(t.status).label}</Chip>;
   };
 

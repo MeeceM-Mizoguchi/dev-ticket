@@ -15,8 +15,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useNavigate, useParams } from "react-router";
 import {
   BookOpen, Upload, Download, Trash2, Loader2, Search, X, FolderPlus, Folder, FolderOpen,
-  FileText, ChevronRight, ChevronDown, ChevronLeft, AlertTriangle, CheckCircle2, RefreshCw, Pencil, Save,
+  FileText, ChevronRight, ChevronDown, ChevronLeft, AlertTriangle, CheckCircle2, RefreshCw, Pencil, Save, Sparkles,
 } from "lucide-react";
+import { AiCreateDialog } from "@/app/components/shared/AiCreateDialog";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { usePlan } from "@/app/contexts/PlanContext";
@@ -302,6 +303,8 @@ export function KnowledgePage() {
   const [folderDialog, setFolderDialog] = useState<{ mode: "create" | "rename"; target?: KnowledgeFolder } | null>(null);
   // Wiki から取り込むダイアログ。null = 閉じている（開くときの取り込み先フォルダを持つ）
   const [wikiDialog, setWikiDialog] = useState<{ folderId: string | null } | null>(null);
+  // KAIZEN202612-090-6 「AIで作成」を開いている間の取り込み先（folder=null は未分類）
+  const [aiCreateFor, setAiCreateFor] = useState<{ folder: { id: string; name: string } | null } | null>(null);
   const [wikiImporting, setWikiImporting] = useState(false);
 
   const [isEditing, setIsEditing] = useState(false);
@@ -1069,6 +1072,10 @@ export function KnowledgePage() {
                       <BookOpen style={{ width: 15, height: 15 }} />
                       Wiki から追加
                     </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setAiCreateFor({ folder: null })}>
+                      <Sparkles style={{ width: 15, height: 15 }} />
+                      AIで作成
+                    </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
@@ -1143,6 +1150,10 @@ export function KnowledgePage() {
                                 <DropdownMenuItem onSelect={() => setWikiDialog({ folderId: f.id })} disabled={!canUseWiki}>
                                   <BookOpen style={{ width: 15, height: 15 }} />
                                   Wiki から追加
+                                </DropdownMenuItem>
+                                <DropdownMenuItem onSelect={() => setAiCreateFor({ folder: { id: f.id, name: f.name } })}>
+                                  <Sparkles style={{ width: 15, height: 15 }} />
+                                  AIで作成
                                 </DropdownMenuItem>
                               </DropdownMenuContent>
                             </DropdownMenu>
@@ -1577,6 +1588,15 @@ export function KnowledgePage() {
             } catch (e) { toast(e instanceof Error ? e.message : "削除に失敗しました", "error"); }
           }}
           onClose={() => setDeleteFolderTarget(null)}
+        />
+      )}
+
+      {/* KAIZEN202612-090-6 「AIで作成」。AI が MD を作り、API で取り込む（索引はこの画面の「索引を作成」で作る） */}
+      {aiCreateFor && project && canManage && (
+        <AiCreateDialog
+          keyProjects={[{ id: project.id, name: project.name }]}
+          target={{ kind: "knowledge", projectName: project.name, folder: aiCreateFor.folder }}
+          onClose={() => setAiCreateFor(null)}
         />
       )}
     </div>

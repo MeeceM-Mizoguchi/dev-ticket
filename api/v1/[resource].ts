@@ -8,7 +8,8 @@
 //   POST /api/v1/ticket-status  … ステータスを前へ進める（進行中〜クローズ／子は進行中・対応完了）
 //   POST /api/v1/ticket-update  … 既存チケットの項目（タイトル・本文・担当者・日付・ステータスなど）を画面と同じく直す（ENHA2-057）
 //   POST /api/v1/ticket-pull    … 外部で作ったプルリクエストをチケットへ紐づける
-//   POST /api/v1/ticket-comment … AIの確認の質問をコメントとして登録し、起票者へ知らせる（BRU25-001）
+//   POST /api/v1/ticket-comment … AIの確認の質問をコメントとして登録し、起票者へ知らせる（BRU25-001）。
+//                                 to: "executor" で、止まった知らせを実行者（キーを発行した人）へ送る（KAIZEN202612-092）
 //   GET  /api/v1/backlog        … バックログ項目の一覧（重複登録の防止用。BRU24-002）
 //   POST /api/v1/backlog        … バックログ項目の登録（親子1段まで／フォルダ指定可。BRU24-002）
 //   POST /api/v1/research-start / research-result / research-fail
@@ -19,6 +20,7 @@
 //   GET  /api/v1/wbs            … WBS 1つの中身（行・ステータス・メンバー・版の番号）
 //   POST /api/v1/wbs-update     … WBS の行の追加・変更・並べ替え・チケットの紐づけ（行の削除はできない）
 //   POST /api/v1/wbs-proposal   … 同じ形の変更を「更新の案」として預ける。画面で見比べて反映する（KAIZEN2611-015）
+//   POST /api/v1/doc-import     … 議事録・Wiki・クライアントのメモ・ナレッジノートに MD を取り込む（KAIZEN202612-090-1。本体は api/_lib/docImport.ts）
 //   GET  /api/v1/wbs-proposal   … ?id=… 案の状態
 //                                 ※ ここでいう「WBS」は作業分解表。チケットの WBS 番号（?wbs=）とは別物
 //
@@ -60,7 +62,8 @@ import { createDocHandlers, loadVisibleFiles, fileFolderPath } from "../_lib/res
 import { createWbsHandlers } from "../_lib/wbsApi.js";
 import { htmlToText, decodeEntities, attrOf } from "../_lib/htmlText.js";
 import { slackMentionsByName } from "../_lib/slackMention.js";
-import { postTicketComment } from "../_lib/ticketComment.js";
+import { PAUSED_LABEL, pauseTicket, postTicketComment, type CommentRecipient } from "../_lib/ticketComment.js";
+import { createDocImportHandler } from "../_lib/docImport.js";
 // 検証用に、これまでどおりここからも export する
 export { htmlToText };
 
@@ -79,7 +82,9 @@ const LIST_MAX_LIMIT = 500;
 const MAX_COMMENTS_PER_TICKET = 200;
 
 // ── ステータス／優先度の写像（src/app/lib/mdTickets/parse.ts と同じ内容） ──
-const STATUS_LABELS = ["未着手", "進行中", "レビュー中", "レビュー完了", "STG完了", "UAT完了", "クローズ"];
+// GET /api/v1/context の「使えるステータス」。KAIZEN202612-091 で「STG完了」を外し、「実装中断（コメントあり）」を足した
+// （「STG完了」は下の STATUS_BY_LABEL で受け付け続ける。前にコピーした手順書が失敗しないようにするため）
+const STATUS_LABELS = ["未着手", "進行中", "実装中断（コメントあり）", "レビュー中", "レビュー完了", "UAT完了", "クローズ"];
 const PRIORITY_LABELS = ["高", "中", "低"];
 
 const STATUS_BY_LABEL: Record<string, string> = {
@@ -90,6 +95,7 @@ const STATUS_BY_LABEL: Record<string, string> = {
   "stg完了": "stg-test",
   "uat完了": "uat",
   "クローズ": "closed",
+  "実装中断コメントあり": "paused", "実装中断": "paused",
   // AI が英語で返した場合の受け皿
   todo: "todo", notstarted: "todo", inprogress: "in-progress", inreview: "in-review",
   reviewdone: "review-done", stg: "stg-test", stgtest: "stg-test", uat: "uat",
@@ -108,7 +114,28 @@ const STATUS_LABEL_BY_VALUE: Record<string, string> = {
   todo: "未着手", "in-progress": "進行中", "in-review": "レビュー中", "review-done": "レビュー完了",
   "stg-test": "STG完了", uat: "UAT完了", done: "対応完了", closed: "クローズ",
   "waiting-release": "リリース待ち", released: "クローズ", "on-hold": "保留中", withdrawn: "取下",
+  // KAIZEN202612-091 実装完了は、入ったブランチ名を添えて「実装完了 (dev)」と返す（statusLabelWithBranch）
+  implemented: "実装完了", paused: "実装中断（コメントあり）",
 };
+
+/** 実装完了のときは、入ったブランチ名を添える（KAIZEN202612-091）。ブランチ名が分からなければ「実装完了」だけ */
+function statusLabelWithBranch(label: string, status: string, branch: string | null | undefined): string {
+  return status === "implemented" && branch ? `${label} (${branch})` : label;
+}
+
+/**
+ * 実装完了のチケットの、入ったブランチ名（KAIZEN202612-091）。後から足した列（implemented_branch）なので、
+ * ふだんの select には入れずに別に引く。列が無い環境では、読み取りごと失敗させずに空で返す
+ */
+async function implementedBranchesOf(sb: SupabaseClient, rows: { id: unknown; status: unknown }[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const ids = rows.filter(r => r.status === "implemented").map(r => String(r.id));
+  if (!ids.length) return out;
+  const { data, error } = await sb.from("sprint_tickets").select("id, implemented_branch").in("id", ids);
+  if (error) { console.warn("[api/v1] implemented_branch:", error.message); return out; }
+  for (const r of (data ?? []) as any[]) if (r.implemented_branch) out.set(String(r.id), String(r.implemented_branch));
+  return out;
+}
 
 const PRIORITY_LABEL_BY_VALUE: Record<string, string> = { high: "高", medium: "中", low: "低" };
 
@@ -116,6 +143,8 @@ const STATUS_PROGRESS: Record<string, number> = {
   todo: 0, "in-progress": 10, "in-review": 30, "review-done": 50,
   "stg-test": 70, uat: 90, done: 100, closed: 100,
   "waiting-release": 100, released: 100, "on-hold": 0, withdrawn: 0,
+  // KAIZEN202612-091 実装完了は進行中とレビュー中のあいだ、実装中断は進行中と同じ
+  implemented: 20, paused: 10,
 };
 
 /** 全角→半角・大文字小文字・記号を落として突き合わせる */
@@ -807,6 +836,7 @@ async function handleListTickets(sb: SupabaseClient, key: ApiKeyRow, query: any,
 
   const sprintById = new Map(sprints.map((s: any) => [s.id, s]));
   const wbsById = new Map(page.map((t: any) => [t.id, t.wbs as string]));
+  const branches = await implementedBranchesOf(sb, page);
 
   return res.status(200).json({
     count: page.length,
@@ -815,7 +845,7 @@ async function handleListTickets(sb: SupabaseClient, key: ApiKeyRow, query: any,
       id: t.id,
       wbs: t.wbs,
       title: t.title,
-      status: STATUS_LABEL_BY_VALUE[t.status] ?? t.status,
+      status: statusLabelWithBranch(STATUS_LABEL_BY_VALUE[t.status] ?? t.status, t.status, branches.get(String(t.id))),
       priority: PRIORITY_LABEL_BY_VALUE[t.priority] ?? t.priority,
       assignee: t.assignee || null,
       // 絞り込みで親が page に入らないこともあるので、その場合は wbs から親を切り出す
@@ -835,6 +865,8 @@ const STATUS_RANK: Record<string, number> = {
   todo: 0, "in-progress": 1, "in-review": 2, "review-done": 3,
   "stg-test": 4, uat: 5, done: 6, closed: 7, "waiting-release": 8, released: 9,
   "on-hold": -1, withdrawn: -2,
+  // KAIZEN202612-091 実装完了は進行中とレビュー中のあいだ、実装中断は進行中と同じ扱い
+  implemented: 1.5, paused: 1,
 };
 
 /** 子チケットの closed は画面で「対応完了」と呼んでいる（親の「クローズ」とは別の意味） */
@@ -1122,6 +1154,7 @@ async function handleTicketDetail(sb: SupabaseClient, key: ApiKeyRow, query: any
     if (rnrError) console.warn("[api/v1] release_not_required:", rnrError.message);
     for (const r of (rnrRows ?? []) as any[]) if (r.release_not_required === true) releaseNotRequiredIds.add(r.id as string);
   }
+  const implementedBranches = await implementedBranchesOf(sb, [...all, ...linkedRows]);
 
   const toView = (t: any) => {
     const isChild = !!t.parent_id;
@@ -1143,7 +1176,8 @@ async function handleTicketDetail(sb: SupabaseClient, key: ApiKeyRow, query: any
       id: t.id,
       wbs: t.wbs,
       title: t.title,
-      status: statusLabelFor(t.status, isChild),
+      status: statusLabelWithBranch(statusLabelFor(t.status, isChild), t.status, implementedBranches.get(String(t.id))),
+      ...(t.status === "implemented" ? { implementedBranch: implementedBranches.get(String(t.id)) ?? null } : {}),
       priority: PRIORITY_LABEL_BY_VALUE[t.priority] ?? t.priority,
       assignee: t.assignee || null,
       category: categoryNameById.get(t.category_id) ?? null,
@@ -1271,8 +1305,12 @@ async function resolveLinkedFiles(
 //   ・保留中・取下のチケットには触らない。
 //   ・レビュー中にするとき、レビュアーの指定・レビュー回数の加算・レビュー依頼の通知は行わない
 //     （画面の「レビュー依頼」とは別物。AI は誰に依頼するかを決められないため）。
+//   ・KAIZEN202612-091「実装中断（コメントあり）」は、未着手・進行中・実装完了のときだけ変える（親も子も）。
+//     実装中断のチケットは、AI が「進行中」にすると進行中に戻る（同じ順位でも戻す）。
+//     「実装完了」はマージのあとの処理（api/github の afterFlowMerges）が自動で付けるだけなので、ここでは受け付けない。
+//     「STG完了」は画面の選択肢から外したが、前にコピーした手順書が失敗しないよう受け付け続ける。
 type StatusTarget =
-  | "in-progress" | "in-review" | "review-done" | "stg-test" | "uat" | "waiting-release" | "released" | "closed";
+  | "in-progress" | "in-review" | "review-done" | "stg-test" | "uat" | "waiting-release" | "released" | "closed" | "paused";
 
 const STATUS_TARGET_BY_LABEL: Record<string, StatusTarget> = {
   "進行中": "in-progress", "対応中": "in-progress", inprogress: "in-progress",
@@ -1283,13 +1321,17 @@ const STATUS_TARGET_BY_LABEL: Record<string, StatusTarget> = {
   "リリース待ち": "waiting-release", waitingrelease: "waiting-release",
   "クローズ": "released", released: "released",
   "対応完了": "closed", "完了": "closed", closed: "closed", done: "closed",
+  "実装中断コメントあり": "paused", "実装中断": "paused", paused: "paused",
 };
 
 /** 子チケットに指定できる行き先 */
-const CHILD_STATUS_TARGETS: StatusTarget[] = ["in-progress", "closed"];
+const CHILD_STATUS_TARGETS: StatusTarget[] = ["in-progress", "closed", "paused"];
+
+/** 実装中断にしてよい今のステータス（api/_lib/ticketComment.ts の pauseTicket と同じ） */
+const PAUSE_FROM_STATUSES = ["todo", "in-progress", "implemented"];
 
 const STATUS_TARGET_LIST_TEXT =
-  "進行中 / レビュー中 / レビュー完了 / STG完了 / UAT完了 / リリース待ち / クローズ（親チケット）、進行中 / 対応完了（子チケット）";
+  "進行中 / レビュー中 / レビュー完了 / UAT完了 / リリース待ち / クローズ / 実装中断（コメントあり）（親チケット）、進行中 / 対応完了 / 実装中断（コメントあり）（子チケット）";
 
 /** 親をこのステータスにするとき、子に求める最低ランク（helpers.ts の PARENT_STATUS_MIN_CHILD_RANK と同じ値） */
 const PARENT_STATUS_MIN_CHILD_RANK: Record<string, number> = {
@@ -1316,6 +1358,8 @@ const MILESTONE_COLUMNS = [
 const MILESTONE_BY_STATUS: Record<string, (typeof MILESTONE_COLUMNS)[number]> = {
   "in-progress": "started_at", "in-review": "review_requested_at", "review-done": "review_approved_at",
   "stg-test": "stg_completed_at", uat: "uat_completed_at", "waiting-release": "released_at", released: "released_at",
+  // KAIZEN202612-091 実装完了・実装中断は、進行中と同じく「着手」の段
+  implemented: "started_at", paused: "started_at",
 };
 
 function newCommentId(): string {
@@ -1342,6 +1386,11 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
 
   const requested = STATUS_TARGET_BY_LABEL[normalizeValue(rawStatus)];
   if (!requested) {
+    if (/^実装完了/.test(normalizeValue(rawStatus)) || normalizeValue(rawStatus) === "implemented") {
+      return res.status(400).json({
+        error: `「実装完了」は、本番でないブランチ（dev・stg など）にマージしたときに自動で付くので、APIからは指定できません。APIから変更できるのは ${STATUS_TARGET_LIST_TEXT} です`,
+      });
+    }
     return res.status(400).json({
       error: `status「${rawStatus}」は指定できません。APIから変更できるのは ${STATUS_TARGET_LIST_TEXT} です`,
     });
@@ -1356,7 +1405,7 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
 
   if (isChild && !CHILD_STATUS_TARGETS.includes(requested)) {
     return res.status(400).json({
-      error: `「${row.wbs}」は子チケットです。子チケットに指定できるのは 進行中 / 対応完了 だけです（親チケットの「${statusLabelFor(requested, false)}」は子にはありません）`,
+      error: `「${row.wbs}」は子チケットです。子チケットに指定できるのは 進行中 / 対応完了 / 実装中断（コメントあり） だけです（親チケットの「${statusLabelFor(requested, false)}」は子にはありません）`,
     });
   }
   if (requested === "closed" && !isChild) {
@@ -1386,8 +1435,19 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
   const fromLabel = statusLabelFor(current, isChild);
   const toLabel = statusLabelFor(target, isChild);
 
+  // 実装中断は、未着手・進行中・実装完了のときだけ（KAIZEN202612-091）
+  if (target === "paused" && current !== "paused" && !PAUSE_FROM_STATUSES.includes(current)) {
+    return res.status(409).json({
+      error: `「${row.wbs}」は${fromLabel}のため、「${toLabel}」にはしません（実装中断にできるのは 未着手 / 進行中 / 実装完了 のときだけです）`,
+    });
+  }
+  // 実装中断から進行中へは戻す（同じ順位でも。AI が「AIで実装」をもう一度実行したとき。KAIZEN202612-091）
+  const reopening = target === "in-progress" && current === "paused";
+  // 未着手・進行中・実装完了から実装中断へは変える（順位では決めない）
+  const pausing = target === "paused" && current !== "paused";
+
   // 後ろへは戻さない。同じステータスへの再送もここで止まる
-  if ((STATUS_RANK[current] ?? 0) >= STATUS_RANK[target]) {
+  if (!reopening && !pausing && (STATUS_RANK[current] ?? 0) >= STATUS_RANK[target]) {
     // 人が先に進行中にしていたチケットを AI が実装するときも、AI実装中にする
     if (target === "in-progress" && current === "in-progress") await markAiImplementing(sb, [row.id]);
     return res.status(200).json({
@@ -1454,7 +1514,9 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
   const comments: Record<string, unknown>[] = [{
     id: newCommentId(), ticket_id: row.id, user_name: actor,
     content: isChild
-      ? (target === "closed" ? `<p>対応完了しました（${via}）</p>` : `<p>着手開始しました（${via}）</p>`)
+      ? (target === "closed" ? `<p>対応完了しました（${via}）</p>`
+        : target === "paused" ? `<p>${via}：ステータスを「${toLabel}」に変更しました</p>`
+          : `<p>着手開始しました（${via}）</p>`)
       : `<p>${via}：ステータスを「${toLabel}」に変更しました${releaseDateSet ? `、リリース日 ${row.is_release_date_undecided ? "未定" : "未設定"} → ${historyDate(releaseDateSet)}` : ""}</p>`,
     ticket_status: target, comment_type: "status_change", images: [],
   }];
@@ -1745,6 +1807,9 @@ async function notifyAssignSlack(
 // 今までは質問がチャットにしか出ず、人がチケット詳細へ貼り直していた。
 // ふつうのコメント（comment_type = comment）として入れ、起票者へベルと Slack で知らせる。
 // 子チケットで起票者が空なら、親チケットの起票者へ知らせる。
+// KAIZEN202612-092 宛先（to）を選べる。executor（実行者＝APIキーを発行した人）なら、先頭のメンション・ベル・Slack を
+// 実行者に向け、見出しを「止まった知らせ」にする。止まった知らせ・続けるかの判断は、決めるのが実行者のため。
+// to を省くと今までどおり起票者に届く。
 async function handleCreateComment(sb: SupabaseClient, key: ApiKeyRow, body: any, res: any) {
   const wbs = typeof body?.wbs === "string" ? body.wbs.trim() : "";
   const id = typeof body?.id === "string" ? body.id.trim() : "";
@@ -1753,6 +1818,20 @@ async function handleCreateComment(sb: SupabaseClient, key: ApiKeyRow, body: any
   if (text.length > MAX_DESCRIPTION_LENGTH) {
     return res.status(400).json({ error: `body が長すぎます（${MAX_DESCRIPTION_LENGTH}文字まで）` });
   }
+  // KAIZEN202612-091 質問で止まるときの印。true なら、コメントの登録と同時にステータスを「実装中断（コメントあり）」にする
+  if (body?.pause !== undefined && typeof body.pause !== "boolean") {
+    return res.status(400).json({ error: "pause は true か false で指定してください（質問して止まるときだけ true）" });
+  }
+  const pause = body?.pause === true;
+  // KAIZEN202612-092 宛先。起票者（author）・実行者（executor）以外は受け付けない
+  const toRaw = body?.to;
+  const toKey = String(toRaw ?? "").trim();
+  const to: CommentRecipient | null = !toKey ? "author"
+    : Object.prototype.hasOwnProperty.call(COMMENT_RECIPIENTS, toKey) ? COMMENT_RECIPIENTS[toKey] : null;
+  if (!to) {
+    return res.status(400).json({ error: "to は author（起票者）か executor（実行者＝APIキーを発行した人）で指定してください" });
+  }
+  const toExecutor = to === "executor";
 
   const found = await lookupTicket(sb, key, { wbs, id }, "id, wbs, title, status, parent_id, created_by");
   if (!found.ok) return res.status(found.status).json({ error: found.error });
@@ -1760,12 +1839,25 @@ async function handleCreateComment(sb: SupabaseClient, key: ApiKeyRow, body: any
 
   // 登録・通知は共通の処理（api/_lib/ticketComment.ts。ticket-sql-run の知らせも使う。KAIZEN202612-086）
   const posted = await postTicketComment(sb, {
-    key, ticket: row, via: `AIからの確認（API連携（${key.name}））`, html: mdToHtml(text), plain: text,
-    notifyTitle: actor => `${actor}さん（AI）から確認の質問があります`,
+    key, ticket: row, html: mdToHtml(text), plain: text, to,
+    via: toExecutor ? `AIからの止まった知らせ（API連携（${key.name}））` : `AIからの確認（API連携（${key.name}））`,
+    notifyTitle: actor => toExecutor ? `${actor}さん（AI）から止まった知らせがあります` : `${actor}さん（AI）から確認の質問があります`,
   });
   if (!posted.ok) return res.status(posted.status).json({ error: posted.error });
-  return res.status(201).json({ ok: true, wbs: row.wbs, commentId: posted.commentId, url: posted.url, warnings: posted.warnings });
+  const warnings = [...posted.warnings];
+  let status = STATUS_LABEL_BY_VALUE[String(row.status)] ?? String(row.status);
+  if (pause) {
+    const paused = await pauseTicket(sb, String(row.id), key.created_by || "API連携", toExecutor ? "止まった知らせのコメントを入れた" : "確認の質問のコメントを入れた");
+    if (paused.changed) status = PAUSED_LABEL;
+    else if (paused.warning) warnings.push(paused.warning);
+  }
+  return res.status(201).json({ ok: true, wbs: row.wbs, commentId: posted.commentId, url: posted.url, to, status, ...(pause ? { paused: status === PAUSED_LABEL } : {}), warnings });
 }
+
+/** ticket-comment の宛先（to）として受け付ける値（KAIZEN202612-092）。日本語の名前でも受ける */
+const COMMENT_RECIPIENTS: Record<string, CommentRecipient> = {
+  author: "author", "起票者": "author", executor: "executor", "実行者": "executor",
+};
 
 // ── 本文のHTMLを安全な形にする（ENHA2-057） ─────────────────
 //
@@ -1961,13 +2053,15 @@ const UPDATE_STATUS_BY_LABEL: Record<string, UpdateStatusOp> = {
   "リリース待ち": { kind: "set", target: "waiting-release" }, waitingrelease: { kind: "set", target: "waiting-release" },
   "クローズ": { kind: "set", target: "released" }, released: { kind: "set", target: "released" },
   "対応完了": { kind: "set", target: "closed" }, "完了": { kind: "set", target: "closed" }, closed: { kind: "set", target: "closed" },
+  // KAIZEN202612-091 実装中断（コメントあり）。「実装完了」はマージで自動で付くだけなので受け付けない
+  "実装中断コメントあり": { kind: "set", target: "paused" }, "実装中断": { kind: "set", target: "paused" }, paused: { kind: "set", target: "paused" },
   "保留": { kind: "hold" }, "保留中": { kind: "hold" }, "保留する": { kind: "hold" }, onhold: { kind: "hold" },
   "保留解除": { kind: "unhold" }, "保留を解除": { kind: "unhold" },
   "取下": { kind: "withdraw" }, "取下げ": { kind: "withdraw" }, "取り下げ": { kind: "withdraw" }, "取下する": { kind: "withdraw" }, withdrawn: { kind: "withdraw" },
   "取下解除": { kind: "unwithdraw" }, "取下げ解除": { kind: "unwithdraw" }, "取り下げ解除": { kind: "unwithdraw" },
 };
 const UPDATE_STATUS_LIST_TEXT =
-  "未着手 / 進行中 / レビュー中 / レビュー完了 / STG完了 / UAT完了 / リリース待ち / クローズ（親）／ 未着手 / 進行中 / 対応完了（子）／ 保留 / 保留解除 / 取下 / 取下解除";
+  "未着手 / 進行中 / レビュー中 / レビュー完了 / UAT完了 / リリース待ち / クローズ（親）／ 未着手 / 進行中 / 対応完了（子）／ 実装中断（コメントあり） / 保留 / 保留解除 / 取下 / 取下解除";
 
 /** 保留・取下を解除するとき、残しておいた進捗率から元のステータスを決める（TicketDetailPanel の getStatusFromProgress と同じ） */
 function statusFromProgress(progress: number): string {
@@ -2261,6 +2355,10 @@ export async function handleUpdateTicket(sb: SupabaseClient, key: ApiKeyRow, bod
   if (has("status")) {
     statusOp = typeof b.status === "string" ? UPDATE_STATUS_BY_LABEL[normalizeValue(b.status)] ?? null : null;
     if (!statusOp) {
+      const v = typeof b.status === "string" ? normalizeValue(b.status) : "";
+      if (/^実装完了/.test(v) || v === "implemented") {
+        return res.status(400).json({ error: `「実装完了」は、本番でないブランチ（dev・stg など）にマージしたときに自動で付くので、指定できません。指定できるのは ${UPDATE_STATUS_LIST_TEXT} です` });
+      }
       return res.status(400).json({ error: `status「${String(b.status)}」は指定できません。指定できるのは ${UPDATE_STATUS_LIST_TEXT} です` });
     }
   }
@@ -2313,8 +2411,8 @@ export async function handleUpdateTicket(sb: SupabaseClient, key: ApiKeyRow, bod
   } else if (statusOp?.kind === "reset") {
     if (current !== "todo") {
       const resettable = isChild
-        ? current === "in-progress"
-        : ["in-progress", "in-review", "review-done", "stg-test", "uat", "waiting-release"].includes(current);
+        ? current === "in-progress" || current === "paused"
+        : ["in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat", "waiting-release"].includes(current);
       if (!resettable) {
         return res.status(409).json({
           error: `「${row.wbs}」は${labelOf(current)}のため、未着手に戻せません（未着手に戻せるのは ${isChild ? "進行中" : "進行中〜リリース待ち"} のときだけです）`,
@@ -2356,8 +2454,8 @@ export async function handleUpdateTicket(sb: SupabaseClient, key: ApiKeyRow, bod
         error: `「${row.wbs}」は${labelOf(current)}のため、ステータスを変えられません。先に「${current === "on-hold" ? "保留解除" : "取下解除"}」を送ってください`,
       });
     }
-    if (isChild && target !== "in-progress" && target !== "closed") {
-      return res.status(400).json({ error: `「${row.wbs}」は子チケットです。子チケットに指定できるのは 未着手 / 進行中 / 対応完了 / 保留 / 保留解除 / 取下 / 取下解除 です` });
+    if (isChild && target !== "in-progress" && target !== "closed" && target !== "paused") {
+      return res.status(400).json({ error: `「${row.wbs}」は子チケットです。子チケットに指定できるのは 未着手 / 進行中 / 対応完了 / 実装中断（コメントあり） / 保留 / 保留解除 / 取下 / 取下解除 です` });
     }
     if (!isChild && target === "closed") {
       return res.status(400).json({ error: `「${row.wbs}」は親チケットです。「対応完了」にできるのは子チケットだけです（親は「クローズ」を指定します）` });
@@ -3250,9 +3348,12 @@ const DOC_HANDLERS: Record<string, (sb: SupabaseClient, key: ApiKeyRow, query: a
 // KAIZEN2611-013 WBS（作業分解表）の読み取りと更新。画面のURLは、このファイルの appPublicOrigin とそろえる
 const wbsHandlers = createWbsHandlers({ appOrigin: appPublicOrigin });
 
+// KAIZEN202612-090-1 議事録・Wiki・クライアントのメモ・ナレッジノートへの MD の取り込み
+const handleDocImport = createDocImportHandler({ appOrigin: appPublicOrigin });
+
 const KNOWN_RESOURCES = [
   "tickets", "context", "ticket", "ticket-status", "ticket-update", "ticket-pull", "ticket-comment", "backlog",
-  "wbs-sheets", "wbs", "wbs-update", "wbs-proposal",
+  "wbs-sheets", "wbs", "wbs-update", "wbs-proposal", "doc-import",
   ...Object.keys(RESEARCH_HANDLERS), ...Object.keys(DOC_HANDLERS),
 ];
 
@@ -3439,6 +3540,23 @@ export default async function handler(req: any, res: any) {
     }
     try {
       return await researchHandler(sb, auth.key, researchBody, res);
+    } catch (e: any) {
+      return res.status(500).json({ error: `処理中にエラーが発生しました: ${e?.message ?? String(e)}` });
+    }
+  }
+
+  // KAIZEN202612-090-1 MD の取り込み。登録なので「登録のみ」「すべて」のキーで使える（バックログの登録と同じ）
+  if (resource === "doc-import") {
+    if (req.method !== "POST") return res.status(405).json({ error: "POST を使ってください" });
+    if (scope === "read") return denied("MD を取り込み", "権限が「登録のみ」または「すべて」");
+    let importBody: any;
+    try {
+      importBody = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body ?? {});
+    } catch {
+      return res.status(400).json({ error: "リクエストボディが JSON として読めません" });
+    }
+    try {
+      return await handleDocImport(sb, auth.key, importBody, res);
     } catch (e: any) {
       return res.status(500).json({ error: `処理中にエラーが発生しました: ${e?.message ?? String(e)}` });
     }

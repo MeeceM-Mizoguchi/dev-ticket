@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
-import { Building2, ChevronDown, ChevronRight, FileText, FileUp, FolderOpen, FolderPlus, Link2, Loader2, Plus, Search, Trash2, Upload, Users, X } from "lucide-react";
+import { Building2, ChevronDown, ChevronRight, FileText, FileUp, FolderOpen, FolderPlus, Link2, Loader2, Plus, Search, Sparkles, Trash2, Upload, Users, X } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { copyText } from "@/lib/clipboard";
 import { useAuth } from "@/app/contexts/AuthContext";
@@ -19,6 +19,7 @@ import { NotFoundView } from "@/app/components/shared/NotFoundView";
 import { BtnSpinner, PageLoader } from "@/app/components/shared/PageLoader";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
 import { ArticleExportButton } from "@/app/components/shared/ArticleExportButton";
+import { AiCreateDialog } from "@/app/components/shared/AiCreateDialog";
 import { DocTree, FolderMoveModal, buildDocTree, isCyclicMove, type DocTreeNode } from "@/app/components/shared/DocTree";
 import { DocVisibilityDialog } from "@/app/components/shared/DocVisibilityDialog";
 import { DocVisibilityBadges } from "@/app/components/shared/DocVisibilityBadges";
@@ -57,6 +58,10 @@ export function ClientNotesPage() {
   const [client, setClient] = useState<Client | null>(null);
   const [notes, setNotes] = useState<ClientNote[]>([]);
   const [projectMembers, setProjectMembers] = useState<string[]>([]);
+  // KAIZEN202612-090-5 「AIで作成」で使う APIキーを探すプロジェクト（この会社をクライアントに持つもの）
+  const [clientProjects, setClientProjects] = useState<{ id: string; name: string }[]>([]);
+  // 「AIで作成」を開いている間の取り込み先（folder=null はいちばん上）
+  const [aiCreateFor, setAiCreateFor] = useState<{ folder: { id: string; name: string } | null } | null>(null);
   const [loading, setLoading] = useState(true);
   const [clientMissing, setClientMissing] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -133,20 +138,24 @@ export function ClientNotesPage() {
     // projects.client は会社名で持っている（NewProjectDialog が clients.name を入れる）。
     // owner が他組織を見ているときはその組織のプロジェクトから引く。
     const members = new Set<string>();
+    const projectsOfClient: { id: string; name: string }[] = [];
     if (clientRow?.name) {
       const orgId = (clientRow.organization_id as string | null) ?? userOrgId ?? null;
-      let q = supabase!.from("projects").select("members").eq("client", clientRow.name as string);
+      let q = supabase!.from("projects").select("id, name, members").eq("client", clientRow.name as string);
       if (orgId) q = q.eq("organization_id", orgId);
       // BUG-01
       const { data: projectRows } = await q
         .order("created_at", { ascending: true }).order("id", { ascending: true });
       for (const p of projectRows ?? []) {
+        const row = p as { id?: unknown; name?: unknown };
+        if (typeof row.id === "string") projectsOfClient.push({ id: row.id, name: typeof row.name === "string" ? row.name : "" });
         for (const n of ((p as { members?: unknown }).members as unknown[] | null) ?? []) {
           if (typeof n === "string" && n) members.add(n);
         }
       }
     }
     setProjectMembers([...members].sort((a, b) => a.localeCompare(b, "ja")));
+    setClientProjects(projectsOfClient);
 
     initializedRef.current = true;
     setLoading(false);
@@ -595,6 +604,9 @@ export function ClientNotesPage() {
                     <DropdownMenuItem onSelect={() => handleOpenMdPicker(null, true)}>
                       <Upload style={{ width: 14, height: 14 }} />一括MD取り込み
                     </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setAiCreateFor({ folder: null })}>
+                      <Sparkles style={{ width: 14, height: 14 }} />AIで作成
+                    </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
                 <button onClick={() => handleAddFolder(null)} disabled={creating !== null}
@@ -647,6 +659,7 @@ export function ClientNotesPage() {
               onOpenMoveModal={node => { const n = noteById.get(node.id); if (n) setMovingNodeTarget(n); }}
               onCopyLink={handleCopyLink}
               onImportMd={canEdit ? handleOpenMdPicker : undefined}
+              onAiCreate={canEdit ? id => setAiCreateFor({ folder: { id, name: noteById.get(id)?.title ?? "" } }) : undefined}
               highlightIds={highlightIds}
               scrollToId={scrollToId}
               visibility={visibilitySupported ? {
@@ -737,6 +750,9 @@ export function ClientNotesPage() {
                       </DropdownMenuItem>
                       <DropdownMenuItem onSelect={() => handleOpenMdPicker(selected.id, true)}>
                         <Upload style={{ width: 14, height: 14 }} />一括MD取り込み
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => setAiCreateFor({ folder: { id: selected.id, name: selected.title } })}>
+                        <Sparkles style={{ width: 14, height: 14 }} />AIで作成
                       </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
@@ -934,6 +950,15 @@ export function ClientNotesPage() {
           hasWarningText={false}
           onConfirm={() => handleMoveNode(pendingMove.draggedId, pendingMove.targetParentId, true)}
           onClose={() => setPendingMove(null)}
+        />
+      )}
+
+      {/* KAIZEN202612-090-5 「AIで作成」。AI が MD を作り、API でこの会社のメモ（取り込み先のフォルダ）に入れる */}
+      {aiCreateFor && client && canEdit && (
+        <AiCreateDialog
+          keyProjects={clientProjects}
+          target={{ kind: "client-notes", clientId: client.id, clientName: client.name, folder: aiCreateFor.folder, memberNames: projectMembers }}
+          onClose={() => setAiCreateFor(null)}
         />
       )}
     </div>

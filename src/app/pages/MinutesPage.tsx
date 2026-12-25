@@ -7,7 +7,7 @@ function toMinuteSlug(createdAt: string | null | undefined): string {
   if (!m) return "";
   return `${m[1]}${m[2]}${m[3]}-${m[4]}${m[5]}${m[6]}`;
 }
-import { ChevronDown, Plus, FileText, Trash2, Users, Check, X, Search, FileUp, Upload, Loader2, FolderPlus, FolderOpen, Link2 } from "lucide-react";
+import { ChevronDown, Plus, FileText, Trash2, Users, Check, X, Search, FileUp, Upload, Loader2, FolderPlus, FolderOpen, Link2, Sparkles } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
@@ -28,6 +28,7 @@ import { useLinkSuggestions } from "@/app/hooks/useLinkSuggestions";
 import { emitLinkItemsChanged } from "@/app/lib/linkSuggestSync";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from "@/app/components/ui/dropdown-menu";
 import { readMinutesMarkdownFiles, MINUTES_MD_ACCEPT } from "@/app/lib/minutesMdImport";
+import { AiCreateDialog } from "@/app/components/shared/AiCreateDialog";
 import { DocTree, FolderMoveModal, buildDocTree, isCyclicMove, type DocTreeNode } from "@/app/components/shared/DocTree";
 import { DocVisibilityDialog } from "@/app/components/shared/DocVisibilityDialog";
 import { DocVisibilityBadges } from "@/app/components/shared/DocVisibilityBadges";
@@ -209,6 +210,8 @@ export function MinutesPage() {
   const hydratedIdRef = useRef<string | null>(null);
   // MD取り込みの進捗（null=非実行中）。取り込み中は「新規議事録」ボタンを進捗表示へ差し替える。
   const [mdImportProgress, setMdImportProgress] = useState<{ done: number; total: number } | null>(null);
+  // KAIZEN202612-090-3 「AIで作成」を開いている間の取り込み先（folder=null はいちばん上）
+  const [aiCreateFor, setAiCreateFor] = useState<{ folder: { id: string; name: string } | null } | null>(null);
   const singleMdInputRef = useRef<HTMLInputElement | null>(null);
   const bulkMdInputRef = useRef<HTMLInputElement | null>(null);
   // どのフォルダへ取り込むか。input は1組を使い回すので、開く直前にここへ入れて change で読む。
@@ -732,6 +735,9 @@ export function MinutesPage() {
                     <DropdownMenuItem onSelect={() => handleOpenMdPicker(null, true)}>
                       <Upload style={{ width: 14, height: 14 }} />一括MD取り込み
                     </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setAiCreateFor({ folder: null })}>
+                      <Sparkles style={{ width: 14, height: 14 }} />AIで作成
+                    </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
                 <button onClick={() => handleAddFolder(null)} disabled={creating !== null}
@@ -800,6 +806,7 @@ export function MinutesPage() {
               onOpenMoveModal={node => { const m = minuteById.get(node.id); if (m) setMovingNodeTarget(m); }}
               onCopyLink={handleCopyLink}
               onImportMd={handleOpenMdPicker}
+              onAiCreate={id => setAiCreateFor({ folder: { id, name: minuteById.get(id)?.title ?? "" } })}
               highlightIds={highlightIds}
               scrollToId={scrollToId}
               visibility={visibilitySupported ? {
@@ -890,6 +897,9 @@ export function MinutesPage() {
                       </DropdownMenuItem>
                       <DropdownMenuItem onSelect={() => handleOpenMdPicker(selected.id, true)}>
                         <Upload style={{ width: 14, height: 14 }} />一括MD取り込み
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => setAiCreateFor({ folder: { id: selected.id, name: selected.title } })}>
+                        <Sparkles style={{ width: 14, height: 14 }} />AIで作成
                       </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
@@ -1135,6 +1145,15 @@ export function MinutesPage() {
           onClose={() => setSelectedTicket(null)}
           onUpdated={load}
           onSelectTicket={t => handleSelectTicketByWbs(t.wbs)}
+        />
+      )}
+
+      {/* KAIZEN202612-090-3 「AIで作成」。AI が MD を作り、API で取り込み先のフォルダに入れる */}
+      {aiCreateFor && project && canEdit && (
+        <AiCreateDialog
+          keyProjects={[{ id: project.id, name: project.name }]}
+          target={{ kind: "minutes", projectName: project.name, folder: aiCreateFor.folder, memberNames: project.members ?? [] }}
+          onClose={() => setAiCreateFor(null)}
         />
       )}
     </div>

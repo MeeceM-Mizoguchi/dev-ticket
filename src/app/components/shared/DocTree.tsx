@@ -13,7 +13,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   ChevronRight, ChevronDown, Plus, FolderPlus, Folder, FolderOpen,
-  FolderTree, Pencil, Trash2, MoreVertical, Link2, X, FileUp, Upload, Lock,
+  FolderTree, Pencil, Trash2, MoreVertical, Link2, X, FileUp, Upload, Lock, Sparkles,
 } from "lucide-react";
 import { PRIVATE_COLOR } from "@/app/components/whiteboard/PrivateBadge";
 import {
@@ -95,6 +95,11 @@ export interface DocTreeProps {
   onImportMd?: (parentId: string, multiple: boolean) => void;
   /** 「MDから追加」の文言 */
   importMdLabel?: string;
+  /**
+   * 「MDから追加」の中に「AIで作成」を出す（KAIZEN202612-090）。未指定なら出さない。
+   * AI が MD を作り、API で parentId のフォルダ直下に取り込む。
+   */
+  onAiCreate?: (parentId: string) => void;
   /** フォルダ以外の行の中身（アイコン〜ラベル）。flex:1 の中に置かれる */
   renderItemRow: (node: DocTreeNode, isSelected: boolean) => ReactNode;
   /** 作成直後に一時的に色を付けるノード */
@@ -129,7 +134,7 @@ export function DocTree(props: DocTreeProps) {
 function DocTreeRow({
   node, depth, selectedId, canEdit, onSelect, onAddChild, addItemLabel, addFolderLabel,
   onRename, onDelete, onMove, onReorder, onOpenMoveModal, onCopyLink, renderItemRow,
-  onImportMd, importMdLabel, highlightIds, scrollToId, tree, visibility, canDeleteNode,
+  onImportMd, importMdLabel, onAiCreate, highlightIds, scrollToId, tree, visibility, canDeleteNode,
 }: DocTreeProps & { node: DocTreeNode; depth: number }) {
   const [expanded, setExpanded] = useState(true);
   const [hovered, setHovered] = useState(false);
@@ -221,6 +226,9 @@ function DocTreeRow({
               <P.SubContent>
                 <P.Item onSelect={() => onImportMd(node.id, false)}><FileUp style={menuIconStyle} />MDファイルから作成</P.Item>
                 <P.Item onSelect={() => onImportMd(node.id, true)}><Upload style={menuIconStyle} />一括MD取り込み</P.Item>
+                {onAiCreate && (
+                  <P.Item onSelect={() => onAiCreate(node.id)}><Sparkles style={menuIconStyle} />AIで作成</P.Item>
+                )}
               </P.SubContent>
             </P.Sub>
           )}
@@ -376,7 +384,7 @@ function DocTreeRow({
           addItemLabel={addItemLabel} addFolderLabel={addFolderLabel}
           onRename={onRename} onDelete={onDelete} onMove={onMove} onReorder={onReorder}
           onOpenMoveModal={onOpenMoveModal} onCopyLink={onCopyLink} renderItemRow={renderItemRow}
-          onImportMd={onImportMd} importMdLabel={importMdLabel}
+          onImportMd={onImportMd} importMdLabel={importMdLabel} onAiCreate={onAiCreate}
           highlightIds={highlightIds} scrollToId={scrollToId}
           visibility={visibility} canDeleteNode={canDeleteNode}
         />
