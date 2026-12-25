@@ -8,7 +8,8 @@
 //   POST /api/v1/ticket-status  … ステータスを前へ進める（進行中〜クローズ／子は進行中・対応完了）
 //   POST /api/v1/ticket-update  … 既存チケットの項目（タイトル・本文・担当者・日付・ステータスなど）を画面と同じく直す（ENHA2-057）
 //   POST /api/v1/ticket-pull    … 外部で作ったプルリクエストをチケットへ紐づける
-//   POST /api/v1/ticket-comment … AIの確認の質問をコメントとして登録し、起票者へ知らせる（BRU25-001）
+//   POST /api/v1/ticket-comment … AIの確認の質問をコメントとして登録し、起票者へ知らせる（BRU25-001）。
+//                                 to: "executor" で、止まった知らせを実行者（キーを発行した人）へ送る（KAIZEN202612-092）
 //   GET  /api/v1/backlog        … バックログ項目の一覧（重複登録の防止用。BRU24-002）
 //   POST /api/v1/backlog        … バックログ項目の登録（親子1段まで／フォルダ指定可。BRU24-002）
 //   POST /api/v1/research-start / research-result / research-fail
@@ -61,7 +62,7 @@ import { createDocHandlers, loadVisibleFiles, fileFolderPath } from "../_lib/res
 import { createWbsHandlers } from "../_lib/wbsApi.js";
 import { htmlToText, decodeEntities, attrOf } from "../_lib/htmlText.js";
 import { slackMentionsByName } from "../_lib/slackMention.js";
-import { PAUSED_LABEL, pauseTicket, postTicketComment } from "../_lib/ticketComment.js";
+import { PAUSED_LABEL, pauseTicket, postTicketComment, type CommentRecipient } from "../_lib/ticketComment.js";
 import { createDocImportHandler } from "../_lib/docImport.js";
 // 検証用に、これまでどおりここからも export する
 export { htmlToText };
@@ -1806,6 +1807,9 @@ async function notifyAssignSlack(
 // 今までは質問がチャットにしか出ず、人がチケット詳細へ貼り直していた。
 // ふつうのコメント（comment_type = comment）として入れ、起票者へベルと Slack で知らせる。
 // 子チケットで起票者が空なら、親チケットの起票者へ知らせる。
+// KAIZEN202612-092 宛先（to）を選べる。executor（実行者＝APIキーを発行した人）なら、先頭のメンション・ベル・Slack を
+// 実行者に向け、見出しを「止まった知らせ」にする。止まった知らせ・続けるかの判断は、決めるのが実行者のため。
+// to を省くと今までどおり起票者に届く。
 async function handleCreateComment(sb: SupabaseClient, key: ApiKeyRow, body: any, res: any) {
   const wbs = typeof body?.wbs === "string" ? body.wbs.trim() : "";
   const id = typeof body?.id === "string" ? body.id.trim() : "";
@@ -1819,6 +1823,15 @@ async function handleCreateComment(sb: SupabaseClient, key: ApiKeyRow, body: any
     return res.status(400).json({ error: "pause は true か false で指定してください（質問して止まるときだけ true）" });
   }
   const pause = body?.pause === true;
+  // KAIZEN202612-092 宛先。起票者（author）・実行者（executor）以外は受け付けない
+  const toRaw = body?.to;
+  const toKey = String(toRaw ?? "").trim();
+  const to: CommentRecipient | null = !toKey ? "author"
+    : Object.prototype.hasOwnProperty.call(COMMENT_RECIPIENTS, toKey) ? COMMENT_RECIPIENTS[toKey] : null;
+  if (!to) {
+    return res.status(400).json({ error: "to は author（起票者）か executor（実行者＝APIキーを発行した人）で指定してください" });
+  }
+  const toExecutor = to === "executor";
 
   const found = await lookupTicket(sb, key, { wbs, id }, "id, wbs, title, status, parent_id, created_by");
   if (!found.ok) return res.status(found.status).json({ error: found.error });
@@ -1826,19 +1839,25 @@ async function handleCreateComment(sb: SupabaseClient, key: ApiKeyRow, body: any
 
   // 登録・通知は共通の処理（api/_lib/ticketComment.ts。ticket-sql-run の知らせも使う。KAIZEN202612-086）
   const posted = await postTicketComment(sb, {
-    key, ticket: row, via: `AIからの確認（API連携（${key.name}））`, html: mdToHtml(text), plain: text,
-    notifyTitle: actor => `${actor}さん（AI）から確認の質問があります`,
+    key, ticket: row, html: mdToHtml(text), plain: text, to,
+    via: toExecutor ? `AIからの止まった知らせ（API連携（${key.name}））` : `AIからの確認（API連携（${key.name}））`,
+    notifyTitle: actor => toExecutor ? `${actor}さん（AI）から止まった知らせがあります` : `${actor}さん（AI）から確認の質問があります`,
   });
   if (!posted.ok) return res.status(posted.status).json({ error: posted.error });
   const warnings = [...posted.warnings];
   let status = STATUS_LABEL_BY_VALUE[String(row.status)] ?? String(row.status);
   if (pause) {
-    const paused = await pauseTicket(sb, String(row.id), key.created_by || "API連携", "確認の質問のコメントを入れた");
+    const paused = await pauseTicket(sb, String(row.id), key.created_by || "API連携", toExecutor ? "止まった知らせのコメントを入れた" : "確認の質問のコメントを入れた");
     if (paused.changed) status = PAUSED_LABEL;
     else if (paused.warning) warnings.push(paused.warning);
   }
-  return res.status(201).json({ ok: true, wbs: row.wbs, commentId: posted.commentId, url: posted.url, status, ...(pause ? { paused: status === PAUSED_LABEL } : {}), warnings });
+  return res.status(201).json({ ok: true, wbs: row.wbs, commentId: posted.commentId, url: posted.url, to, status, ...(pause ? { paused: status === PAUSED_LABEL } : {}), warnings });
 }
+
+/** ticket-comment の宛先（to）として受け付ける値（KAIZEN202612-092）。日本語の名前でも受ける */
+const COMMENT_RECIPIENTS: Record<string, CommentRecipient> = {
+  author: "author", "起票者": "author", executor: "executor", "実行者": "executor",
+};
 
 // ── 本文のHTMLを安全な形にする（ENHA2-057） ─────────────────
 //
