@@ -52,6 +52,8 @@ const STATUS_LABELS: Record<string, { label: string; bg: string; color: string }
   'in-review': { label: 'レビュー中', bg: '#EFF6FF', color: '#2563EB' },
   'review-done': { label: 'レビュー完了', bg: '#F0FDF4', color: '#16A34A' },
   'stg-test': { label: 'STGテスト', bg: '#F5F3FF', color: '#7C3AED' },
+  'implemented': { label: '実装完了', bg: '#ECFEFF', color: '#0891B2' },
+  'paused': { label: '実装中断（コメントあり）', bg: '#FDF2F8', color: '#BE185D' },
   'uat': { label: 'UAT', bg: '#FFF7ED', color: '#EA580C' },
   'done': { label: '完了', bg: '#ECFDF5', color: '#059669' },
   'closed': { label: 'クローズ', bg: '#F1F5F9', color: '#64748B' },
@@ -327,7 +329,7 @@ export function Dashboard() {
   // 🌟 修正: 完了・クローズ系のステータス（TERMINAL_STATUSES）を正確にマッピングして、グラフ表示の不整合を排除
   const lineStatusCategories = [
     { key: '未着手', statuses: ['todo', 'on-hold'] },
-    { key: '進行中', statuses: ['in-progress'] }, { key: 'レビュー中', statuses: ['in-review'] },
+    { key: '進行中', statuses: ['in-progress', 'implemented', 'paused'] }, { key: 'レビュー中', statuses: ['in-review'] },
     { key: 'レビュー完了', statuses: ['review-done'] },
     { key: 'STG完了', statuses: ['stg-test'] },
     { key: 'UAT完了', statuses: ['uat'] },

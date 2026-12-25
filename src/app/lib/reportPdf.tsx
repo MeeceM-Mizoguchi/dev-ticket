@@ -29,6 +29,8 @@ const STATUS_META: Record<string, { label: string; color: string }> = {
   "in-review": { label: "レビュー中", color: "#2563EB" },
   "review-done": { label: "レビュー完了", color: "#16A34A" },
   "stg-test": { label: "STGテスト", color: "#7C3AED" },
+  "implemented": { label: "実装完了", color: "#0891B2" },
+  "paused": { label: "実装中断（コメントあり）", color: "#BE185D" },
   "uat": { label: "UAT", color: "#EA580C" },
   "done": { label: "完了", color: "#059669" },
   "closed": { label: "クローズ", color: "#64748B" },

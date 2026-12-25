@@ -6,6 +6,7 @@
 // ・ふつうのコメント（comment_type = comment）として入れ、起票者へベルと Slack で知らせる。
 //   子チケットで起票者が空なら、親チケットの起票者へ知らせる
 // ・プランのコメント件数の上限を超えるときは登録しない（画面と同じく comment_type = comment の件数で数える）
+// ・質問で止まるときは、pauseTicket でステータスを「実装中断（コメントあり）」にする（KAIZEN202612-091）
 // ============================================================
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { ApiKeyRow } from "./apiKeyAuth.js";
@@ -126,4 +127,50 @@ export async function postTicketComment(sb: SupabaseClient, p: {
   }
 
   return { ok: true, commentId, url, warnings };
+}
+
+/** 「実装中断（コメントあり）」の表示名（KAIZEN202612-091） */
+export const PAUSED_LABEL = "実装中断（コメントあり）";
+
+/** 実装中断にしてよい今のステータス（未着手・進行中・実装完了）。実装中断のままなら何もしない */
+const PAUSE_FROM = ["todo", "in-progress", "implemented"];
+
+const STATUS_NAME: Record<string, string> = {
+  "in-review": "レビュー中", "review-done": "レビュー完了", "stg-test": "STG完了", uat: "UAT完了",
+  "waiting-release": "リリース待ち", released: "クローズ", closed: "対応完了", done: "対応完了",
+  "on-hold": "保留中", withdrawn: "取下",
+};
+
+export type PauseResult =
+  | { changed: true; from: string }
+  | { changed: false; warning: string | null };
+
+/**
+ * 質問で止まったチケットを「実装中断（コメントあり）」にする（KAIZEN202612-091）。
+ * ・変えるのは、今のステータスが「未着手」「進行中」「実装完了」のときだけ。実装中断のままなら何もしない。
+ *   それ以外（レビュー中・クローズなど）は変えずに、理由を warning で返す
+ * ・条件に元のステータスを残して更新し、人が同時に変えていたら上書きしない
+ * ・親チケットのステータスは変えない
+ * ・変えたときは、ステータスの履歴（status_change のコメント）を1件残す
+ * 失敗してもコメントの登録は取り消さないので、呼ぶ側は warning を応答の warnings に入れる
+ */
+export async function pauseTicket(sb: SupabaseClient, ticketId: string, actor: string, reason: string): Promise<PauseResult> {
+  const { data: row, error } = await sb.from("sprint_tickets").select("id, status").eq("id", ticketId).maybeSingle();
+  if (error || !row) return { changed: false, warning: `ステータスを「${PAUSED_LABEL}」にできませんでした: ${error?.message ?? "チケットが見つかりません"}` };
+  const from = String(row.status ?? "");
+  if (from === "paused") return { changed: false, warning: null };
+  if (!PAUSE_FROM.includes(from)) {
+    return { changed: false, warning: `ステータスが「${STATUS_NAME[from] ?? from}」なので、「${PAUSED_LABEL}」にはしていません` };
+  }
+  const { data: updated, error: updateError } = await sb.from("sprint_tickets")
+    .update({ status: "paused", progress: 10 }).eq("id", ticketId).eq("status", from).select("id");
+  if (updateError) return { changed: false, warning: `ステータスを「${PAUSED_LABEL}」にできませんでした: ${updateError.message}` };
+  if (!updated?.length) return { changed: false, warning: `ステータスがほかで変わったため、「${PAUSED_LABEL}」にはしていません` };
+  const { error: historyError } = await sb.from("ticket_comments").insert({
+    id: newCommentId(), ticket_id: ticketId, user_name: actor,
+    content: `<p>${escHtml(reason)}ため、ステータスを「${PAUSED_LABEL}」に変更しました</p>`,
+    ticket_status: "paused", comment_type: "status_change", images: [],
+  });
+  if (historyError) console.error("[ticket comment] pause history", historyError.message);
+  return { changed: true, from };
 }

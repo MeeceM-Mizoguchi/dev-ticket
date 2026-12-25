@@ -3,7 +3,7 @@ import { Plus, X, Trash2, Check } from "lucide-react";
 import type { TicketCategory, TicketStatus, Priority, Skill, DevScale } from "@/app/types";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { PROJECTS, SPRINTS, MEMBERS } from "@/app/data/mock";
-import { labelCls, inputCls, TICKET_STATUSES, getDefaultProgressForStatus } from "@/app/lib/helpers";
+import { labelCls, inputCls, TICKET_STATUS_OPTIONS, getDefaultProgressForStatus } from "@/app/lib/helpers";
 import { mapTicketCategory } from "@/app/lib/mappers";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { usePreviewPanel } from "@/app/contexts/PreviewPanelContext";
@@ -809,7 +809,8 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
                         { value: "in-progress", label: "進行中", color: "#D97706", bg: "#FFF7ED" },
                         { value: "closed", label: "対応完了", color: "#059669", bg: "#ECFDF5" },
                       ]
-                      : TICKET_STATUSES.map(s => ({ value: s.value, label: s.label, color: s.color, bg: s.bg }))}
+                      // 実装完了・STG完了は選ばせない（KAIZEN202612-091）
+                      : TICKET_STATUS_OPTIONS.map(s => ({ value: s.value, label: s.label, color: s.color, bg: s.bg }))}
                     onChange={v => setStatus(v as TicketStatus)}
                   />
                 </div>

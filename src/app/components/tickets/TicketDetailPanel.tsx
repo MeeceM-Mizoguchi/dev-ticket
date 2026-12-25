@@ -9,7 +9,7 @@ import { Sparkles, KeyRound } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { copyText } from "@/lib/clipboard";
 import { buildCommentAnchor, buildCommentLink, parseCommentAnchor } from "@/app/lib/commentLink";
-import { TICKET_STATUSES, getTicketStatusMeta, getStatusMeta, labelCls, validateParentStatusChange, htmlToMarkdown, computeSprintStatus, getSprintStatusMeta, calcTicketActualHours, calcWorkingHours, formatPersonDays, isBlankRichText } from "@/app/lib/helpers";
+import { TICKET_STATUSES, getTicketStatusMeta, getStatusMeta, ticketStatusLabel, labelCls, validateParentStatusChange, htmlToMarkdown, computeSprintStatus, getSprintStatusMeta, calcTicketActualHours, calcWorkingHours, formatPersonDays, isBlankRichText } from "@/app/lib/helpers";
 import { calcHoldHours, HOLD_START_MARKER, HOLD_END_MARKER } from "@/app/lib/holdHours";
 import { fetchAssignmentSegments, previewCurrentShare, applyHandoverDetails, saveAssigneeHours } from "@/app/lib/handover";
 import { HandoverDialog, type HandoverResult } from "@/app/components/tickets/HandoverDialog";
@@ -77,6 +77,8 @@ const STATUS_PROGRESS: Record<TicketStatus | "pending", number> = {
   todo: 0, "in-progress": 10, "in-review": 30,
   "review-done": 50, "stg-test": 70, uat: 90, done: 100, closed: 100, pending: 0,
   "waiting-release": 100, released: 100,
+  // KAIZEN202612-091
+  implemented: 20, paused: 10,
 };
 
 // 初回ロードのオーバーレイ制御値。
@@ -96,8 +98,12 @@ function statusLabelOf(status: string): string {
 
 const ACTION_BUTTONS: Partial<Record<TicketStatus, { label: string; next: TicketStatus; color: string; bg: string }>> = {
   todo: { label: "着手開始", next: "in-progress", color: "#D97706", bg: "#FFF7ED" },
-  "review-done": { label: "STG完了", next: "stg-test", color: "#0D9488", bg: "#F0FDFA" },
+  // STG完了は選択肢から外したので、レビュー完了の次は UAT完了（KAIZEN202612-091）。
+  // すでに STG完了 のチケットは、今までどおり UAT完了 へ進められる
+  "review-done": { label: "UAT完了", next: "uat", color: "#4F46E5", bg: "#EEF2FF" },
   "stg-test": { label: "UAT完了", next: "uat", color: "#4F46E5", bg: "#EEF2FF" },
+  // 実装中断（コメントあり）は、コメントに答えたら作業を再開する
+  paused: { label: "再開", next: "in-progress", color: "#D97706", bg: "#FFF7ED" },
   // uat は「リリースノートに追加」UIで個別処理するため削除
 };
 
@@ -2203,7 +2209,7 @@ export function TicketDetailPanel({
   };
 
   const handleReviewRequest = async () => {
-    if (!reviewerName || (status !== "in-progress" && status !== "review-done" && status !== "stg-test" && status !== "uat") || !ticket) {
+    if (!reviewerName || (status !== "in-progress" && status !== "implemented" && status !== "review-done" && status !== "stg-test" && status !== "uat") || !ticket) {
       return;
     }
     const validErr = validateParentStatusChange("in-review", childTickets);
@@ -2664,7 +2670,7 @@ export function TicketDetailPanel({
   const hasBeenApproved = comments.some(c => c.commentType === "review_approved");
   const isSelfReview = !!reviewerName && userName === reviewerName && isAssignee;
   const canSendReview = !!reviewerName && isAssignee && (
-    status === "in-progress" ||
+    status === "in-progress" || status === "implemented" ||
     (showReReviewForm && (status === "review-done" || status === "stg-test" || status === "uat"))
   );
   const canWithdrawReview = status === "in-review" && isAssignee;
@@ -3283,8 +3289,8 @@ export function TicketDetailPanel({
                 )}
                 {/* 未着手に戻す（BRU25-003）。親は進行中〜リリース待ち、子は進行中のときだけ。担当者以外でも押せる */}
                 {canEdit && (isChildTicket
-                  ? status === "in-progress"
-                  : ["in-progress", "in-review", "review-done", "stg-test", "uat", "waiting-release"].includes(status)) && (
+                  ? (status === "in-progress" || status === "paused")
+                  : ["in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat", "waiting-release"].includes(status)) && (
                   <button onClick={handleResetToTodo}
                     style={{
                       display: "flex", alignItems: "center", gap: 4,
@@ -3519,6 +3525,12 @@ export function TicketDetailPanel({
               着手開始 →
             </button>
           )}
+          {ticket.parentId && isAssignee && status === "paused" && (
+            <button onClick={() => handleStatusAction({ label: "再開", next: "in-progress" })}
+              style={{ width: "100%", padding: "8px 0", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "1.5px solid rgba(217,119,6,0.33)", cursor: "pointer", background: "#FFF7ED", color: "#D97706", marginTop: 10 }}>
+              再開 →
+            </button>
+          )}
           {ticket.parentId && isAssignee && status === "in-progress" && (
             <button onClick={handleChildComplete}
               style={{ width: "100%", padding: "8px 0", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "1.5px solid rgba(5,150,105,0.33)", cursor: "pointer", background: "#ECFDF5", color: "#059669", marginTop: 10 }}>
@@ -3529,7 +3541,7 @@ export function TicketDetailPanel({
           {!ticket.parentId && status === "in-review" && isAssignee && (
             <button disabled
               style={{ width: "100%", padding: "8px 0", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "1.5px solid rgba(13,148,136,0.20)", cursor: "not-allowed", background: "#F0FDFA", color: "#94A3B8", marginTop: 10 }}>
-              STG完了 →
+              UAT完了 →
             </button>
           )}
           {!ticket.parentId && actionBtn && isAssignee && status !== "on-hold" && status !== "withdrawn" && (
@@ -3580,7 +3592,7 @@ export function TicketDetailPanel({
               </label>
             </div>
           )}
-          {!ticket.parentId && hasSkipReviewPermission && status === "in-progress" && (
+          {!ticket.parentId && hasSkipReviewPermission && (status === "in-progress" || status === "implemented") && (
             <button onClick={handleSkipReview}
               style={{ width: "100%", padding: "8px 0", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "1.5px solid rgba(245,158,11,0.33)", cursor: "pointer", background: "#FFFBEB", color: "#F59E0B", marginTop: 8 }}>
               レビュースキップ →
@@ -3601,7 +3613,7 @@ export function TicketDetailPanel({
                   <p style={{ fontSize: 9, color: "#B0A9A4", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.07em", marginBottom: 6 }}>ステータス</p>
                   <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
                     <div style={{ width: 7, height: 7, borderRadius: "50%", background: smeta?.color }} />
-                    <span style={{ fontSize: 12, fontWeight: 600, color: smeta?.color }}>{smeta?.label}</span>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: smeta?.color }}>{smeta ? (status === "implemented" ? ticketStatusLabel(status, ticket.implementedBranch) : smeta.label) : null}</span>
                   </div>
                   {status === "released" && (
                     <span style={{ fontSize: 10, fontWeight: 700, color: "#059669", marginTop: 5, display: "inline-block", background: "#DCFCE7", borderRadius: 4, padding: "1px 6px" }}>リリース済み{releaseDate ? ` ${releaseDate.replace(/-/g, "/")}` : ""}</span>

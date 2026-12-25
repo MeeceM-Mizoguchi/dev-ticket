@@ -326,7 +326,7 @@ export function FlowFinalNote({ s, merge }: { s: FlowTargetState; merge: boolean
         ? s.flow.layerB
           ? `入れ先が本番（${f.target}）なので、マージしたらリリース待ちになり、本番への反映を確認できたらクローズになります。`
           : `入れ先が本番（${f.target}）なので、マージしたらクローズに進みます。`
-        : `入れ先が ${f.target} なので、マージしても「開発中 (${f.target})」で止まります（クローズにはしません）。`}
+        : `入れ先が ${f.target} なので、マージするとステータスが「実装完了 (${f.target})」になります（クローズにはしません）。`}
     </p>
   );
 }
