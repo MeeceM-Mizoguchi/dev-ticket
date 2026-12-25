@@ -250,6 +250,8 @@ export interface SqlPlanFile {
   danger: string[];
   /** 自動では流せない理由。この手前で止まる */
   stop: string | null;
+  /** トランザクションで包まずに、1文ずつ流す理由（途中で失敗すると、それより前の文は DB に残る。KAIZEN202612-086） */
+  raw?: string | null;
   /** 前に失敗したときの理由 */
   failed: string | null;
 }

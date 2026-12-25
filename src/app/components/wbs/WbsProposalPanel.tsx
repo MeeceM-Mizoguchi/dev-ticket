@@ -18,6 +18,12 @@
 // 依頼の内容に値を重ねて直し、OK で送れる（依頼の内容が置き換わり、版の番号が1つ上がる）。
 // 担当の行がほかの人に直された人は「確認し直し」になり、画面を開くとポップアップで知らせて、その行に印を付ける。
 // OK のときは画面が読んだ版の番号を送る。版が変わっていたら、サーバーが「確認し直し」か「ほかの人が先に直した」を返す。
+//
+// KAIZEN202612-085 反映できるかは、案が変える項目だけを今の値と比べて決める（DB の wbs_proposal_apply_v2）。
+// 案を作ったあとに案と関係ない行が直されても止めない。案が変える項目をほかの人が別の値に変えていたら（ぶつかった項目）、
+// 反映せずに WbsConflictDialog で項目ごとに「案の値にする／今の値を残す」を選んでもらい、選んだ内容で反映する。
+// 確認依頼の全員 OK でぶつかった項目があったときは、依頼した人がこの画面で同じように選んで、依頼の内容を反映する（確認依頼はやり直さない）。
+// 前の値を持たない今ある案は、画面を開いたときの版の番号を送る。開いたあとに WBS が変わっていたら、読み直してもらう。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useToast } from "@/app/contexts/ToastContext";
 import type { WbsItem, WbsSheet, WbsStatus } from "@/app/types";
@@ -28,6 +34,7 @@ import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { WbsReviewRequestDialog } from "@/app/components/wbs/WbsReviewRequestDialog";
+import { WbsConflictDialog } from "@/app/components/wbs/WbsConflictDialog";
 import { wbsToolBtn, wbsToolBtnDisabled } from "@/app/components/wbs/wbsStyles";
 import { submitOnModEnter } from "@/app/lib/submitKey";
 import { appOrigin } from "@/app/lib/appOrigin";
@@ -35,7 +42,7 @@ import { applyWbsDiffEdits, buildWbsDiff, type WbsDiffEditPatch, type WbsDiffEdi
 import {
   decideWbsProposal, loadWbsEditVersion, loadWbsItemTickets, loadWbsItems, loadWbsProposal, loadWbsStatuses, shareWbsProposal, type WbsProposal,
   loadWbsProposalReview, requestWbsProposalReview, answerWbsProposalReview, cancelWbsProposalReview, wbsReviewFailText, type WbsProposalReview,
-  buildWbsProposalPath,
+  buildWbsProposalPath, resolveWbsProposalReview, type WbsProposalConflict, type WbsConflictResolutions,
 } from "@/app/lib/wbsService";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
 
@@ -107,11 +114,15 @@ export function WbsProposalPanel({ sheet, proposalId, projectSlug, userId, canEd
   const [recheckRows, setRecheckRows] = useState<Set<string>>(new Set());
   /** KAIZEN202612-037 ポップアップを出した依頼と版（同じ版では1回だけ出す） */
   const recheckShownRef = useRef<string | null>(null);
+  /** KAIZEN202612-085 反映のときにぶつかった項目（null ならダイアログを閉じている）と、項目ごとの選択 */
+  const [conflicts, setConflicts] = useState<WbsProposalConflict[] | null>(null);
+  const [choices, setChoices] = useState<WbsConflictResolutions>({});
 
   useEffect(() => {
     let alive = true;
     setProposal(null); setData(null); setLoadError(null); setNotice(null); setEdits({}); setReview(null);
     setRecheckPopup(false); setRecheckRows(new Set()); recheckShownRef.current = null;
+    setConflicts(null); setChoices({});
     (async () => {
       // 版の番号は画面が持っている値だと古いことがあるので、開いたときに読み直す
       const [p, items, statuses, links, version, rv] = await Promise.all([
@@ -124,7 +135,9 @@ export function WbsProposalPanel({ sheet, proposalId, projectSlug, userId, canEd
       setData({ items, statuses, links, version });
       setReview(rv);
       // 差し戻された・取り下げた・反映できなかった依頼で直していた値は、直して依頼し直せるよう、入れた状態で開く
-      if (rv && p.status === "pending" && rv.status !== "requested" && rv.status !== "applied" && rv.requestedBy === userId) setEdits(rv.edits);
+      // KAIZEN202612-085 ぶつかった項目で自動で反映しなかった依頼は、依頼の内容のまま選んで反映するので、直した値には入れない
+      if (rv && p.status === "pending" && rv.status !== "requested" && rv.status !== "applied" && rv.requestedBy === userId
+        && !(rv.status === "failed" && rv.failReason === "conflict")) setEdits(rv.edits);
     })().catch(e => { if (alive) setLoadError(String(e?.message ?? e)); });
     return () => { alive = false; };
   }, [proposalId, sheet.id, userId]);
@@ -137,18 +150,29 @@ export function WbsProposalPanel({ sheet, proposalId, projectSlug, userId, canEd
     onChanged?.();
   }, [proposalId, onChanged]);
 
+  /** KAIZEN202612-085 WBS を読み直す（前の値を持たない案で、画面を開いたあとに WBS が変わったとき） */
+  const reloadData = useCallback(async () => {
+    const [items, statuses, links, version] = await Promise.all([
+      loadWbsItems(sheet.id), loadWbsStatuses(sheet.id), loadWbsItemTickets(sheet.id), loadWbsEditVersion(sheet.id),
+    ]);
+    setData({ items, statuses, links, version });
+  }, [sheet.id]);
+
   const ticketWbs = useMemo(() => new Map(tickets.map(t => [t.ticket.id, t.ticket.wbs])), [tickets]);
   // KAIZEN202612-027 確認依頼中は、依頼した時点の内容（固定した操作と直した値）を出す
   const activeReview = review && review.status === "requested" && proposal?.status === "pending" ? review : null;
   const myAnswer = activeReview?.answers.find(a => a.reviewerId === userId) ?? null;
   // KAIZEN202612-037 依頼先が直せるのは、直せる依頼で、まだ返事をしていない、WBS を編集できる人だけ
   const reviewerEditable = !!activeReview && activeReview.allowReviewerEdit && myAnswer?.answer === "pending" && canEdit;
-  const hasEdits = (!activeReview || reviewerEditable) && Object.keys(edits).length > 0;
+  // KAIZEN202612-085 確認依頼の全員 OK でぶつかった項目があり、自動で反映しなかった依頼。依頼した人だけが、依頼の内容のまま選んで反映する
+  const resolveReview = review && !activeReview && proposal?.status === "pending" && review.status === "failed"
+    && review.failReason === "conflict" && review.requestedBy === userId ? review : null;
+  const hasEdits = (!activeReview || reviewerEditable) && !resolveReview && Object.keys(edits).length > 0;
   // 直す元の操作。確認依頼中は依頼の今の内容、そうでなければ AI の案
   const baseOps = useMemo(() => (activeReview ? activeReview.ops : proposal?.ops ?? []), [activeReview, proposal]);
   // 直した値を重ねた操作。直していなければ元の操作のまま
   const editedOps = useMemo(() => (proposal && data ? applyWbsDiffEdits(data.items, baseOps, edits) : []), [proposal, data, baseOps, edits]);
-  const ops = activeReview && !reviewerEditable ? activeReview.ops : editedOps;
+  const ops = resolveReview ? resolveReview.ops : activeReview && !reviewerEditable ? activeReview.ops : editedOps;
   const model = useMemo(() => (proposal && data
     ? buildWbsDiff({ items: data.items, statuses: data.statuses, levels: sheet.levels, links: data.links, ticketWbs, ops })
     : null), [proposal, data, sheet.levels, ticketWbs, ops]);
@@ -158,11 +182,12 @@ export function WbsProposalPanel({ sheet, proposalId, projectSlug, userId, canEd
     : new Map()), [proposal, data, sheet.levels, ticketWbs, baseOps]);
   // 「手で修正」の印。確認依頼中は、依頼の内容で直した値に、自分がいま直している値を重ねる
   const marks = useMemo<WbsDiffEdits>(() => {
+    if (resolveReview) return resolveReview.edits;
     if (!activeReview) return edits;
     const out: WbsDiffEdits = { ...activeReview.edits };
     for (const [id, patch] of Object.entries(edits) as [string, WbsDiffEditPatch][]) out[id] = { ...(out[id] ?? {}), ...patch };
     return out;
-  }, [activeReview, edits]);
+  }, [activeReview, resolveReview, edits]);
 
   // KAIZEN202612-037 確認し直しの人が開いたら、ポップアップを出して、変わった自分の行に印を付ける（同じ版では1回だけ）
   useEffect(() => {
@@ -273,7 +298,10 @@ export function WbsProposalPanel({ sheet, proposalId, projectSlug, userId, canEd
       onDecided(true);
       return;
     }
-    if (r.result === "failed") {
+    if (r.result === "failed" && r.reason === "conflict") {
+      // KAIZEN202612-085 ぶつかった項目は、依頼した人が案の画面で選んで反映する
+      toast("全員が OK しましたが、ぶつかった項目があるため自動では反映していません。依頼した人が選んで反映できるよう、知らせました", "error");
+    } else if (r.result === "failed") {
       toast(`全員が OK しましたが、${r.failText ?? "エラーのため"}反映できませんでした。依頼した人に知らせました`, "error");
     } else {
       toast(edited ? "直した内容で OK を送りました。ほかの人の返事を待っています" : "OK を送りました。ほかの人の返事を待っています");
@@ -281,7 +309,7 @@ export function WbsProposalPanel({ sheet, proposalId, projectSlug, userId, canEd
     await reloadReview();
   }, answer === "ok" ? "ok" : "return");
 
-  const decide = async (action: "apply" | "reject") => {
+  const decide = async (action: "apply" | "reject", resolutions?: WbsConflictResolutions) => {
     if (!proposal || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
@@ -289,18 +317,44 @@ export function WbsProposalPanel({ sheet, proposalId, projectSlug, userId, canEd
     setNotice(null);
     try {
       const edited = action === "apply" && hasEdits;
-      const r = await decideWbsProposal(proposal.id, action, edited ? ops : undefined);
+      // KAIZEN202612-085 画面を開いたときの版の番号（前の値を持たない案で使う）と、ぶつかった項目の選択を送る。
+      // 確認依頼でぶつかった項目があった依頼は、依頼の内容を反映する
+      const r = action === "apply" && resolveReview
+        ? await resolveWbsProposalReview(resolveReview.id, resolutions ?? {}, data?.version ?? null)
+        : await decideWbsProposal(proposal.id, action, edited ? ops : undefined, { expectedVersion: data?.version ?? null, resolutions });
       if (r.ok) {
+        setConflicts(null);
         // KAIZEN202612-015 ログだけの案は行を変えないので、バックアップも作られない
         const logOnly = ops.length === 0;
         toast(action === "apply"
           ? (logOnly
             ? "案のログを書き込みました"
-            : edited
-              ? "直した値と一緒に、案の内容で WBS を反映しました（反映の前の状態はバックアップに残っています）"
-              : "案の内容で WBS を反映しました（反映の前の状態はバックアップに残っています）")
+            : resolutions && Object.keys(resolutions).length > 0
+              ? "ぶつかった項目は選んだ値にして、案の内容で WBS を反映しました（反映の前の状態はバックアップに残っています）"
+              : edited
+                ? "直した値と一緒に、案の内容で WBS を反映しました（反映の前の状態はバックアップに残っています）"
+                : "案の内容で WBS を反映しました（反映の前の状態はバックアップに残っています）")
           : "案を取り消しました");
         onDecided(action === "apply");
+        return;
+      }
+      if (r.code === "conflicts" && r.conflicts && r.conflicts.length > 0) {
+        // KAIZEN202612-085 ぶつかった項目を出す。前に選んだもののうち、今の値が変わっていない項目の選択は残す
+        const list = r.conflicts;
+        setChoices(prev => {
+          const next: WbsConflictResolutions = {};
+          for (const c of list) if (c.choosable && prev[c.key] && prev[c.key].token === c.token) next[c.key] = prev[c.key];
+          return next;
+        });
+        setConflicts(list);
+        if (resolutions) toast("選んだあとに値が変わった項目があります。もう一度選んでください", "error");
+        return;
+      }
+      setConflicts(null);
+      if (r.code === "stale") {
+        // KAIZEN202612-085 前の値を持たない案で、画面を開いたあとに WBS が変わった。読み直して、もう一度押してもらう
+        await reloadData();
+        setNotice("画面を開いたあとに WBS が変わったため、反映していません。最新の内容を読み直しました。確かめてから、もう一度「この内容で反映」を押してください");
         return;
       }
       setNotice(r.code === "conflict" ? "案のあとに WBS が変わったため反映できません。AI にもう一度案を作ってもらってください" : r.error);
@@ -367,12 +421,13 @@ export function WbsProposalPanel({ sheet, proposalId, projectSlug, userId, canEd
   const source = [proposal.apiKeyName && `API連携「${proposal.apiKeyName}」`, proposal.createdByName && `キーの発行者：${proposal.createdByName}`]
     .filter(Boolean).join("・");
 
-  const editable = canEdit && !decided && !reviewing;
+  const editable = canEdit && !decided && !reviewing && !resolveReview;
   const shareDisabledReason = decided
     ? (proposal.status === "applied" ? "この案はすでに反映されているため、リンクは発行できません" : "この案はすでに取り消されているため、リンクは発行できません")
     : !canEdit ? "この WBS を編集する権限が無いため、リンクは発行できません" : undefined;
   const pdfTitle = `AIからの更新の案（${sheet.name}）`;
   // KAIZEN202612-015 ログだけの案は版の番号を比べずに書き込むので、出さない
+  // KAIZEN202612-085 案が変える項目が変わっていなければ反映できるので、「反映されない」とは出さない
   const versionChanged = data?.version !== null && data?.version !== undefined && data.version !== proposal.baseVersion && !decided && ops.length > 0;
 
   // ── KAIZEN202612-027 確認依頼のボタンと状態 ──
@@ -446,9 +501,15 @@ export function WbsProposalPanel({ sheet, proposalId, projectSlug, userId, canEd
     <div style={{ flexShrink: 0, padding: "7px 12px", background: "#FEF2F2", border: "1px solid #FECACA", borderRadius: 8, fontSize: 12, color: "#991B1B", lineHeight: 1.7 }}>
       確認依頼が差し戻されました（{lastReturned.reviewerName || "(名前なし)"} さん：{lastReturned.reason}）。直して、もう一度依頼できます。
     </div>
+  ) : resolveReview ? (
+    <div style={{ flexShrink: 0, padding: "7px 12px", background: "#FFFBEB", border: "1px solid #FDE68A", borderRadius: 8, fontSize: 12, color: "#92400E", lineHeight: 1.7 }}>
+      確認依頼で全員が OK しましたが、案が変える項目をほかの人が別の値に変えていたため、自動では反映していません。
+      表は確認依頼の内容（直して OK で直した値を含む）です。「この内容で反映」を押すと、ぶつかった項目を選んで反映できます（確認依頼のやり直しは要りません）。
+    </div>
   ) : review && !activeReview && !decided && review.status === "failed" ? (
     <div style={{ flexShrink: 0, padding: "7px 12px", background: "#FEF2F2", border: "1px solid #FECACA", borderRadius: 8, fontSize: 12, color: "#991B1B", lineHeight: 1.7 }}>
       確認依頼で全員が OK しましたが、{wbsReviewFailText(review.failReason)}、WBS に反映できませんでした。案は反映待ちに戻っています。
+      {review.failReason === "conflict" && `依頼した人（${review.requestedByName || "(名前なし)"} さん）が、この画面でぶつかった項目を選んで反映できます。`}
     </div>
   ) : null;
 
@@ -459,7 +520,7 @@ export function WbsProposalPanel({ sheet, proposalId, projectSlug, userId, canEd
       meta={<>受け取った日時：{receivedAtText(proposal.createdAt)}{source ? `　${source}` : ""}</>}
       model={model}
       warnings={proposal.warnings}
-      notice={notice ?? (versionChanged ? "案を作ったあとに WBS が変わっています。このまま反映しようとしても反映されません" : null)}
+      notice={notice ?? (versionChanged ? "案を作ったあとに WBS が変わっています。案が変える項目がほかの人に変えられていたときは、「この内容で反映」を押したあとに、どちらの値にするかを選べます" : null)}
       logs={proposal.logs}
       canApply={canEdit && !decided && !reviewing}
       disabledReason={disabledReason}
@@ -526,6 +587,23 @@ export function WbsProposalPanel({ sheet, proposalId, projectSlug, userId, canEd
         <p style={{ fontSize: 13, color: "#1A1714", lineHeight: 1.7 }}>担当の項目が変更されたので、再度確認してください。</p>
         <p style={{ fontSize: 12, color: "#6B6458", lineHeight: 1.7, marginTop: 4 }}>最新の内容を表示しています。変わったあなたの行には「確認し直し」の印が付いています。</p>
       </DialogShell>
+    )}
+    {conflicts && (
+      <WbsConflictDialog conflicts={conflicts} statuses={data?.statuses ?? []} busy={busy}
+        rowName={id => data?.items.find(i => i.id === id)?.name
+          ?? (ops.find(o => o.t === "insert" && o.id === id) as { name?: string } | undefined)?.name ?? ""}
+        choices={choices}
+        onChoose={(c, choice) => setChoices(prev => ({ ...prev, [c.key]: { choice, token: c.token } }))}
+        onSubmit={() => {
+          // 選べない項目（行・親の行が消されている）は「反映しない」として送る
+          const res: WbsConflictResolutions = {};
+          for (const c of conflicts) {
+            if (!c.choosable) res[c.key] = { choice: "current", token: c.token };
+            else if (choices[c.key]) res[c.key] = choices[c.key];
+          }
+          void decide("apply", res);
+        }}
+        onClose={() => { if (!busy) setConflicts(null); }} />
     )}
     {confirming && (
       <ConfirmDialog

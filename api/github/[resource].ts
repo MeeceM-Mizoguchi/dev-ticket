@@ -55,8 +55,9 @@ import {
 import { actionsWorkflowOf, autoSetPlaces, decidedByUser, guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, placesBase, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
 import * as server from "../_lib/serverDeploy.js";
 import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, relayOf, relayReady, relayTemplateOf, releaseEnvDb, saveRelayStep, saveTarget, sqlReady, sqlUrlOf, type DbTarget, type EnvDb, type Place as DbPlace } from "../_lib/vercelDb.js";
-import { relayCheck, relayNameOf, relayRun } from "../_lib/sqlRelay.js";
-import { checkSqlUrl, kindProblem, parseDbKind, parseSqlUrl, runSqlText, SQL_RUN_MAX_MS, SqlConnError, type SqlOutcome } from "../_lib/sqlConn.js";
+import { relayCheck, relayNameOf, relayRun, relayRunRaw } from "../_lib/sqlRelay.js";
+import { checkSqlUrl, kindProblem, parseDbKind, parseSqlUrl, runSqlText, runSqlTextRaw, SQL_RUN_MAX_MS, SqlConnError, type SqlOutcome } from "../_lib/sqlConn.js";
+import { escHtml, postTicketComment } from "../_lib/ticketComment.js";
 import { loadDbHome, saveSqlEnv, type DbHome } from "../_lib/dbSettings.js";
 import { addedInfo, inAddedOrder, listSqlFiles, parseSqlFolder, readSqlTexts, type AddedInfo, type Gql } from "../_lib/sqlFiles.js";
 import { loadSqlRepo, sqlDiffOf, sqlEnvOf, sqlPlanOf, type SqlEnv, type SqlHead, type SqlPlanBody, type SqlRepo } from "../_lib/sqlPlan.js";
@@ -6361,10 +6362,13 @@ const SQL_DEADLINE_MS = 54_000;
 async function execSqlFile(
   sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, r: Pick<SqlRepo, "gql" | "f" | "repo">, target: any,
   file: { path: string; hash: string }, from: { branch: string; pulls: number[] }, startedAt: number,
-): Promise<{ state: "success" | "failed" | "unknown"; error: string | null }> {
+): Promise<{ state: "success" | "failed" | "unknown"; error: string | null; bad: boolean }> {
   const text = (await readSqlTexts(r.gql, r.f, r.repo, [file.hash])).get(file.hash) ?? null;
-  const stop = text === null ? "ファイルを読めないので、流していません。" : scanSql(text).stop;
+  const scan = text === null ? null : scanSql(text);
+  const stop = scan ? scan.stop : "ファイルを読めないので、流していません。";
   if (stop) throw new HttpError(409, stop);
+  // begin・commit を書いた SQL・トランザクションの中で流せない文は、包まずに1文ずつ流す（KAIZEN202612-086）
+  const raw = !!scan?.raw;
   const url = sqlUrlOf(target);
   // 中継役を通す接続先（KAIZEN202612-061）。設定が途中なら、ここで止める
   const relay = relayOf(target);
@@ -6377,7 +6381,9 @@ async function execSqlFile(
   await writeLog(sb, ctx, caller, "run_sql", from.pulls[0] ?? 0, "start", name);
   let out: SqlOutcome;
   try {
-    out = relay ? await relayRun(relay, relayNameOf(String(target.id)), url, text!, ms) : await runSqlText(url, text!, ms);
+    out = relay
+      ? await (raw ? relayRunRaw : relayRun)(relay, relayNameOf(String(target.id)), url, text!, ms)
+      : await (raw ? runSqlTextRaw : runSqlText)(url, text!, ms);
   } catch (e) {
     console.error("[sql run]", (e as any)?.code ?? "", (e as Error)?.name ?? "");
     out = { state: "unknown", error: "実行の途中で思いがけない失敗が起きたため、結果が分かりません。DB を見て、確かめてください。" };
@@ -6386,7 +6392,7 @@ async function execSqlFile(
     await finish(null);
     throw new HttpError(409, "同じ DB に、ほかの SQL が流れている途中です。終わってから、もう一度お試しください。");
   }
-  const result = { state: out.state, error: "error" in out ? out.error : null };
+  const result = { state: out.state, error: "error" in out ? out.error : null, bad: "bad" in out && !!out.bad };
   await finish({ state: result.state, error: result.error ?? undefined });
   await writeLog(sb, ctx, caller, "run_sql", from.pulls[0] ?? 0, result.state === "success" ? "ok" : "error", `${name}${result.error ? ` / ${result.error}` : ""}`);
   return result;
@@ -6453,8 +6459,11 @@ const SQL_NEXT_MS = 6_000;
  *
  * 「AIで実装」の AI が呼ぶ。チケットに紐づいた PR のマージ先の環境が、今見ている DB に、まだ流していない SQL を順に流す。
  * ・本番の環境・本番の DB … マージの前に呼ぶ。マージできることを先に確かめ、PR の分も流す。
- *   データや列を消す・書き換える SQL や、自動では流せない SQL が1本でもあれば、1本も流さない（人が画面で中身を見てからマージする）
+ *   データや列を消す・書き換える SQL も流す（利用者が「SQLも自動で実行する」を選んで渡した手順書のため。KAIZEN202612-086）。
+ *   自動では流せない SQL（正しい SQL ではない・ほかの人が流している途中 など）が1本でもあれば、1本も流さない
  * ・それ以外 … マージのあとに呼ぶ
+ * 正しい SQL ではなかったとき（DB が SQL の失敗を返した・psql の命令がある・ファイルを読めない）は、
+ * チケットにコメントを登録して起票者へ知らせ、応答の feedback に入れる。DB の側の都合で流せなかったときは知らせない（KAIZEN202612-086）
  * productionDb … 手順書をコピーしたときに「本番の環境・本番の DB」だったか。今と違えば、流さずに止める。
  * 時間内に終わらなければ complete: false を返す。同じ内容でもう一度呼ぶと、続きを流す。
  */
@@ -6489,12 +6498,19 @@ async function handleTicketSqlRun(sb: SupabaseClient, caller: Caller, key: ApiKe
     const plan = await sqlPlanOf(r, env, heads);
     const info = { wbs: ticket.wbs, number, base, database: String(env.target.name), productionDb: env.sqlFirst };
     const name = (p: string) => p.split("/").pop()!;
+    // 正しい SQL ではなかったとき、チケットにコメントを登録して起票者へ知らせる（KAIZEN202612-086）
+    const tell = (f: { path: string; raw?: string | null }, error: string) => sqlFeedback(sb, key, ticket, {
+      repo: ctx.repo, number, database: info.database, path: f.path, error, raw: !!f.raw, merged: !env.sqlFirst,
+    });
+    const told = (fb: SqlFeedback) => (fb.commented ? "チケットに、直してほしいことをコメントで登録し、起票者へ知らせました。" : `起票者へのコメントは登録できませんでした（${fb.error}）。`);
     if (env.sqlFirst && plan.files.length) {
       const refuse = (error: string, files: string[]) => new HttpError(409, `${error}SQL は1本も流していません。マージもしないで、Dev Ticket の画面で中身を確かめてからマージしてください。`, { ...info, files });
       if (merged) throw refuse(`PR #${number} は、もうマージされています。流していない SQL が ${plan.files.length}本残っています。`, plan.files.map(f => f.path));
-      const danger = plan.files.filter(f => f.danger.length);
-      if (danger.length) throw refuse(`本番の DB「${info.database}」に流す SQL に、データや列を消す・書き換える文があります（${danger.map(f => `${name(f.path)}：${f.danger.join("・")}`).join("、")}）。`, danger.map(f => f.path));
       const stop = plan.files.find(f => f.stop);
+      if (stop?.invalid) {
+        const feedback = await tell(stop, stop.invalid);
+        throw new HttpError(409, `${name(stop.path)} は正しい SQL ではないので、SQL は1本も流していません（マージもしていません）。${stop.invalid}${told(feedback)}SQL を直して push してから、もう一度流してください。`, { ...info, files: [stop.path], sqlFault: true, feedback });
+      }
       if (stop) throw refuse(`${name(stop.path)} は、自動では流せません。${stop.stop}`, [stop.path]);
     }
     const ran: { file: string; result: "success" | "failed" | "unknown"; error?: string }[] = [];
@@ -6502,6 +6518,10 @@ async function handleTicketSqlRun(sb: SupabaseClient, caller: Caller, key: ApiKe
     const from = { branch: base, pulls: [number] };
     for (const f of plan.files) {
       if (ran.length && Date.now() - startedAt > SQL_NEXT_MS) break;
+      if (f.invalid) {
+        const feedback = await tell(f, f.invalid);
+        throw new HttpError(409, `${name(f.path)} は正しい SQL ではないので、その手前で止めました。${f.invalid}${told(feedback)}`, { ...info, ran, remaining: rest(), sqlFault: true, feedback });
+      }
       if (f.stop) throw new HttpError(409, `${name(f.path)} は自動では流せないので、その手前で止めました。${f.stop}`, { ...info, ran, remaining: rest() });
       let out: Awaited<ReturnType<typeof execSqlFile>>;
       try {
@@ -6512,7 +6532,12 @@ async function handleTicketSqlRun(sb: SupabaseClient, caller: Caller, key: ApiKe
       }
       ran.push({ file: f.path, result: out.state, ...(out.error ? { error: out.error } : {}) });
       if (out.state !== "success") {
-        throw new HttpError(409, `「${info.database}」で ${name(f.path)} ${out.state === "failed" ? "が失敗したので、この1本を取り消して止めました" : "の結果が分からないので、止めました"}。${out.error ?? ""}${env.sqlFirst ? "（マージはしていません）" : "（マージは済んでいます）"}`, { ...info, ran, remaining: rest() });
+        // 包まずに流したときは、失敗した文より前の文が DB に残っている（KAIZEN202612-086）
+        const what = out.state !== "failed" ? "の結果が分からないので、止めました" : f.raw ? "が途中の文で失敗したので、止めました" : "が失敗したので、この1本を取り消して止めました";
+        const feedback = out.state === "failed" && out.bad ? await tell(f, out.error ?? "") : null;
+        throw new HttpError(409, `「${info.database}」で ${name(f.path)} ${what}。${out.error ?? ""}${env.sqlFirst ? "（マージはしていません）" : "（マージは済んでいます）"}${feedback ? told(feedback) : ""}`, {
+          ...info, ran, remaining: rest(), sqlFault: !!feedback, ...(feedback ? { feedback } : {}),
+        });
       }
     }
     const remaining = rest();
@@ -6523,6 +6548,52 @@ async function handleTicketSqlRun(sb: SupabaseClient, caller: Caller, key: ApiKe
     });
   } catch (e) {
     throw vercelHttpError(e);
+  }
+}
+
+/** 正しい SQL ではなかったときの、起票者へのコメントの結果（KAIZEN202612-086）。body … 登録したコメントの文 */
+type SqlFeedback =
+  | { commented: true; commentId: string; url: string | null; body: string; warnings: string[] }
+  | { commented: false; error: string; body: string };
+
+/**
+ * 「AIで実装」で流した SQL が正しくなかったとき、チケットにコメントを登録して起票者へ知らせる（KAIZEN202612-086）。
+ * 知らせ方は ticket-comment と同じ（ベルと Slack。子チケットで起票者が空なら親の起票者）。失敗しても、SQL の応答は落とさない
+ */
+async function sqlFeedback(
+  sb: SupabaseClient, key: ApiKeyRow, ticket: { id: string; wbs: string },
+  p: { repo: string; number: number; database: string; path: string; error: string; raw: boolean; merged: boolean },
+): Promise<SqlFeedback> {
+  const pr = `https://github.com/${p.repo}/pull/${p.number}`;
+  const lines = [
+    "SQL を流せませんでした。SQL の書き方を直してください。",
+    `・PR：#${p.number}（${pr}）`,
+    `・ファイル：${p.path}`,
+    `・流した DB：${p.database}`,
+    "・DB が返したこと（行は、ファイルの中の行）：",
+    p.error,
+    ...(p.raw ? ["この SQL はトランザクションで包まずに流したので、失敗した文より前の文は DB に残っています。直した SQL を流すと、ファイルの最初の文からもう一度流れます（もう一度流しても失敗しない書き方にするか、残っている分を確かめてください）。"] : []),
+    p.merged
+      ? "この PR はもうマージされています。直した SQL を、新しい PR でマージ先に入れてから、もう一度 SQL を流してください。"
+      : "直したら、同じ PR のブランチに push して、もう一度 SQL を流してください（AI は、マージせずに止まっています）。",
+  ];
+  const body = lines.join("\n");
+  const html = [
+    `<p>${escHtml(lines[0])}</p>`,
+    `<ul><li><p>PR：<a href="${escHtml(pr)}">#${p.number}</a></p></li><li><p>ファイル：<code>${escHtml(p.path)}</code></p></li><li><p>流した DB：${escHtml(p.database)}</p></li></ul>`,
+    `<p>DB が返したこと（行は、ファイルの中の行）：</p><pre><code>${escHtml(p.error)}</code></pre>`,
+    ...lines.slice(6).map(l => `<p>${escHtml(l)}</p>`),
+  ].join("");
+  try {
+    const { data: row, error } = await sb.from("sprint_tickets").select("id, wbs, title, status, parent_id, created_by").eq("id", ticket.id).maybeSingle();
+    if (error || !row) return { commented: false, error: error?.message ?? "チケットが見つかりません", body };
+    const posted = await postTicketComment(sb, {
+      key, ticket: row as any, via: `SQL の自動実行の結果（API連携（${key.name}））`, html, plain: `${p.path.split("/").pop()}：${p.error}`,
+      notifyTitle: actor => `${actor}さん（AI）の SQL の自動実行で、SQL を直してほしいところがあります`,
+    });
+    return posted.ok ? { commented: true, commentId: posted.commentId, url: posted.url, body, warnings: posted.warnings } : { commented: false, error: posted.error, body };
+  } catch (e) {
+    return { commented: false, error: (e as Error)?.message ?? String(e), body };
   }
 }
 

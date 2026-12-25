@@ -80,7 +80,7 @@ function pgError(body) {
 
 class Conn {
   constructor(sock) {
-    this.sock = sock; this.buf = Buffer.alloc(0); this.queue = []; this.waiters = []; this.err = null;
+    this.sock = sock; this.buf = Buffer.alloc(0); this.queue = []; this.waiters = []; this.err = null; this.status = 'I';
     sock.on('data', d => { this.buf = Buffer.concat([this.buf, d]); this.pump(); });
     sock.on('error', e => this.close(e));
     sock.on('close', () => this.close(fail('ECONNRESET', 'connection closed')));
@@ -140,6 +140,7 @@ class Conn {
         // COPY FROM STDIN は流さない
         this.send('f', cstr('COPY FROM STDIN is not supported'));
       } else if (m.type === 'Z') {
+        this.status = String.fromCharCode(m.body[0]);
         if (error) throw Object.assign(new Error(error.message), error);
         return { rows: rows, command: command };
       }
@@ -259,6 +260,48 @@ async function run(t, text, maxMs) {
   }
 }
 
+/**
+ * 文を1つずつ、トランザクションで包まずに流す（Dev Ticket の runStatements と同じ流れ。KAIZEN202612-086）。
+ * 途中の文で失敗したら、そこで止める。done … 先頭から何文目までが DB に残ったか
+ */
+async function runRaw(t, sqls, maxMs) {
+  let c;
+  try { c = await connect(t); } catch (e) { return { state: 'connect', err: connError(e) }; }
+  const until = Date.now() + maxMs;
+  let done = 0, late = false, timer;
+  try {
+    await c.query('set client_connection_check_interval = 2000').catch(() => {});
+    await c.query('set lock_timeout = 15000');
+    const lock = await c.query("select pg_try_advisory_lock(hashtext('dev-ticket'), hashtext('sql')) as ok");
+    if (lock.rows[0].ok !== 't') return { state: 'busy' };
+    timer = setTimeout(() => { late = true; c.sock.destroy(); }, maxMs + 3000);
+    for (let i = 0; i < sqls.length; i++) {
+      const left = Math.floor(until - Date.now());
+      if (left < 500) {
+        if (c.status !== 'I') await c.query('rollback').catch(() => {});
+        return { state: 'failed', at: i, done: done, pg: { severity: 'ERROR', code: '57014', message: 'canceling statement due to statement timeout' } };
+      }
+      try {
+        await c.query('set statement_timeout = ' + left);
+        await c.query(sqls[i]);
+      } catch (e) {
+        if (late || lost(e)) return { state: 'lost', at: i, done: done };
+        if (c.status !== 'I') await c.query('rollback').catch(() => {});
+        return { state: 'failed', at: i, done: done, pg: pgOf(e) };
+      }
+      if (c.status === 'I') done = i + 1;
+    }
+    if (c.status !== 'I') {
+      await c.query('rollback').catch(() => {});
+      return { state: 'open', done: done };
+    }
+    return { state: 'success' };
+  } finally {
+    clearTimeout(timer);
+    c.end();
+  }
+}
+
 /** つないで、テーブルを変えられるユーザーかを見る。何も書き込まない */
 async function check(t) {
   let c;
@@ -287,6 +330,7 @@ exports.handler = async ev => {
   try {
     if (req.op === 'check') out = await check(t);
     else if (req.op === 'run' && typeof req.sql === 'string') out = await run(t, req.sql.replace(/^\uFEFF/, ''), Math.max(1000, Math.min(Number(req.maxMs) || 42000, 50000)));
+    else if (req.op === 'raw' && Array.isArray(req.sqls) && req.sqls.every(x => typeof x === 'string')) out = await runRaw(t, req.sqls, Math.max(1000, Math.min(Number(req.maxMs) || 42000, 50000)));
     else return reply(400, {});
   } catch (e) {
     console.log('error', req.op);

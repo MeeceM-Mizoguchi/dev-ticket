@@ -126,6 +126,10 @@ export interface SqlPlanFile {
   danger: string[];
   /** 自動では流せない理由。この手前で止まる */
   stop: string | null;
+  /** 正しい SQL ではない理由（psql の命令がある・ファイルを読めない・大きすぎる）。stop にも入る（KAIZEN202612-086） */
+  invalid: string | null;
+  /** トランザクションで包まずに、1文ずつ流す理由。包んで流すなら null（KAIZEN202612-086） */
+  raw: string | null;
   /** 前に失敗したときの理由 */
   failed: string | null;
 }
@@ -234,18 +238,22 @@ export async function sqlPlanOf(r: SqlRepo, env: SqlEnv, heads: SqlHead[]): Prom
     files: order.map(path => {
       const x = all.get(path)!, text = texts.get(x.hash) ?? null, run = runs.get(path);
       const scan = text === null ? null : scanSql(text);
+      const invalid = scan ? scan.stop : UNREADABLE;
       return {
         path, hash: x.hash, sha: x.sha, incoming: x.incoming, pull: info.get(path)?.pr ?? null,
         danger: Array.from(new Set(scan?.marks.map(m => m.word) ?? [])),
-        stop: stopOf(run, x.mixed, scan ? scan.stop : "ファイルを読めないか、大きすぎる（1MB まで）ので、自動では流せません。"),
+        stop: stopOf(run, x.mixed, invalid), invalid, raw: scan?.raw ?? null,
         failed: run?.state === "failed" ? run.error : null,
       };
     }),
   };
 }
 
-function stopOf(run: SqlRun | undefined, mixed: boolean, scan: string | null): string | null {
+/** ファイルを読めない・大きすぎる（正しい SQL ではないとして扱う。KAIZEN202612-086） */
+export const UNREADABLE = "ファイルを読めないか、大きすぎる（1MB まで）ので、流せません。ファイルを分けるか、手で実行して「実行済み」の印を付けてください。";
+
+function stopOf(run: SqlRun | undefined, mixed: boolean, invalid: string | null): string | null {
   if (run?.state === "running") return "今、ほかの人が流しています。終わってから、画面を読み直してください。";
   if (run?.state === "unknown") return `前に流したときの結果が分かりません。${run.error ?? ""}`;
-  return mixed ? `${MIXED}${HAND}` : scan ? `${scan}${HAND}` : null;
+  return mixed ? `${MIXED}${HAND}` : invalid;
 }
