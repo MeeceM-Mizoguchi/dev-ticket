@@ -49,6 +49,7 @@
 // 親が1本だけのリポジトリでは flow を渡さない。そのときの文面は、足す前と1文字も変わらない。
 //
 // 「マージ」の下の「SQLも自動で実行する」を選んだときだけ（sql を渡したときだけ）、SQL を ticket-sql-run で流す手順にする（KAIZEN202612-054-3）。
+// そのときだけ、SQL を書く前に ticket-sql-count で DB の件数を読んで確かめる決まりと、その API の仕様も足す（KAIZEN202612-089）。
 //   本番の環境・本番の DB … SQL を全部流してからマージする。それ以外 … マージしてから流す
 // sql を渡さないときの文面は、足す前と1文字も変わらない。
 //
@@ -534,6 +535,10 @@ const sqlAutoRules = (sql: ImplementSql, flow: ImplementFlow | null, base: strin
   "  - 追加する " + c(".sql") + " は、ふつうは " + c("begin") + "・" + c("commit") + " を書かずに書く。Dev Ticket が1本ずつ1つのトランザクションで流し、失敗したら丸ごと取り消すため。" + c("begin") + "・" + c("commit") + " を書いた SQL や、トランザクションの中で流せない文（" + c("create index concurrently") + "・" + c("vacuum") + " など）を含む SQL は、トランザクションで包まずに1文ずつ流れ、途中の文で失敗すると、それより前の文は DB に残る。",
   "  - データや列を消す・書き換える文（" + c("drop") + "・" + c("truncate") + "・" + c("delete") + "・" + c("update") + " など）も、そのまま流れる。仕様で要るなら、そのまま書く。",
   "  - psql だけで使える命令（" + c("\\") + " で始まる行）は書かない。正しい SQL ではないとして、流れずに止まる。",
+  // SQL を書く前に、DB の件数を読んで確かめる（KAIZEN202612-089）
+  `  - **データを消す・書き換える SQL（${c("delete")}・${c("update")}・${c("drop")}・${c("truncate")} など）を書く前に、Dev Ticket の API（${c("ticket-sql-count")}）で、対象の件数と、ほかの表から使われている件数を確かめる。**読めるのは件数（数字）だけで、行の中身は読めない。読む DB は、SQL を流す DB と同じ（入れ先 ${base} の環境が見ている DB）。PR が無くても読める。`,
+  "  - 使われていて、チケットに「使われていたら相談する」などとあるとき、または使われていたときの扱いがチケットに書かれていないときは、SQL を書かず・流さずに、確かめた件数を書いた質問のコメントを入れて、そのチケットを飛ばして次のチケットへ進む（「仕様を確認したいとき」と同じ流れ）。",
+  "  - 「使われていたら止める」ために、SQL の中で " + c("raise exception") + " で止める書き方はしない。わざと止めた SQL も「SQL の誤り」として扱われて起票者へ知らせが入り、残りのチケットまで止まるため。",
   SQL_AFTER_MERGE_RULES[2],
   ...(flow && !flow.isProd
     ? ["  - **今回の入れ先は " + c(flow.target) + " で、本番のブランチ（" + c(flow.prodBranch) + "）ではない。**PRの本文と報告に「本番に入れるときに、マージの画面のチェックで本番DBに流せる」と書く。"]
@@ -563,8 +568,9 @@ const sqlMergeRule = (sql: ImplementSql | null) => (sql?.productionDb
   : []);
 
 /** 「SQL を流す」API の仕様 */
-function sqlApiSpec(baseUrl: string, sql: ImplementSql, exWbs: string, repoField: string): string[] {
+function sqlApiSpec(baseUrl: string, sql: ImplementSql, exWbs: string, repoField: string, baseName: string): string[] {
   return [
+    ...sqlCountApiSpec(baseUrl, sql, exWbs, repoField, baseName),
     "### SQL を流す",
     "",
     FENCE,
@@ -593,6 +599,39 @@ function sqlApiSpec(baseUrl: string, sql: ImplementSql, exWbs: string, repoField
     "- 409 … 流さずに止めた・途中で止まった（SQL の失敗／本番の DB に変わっていた／流す先が決まらない／マージできない など）。理由は " + c("error") + "。途中まで流れたときは " + c("ran") + " と " + c("remaining") + " も入る。",
     "- 409 の " + c("sqlFault") + " … " + c("true") + " なら、SQL が正しくなかった（DB が SQL のエラーを返した・psql の命令がある・ファイルを読めない）。そのときは、チケットに直してほしいこと（ファイル・行・DB のエラーの文）をコメントで登録し、起票者へ知らせて、" + c("feedback") + " に入れる（" + c("commented") + "・" + c("url") + "・" + c("body") + "・" + c("warnings") + "。登録できなかったときは " + c("error") + "）。待ちきれなかった・時間切れなど、DB の側の都合で流せなかったときは " + c("false") + " で、知らせない。",
     "- 応答が届かなかったとき（タイムアウト など）は、1分ほど待ってから、同じ内容で1回だけ呼び直してよい。「反映待ち」の 409 も同じ。",
+    "",
+  ];
+}
+
+/** 「DB の件数を読む」API の仕様（KAIZEN202612-089）。baseName … 入れ先のブランチ */
+function sqlCountApiSpec(baseUrl: string, sql: ImplementSql, exWbs: string, repoField: string, baseName: string): string[] {
+  const q = (s: string) => s.replace(/["\\]/g, "\\$&");
+  return [
+    "### DB の件数を読む",
+    "",
+    FENCE,
+    `POST ${baseUrl}/api/github/ticket-sql-count`,
+    "Authorization: Bearer <APIキー>",
+    "Content-Type: application/json",
+    "",
+    `{ "wbs": "${exWbs}", "base": "${q(baseName)}", "productionDb": ${sql.productionDb}, "sql": "select id from orders where product_id = 'air-1t'"${repoField} }`,
+    FENCE,
+    "",
+    "- データを消す・書き換える SQL を書く前に、対象の件数と、ほかの表から使われている件数を確かめるために使う。PR が無くても呼べる。",
+    `- ${c("base")} … 入れ先のブランチ。この手順書では ${c(baseName)} を送る（ほかの値にしない）。そのブランチの環境が**呼んだときに**見ている DB を読む（SQL を流す DB と同じ決め方）。`,
+    `- ${c("productionDb")} … この手順書では ${c(String(sql.productionDb))} を送る（ほかの値にしない）。手順をコピーしたときと、本番の DB かどうかが変わっていたら、読まずに 409 になる。`,
+    "- " + c("sql") + " … 読むだけの " + c("select") + "（または " + c("with") + " で始まる読むだけの文）を1つだけ書く。最後の " + c(";") + " は無くてよい。Dev Ticket が " + c("select count(*) from (<送った SQL>)") + " の形に包んで流し、**件数（数字）だけ**を返す。行の中身は返らない。数えたい行を返す " + c("select") + " を書く（例：" + c("select id from orders where …") + "）。自分で " + c("count(*)") + " を書くと、件数ではなく 1 が返る。",
+    "- 読み取り専用で流し、終わったら必ず取り消す。文を2つ以上書いたとき・" + c("delete") + "・" + c("update") + "・" + c("insert") + " などを書いたときは、DB は変わらず 409 になる。",
+    "- 1回 10秒まで。過ぎたら取り消して 409 になる。数える範囲を絞った " + c("select") + " にする。",
+    "",
+    "応答:",
+    "",
+    FENCE + "json",
+    `{ "ok": true, "count": 34, "database": "${q(sql.database)}", "base": "${q(baseName)}", "productionDb": ${sql.productionDb} }`,
+    FENCE,
+    "",
+    "- " + c("count") + " … 件数。" + c("database") + " … 読んだ DB の名前。",
+    "- 409 … 読まずに止めた（" + c("select") + " ではない・" + c("select") + " の誤り・時間切れ・DB が決まらない・本番の DB に変わっていた など）。理由は " + c("error") + "（DB が返したエラーの文も入る）。**" + c("sqlFault") + " は返らず、チケットにコメントも入らない。**" + c("select") + " を直して呼び直してよい。",
     "",
   ];
 }
@@ -833,7 +872,7 @@ function pullApiSpec(
       FENCE,
       "",
     ] : []),
-    ...(sel.merge && ctx.sql ? sqlApiSpec(ctx.baseUrl, ctx.sql, ex.wbs, repoField) : []),
+    ...(sel.merge && ctx.sql ? sqlApiSpec(ctx.baseUrl, ctx.sql, ex.wbs, repoField, flow?.target ?? ctx.defaultBranch ?? "<入れ先のブランチ>") : []),
     "### エラー",
     "",
     "| status | 意味 |",

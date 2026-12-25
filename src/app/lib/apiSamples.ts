@@ -4,12 +4,13 @@
 // AI に渡す手順書（apiKeyPrompt.ts / apiImplementPrompt.ts）とは読者が違う。あちらは AI 向けの仕様書、
 // こちらは人間が自分のコードへ写すためのもの。
 //
-// サンプルは8種類（登録・読み取り・修正・ステータス更新・PR紐づけ・PR作成・マージ・SQLの実行）。読み取り以降は、
+// サンプルは9種類（登録・読み取り・修正・ステータス更新・PR紐づけ・PR作成・マージ・SQLの実行・DB の件数）。読み取り以降は、
 // AI を通さずに外部のシステムからも同じ API を使えることを見せるためのもの。
 // PR作成・マージ（BRU21-001）は api/github/[resource].ts にあり、PRとマージコミットが Dev Ticket の bot 名義になる。
 // SQLの実行（KAIZEN202612-054）も同じファイルにあり、接続文字列を渡さずに、Dev Ticket に登録した DB へ流す。
+// DB の件数（KAIZEN202612-089）も同じファイルにあり、同じ DB の件数（数字）だけを読む。
 //
-// ⚠️ ここのサンプルは api/v1/[resource].ts・api/github/[resource].ts（ticket-pull-create / ticket-merge / ticket-sql-run）の
+// ⚠️ ここのサンプルは api/v1/[resource].ts・api/github/[resource].ts（ticket-pull-create / ticket-merge / ticket-sql-run / ticket-sql-count）の
 //    実装と一致していなければならない。
 //    エンドポイント・ヘッダー・上限値・受けるステータス・エラーの条件を変えたら、こちらも直すこと。
 
@@ -23,7 +24,7 @@ export const SAMPLE_LANGS: { id: SampleLang; label: string }[] = [
 ];
 
 /** サンプルの種類（どの API を叩くか） */
-export type SampleKind = "create" | "read" | "update" | "status" | "pull" | "pull-create" | "merge" | "sql-run";
+export type SampleKind = "create" | "read" | "update" | "status" | "pull" | "pull-create" | "merge" | "sql-run" | "sql-count";
 
 /**
  * 種類ごとの説明。画面ではサンプルの上に「必要な権限」と注意を出す。
@@ -106,6 +107,17 @@ export const SAMPLE_KINDS: { id: SampleKind; label: string; endpoint: string; pe
       "正しい SQL でなかったとき（DB が SQL のエラーを返した・psql の命令がある・ファイルを読めない）は 409 で sqlFault が true になり、チケットに直してほしいことをコメントで登録して、起票者へ知らせます（feedback）。DB の側の都合（待ちきれなかった・時間切れ など）で流せなかったときは知らせません",
       "complete が false のときは続きがあります。true になるまで、同じ内容で呼びます。失敗したら 409 で、流したもの（ran）と残り（remaining）を返します",
       "キーを発行した人に GitHub のマージ権限が無いと 403、チケットに紐づいていないPRの番号は 400 になります",
+    ],
+  },
+  {
+    id: "sql-count", label: "DB の件数", endpoint: "POST /api/github/ticket-sql-count",
+    permission: "すべて",
+    notes: [
+      "入れ先のブランチ（base）の環境が今見ている DB の件数（数字）だけを返します。読む DB の決め方は「SQLの実行」と同じです。PR は無くてもかまいません",
+      "送った select を select count(*) from (…) の形に包んで流します。行の中身は返りません",
+      "読み取り専用で流し、終わったら必ず取り消します。文を2つ以上書いたとき・delete・update などを書いたときは、DB は変わらず 409 になります。1回 10秒までです",
+      "select の誤りのときは 409 で、DB のエラーの文を返します。sqlFault は返さず、チケットにコメントも入れません",
+      "productionDb が今の設定と違うときは、読まずに 409 になります。キーを発行した人に GitHub のマージ権限が無いと 403 になります",
     ],
   },
 ];
@@ -1093,6 +1105,94 @@ database, ran = run_sql("${wbs}", 123, False)
 print(database, [x["file"] for x in ran])`;
 }
 
+// ── DB の件数を読む（POST /api/github/ticket-sql-count。KAIZEN202612-089） ─────
+
+const SQL_COUNT_RULES = [
+  "入れ先のブランチ（base）の環境が今見ている DB の、件数（数字）だけを返す。PR は無くてよい",
+  "sql … 読むだけの select（または with で始まる文）を1つ。Dev Ticket が select count(*) from (sql) の形に包んで流す（数えたい行を返す select を書く）",
+  "読み取り専用で流し、必ず取り消す。文を2つ以上・delete・update などを書くと、DB は変わらず 409",
+  "productionDb … 本番の DB なら true。今の設定と違えば 409",
+  "409: select ではない・select の誤り（DB のエラーの文が入る）・10秒を超えた・DB が決まらない など（理由は error）",
+];
+
+function sqlCountCurlSample(c: SampleContext, key: string, wbs: string): string {
+  return `# 権限: すべて（「登録のみ」「読み取りのみ」のキーでは 403）
+#
+${commentLines("#", SQL_COUNT_RULES)}
+curl -X POST ${c.baseUrl}/api/github/ticket-sql-count \\
+  -H "Authorization: Bearer ${key}" \\
+  -H "Content-Type: application/json" \\
+  -d '{ "wbs": "${wbs}", "base": "dev", "productionDb": false, "sql": "select id from orders where status = 1" }'
+
+# 応答の例
+# { "ok": true, "count": 34, "database": "検証用", "base": "dev", "productionDb": false }`;
+}
+
+function sqlCountJsSample(c: SampleContext, wbs: string): string {
+  return `// 権限: すべて（「登録のみ」「読み取りのみ」のキーでは 403）
+//
+${commentLines("//", SQL_COUNT_RULES)}
+const API_KEY = process.env.DEV_TICKET_API_KEY;
+
+async function countRows(wbs, base, productionDb, sql) {
+  const res = await fetch("${c.baseUrl}/api/github/ticket-sql-count", {
+    method: "POST",
+    headers: {
+      "Authorization": \`Bearer \${API_KEY}\`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ wbs, base, productionDb, sql }),
+  });
+
+  const json = await res.json();
+  if (!res.ok) {
+    // 409:読まずに止めた（select の誤り・時間切れ など）。DB は変わっていない
+    throw new Error(\`\${res.status}: \${json.error}\`);
+  }
+  return json.count;
+}
+
+// ── ここから下が「自分のシステム」で使う部分 ──
+// 例: 消す前に、ほかの表から使われている件数を確かめる
+const used = await countRows("${wbs}", "dev", false, "select id from orders where product_id = 'air-1t'");
+console.log(used);`;
+}
+
+function sqlCountPythonSample(c: SampleContext, wbs: string): string {
+  return `# 権限: すべて（「登録のみ」「読み取りのみ」のキーでは 403）
+#
+${commentLines("#", SQL_COUNT_RULES)}
+import os
+import requests
+
+API_KEY = os.environ["DEV_TICKET_API_KEY"]
+BASE_URL = "${c.baseUrl}"
+
+
+def count_rows(wbs, base, production_db, sql):
+    res = requests.post(
+        f"{BASE_URL}/api/github/ticket-sql-count",
+        headers={
+            "Authorization": f"Bearer {API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={"wbs": wbs, "base": base, "productionDb": production_db, "sql": sql},
+        timeout=60,
+    )
+
+    body = res.json()
+    if not res.ok:
+        # 409:読まずに止めた（select の誤り・時間切れ など）。DB は変わっていない
+        raise RuntimeError(f"{res.status_code}: {body.get('error')}")
+    return body["count"]
+
+
+# ── ここから下が「自分のシステム」で使う部分 ──
+# 例: 消す前に、ほかの表から使われている件数を確かめる
+used = count_rows("${wbs}", "dev", False, "select id from orders where product_id = 'air-1t'")
+print(used)`;
+}
+
 export function buildApiSample(lang: SampleLang, ctx: SampleContext, kind: SampleKind = "create"): string {
   const key = ctx.plainKey ?? KEY_PLACEHOLDER;
   const wbs = ctx.wbs ?? "T-012";
@@ -1113,6 +1213,9 @@ export function buildApiSample(lang: SampleLang, ctx: SampleContext, kind: Sampl
   }
   if (kind === "sql-run") {
     return lang === "js" ? sqlRunJsSample(ctx, wbs) : lang === "python" ? sqlRunPythonSample(ctx, wbs) : sqlRunCurlSample(ctx, key, wbs);
+  }
+  if (kind === "sql-count") {
+    return lang === "js" ? sqlCountJsSample(ctx, wbs) : lang === "python" ? sqlCountPythonSample(ctx, wbs) : sqlCountCurlSample(ctx, key, wbs);
   }
   if (kind === "merge") {
     return lang === "js" ? mergeJsSample(ctx, wbs) : lang === "python" ? mergePythonSample(ctx, wbs) : mergeCurlSample(ctx, key, wbs);
