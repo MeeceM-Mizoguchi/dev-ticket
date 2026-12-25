@@ -23,6 +23,9 @@ const MILESTONE_COLUMN: Record<MilestoneKey, string> = {
 
 const STATUS_TO_MILESTONE: Partial<Record<TicketStatus, MilestoneKey>> = {
   "in-progress": "startedAt",
+  // KAIZEN202612-091：実装完了・実装中断も「着手した」として記録する
+  "implemented": "startedAt",
+  "paused": "startedAt",
   "in-review": "reviewRequestedAt",
   "review-done": "reviewApprovedAt",
   "stg-test": "stgCompletedAt",

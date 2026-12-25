@@ -50,6 +50,8 @@ const STATUS_COLOR: Record<string, { bg: string; text: string; border: string }>
   "in-review": { bg: "#F5F3FF", text: "#7C3AED", border: "#DDD6FE" },
   "review-done": { bg: "#F0F9FF", text: "#0284C7", border: "#BAE6FD" },
   "stg-test": { bg: "#F0FDFA", text: "#0D9488", border: "#99F6E4" },
+  "implemented": { bg: "#ECFEFF", text: "#0891B2", border: "#A5F3FC" },
+  "paused": { bg: "#FDF2F8", text: "#BE185D", border: "#FBCFE8" },
   "uat": { bg: "#EEF2FF", text: "#4F46E5", border: "#C7D2FE" },
   "done": { bg: "#F0FDF4", text: "#059669", border: "#A7F3D0" },
   "closed": { bg: "#F3F4F6", text: "#6B7280", border: "#D1D5DB" },
@@ -1352,7 +1354,8 @@ export function MyActionsPage() {
 
   // 🌟 修正: progress が -1(保留) または -2(取下) のチケットはアクションリストに表示しないように除外
   const todo = assignedTickets.filter(t => t.status === "todo" && t.progress >= 0);
-  const inProgress = assignedTickets.filter(t => t.status === "in-progress" && t.progress >= 0);
+  // 実装完了・実装中断（コメントあり）も、まだ自分の手元にある作業として進行中に入れる（KAIZEN202612-091）
+  const inProgress = assignedTickets.filter(t => (t.status === "in-progress" || t.status === "implemented" || t.status === "paused") && t.progress >= 0);
   const inReview = assignedTickets.filter(t => t.status === "in-review" && t.progress >= 0);
   const testing = assignedTickets.filter(t => ["review-done", "stg-test", "uat"].includes(t.status) && t.progress >= 0);
 

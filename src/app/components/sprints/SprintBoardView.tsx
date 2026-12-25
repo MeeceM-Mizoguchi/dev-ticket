@@ -12,7 +12,7 @@ import { CreateTicketMenu, useCreateTicketMenu, buildCreateTicketDisabled, type 
 
 // ステータスごとの進捗率（progress）を定義
 const STATUS_PROGRESS: Record<TicketStatus, number> = {
-  todo: 0, "in-progress": 10, "in-review": 30,
+  todo: 0, "in-progress": 10, implemented: 20, paused: 10, "in-review": 30,
   "review-done": 50, "stg-test": 70, uat: 90, done: 100, closed: 100,
   "waiting-release": 100, released: 100, "on-hold": 0, withdrawn: 0,
 };
@@ -37,7 +37,7 @@ const MODAL_LABELS: Partial<Record<TicketStatus, { title: string; placeholder: s
 };
 
 const STATUS_RANK: Record<TicketStatus, number> = {
-  "todo": 0, "in-progress": 1, "in-review": 2, "review-done": 3,
+  "todo": 0, "in-progress": 1, "implemented": 1.5, "paused": 1, "in-review": 2, "review-done": 3,
   "stg-test": 4, "uat": 5, "done": 6, "closed": 7, "waiting-release": 8, "released": 9,
   "on-hold": -1, "withdrawn": -2,
 };
@@ -45,6 +45,12 @@ const STATUS_RANK: Record<TicketStatus, number> = {
 function effectiveStatus(ticket: SprintTicket): string {
   return ticket.status;
 }
+
+/**
+ * 手で動かして入れられない列（KAIZEN202612-091）。
+ * 実装完了はマージで自動で付くだけ、STG完了は選択肢から外した（今 STG完了 のチケットの列としては残す）
+ */
+const NO_DROP_STATUSES: string[] = ["on-hold", "withdrawn", "implemented", "stg-test"];
 
 interface DragItem { id: string; sprintId: string; currentStatus: TicketStatus }
 interface PendingDrop { ticketId: string; sprintId: string; newStatus: TicketStatus }
@@ -147,6 +153,12 @@ function TicketCard({ ticket, sprintId, onSelect, parentTicket, highlighted, can
             {ticket.wbs}
           </div>
         )}
+        {/* 実装完了は、入ったブランチ名を出す（KAIZEN202612-091） */}
+        {ticket.status === "implemented" && ticket.implementedBranch && (
+          <div data-implemented-branch="" style={{ marginBottom: 4 }}>
+            <span style={{ display: "inline-block", maxWidth: "100%", fontSize: 9, fontWeight: 700, padding: "1px 6px", borderRadius: 6, background: "#ECFEFF", color: "#0891B2", fontFamily: "var(--font-mono)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", verticalAlign: "bottom" }}>{ticket.implementedBranch}</span>
+          </div>
+        )}
         {/* 2行で切っているので、それより長いものはマウスオーバーで全文を出す */}
         <TruncatedText as="p" text={ticket.title}
           style={{ fontSize: 11, fontWeight: 600, color: "#1A1714", marginBottom: 6, lineHeight: 1.35, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" as const, whiteSpace: "normal" }} />
@@ -177,7 +189,7 @@ function DropColumn({ sprintId, col, tickets, allTickets, onDrop, onSelectTicket
 }) {
   const [{ isOver, canDrop }, drop] = useDrop<DragItem, void, { isOver: boolean; canDrop: boolean }>(() => ({
     accept: DRAG_TYPE,
-    canDrop: item => canEdit && item.sprintId === sprintId && item.currentStatus !== col.value && col.value !== "on-hold" && col.value !== "withdrawn",
+    canDrop: item => canEdit && item.sprintId === sprintId && item.currentStatus !== col.value && !NO_DROP_STATUSES.includes(col.value),
     drop: item => onDrop(item, col.value),
     collect: m => ({ isOver: m.isOver(), canDrop: m.canDrop() }),
   }), [sprintId, col.value, onDrop, canEdit]);
@@ -243,6 +255,8 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
   const currentSprint = sprints.find(s => s.id === selectedSprintId) ?? sprints[0] ?? null;
   const currentSprintRef = useRef(currentSprint);
   currentSprintRef.current = currentSprint;
+  // ボードの列。STG完了は選択肢から外したので、今 STG完了 のチケットがあるスプリントだけ列を出す（KAIZEN202612-091）
+  const boardColumns = TICKET_STATUSES.filter(c => c.value !== "stg-test" || !!currentSprint?.tickets.some(t => t.status === "stg-test"));
 
   // 🌟 ヘッダー(overflowX:hidden)と本体(overflowX:auto)の横スクロールを同期する。
   //    横スクロールを外枠ではなく本体側に持たせることで、ステータスヘッダーの
@@ -489,7 +503,7 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
           <div style={{ position: "sticky", top: stickyTop ?? 0, zIndex: 10, background: "#F5F6F8", marginBottom: 4 }}>
             <div ref={boardHeaderRef} style={{ overflowX: "hidden" }}>
               <div style={{ display: "flex", gap: 8, minWidth: "fit-content" }}>
-                {TICKET_STATUSES.map(col => {
+                {boardColumns.map(col => {
                   const count = currentSprint.tickets.filter(t => effectiveStatus(t) === col.value).length;
                   return (
                     <div key={col.value} style={{ flex: "0 0 180px" }}>
@@ -506,7 +520,7 @@ function SprintBoardInner({ sprints, loading, canEdit = true, onSelectTicket, on
           {/* Board body — 横スクロールはここで行い、ヘッダーの scrollLeft と同期する */}
           <div ref={boardBodyRef} onScroll={handleBoardScroll} style={{ overflowX: "auto" }}>
             <div style={{ display: "flex", gap: 8, minWidth: "fit-content", minHeight: "calc(100vh - 390px)" }}>
-              {TICKET_STATUSES.map(col => {
+              {boardColumns.map(col => {
                 const colTickets = currentSprint.tickets.filter(t => effectiveStatus(t) === col.value);
                 return (
                   <div key={col.value} style={{ flex: "0 0 180px", display: "flex", flexDirection: "column" }}>

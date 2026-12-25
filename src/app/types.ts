@@ -57,7 +57,9 @@ export interface RoleDefinition {
   organizationId?: string | null;
 }
 export type ProjectStatus = "planning" | "in-progress" | "completed" | "on-hold";
-export type TicketStatus = "todo" | "in-progress" | "in-review" | "review-done" | "stg-test" | "uat" | "done" | "closed" | "waiting-release" | "released" | "on-hold" | "withdrawn";
+// implemented … 実装完了（本番でない親のブランチに入ったとき自動で付く。入ったブランチ名は implementedBranch）
+// paused … 実装中断（コメントあり）（AI が質問して止まったときなど）。KAIZEN202612-091
+export type TicketStatus = "todo" | "in-progress" | "implemented" | "paused" | "in-review" | "review-done" | "stg-test" | "uat" | "done" | "closed" | "waiting-release" | "released" | "on-hold" | "withdrawn";
 export type Priority = "low" | "medium" | "high";
 export type MemberStatus = "active" | "inactive" | "invited";
 export type NotificationType = "mention" | "assign" | "review_request" | "review_withdrawn" | "revision_request" | "review_approved" | "status" | "comment";
@@ -115,6 +117,8 @@ export interface SprintTicket {
   operationCheckRequired?: boolean | null;
   // AI が API で進行中にした時刻（KAIZEN202612-019）。進行中から変わると DB のトリガーが消す。入っていて進行中なら「AI実装中」を出す
   aiImplementingSince?: string | null;
+  // 実装完了のときに入ったブランチ名（KAIZEN202612-091）。「実装完了 (dev)」のように出す。実装完了から変わると DB のトリガーが消す
+  implementedBranch?: string | null;
   // PR未紐付けアラートを出さない（PR不要と人が確定したチケット）。
   // アラート自体は「リリース待ち以降 かつ 関連PR0件」から導出するので、この値は抑止だけを担う
   prLinkWaived?: boolean;

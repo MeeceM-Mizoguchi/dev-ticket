@@ -25,7 +25,8 @@ export function computeSprintStatus(sprint: Sprint): SprintStatus {
   if (sprint.isManualStatus) return sprint.status;
   const today = new Date().toISOString().split("T")[0];
   const { tickets, endDate } = sprint;
-  const active: TicketStatus[] = ["in-progress", "in-review", "review-done", "stg-test", "uat", "done", "waiting-release", "released"];
+  // 実装完了・実装中断も「動いているチケット」（KAIZEN202612-091）
+  const active: TicketStatus[] = ["in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat", "done", "waiting-release", "released"];
   const terminal: TicketStatus[] = ["done", "closed", "waiting-release", "released"];
   // 🌟 修正: 全チケットが terminal または 保留/取下（＝動いているものが無い）なら完了
   if (tickets.length > 0 && tickets.every((t: SprintTicket) => terminal.includes(t.status) || t.status === "on-hold" || t.status === "withdrawn")) return "completed";
@@ -91,6 +92,9 @@ export function getStatusMeta(status: ProjectStatus | TicketStatus) {
     completed: { label: "完了", cls: "bg-emerald-50 text-emerald-700", dot: "bg-emerald-500", bar: "bg-emerald-500" },
     todo: { label: "未着手", cls: "bg-stone-100 text-stone-500", dot: "bg-stone-400", bar: "bg-stone-300" },
     done: { label: "完了", cls: "bg-emerald-50 text-emerald-700", dot: "bg-emerald-500", bar: "bg-emerald-500" },
+    // KAIZEN202612-091 実装完了の表示は、入ったブランチ名を添える（ticketStatusLabel）
+    implemented: { label: "実装完了", cls: "bg-cyan-50 text-cyan-700", dot: "bg-cyan-500", bar: "bg-cyan-500" },
+    paused: { label: "実装中断（コメントあり）", cls: "bg-pink-50 text-pink-700", dot: "bg-pink-500", bar: "bg-pink-500" },
     "in-review": { label: "レビュー中", cls: "bg-violet-50 text-violet-700", dot: "bg-violet-500", bar: "bg-violet-500" },
     "review-done": { label: "レビュー完了", cls: "bg-sky-50 text-sky-700", dot: "bg-sky-500", bar: "bg-sky-500" },
     "stg-test": { label: "STG完了", cls: "bg-teal-50 text-teal-700", dot: "bg-teal-500", bar: "bg-teal-500" },
@@ -104,9 +108,13 @@ export function getStatusMeta(status: ProjectStatus | TicketStatus) {
   return map[status] ?? { label: status, cls: "bg-stone-100 text-stone-500", dot: "bg-stone-400", bar: "bg-stone-300" };
 }
 
+// すべてのステータス（表示名・色の引き当て、ボードの列、検索の絞り込みに使う）。
+// ステータスを選ばせるプルダウンには TICKET_STATUS_OPTIONS を使う（KAIZEN202612-091）
 export const TICKET_STATUSES = [
   { value: "todo", label: "未着手", color: "#6B7280", bg: "#F3F4F6" },
   { value: "in-progress", label: "進行中", color: "#D97706", bg: "#FFF7ED" },
+  { value: "paused", label: "実装中断（コメントあり）", color: "#BE185D", bg: "#FDF2F8" },
+  { value: "implemented", label: "実装完了", color: "#0891B2", bg: "#ECFEFF" },
   { value: "in-review", label: "レビュー中", color: "#7C3AED", bg: "#F5F3FF" },
   { value: "review-done", label: "レビュー完了", color: "#0284C7", bg: "#F0F9FF" },
   { value: "stg-test", label: "STG完了", color: "#0D9488", bg: "#F0FDFA" },
@@ -116,6 +124,19 @@ export const TICKET_STATUSES = [
   { value: "on-hold", label: "保留中", color: "#DC2626", bg: "#FEF2F2" },
   { value: "withdrawn", label: "取下", color: "#6B7280", bg: "#F4F5F6" },
 ];
+
+/**
+ * ステータスを選ばせるプルダウンに出すもの（KAIZEN202612-091）。
+ * ・「実装完了」は、本番でない親のブランチにマージしたときに自動で付くだけなので出さない
+ * ・「STG完了」は「実装完了 (stg)」と意味が重なるので出さない（今 STG完了 のチケットは、そのまま STG完了 と表示する）
+ */
+export const TICKET_STATUS_OPTIONS = TICKET_STATUSES.filter(s => s.value !== "implemented" && s.value !== "stg-test");
+
+/** 画面に出すステータスの名前。実装完了は、入ったブランチ名を添えて「実装完了 (dev)」にする（KAIZEN202612-091） */
+export function ticketStatusLabel(status: TicketStatus, implementedBranch?: string | null): string {
+  const label = getTicketStatusMeta(status).label;
+  return status === "implemented" && implementedBranch ? `${label} (${implementedBranch})` : label;
+}
 
 // チケットの status からバッジ表示用メタを解決する。
 // - status === "closed"（子チケットの「対応完了」）は TICKET_STATUSES に
@@ -222,6 +243,9 @@ export function calcProgress(done: number, ip: number, todo: number) {
 const STATUS_PROGRESS_MAP: Record<string, number> = {
   todo: 0,
   "in-progress": 10,
+  // KAIZEN202612-091 実装完了は進行中とレビュー中のあいだ、実装中断は進行中と同じ
+  implemented: 20,
+  paused: 10,
   "in-review": 30,
   "review-done": 50,
   "stg-test": 70,
@@ -403,6 +427,8 @@ const STATUS_VALIDATION_LABEL: Partial<Record<TicketStatus, string>> = {
 const STATUS_RANK: Record<TicketStatus, number> = {
   todo: 0, "in-progress": 1, "in-review": 2, "review-done": 3,
   "stg-test": 4, uat: 5, done: 6, closed: 7, "waiting-release": 8, released: 9, "on-hold": -1, withdrawn: -2,
+  // KAIZEN202612-091 実装完了は進行中とレビュー中のあいだ、実装中断は進行中と同じ扱い
+  implemented: 1.5, paused: 1,
 };
 export function validateParentStatusChange(targetStatus: TicketStatus, childTickets: SprintTicket[]): string | null {
   // 取下(withdrawn)の子は「今後対応しない」ため判定から除外する。

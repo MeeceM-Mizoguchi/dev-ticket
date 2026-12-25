@@ -58,7 +58,7 @@ import * as server from "../_lib/serverDeploy.js";
 import { applyEnvDb, DbError, deleteTarget, findTarget, listTargets, loadEnvDbs, needSql, refreshEnvDb, relayOf, relayReady, relayTemplateOf, releaseEnvDb, saveRelayStep, saveTarget, sqlReady, sqlUrlOf, type DbTarget, type EnvDb, type Place as DbPlace } from "../_lib/vercelDb.js";
 import { relayCheck, relayCount, relayNameOf, relayRun, relayRunRaw } from "../_lib/sqlRelay.js";
 import { checkSqlUrl, COUNT_ONLY_SELECT, countSqlOf, countSqlText, kindProblem, parseDbKind, parseSqlUrl, runSqlText, runSqlTextRaw, SQL_COUNT_MAX_MS, SQL_RUN_MAX_MS, SqlConnError, type CountOutcome, type SqlOutcome } from "../_lib/sqlConn.js";
-import { escHtml, postTicketComment } from "../_lib/ticketComment.js";
+import { escHtml, pauseTicket, postTicketComment } from "../_lib/ticketComment.js";
 import { loadDbHome, saveSqlEnv, type DbHome } from "../_lib/dbSettings.js";
 import { addedInfo, inAddedOrder, listSqlFiles, parseSqlFolder, readSqlTexts, type AddedInfo, type Gql } from "../_lib/sqlFiles.js";
 import { loadSqlRepo, sqlDiffOf, sqlEnvOf, sqlPlanOf, type SqlEnv, type SqlHead, type SqlPlanBody, type SqlRepo } from "../_lib/sqlPlan.js";
@@ -6746,7 +6746,10 @@ async function sqlFeedback(
       key, ticket: row as any, via: `SQL の自動実行の結果（API連携（${key.name}））`, html, plain: `${p.path.split("/").pop()}：${p.error}`,
       notifyTitle: actor => `${actor}さん（AI）の SQL の自動実行で、SQL を直してほしいところがあります`,
     });
-    return posted.ok ? { commented: true, commentId: posted.commentId, url: posted.url, body, warnings: posted.warnings } : { commented: false, error: posted.error, body };
+    if (!posted.ok) return { commented: false, error: posted.error, body };
+    // KAIZEN202612-091 起票者が SQL を直すまで止まるので、ステータスを「実装中断（コメントあり）」にする
+    const paused = await pauseTicket(sb, String(row.id), key.created_by || "API連携", "SQL の誤りを知らせるコメントを入れた");
+    return { commented: true, commentId: posted.commentId, url: posted.url, body, warnings: paused.changed || !paused.warning ? posted.warnings : [...posted.warnings, paused.warning] };
   } catch (e) {
     return { commented: false, error: (e as Error)?.message ?? String(e), body };
   }
@@ -7254,13 +7257,14 @@ const delBranch = (token: string, repo: string, name: string) =>
   gh(token, `/repos/${repo}/git/refs/heads/${name.split("/").map(encodeURIComponent).join("/")}`, { method: "DELETE" });
 
 /** ブランチの流れでチケットを進めた結果 */
-interface FlowAdvanced { id: string; wbs: string; title: string; status: "released" | "waiting-release" | "closed" }
+interface FlowAdvanced { id: string; wbs: string; title: string; status: "released" | "waiting-release" | "closed" | "implemented" }
 
 /**
  * PRがマージされたあとの後始末（ENHA2-061-5）。Dev Ticket からのマージ・Webhook の両方から呼ぶ。
  *   ・一時的なブランチ（hotfix・コンフリクトを直すためのもの）を消す
  *   ・マージの記録を「マージ済み」にし、開いている画面に知らせる
  *   ・このPRではじめて本番のブランチに入ったチケットを、クローズ（層B があればリリース待ち）に進める
+ *   ・本番でない親のブランチ（dev・stg、本番が production のときの main）に入ったチケットを「実装完了 (そのブランチ)」にする（KAIZEN202612-091）
  *
  * 親が main だけのリポジトリは今までどおり、AI の手順・人の操作で進める。
  * closeInSimple … ブランチ管理の画面からのマージのときは、そのリポジトリでも進める
@@ -7299,11 +7303,22 @@ async function afterFlowMerges(
     if (topo.parents.length === 1 && !opts.closeInSimple) return [];
     const release = (await prodBranchFor(sb, f, project.id, repo, defaultBranch, { strict: true, parents: topo.heads })).branch ?? defaultBranch;
     const landed = prs.filter(p => !recs.get(Number(p.number))?.pull_down && reachesProd(topo, release, String(p.base?.ref ?? "")));
-    if (!landed.length) return [];
+    // KAIZEN202612-091 本番でない親のブランチに入ったPR（本番から下ろしただけのものは除く）
+    const staged = prs.filter(p => {
+      const base = String(p.base?.ref ?? "");
+      return !recs.get(Number(p.number))?.pull_down && topo.parents.includes(base) && !reachesProd(topo, release, base);
+    });
+    if (!landed.length && !staged.length) return [];
 
     const flow = await readFlow(sb, f, project.id, repo, defaultBranch, { light: true });
     const edges = edgesOf(flow.rows, repo);
     const out: FlowAdvanced[] = [];
+    for (const pr of staged) {
+      const number = Number(pr.number);
+      const target = String(pr.base.ref);
+      const ids = ticketsEnteredBy(flow.rows, flow.view, edges, number, target);
+      if (ids.length) out.push(...await markStatusImplemented(sb, number, target, ids, opts.actor));
+    }
     for (const pr of landed) {
       const number = Number(pr.number);
       const target = String(pr.base.ref);
@@ -7336,8 +7351,50 @@ async function anyDeployGate(sb: SupabaseClient, projectId: string): Promise<boo
   return (data?.length ?? 0) > 0;
 }
 
-/** 終わっているチケット・止めてあるチケット。本番に入っても自動では動かさない */
-const ADVANCE_SKIP = new Set(["released", "waiting-release", "closed", "done", "withdrawn", "on-hold"]);
+/** 終わっているチケット・止めてあるチケット。本番に入っても自動では動かさない（実装中断も。KAIZEN202612-091） */
+const ADVANCE_SKIP = new Set(["released", "waiting-release", "closed", "done", "withdrawn", "on-hold", "paused"]);
+
+/** 本番でない親に入ったとき、自動で「実装完了」にしてよいステータス（KAIZEN202612-091） */
+const IMPLEMENTED_FROM = ["in-progress", "implemented"];
+
+/**
+ * 本番でない親のブランチ（dev・stg、本番が production のときの main）に入ったチケットを「実装完了 (target)」にする（KAIZEN202612-091）。
+ * ・変えるのは、今のステータスが「進行中」か「実装完了 (前の環境)」の親チケットだけ。レビュー中・実装中断などは変えない。
+ *   子チケットのステータスは「未着手・進行中・対応完了」だけなので、子チケットは変えない
+ * ・条件に元のステータスを残して更新し、人が同時に変えていたら上書きしない（advanceToRelease と同じ書き方）
+ * ・入ったブランチ名は implemented_branch に書く。本番の DB にまだ列が無いときは、ブランチ名を書かずにステータスだけ変える
+ * ・変えたときは、チケットのコメントに履歴を1件残す
+ */
+async function markStatusImplemented(sb: SupabaseClient, number: number, target: string, ids: string[], actor: string): Promise<FlowAdvanced[]> {
+  const { data, error } = await sb.from("sprint_tickets").select("*")
+    .in("id", ids).is("parent_id", null).in("status", IMPLEMENTED_FROM)
+    .order("created_at", { ascending: true }).order("id", { ascending: true });
+  if (error) throw new Error(error.message);
+  const out: FlowAdvanced[] = [];
+  const comments: Record<string, unknown>[] = [];
+  for (const t of (data ?? []) as any[]) {
+    const hasColumn = Object.prototype.hasOwnProperty.call(t, "implemented_branch");
+    // 同じブランチの「実装完了」のまま（知らせが2回届いたなど）。何もしない
+    if (t.status === "implemented" && (!hasColumn || t.implemented_branch === target)) continue;
+    const patch: Record<string, unknown> = { status: "implemented", progress: 20, ...(hasColumn ? { implemented_branch: target } : {}) };
+    const { data: updated, error: updateError } = await sb.from("sprint_tickets")
+      .update(patch).eq("id", t.id).eq("status", t.status).select("id");
+    if (updateError) { console.error("[github flow] implemented", t.wbs, updateError.message); continue; }
+    if (!updated?.length) continue;
+    out.push({ id: t.id, wbs: t.wbs ?? "", title: t.title ?? "", status: "implemented" });
+    comments.push({
+      id: `CMT-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      ticket_id: t.id, user_name: actor,
+      content: `<p>PR #${number} で ${escHtml(target)} に入ったため、ステータスを「実装完了 (${escHtml(target)})」に変更しました</p>`,
+      ticket_status: "implemented", comment_type: "status_change", images: [],
+    });
+  }
+  if (comments.length) {
+    const { error: commentError } = await sb.from("ticket_comments").insert(comments);
+    if (commentError) console.error("[github flow] implemented history", commentError.message);
+  }
+  return out;
+}
 
 /**
  * 本番のブランチに入ったチケットを、クローズ（層B があればリリース待ち）に進める。

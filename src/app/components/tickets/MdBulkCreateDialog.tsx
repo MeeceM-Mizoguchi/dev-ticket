@@ -17,6 +17,7 @@ import type { ParsedTicket, ParseWarning } from "@/app/lib/mdTickets/types";
 import { insertBulkTickets, type BulkInsertTicket } from "@/app/lib/bulkTicketInsert";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
 import { MODAL_LAYER_POSITION, modalLayerAttrs, modalVh, modalTopVh } from "@/app/components/shared/ModalLayer";
+import { AiCreateDialog } from "@/app/components/shared/AiCreateDialog";
 
 const PRIORITY_STYLES: Record<string, { label: string; color: string; bg: string }> = {
   high:   { label: "高", color: "#DC2626", bg: "#FEF2F2" },
@@ -115,6 +116,9 @@ export function MdBulkCreateDialog({
   const isChildMode = !!parentTicket;
 
   const [memberNames, setMemberNames] = useState<string[]>([]);
+  // KAIZEN202612-090-2 「AIで作成」のプロンプトに入れるプロジェクト名
+  const [projectName, setProjectName] = useState("");
+  const [aiCreateOpen, setAiCreateOpen] = useState(false);
   const [categories, setCategories] = useState<{ id: string; name: string }[]>([]);
   const [files, setFiles] = useState<LoadedFile[]>([]);
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
@@ -143,11 +147,15 @@ export function MdBulkCreateDialog({
     if (!isSupabaseEnabled) {
       const project = PROJECTS.find(p => p.id === projectId);
       setMemberNames(project?.members ?? MEMBERS.map(m => m.name));
+      setProjectName(project?.name ?? "");
       return;
     }
     if (!projectId) return;
-    supabase!.from("projects").select("members").eq("id", projectId).maybeSingle()
-      .then(({ data }) => setMemberNames(Array.isArray(data?.members) ? data.members : []));
+    supabase!.from("projects").select("name, members").eq("id", projectId).maybeSingle()
+      .then(({ data }) => {
+        setMemberNames(Array.isArray(data?.members) ? data.members : []);
+        setProjectName(typeof data?.name === "string" ? data.name : "");
+      });
     supabase!.from("ticket_categories").select("id, name").eq("project_id", projectId).order("created_at")
       .then(({ data }) => setCategories(Array.isArray(data) ? data as { id: string; name: string }[] : []));
   }, [projectId]);
@@ -562,9 +570,23 @@ export function MdBulkCreateDialog({
                 Claude.ai や Gemini などブラウザで使うAIの場合は、チャットに出力された内容をコピーして
                 上の「テキストを貼り付けて取り込み」へ貼るのが簡単です（ファイル保存は不要）。
                 ステータス・優先度・分類・担当者・日程・見積工数まで埋めるよう指示が入っています。
+                「AIで作成」は、作るものを書いてプロンプトをコピーし、Claude Code・Codex などに貼るだけで、作成から{isChildMode ? "子チケットの登録" : "このスプリントへの登録"}まで AI が進めます。
               </p>
 
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {/* KAIZEN202612-090-2 プロンプトを AI に貼るだけで、作成から取り込み（POST /api/v1/tickets）まで任せる */}
+                {projectId && (
+                  <button
+                    type="button"
+                    data-ai-create-open=""
+                    onClick={() => setAiCreateOpen(true)}
+                    style={{ display: "flex", alignItems: "center", gap: 5, padding: "7px 13px", fontSize: 12, fontWeight: 700, color: "#FFFFFF", background: "#7C3AED", border: "none", borderRadius: 8, cursor: "pointer", boxShadow: "0 2px 8px rgba(124,58,237,0.25)" }}
+                    onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#6D28D9"; }}
+                    onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "#7C3AED"; }}
+                  >
+                    <Sparkles style={{ width: 12, height: 12 }} />AIで作成
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void copyText(templateText, "テンプレート")}
@@ -773,6 +795,20 @@ export function MdBulkCreateDialog({
           </>
         )}
       </div>
+
+      {/* KAIZEN202612-090-2 「AIで作成」。取り込み先は、スプリントから開いたときはそのスプリント、チケット詳細から開いたときはその親チケット */}
+      {aiCreateOpen && projectId && (
+        <AiCreateDialog
+          zIndexBase={zIndexBase + 10}
+          keyProjects={[{ id: projectId, name: projectName }]}
+          target={{
+            kind: "tickets", projectName, sprintId, sprintName: sprintName ?? "",
+            parentTicket: parentTicket ? { wbs: parentTicket.wbs, title: parentTicket.title } : undefined,
+            memberNames, categoryNames: categories.map(c => c.name),
+          }}
+          onClose={() => setAiCreateOpen(false)}
+        />
+      )}
     </>
   );
 }
