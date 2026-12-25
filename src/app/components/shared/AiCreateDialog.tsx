@@ -247,7 +247,8 @@ export function AiCreateDialog({ target, keyProjects, zIndexBase = 320, onClose 
     ? (target.parentTicket ? `チケット「${target.parentTicket.wbs} ${target.parentTicket.title}」の子チケット` : `スプリント「${target.sprintName}」`)
     : target.kind === "client-notes"
       ? `クライアント「${target.clientName}」のメモ${target.folder ? ` ／ フォルダ「${target.folder.name}」` : ""}`
-      : `プロジェクト「${target.projectName}」の${kindLabel}${target.folder ? ` ／ フォルダ「${target.folder.name}」` : ""}`;
+      : `プロジェクト「${target.projectName}」の${kindLabel}${target.folder ? ` ／ フォルダ「${target.folder.name}」`
+        : target.kind === "wiki" && target.parentPage ? ` ／ ページ「${target.parentPage.name}」の子ページ` : ""}`;
 
   const placeholder = target.kind === "tickets"
     ? "例：ログイン画面にパスワードの再設定を足すチケットを、画面・API・メールの3つに分けて作って"
