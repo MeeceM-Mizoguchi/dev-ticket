@@ -19,6 +19,7 @@
 //   GET  /api/v1/wbs            … WBS 1つの中身（行・ステータス・メンバー・版の番号）
 //   POST /api/v1/wbs-update     … WBS の行の追加・変更・並べ替え・チケットの紐づけ（行の削除はできない）
 //   POST /api/v1/wbs-proposal   … 同じ形の変更を「更新の案」として預ける。画面で見比べて反映する（KAIZEN2611-015）
+//   POST /api/v1/doc-import     … 議事録・Wiki・クライアントのメモ・ナレッジノートに MD を取り込む（KAIZEN202612-090-1。本体は api/_lib/docImport.ts）
 //   GET  /api/v1/wbs-proposal   … ?id=… 案の状態
 //                                 ※ ここでいう「WBS」は作業分解表。チケットの WBS 番号（?wbs=）とは別物
 //
@@ -61,6 +62,7 @@ import { createWbsHandlers } from "../_lib/wbsApi.js";
 import { htmlToText, decodeEntities, attrOf } from "../_lib/htmlText.js";
 import { slackMentionsByName } from "../_lib/slackMention.js";
 import { postTicketComment } from "../_lib/ticketComment.js";
+import { createDocImportHandler } from "../_lib/docImport.js";
 // 検証用に、これまでどおりここからも export する
 export { htmlToText };
 
@@ -3250,9 +3252,12 @@ const DOC_HANDLERS: Record<string, (sb: SupabaseClient, key: ApiKeyRow, query: a
 // KAIZEN2611-013 WBS（作業分解表）の読み取りと更新。画面のURLは、このファイルの appPublicOrigin とそろえる
 const wbsHandlers = createWbsHandlers({ appOrigin: appPublicOrigin });
 
+// KAIZEN202612-090-1 議事録・Wiki・クライアントのメモ・ナレッジノートへの MD の取り込み
+const handleDocImport = createDocImportHandler({ appOrigin: appPublicOrigin });
+
 const KNOWN_RESOURCES = [
   "tickets", "context", "ticket", "ticket-status", "ticket-update", "ticket-pull", "ticket-comment", "backlog",
-  "wbs-sheets", "wbs", "wbs-update", "wbs-proposal",
+  "wbs-sheets", "wbs", "wbs-update", "wbs-proposal", "doc-import",
   ...Object.keys(RESEARCH_HANDLERS), ...Object.keys(DOC_HANDLERS),
 ];
 
@@ -3439,6 +3444,23 @@ export default async function handler(req: any, res: any) {
     }
     try {
       return await researchHandler(sb, auth.key, researchBody, res);
+    } catch (e: any) {
+      return res.status(500).json({ error: `処理中にエラーが発生しました: ${e?.message ?? String(e)}` });
+    }
+  }
+
+  // KAIZEN202612-090-1 MD の取り込み。登録なので「登録のみ」「すべて」のキーで使える（バックログの登録と同じ）
+  if (resource === "doc-import") {
+    if (req.method !== "POST") return res.status(405).json({ error: "POST を使ってください" });
+    if (scope === "read") return denied("MD を取り込み", "権限が「登録のみ」または「すべて」");
+    let importBody: any;
+    try {
+      importBody = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body ?? {});
+    } catch {
+      return res.status(400).json({ error: "リクエストボディが JSON として読めません" });
+    }
+    try {
+      return await handleDocImport(sb, auth.key, importBody, res);
     } catch (e: any) {
       return res.status(500).json({ error: `処理中にエラーが発生しました: ${e?.message ?? String(e)}` });
     }
