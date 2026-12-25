@@ -7,8 +7,12 @@
 // キーの読み込み・復号・その場での発行は「API連携」の「AIで修正」（ApiIntegrationDialog の AiUpdatePanel）と同じ作り。
 // 取り込みの API（チケットの登録・doc-import）は、権限が「登録のみ」か「すべて」のキーで使えるので、その2つを選ばせる。
 // キーを1本も見られない人（管理者以外。RLS で一覧が空になる）は、キーの欄を空にしたプロンプトをコピーできる（「API連携」と同じ）。
+//
+// KAIZEN202612-090 手直し：元にする資料（MD・Excel・Word・PowerPoint・PDF など）を添付できる。
+// 中の文字はブラウザで取り出してプロンプトに入れる（src/app/lib/attachmentText.ts）。ファイルはどこにも保存しない。
+// プロンプトに中身が入るので、ブラウザの AI でもコネクタ無しで資料を読める。
 import { useEffect, useMemo, useRef, useState } from "react";
-import { KeyRound, Loader2, Sparkles, Terminal, Globe } from "lucide-react";
+import { KeyRound, Loader2, Sparkles, Terminal, Globe, Paperclip, X, AlertCircle } from "lucide-react";
 import { isSupabaseEnabled } from "@/lib/supabase";
 import { copyText as copyToClipboard } from "@/lib/clipboard";
 import { escStack } from "@/app/lib/escStack";
@@ -18,7 +22,8 @@ import {
   listApiKeys, createApiKey, revealApiKey, isActiveKey, maskedKey, scopeLabel, canCreateTickets,
   type ApiKeyRow,
 } from "@/app/lib/apiKeys";
-import { buildAiCreatePrompt, AI_CREATE_KIND_LABEL, type AiCreateTarget } from "@/app/lib/aiCreatePrompt";
+import { buildAiCreatePrompt, AI_CREATE_KIND_LABEL, type AiCreateTarget, type AiCreateAttachment } from "@/app/lib/aiCreatePrompt";
+import { extractAttachmentText, ATTACHMENT_ACCEPT } from "@/app/lib/attachmentText";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
 import { CopyPromptButton } from "@/app/components/shared/CopyPromptButton";
 import { AiDialogFrame, AiDialogFooter } from "@/app/components/shared/AiDialogFrame";
@@ -31,6 +36,26 @@ const PURPLE = "#7C3AED";
 /** その場で発行するキーの名前と期限。取り込みは「登録のみ」で足りるので、いちばん狭い権限で発行する */
 const CREATE_KEY_NAME = "AIで作成用";
 const CREATE_KEY_DAYS = 90;
+
+/** 添付できるファイルの数 */
+const MAX_ATTACHMENTS = 10;
+
+/** 添付したファイル1つ分（読み込み中・読めた・読めなかった） */
+type AttachedFile = {
+  id: string;
+  fileName: string;
+  size: number;
+  status: "reading" | "ok" | "error";
+  text?: string;
+  truncated?: boolean;
+  error?: string;
+};
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)}KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
+}
 
 export function AiCreateDialog({ target, keyProjects, zIndexBase = 320, onClose }: {
   /** 取り込み先。画面ごとに違うところ（プロジェクト・フォルダ・親チケットなど） */
@@ -67,6 +92,11 @@ export function AiCreateDialog({ target, keyProjects, zIndexBase = 320, onClose 
   const [manualCopyText, setManualCopyText] = useState<string | null>(null);
   // BUG-05: コピーの連打で、トーストが重ならないようにする
   const copyingRef = useRef(false);
+  const [attached, setAttached] = useState<AttachedFile[]>([]);
+  const [attachNote, setAttachNote] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const attachSeqRef = useRef(0);
 
   const baseUrl = typeof window !== "undefined" ? window.location.origin : "";
   const today = useMemo(() => {
@@ -140,16 +170,45 @@ export function AiCreateDialog({ target, keyProjects, zIndexBase = 320, onClose 
     }
   };
 
+  /** 選んだ（落とした）ファイルを添付し、中の文字を取り出す。同じ名前・大きさのファイルは2回入れない */
+  const addFiles = (list: FileList | File[]) => {
+    const incoming = Array.from(list);
+    if (incoming.length === 0) return;
+    const known = new Set(attached.map(a => `${a.fileName}|${a.size}`));
+    const fresh = incoming.filter(f => !known.has(`${f.name}|${f.size}`));
+    const room = Math.max(0, MAX_ATTACHMENTS - attached.length);
+    const accepted = fresh.slice(0, room);
+    setAttachNote(fresh.length > room ? `添付できるのは${MAX_ATTACHMENTS}件までです。${fresh.length - room}件は添付していません。` : null);
+    if (accepted.length === 0) return;
+    const rows = accepted.map(f => ({ file: f, row: { id: `att-${++attachSeqRef.current}`, fileName: f.name, size: f.size, status: "reading" as const } }));
+    setAttached(prev => [...prev, ...rows.map(r => r.row)]);
+    for (const { file, row } of rows) {
+      void extractAttachmentText(file).then(result => {
+        setAttached(prev => prev.map(a => a.id !== row.id ? a
+          : result.ok ? { ...a, status: "ok", text: result.text, truncated: result.truncated }
+            : { ...a, status: "error", error: result.error }));
+      });
+    }
+  };
+  const removeAttached = (id: string) => setAttached(prev => prev.filter(a => a.id !== id));
+
+  const readingAttachments = attached.some(a => a.status === "reading");
+  const attachments: AiCreateAttachment[] = useMemo(() => attached
+    .filter(a => a.status === "ok" && a.text)
+    .map(a => ({ fileName: a.fileName, text: a.text ?? "", truncated: !!a.truncated })), [attached]);
+  const attachedChars = attachments.reduce((n, a) => n + a.text.length, 0);
+
   const selectedKey = keys.find(k => k.id === selectedKeyId) ?? null;
   const prompt = useMemo(() => buildAiCreatePrompt({
-    baseUrl, target, request, plainKey: revealedKey ?? undefined, today,
-  }), [baseUrl, target, request, revealedKey, today]);
+    baseUrl, target, request, plainKey: revealedKey ?? undefined, today, attachments,
+  }), [baseUrl, target, request, revealedKey, today, attachments]);
   const keyEmbedded = !!revealedKey;
   const blockedReason: string | null =
     loading || revealing ? "キーを読み込んでいます"
       : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
-        : !request.trim() ? "作るものを書いてください"
-          : null;
+        : readingAttachments ? "添付したファイルを読み込んでいます"
+          : !request.trim() ? "作るものを書いてください"
+            : null;
 
   const handleCopy = async () => {
     if (copyingRef.current) return;
@@ -193,10 +252,10 @@ export function AiCreateDialog({ target, keyProjects, zIndexBase = 320, onClose 
   const placeholder = target.kind === "tickets"
     ? "例：ログイン画面にパスワードの再設定を足すチケットを、画面・API・メールの3つに分けて作って"
     : target.kind === "minutes" || target.kind === "client-notes"
-      ? "例：下に貼る打ち合わせの文字起こしから、決まったことと宿題が分かる議事録を作って"
+      ? "例：添付した打ち合わせの文字起こしから、決まったことと宿題が分かる議事録を作って"
       : target.kind === "wiki"
         ? "例：新しく入った人向けに、開発環境の作り方の手順を1ページにまとめて"
-        : "例：この資料（下に貼ります）を、見出しごとに分けて検索しやすい形に整えて";
+        : "例：添付した資料を、見出しごとに分けて検索しやすい形に整えて";
 
   return (
     <AiDialogFrame zIndexBase={zIndexBase} onClose={onClose}
@@ -222,8 +281,70 @@ export function AiCreateDialog({ target, keyProjects, zIndexBase = 320, onClose 
                 border: "1px solid rgba(26,23,20,0.14)", borderRadius: 9, resize: "vertical", background: "#FFFFFF",
                 fontFamily: "inherit", boxSizing: "border-box",
               }} />
-            <p style={{ fontSize: 10.5, color: "#9E9690", marginTop: 5, lineHeight: 1.7 }}>
-              元にする資料（文字起こし・メモ など）は、AIに貼ったあとに続けて渡してもかまいません。
+          </div>
+
+          {/* 元にする資料の添付（ファイルを落としても添付できる） */}
+          <div
+            data-ai-create-attach=""
+            onDragOver={e => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragOver(true); } }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={e => { if (e.dataTransfer.files.length > 0) { e.preventDefault(); setDragOver(false); addFiles(e.dataTransfer.files); } }}
+            style={{
+              padding: "10px 12px", borderRadius: 10,
+              border: `1px dashed ${dragOver ? PURPLE : "rgba(26,23,20,0.18)"}`,
+              background: dragOver ? "#F5F3FF" : "#FAFAF8",
+            }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <button type="button" onClick={() => fileInputRef.current?.click()} disabled={attached.length >= MAX_ATTACHMENTS}
+                style={{
+                  display: "inline-flex", alignItems: "center", gap: 6, padding: "6px 12px", fontSize: 12, fontWeight: 700,
+                  color: PURPLE, background: "#FFFFFF", border: `1px solid ${PURPLE}44`, borderRadius: 8,
+                  cursor: attached.length >= MAX_ATTACHMENTS ? "not-allowed" : "pointer", opacity: attached.length >= MAX_ATTACHMENTS ? 0.5 : 1,
+                }}>
+                <Paperclip style={{ width: 13, height: 13 }} />元にする資料を添付
+              </button>
+              <span style={{ fontSize: 10.5, color: "#9E9690", lineHeight: 1.6 }}>
+                MD・テキスト・Excel・Word・PowerPoint・PDF（ここにファイルを落としても添付できます）
+              </span>
+              <input ref={fileInputRef} type="file" multiple accept={ATTACHMENT_ACCEPT} style={{ display: "none" }}
+                onChange={e => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
+            </div>
+            {attached.length > 0 && (
+              <ul style={{ listStyle: "none", margin: "8px 0 0", padding: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+                {attached.map(a => (
+                  <li key={a.id} data-ai-create-attachment={a.status}
+                    style={{ display: "flex", alignItems: "flex-start", gap: 6, padding: "4px 8px", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 7 }}>
+                    {a.status === "reading"
+                      ? <Loader2 className="animate-spin" style={{ width: 13, height: 13, color: PURPLE, flexShrink: 0, marginTop: 2 }} />
+                      : a.status === "error"
+                        ? <AlertCircle style={{ width: 13, height: 13, color: "#DC2626", flexShrink: 0, marginTop: 2 }} />
+                        : <Paperclip style={{ width: 13, height: 13, color: GREEN, flexShrink: 0, marginTop: 2 }} />}
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      {/* 1件を1行に出す（読めなかったときだけ、理由を2行目に出す） */}
+                      <p style={{ fontSize: 11.5, lineHeight: 1.6, color: "#1A1714", overflowWrap: "anywhere" }}>
+                        <strong>{a.fileName}</strong>
+                        <span style={{ fontSize: 10.5, color: a.status === "error" ? "#DC2626" : "#9E9690" }}>
+                          {"　"}{formatSize(a.size)}{" ／ "}
+                          {a.status === "reading" ? "読み込み中"
+                            : a.status === "error" ? "読めませんでした（プロンプトには入りません）"
+                              : `${(a.text ?? "").length.toLocaleString()}文字${a.truncated ? "（長いため、200,000文字で切っています）" : ""}`}
+                        </span>
+                      </p>
+                      {a.status === "error" && <p style={{ fontSize: 10.5, lineHeight: 1.6, color: "#DC2626" }}>{a.error}</p>}
+                    </div>
+                    <button type="button" onClick={() => removeAttached(a.id)} aria-label={`${a.fileName} の添付を外す`} title="添付を外す"
+                      style={{ display: "inline-flex", padding: 2, border: "none", background: "transparent", color: "#9E9690", cursor: "pointer", flexShrink: 0 }}>
+                      <X style={{ width: 13, height: 13 }} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {attachNote && <p style={{ fontSize: 10.5, color: "#D97706", marginTop: 6, lineHeight: 1.6 }}>{attachNote}</p>}
+            <p style={{ fontSize: 10.5, color: "#9E9690", marginTop: 6, lineHeight: 1.7 }}>
+              添付したファイルは、中の文字だけをプロンプトに入れます（画像・図は入りません）。ファイルは Dev Ticket に保存しません。
+              {attachedChars > 0 && ` 合計 ${attachedChars.toLocaleString()}文字。`}
+              {attachedChars > 100_000 && " 資料が長いため、ブラウザのAIでは貼り付けられないことがあります。"}
             </p>
           </div>
 
