@@ -190,8 +190,12 @@ export async function callSaved(
   }
 }
 
-/** 本番のブランチの控え。branch … 設定してあるもの／live … 今公開しているもの（分からなければ null） */
-export interface VercelProd { at: string; branch: string | null; live: string | null }
+/**
+ * 本番のブランチの控え。branch … 設定してあるもの／live … 今公開しているもの（分からなければ null）。
+ * sso … Vercel のログインを求める保護（Vercel Authentication）がかかっているか。同じプロジェクトの応答から読むので、控えの読み直しの間隔も同じ。
+ *       Vercel の応答に無いとき・この項目を足す前の控えでは undefined（KAIZEN202612-087）
+ */
+export interface VercelProd { at: string; branch: string | null; live: string | null; sso?: boolean }
 /** 環境の URL の控え。branches … 読み取ったときに調べたブランチ */
 interface UrlInfo { at: string; urls: Record<string, string>; branches: string[] }
 
@@ -271,6 +275,7 @@ export const toProd = (project: any): VercelProd => ({
   at: new Date().toISOString(),
   branch: project?.link?.productionBranch || null,
   live: project?.targets?.production?.meta?.githubCommitRef || null,
+  ...(project && typeof project === "object" && "ssoProtection" in project ? { sso: project.ssoProtection != null } : {}),
 });
 
 /** 設定したブランチの内容が、まだ公開されていないか（変えたあと、そのブランチに次の変更が入るまで） */
@@ -343,6 +348,70 @@ export async function changeProdBranch(sb: SupabaseClient, link: VercelLink, bef
   if (v?.code === "git_branch_not_found") throw new VercelError("input", `Vercel から、ブランチ「${branch}」が見つかりませんでした。本番のブランチは変わっていません。`);
   if (v && (v.kind === "scope" || v.kind === "token" || v.kind === "down")) throw new VercelError(v.kind, `${v.message}本番のブランチは変わっていません。`);
   throw new VercelError("input", `Dev Ticket から変える方法が、Vercel で使えなくなっているおそれがあります。本番のブランチは変わっていません。${byHand}`);
+}
+
+// ── プレビューの保護（Vercel Authentication）の切り替え（KAIZEN202612-087） ──
+
+/** Vercel の保護の今の状態 */
+export interface VercelProtection {
+  /** Vercel のログインを求める保護（ssoProtection）がかかっているか */
+  sso: boolean;
+  /** かかっている範囲（Vercel の deploymentType）。かかっていなければ null */
+  deploymentType: string | null;
+  /** パスワードでの保護（passwordProtection）がかかっているか。このチェックでは触らない */
+  password: boolean;
+}
+
+/** チェックを外したときに戻す範囲。Standard Protection（本番のドメイン以外を保護） */
+export const STANDARD_PROTECTION = "all_except_custom_domains";
+
+const protectionByHand = (link: VercelLink) =>
+  `Vercel の画面（プロジェクト「${link.projectName}」の Settings ＞ Deployment Protection ＞ Vercel Authentication）で変えられます。`;
+
+/** プロジェクトの応答から保護の状態を読む。ssoProtection が応答に無ければ読めないとして止める */
+export function toProtection(project: any, link: VercelLink): VercelProtection {
+  if (!project || typeof project !== "object" || !("ssoProtection" in project)) {
+    throw new VercelError("input", `Vercel の応答から、保護の設定を読み取れませんでした。${protectionByHand(link)}`);
+  }
+  const sso = project.ssoProtection != null;
+  return {
+    sso,
+    deploymentType: sso && project.ssoProtection?.deploymentType ? String(project.ssoProtection.deploymentType) : null,
+    password: project.passwordProtection != null,
+  };
+}
+
+/** 保護の今の状態（控えは使わず、Vercel から読む） */
+export async function readProtection(sb: SupabaseClient, link: VercelLink): Promise<VercelProtection> {
+  return toProtection((await readProjectNow(sb, link)).project, link);
+}
+
+/**
+ * 保護を外す（open: true … ssoProtection を null にする）／Standard Protection に戻す（open: false）。
+ * 送る前に今の設定とリポジトリのつながりを確かめ、送ったあとは必ず読み直して、変わったことを確かめる
+ */
+export async function changeProtection(sb: SupabaseClient, link: VercelLink, open: boolean): Promise<VercelProtection> {
+  const before = await readProtection(sb, link);
+  if (before.sso !== open) return before;
+  let failure: unknown = null;
+  try {
+    await callSaved(sb, link.conn, projectPath(link), { method: "PATCH", body: { ssoProtection: open ? null : { deploymentType: STANDARD_PROTECTION } } });
+  } catch (e) {
+    failure = e;
+  }
+  // 応答が途中で切れても、変わっていることがある。結果は必ず読み直して決める
+  let after: VercelProtection;
+  try {
+    after = await readProtection(sb, link);
+  } catch (e) {
+    throw new VercelError("down", `変わったかどうかを確かめられませんでした。画面を読み直して、保護の設定を確かめてください。（${(e as Error).message}）`);
+  }
+  if (after.sso !== open) return after;
+  const v = failure instanceof VercelError ? failure : null;
+  if (v && (v.kind === "scope" || v.kind === "token" || v.kind === "down")) {
+    throw new VercelError(v.kind, `${v.message}保護の設定は変わっていません。${protectionByHand(link)}`);
+  }
+  throw new VercelError("input", `Vercel の保護の設定を変えられませんでした。保護の設定は変わっていません。${protectionByHand(link)}`);
 }
 
 /** ふだん使うドメインを1つ選ぶ。独自のドメインを .vercel.app より優先し、短いもの（サブドメインの少ないもの）を先にする */

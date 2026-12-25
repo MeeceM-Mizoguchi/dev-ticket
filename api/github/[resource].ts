@@ -5657,6 +5657,15 @@ async function prodBranchOf(
 }
 
 /**
+ * Vercel のログインを求める保護（Vercel Authentication）がかかっているか（KAIZEN202612-087）。
+ * DB には保存せず、本番のブランチの控え（prod_info）と同じ読み直しの間隔で Vercel のプロジェクトから読む。分からなければ null
+ */
+async function vercelSso(sb: SupabaseClient, link: VercelLink | null): Promise<boolean | null> {
+  if (!link) return null;
+  return (await vercelProd(sb, link))?.sso ?? null;
+}
+
+/**
  * GET /api/github/flow-state?projectId=&repo=&light=1&reload=1
  *
  * どのチケットがどのブランチ・どの親まで入っているかを、GitHub の今の状態から読んで返す。
@@ -5670,6 +5679,7 @@ async function prodBranchOf(
  * envSettings … 環境の設定（ENHA2-062）。null なら DB の準備がまだなので、画面は環境を追加・編集する入口を出さない
  * vercel.dbs … 環境ごとに選んだ DB の接続先（名前と進み具合だけ。値は入れない）。null なら DB の準備がまだ
  * vercel  … Vercel 連携（ENHA2-063）。結びつけていなければ null。state が ok 以外なら、画面に「つなぎ直してください」を出す
+ * vercel.protected … Vercel のログインを求める保護がかかっているか。分からなければ null（KAIZEN202612-087）
  * places  … 環境ごとの場所（KAIZEN202612-050）。未設定の環境は null。places そのものが null なら DB の準備がまだ（今までどおりに出す）
  * deploys … 環境ごとのメモと、GitHub Actions から自動でセットした環境のワークフロー名（KAIZEN202612-082）。places と同じく、DB の準備がまだなら null
  * prod.pending … 本番のブランチを変えたあとで、まだ公開されていない（公開しているのは prod.live）
@@ -5697,6 +5707,7 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
     vercelUrls(sb, vercel, topo.parents, { fresh: req.query?.reload === "1" }), loadEnvDbs(sb, vercel),
   ]) : [{}, null];
   const autoUrls = withoutElsewhere(readUrls, places);
+  const sso = await vercelSso(sb, vercel);
   return res.status(200).json({
     ready: true, repo: ctx.repo, parents: topo.parents, defaultBranch,
     envs: topo.envs, next: topo.next, entry: topo.entry, base: topo.base, configured: topo.configured,
@@ -5704,7 +5715,7 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
     prod: { branch: prod.branch, help: prod.help, live: prod.live, pending: prod.pending }, releaseBranch: prod.branch ?? defaultBranch,
     urls: { ...prod.urls, ...autoUrls, ...envUrls }, envUrls,
     envSettings: topo.ready ? topo.settings : null,
-    vercel: vercel && { state: vercel.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel, dbs },
+    vercel: vercel && { state: vercel.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel, dbs, protected: sso },
     places: places && Object.fromEntries(topo.parents.map(b => [b, placeOf(places, vercel, b).place])),
     // 「AIで実装」「AIで手直し」の手順書のデプロイの手順に使う（KAIZEN202612-082）。
     // memo … インフラのメモ（デプロイの手順）／workflow … GitHub Actions から自動でセットした環境のワークフロー名
@@ -5801,6 +5812,7 @@ async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, re
   const after = auto?.places ?? places;
   const current = Object.fromEntries(topo.parents.map(b => [b, placeOf(after, link, b)])) as EnvPlaces;
   const autoUrls = withoutElsewhere(readUrls, after);
+  const sso = await vercelSso(sb, link);
   const sqlTargets = link?.sqlFolder !== undefined ? (await listTargets(sb, link!)).filter(t => t.isProduction) : null;
   // インフラの「データベース」（KAIZEN202612-060）。新しい表と SQL の表が無ければ null（今までどおり、Vercel の欄だけを出す）
   const home = await sqlReady(sb) ? await loadDbHome(sb, ctx.organizationId, ctx.repo, link).catch(e => { console.error("[flow-places] db", (e as Error)?.message); return null; }) : null;
@@ -5815,7 +5827,7 @@ async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, re
     prod: { branch: prod.branch, help: null, live: prod.live, pending: prod.pending },
     urls: { ...prod.urls, ...autoUrls, ...envUrls }, envUrls,
     vercel: link && {
-      state: link.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel, dbs,
+      state: link.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel, dbs, protected: sso,
       projectId: link.projectId, projectName: link.projectName, connectionId: link.conn.id, connectionName: link.conn.name,
       // 本番の環境で SQL を流す接続先（KAIZEN202612-054）
       sqlProd: sqlTargets && {
@@ -6451,6 +6463,16 @@ async function mergeableHeads(ctx: ProjectCtx, token: string, base: string, numb
   return rows.map(c => ({ sha: c.headSha!, number: c.number, name: c.head ?? "" }));
 }
 
+/**
+ * ticket-sql-run が AI に返す文（KAIZEN202612-088）。AI がそのままチケットのコメントに写しても分かるように、
+ * 何が起きたか・してほしいことを、ふだんの言葉で先に書き、ファイル名・DB が返したエラーは最後の「詳しい情報（エンジニア向け）」にまとめる。
+ * 応答の項目（ok・sqlFault・feedback など）の名前と形は変えない（手順書がそれを見て AI の動きを決めているため）
+ */
+function sqlRunText(plain: string, details: (string | null | undefined | false)[] = []): string {
+  const list = details.filter((d): d is string => !!d);
+  return list.length ? `${plain}\n\n詳しい情報（エンジニア向け）：\n${list.map(d => `・${d}`).join("\n")}` : plain;
+}
+
 /** 続けて次の SQL を流してよい、始めてからの時間。過ぎたら、残りは次の呼び出しで流す（1本に使える時間を減らさないため） */
 const SQL_NEXT_MS = 6_000;
 
@@ -6478,18 +6500,20 @@ async function handleTicketSqlRun(sb: SupabaseClient, caller: Caller, key: ApiKe
     const merged = !!(pr?.merged_at || pr?.merged);
     let r = await sqlRepoOf(sb, ctx, token);
     const env = r && await sqlEnvOf(r, base);
-    if (!r || !env) throw new HttpError(409, `${base} には、SQL を流す DB がありません。SQL は流していません。`);
-    if (env.reason) throw new HttpError(409, `${env.reason.text}SQL は流していません。`);
+    if (!r || !env) {
+      throw new HttpError(409, sqlRunText(`マージ先の「${base}」に、SQL（データベースへの命令）を流すデータベースが決まっていなかったので、SQL は流していません。プロジェクトの設定の「インフラ」で、「${base}」のデータベースを決めてください。`));
+    }
+    if (env.reason) throw new HttpError(409, sqlRunText(`SQL（データベースへの命令）は流していません。${env.reason.text}`));
     if (env.sqlFirst !== body.productionDb) {
-      throw new HttpError(409, env.sqlFirst
-        ? `${base} がつなぐ DB が、手順書をコピーしたあとに本番の DB「${env.target.name}」に変わったので、SQL は流していません。人が Dev Ticket の画面で確かめてください。`
-        : `${base} がつなぐ DB が、手順書をコピーしたあとに、本番ではない DB「${env.target.name}」に変わったので、SQL は流していません。SQL とマージの順番が変わるため、手順書をコピーし直してください。`);
+      throw new HttpError(409, sqlRunText(env.sqlFirst
+        ? `手順書をコピーしたあとに、マージ先の「${base}」が使うデータベースが、本番のデータベース「${env.target.name}」に変わりました。そのため、SQL（データベースへの命令）は流していません。Dev Ticket の画面で、人が中身を確かめてからマージしてください。`
+        : `手順書をコピーしたあとに、マージ先の「${base}」が使うデータベースが、本番ではないデータベース「${env.target.name}」に変わりました。そのため、SQL（データベースへの命令）は流していません。SQL を流す順番とマージの順番が変わるので、「AIで実装」で手順書をコピーし直してください。`));
     }
     if (!env.sqlFirst) {
-      if (!merged) throw new HttpError(409, `PR #${number} がまだマージされていないので、SQL は流していません。${base} は、マージしてから SQL を流します。`);
+      if (!merged) throw new HttpError(409, sqlRunText(`プルリクエスト（PR #${number}）がまだマージされていなかったので、SQL（データベースへの命令）は流していません。「${base}」では、マージしてから SQL を流します。先にマージしてください。`));
       // マージした直後は、GitHub がまだ前の先頭を返すことがある
       for (let i = 0; !await containsCommit(r, base, String(pr.merge_commit_sha ?? "")); i++) {
-        if (i >= 2) throw new HttpError(409, `${base} にマージした内容を、GitHub からまだ読めません（反映待ち）。SQL は流していません。1分ほど待ってから、もう一度お試しください。`);
+        if (i >= 2) throw new HttpError(409, sqlRunText(`「${base}」にマージした内容を、GitHub からまだ読めなかった（反映待ち）ので、SQL（データベースへの命令）は流していません。1分ほど待ってから、もう一度流してください。`));
         await new Promise(ok => setTimeout(ok, 1500));
         r = (await sqlRepoOf(sb, ctx, token)) ?? r;
       }
@@ -6499,43 +6523,80 @@ async function handleTicketSqlRun(sb: SupabaseClient, caller: Caller, key: ApiKe
     const info = { wbs: ticket.wbs, number, base, database: String(env.target.name), productionDb: env.sqlFirst };
     const name = (p: string) => p.split("/").pop()!;
     // 正しい SQL ではなかったとき、チケットにコメントを登録して起票者へ知らせる（KAIZEN202612-086）
-    const tell = (f: { path: string; raw?: string | null }, error: string) => sqlFeedback(sb, key, ticket, {
-      repo: ctx.repo, number, database: info.database, path: f.path, error, raw: !!f.raw, merged: !env.sqlFirst,
+    const tell = (f: { path: string; raw?: string | null }, error: string, executed: boolean) => sqlFeedback(sb, key, ticket, {
+      repo: ctx.repo, number, database: info.database, path: f.path, error, raw: executed && !!f.raw, merged: !env.sqlFirst, executed,
     });
-    const told = (fb: SqlFeedback) => (fb.commented ? "チケットに、直してほしいことをコメントで登録し、起票者へ知らせました。" : `起票者へのコメントは登録できませんでした（${fb.error}）。`);
+    // 起票者へ知らせたか。登録できなかった理由は、詳しい情報に入れる
+    const told = (fb: SqlFeedback) => (fb.commented ? "Dev Ticket が、チケットのコメントで、起票者に直してほしいことを知らせました。" : "起票者へのコメントは、登録できませんでした。");
+    const toldDetail = (fb: SqlFeedback) => (fb.commented ? null : `コメントを登録できなかった理由：${fb.error}`);
     if (env.sqlFirst && plan.files.length) {
-      const refuse = (error: string, files: string[]) => new HttpError(409, `${error}SQL は1本も流していません。マージもしないで、Dev Ticket の画面で中身を確かめてからマージしてください。`, { ...info, files });
-      if (merged) throw refuse(`PR #${number} は、もうマージされています。流していない SQL が ${plan.files.length}本残っています。`, plan.files.map(f => f.path));
+      if (merged) {
+        throw new HttpError(409, sqlRunText(
+          `プルリクエスト（PR #${number}）が、SQL（データベースへの命令）を流す前にマージされていました。そのため、SQL は1本も流していません。Dev Ticket の画面で、残っている SQL（${plan.files.length}本）の中身を確かめてから流してください。`,
+          plan.files.map(f => `残っている SQL：${f.path}`),
+        ), { ...info, files: plan.files.map(f => f.path) });
+      }
       const stop = plan.files.find(f => f.stop);
       if (stop?.invalid) {
-        const feedback = await tell(stop, stop.invalid);
-        throw new HttpError(409, `${name(stop.path)} は正しい SQL ではないので、SQL は1本も流していません（マージもしていません）。${stop.invalid}${told(feedback)}SQL を直して push してから、もう一度流してください。`, { ...info, files: [stop.path], sqlFault: true, feedback });
+        const feedback = await tell(stop, stop.invalid, false);
+        throw new HttpError(409, sqlRunText(
+          `SQL（データベースへの命令）に誤りがあったので、SQL は1本も流していません。マージもしていません。${told(feedback)}起票者が SQL を直して、同じブランチに push（GitHub へ送ること）したら、もう一度流してください。`,
+          [`誤りがあった SQL：${stop.path}`, `誤りの内容：${stop.invalid}`, toldDetail(feedback)],
+        ), { ...info, files: [stop.path], sqlFault: true, feedback });
       }
-      if (stop) throw refuse(`${name(stop.path)} は、自動では流せません。${stop.stop}`, [stop.path]);
+      if (stop) {
+        throw new HttpError(409, sqlRunText(
+          `自動では流せない SQL（データベースへの命令）があったので、SQL は1本も流していません。マージもしていません。その SQL を自動で流せなかった理由：${stop.stop}Dev Ticket の画面で、人が中身を確かめてからマージしてください。`,
+          [`自動では流せない SQL：${stop.path}`],
+        ), { ...info, files: [stop.path] });
+      }
     }
     const ran: { file: string; result: "success" | "failed" | "unknown"; error?: string }[] = [];
     const rest = () => plan.files.slice(ran.filter(x => x.result === "success").length).map(f => f.path);
     const from = { branch: base, pulls: [number] };
     for (const f of plan.files) {
       if (ran.length && Date.now() - startedAt > SQL_NEXT_MS) break;
+      const before = ran.length ? `その前の SQL（${ran.length}本）は、流し終わっています。` : "";
+      const mergeNote = env.sqlFirst ? "マージはしていません。" : "マージは済んでいます。";
+      const fixNext = env.sqlFirst
+        ? "起票者が SQL を直して、同じブランチに push（GitHub へ送ること）したら、もう一度流してください。"
+        : "起票者が直した SQL を、新しいプルリクエストでマージ先に入れたら、もう一度流してください。";
       if (f.invalid) {
-        const feedback = await tell(f, f.invalid);
-        throw new HttpError(409, `${name(f.path)} は正しい SQL ではないので、その手前で止めました。${f.invalid}${told(feedback)}`, { ...info, ran, remaining: rest(), sqlFault: true, feedback });
+        const feedback = await tell(f, f.invalid, false);
+        throw new HttpError(409, sqlRunText(
+          `SQL（データベースへの命令）に誤りがあったので、その SQL の手前で止めました。${before}${mergeNote}${told(feedback)}${fixNext}`,
+          [`誤りがあった SQL：${f.path}`, `誤りの内容：${f.invalid}`, toldDetail(feedback)],
+        ), { ...info, ran, remaining: rest(), sqlFault: true, feedback });
       }
-      if (f.stop) throw new HttpError(409, `${name(f.path)} は自動では流せないので、その手前で止めました。${f.stop}`, { ...info, ran, remaining: rest() });
+      if (f.stop) {
+        throw new HttpError(409, sqlRunText(
+          `自動では流せない SQL（データベースへの命令）があったので、その SQL の手前で止めました。${before}${mergeNote}その SQL を自動で流せなかった理由：${f.stop}`,
+          [`自動では流せない SQL：${f.path}`],
+        ), { ...info, ran, remaining: rest() });
+      }
       let out: Awaited<ReturnType<typeof execSqlFile>>;
       try {
         out = await execSqlFile(sb, ctx, caller, r, env.target, f, heads.length || !f.pull ? from : { branch: base, pulls: [f.pull] }, startedAt);
       } catch (e) {
-        if (e instanceof HttpError) throw new HttpError(e.status, `${name(f.path)} を流していません。${e.message}`, { ...info, ran, remaining: rest() });
+        if (e instanceof HttpError) {
+          throw new HttpError(e.status, sqlRunText(`SQL（データベースへの命令）は流していません。${e.message}${before}${mergeNote}`, [`流していない SQL：${f.path}`]), { ...info, ran, remaining: rest() });
+        }
         throw e;
       }
       ran.push({ file: f.path, result: out.state, ...(out.error ? { error: out.error } : {}) });
       if (out.state !== "success") {
         // 包まずに流したときは、失敗した文より前の文が DB に残っている（KAIZEN202612-086）
-        const what = out.state !== "failed" ? "の結果が分からないので、止めました" : f.raw ? "が途中の文で失敗したので、止めました" : "が失敗したので、この1本を取り消して止めました";
-        const feedback = out.state === "failed" && out.bad ? await tell(f, out.error ?? "") : null;
-        throw new HttpError(409, `「${info.database}」で ${name(f.path)} ${what}。${out.error ?? ""}${env.sqlFirst ? "（マージはしていません）" : "（マージは済んでいます）"}${feedback ? told(feedback) : ""}`, {
+        const feedback = out.state === "failed" && out.bad ? await tell(f, out.error ?? "", true) : null;
+        const what = out.state !== "failed"
+          ? `データベース「${info.database}」で SQL（データベースへの命令）を流しましたが、結果が分からなかったので、止めました。データベースを見て、流れたかどうかを確かめてください。`
+          : `データベース「${info.database}」で SQL（データベースへの命令）を流したところ、${feedback ? "SQL の誤りで" : ""}失敗したので、止めました。`
+            + (f.raw
+              ? "この SQL は、1文ずつ流しました（トランザクションで包まずに流しました）。そのため、失敗した文より前の文は、データベースに残っています。"
+              : "失敗した SQL は取り消したので、この SQL の分は、データベースに残っていません。");
+        throw new HttpError(409, sqlRunText(
+          `${what}${before}${mergeNote}${feedback ? told(feedback) + fixNext : ""}`,
+          [`止めた SQL：${f.path}`, out.error ? `データベースが返したこと：${out.error}` : null, feedback && toldDetail(feedback)],
+        ), {
           ...info, ran, remaining: rest(), sqlFault: !!feedback, ...(feedback ? { feedback } : {}),
         });
       }
@@ -6562,27 +6623,54 @@ type SqlFeedback =
  */
 async function sqlFeedback(
   sb: SupabaseClient, key: ApiKeyRow, ticket: { id: string; wbs: string },
-  p: { repo: string; number: number; database: string; path: string; error: string; raw: boolean; merged: boolean },
+  p: { repo: string; number: number; database: string; path: string; error: string; raw: boolean; merged: boolean; executed: boolean },
 ): Promise<SqlFeedback> {
   const pr = `https://github.com/${p.repo}/pull/${p.number}`;
+  // 書き方は「AIで実装」の手順書の「コメントの書き方」と同じ（KAIZEN202612-088）。
+  // 何が起きたか・してほしいことを先に、ふだんの言葉で書き、ファイル名・DB が返したエラー・PR の URL は最後の「詳しい情報（エンジニア向け）」にまとめる
+  const lead = "SQL（データベースへの命令）に誤りがあったので、データベースに流せませんでした。SQL を直してください。";
+  const happened = [
+    p.executed
+      ? `「AIで実装」で、Dev Ticket が SQL をデータベース「${p.database}」に流したところ、SQL の誤りで失敗しました。`
+      : `「AIで実装」で、Dev Ticket が SQL をデータベース「${p.database}」に流す前に、SQL の誤りを見つけました。そのため、この SQL は流していません。`,
+    ...(p.executed ? [p.raw
+      ? "この SQL は、1文ずつ流しました（トランザクションで包まずに流しました）。そのため、失敗した文より前の文は、データベースに残っています。"
+      : "失敗した SQL は取り消したので、この SQL の分は、データベースに残っていません。"] : []),
+    p.merged
+      ? "このプルリクエストは、もうマージされています。"
+      : "AI は、マージせずに止まっています。",
+  ];
+  const todo = [
+    "SQL の誤りを直してください。どこが誤っているかは、下の「詳しい情報（エンジニア向け）」に書いてあります。",
+    ...(p.raw ? ["直した SQL を流すと、最初の文からもう一度流れます。もう一度流しても失敗しない書き方にするか、データベースに残っている分を確かめてください。"] : []),
+    p.merged
+      ? "直した SQL を、新しいプルリクエストでマージ先に入れてから、もう一度 SQL を流してください。"
+      : "直した SQL を、同じブランチに push（GitHub へ送ること）してから、もう一度 SQL を流してください。AI に続けさせるときは、AI に「続けて」と伝えます。",
+  ];
+  const details = [`プルリクエスト：#${p.number}（${pr}）`, `ファイル：${p.path}`, `流した DB：${p.database}`];
   const lines = [
-    "SQL を流せませんでした。SQL の書き方を直してください。",
-    `・PR：#${p.number}（${pr}）`,
-    `・ファイル：${p.path}`,
-    `・流した DB：${p.database}`,
+    lead,
+    "",
+    "何が起きたか",
+    ...happened.map(l => `・${l}`),
+    "",
+    "してほしいこと",
+    ...todo.map(l => `・${l}`),
+    "",
+    "詳しい情報（エンジニア向け）",
+    ...details.map(l => `・${l}`),
     "・DB が返したこと（行は、ファイルの中の行）：",
     p.error,
-    ...(p.raw ? ["この SQL はトランザクションで包まずに流したので、失敗した文より前の文は DB に残っています。直した SQL を流すと、ファイルの最初の文からもう一度流れます（もう一度流しても失敗しない書き方にするか、残っている分を確かめてください）。"] : []),
-    p.merged
-      ? "この PR はもうマージされています。直した SQL を、新しい PR でマージ先に入れてから、もう一度 SQL を流してください。"
-      : "直したら、同じ PR のブランチに push して、もう一度 SQL を流してください（AI は、マージせずに止まっています）。",
   ];
   const body = lines.join("\n");
+  const list = (items: string[]) => `<ul>${items.map(l => `<li><p>${escHtml(l)}</p></li>`).join("")}</ul>`;
   const html = [
-    `<p>${escHtml(lines[0])}</p>`,
-    `<ul><li><p>PR：<a href="${escHtml(pr)}">#${p.number}</a></p></li><li><p>ファイル：<code>${escHtml(p.path)}</code></p></li><li><p>流した DB：${escHtml(p.database)}</p></li></ul>`,
+    `<p><strong>${escHtml(lead)}</strong></p>`,
+    `<p><strong>何が起きたか</strong></p>`, list(happened),
+    `<p><strong>してほしいこと</strong></p>`, list(todo),
+    `<p><strong>詳しい情報（エンジニア向け）</strong></p>`,
+    `<ul><li><p>プルリクエスト：<a href="${escHtml(pr)}">#${p.number}</a></p></li><li><p>ファイル：<code>${escHtml(p.path)}</code></p></li><li><p>流した DB：${escHtml(p.database)}</p></li></ul>`,
     `<p>DB が返したこと（行は、ファイルの中の行）：</p><pre><code>${escHtml(p.error)}</code></pre>`,
-    ...lines.slice(6).map(l => `<p>${escHtml(l)}</p>`),
   ].join("");
   try {
     const { data: row, error } = await sb.from("sprint_tickets").select("id, wbs, title, status, parent_id, created_by").eq("id", ticket.id).maybeSingle();

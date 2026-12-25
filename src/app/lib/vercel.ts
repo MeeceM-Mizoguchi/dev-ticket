@@ -63,5 +63,22 @@ export const renameVercel = (orgId: Org, p: { connectionId: string; name: string
 /** vercelProjectId が空なら、結びつけを外す */
 export const linkVercel = (orgId: Org, p: { repo: string; vercelProjectId: string; connectionId?: string }) =>
   call<{ vercelProjectId: string | null; vercelProjectName?: string }>("link", orgId, p);
+/** Vercel のログインを求める保護（Vercel Authentication）の今の状態（KAIZEN202612-087） */
+export interface VercelProtection {
+  /** 保護がかかっているか（dev・stg などの URL を開くと、Vercel のログインを求められる） */
+  sso: boolean;
+  /** かかっている範囲（Vercel の deploymentType）。かかっていなければ null */
+  deploymentType: string | null;
+  /** パスワードでの保護がかかっているか（このチェックでは触らない） */
+  password: boolean;
+}
+/** チェックを外したときに戻す範囲。Standard Protection（本番のドメイン以外を保護） */
+export const STANDARD_PROTECTION = "all_except_custom_domains";
+/** 保護の今の状態を、Vercel から読む */
+export const fetchVercelProtection = (orgId: Org, repo: string) =>
+  call<{ protection: VercelProtection }>("protection", orgId, undefined, { repo }).then(r => r.protection);
+/** open が true なら保護を外す。false なら Standard Protection に戻す。変わったあとの状態が返る */
+export const setVercelProtection = (orgId: Org, p: { repo: string; open: boolean }) =>
+  call<{ protection: VercelProtection }>("protect", orgId, p).then(r => r.protection);
 /** 接続を外す。使っている所があれば、消さずに理由が返る */
 export const disconnectVercel = (orgId: Org, connectionId?: string) => call<{ ok: true }>("disconnect", orgId, connectionId ? { connectionId } : {});

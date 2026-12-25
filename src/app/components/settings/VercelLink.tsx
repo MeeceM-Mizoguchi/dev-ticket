@@ -7,7 +7,10 @@ import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { SmallBtn } from "@/app/components/branches/parts";
 import { useToast } from "@/app/contexts/ToastContext";
 import type { InfraState, VercelAuto } from "@/app/lib/infra";
-import { fetchVercelProjects, linkVercel, VERCEL_STATE_TEXT, type VercelConnection, type VercelProject } from "@/app/lib/vercel";
+import {
+  fetchVercelProjects, fetchVercelProtection, linkVercel, setVercelProtection, STANDARD_PROTECTION, VERCEL_STATE_TEXT,
+  type VercelConnection, type VercelProject, type VercelProtection,
+} from "@/app/lib/vercel";
 import { Box, day, message } from "./VercelConnectForm";
 import { connectionLabel, expiresSoon, VercelConnectDialog, VercelConnectionsDialog } from "./VercelConnections";
 
@@ -70,6 +73,13 @@ export function VercelLink({ orgId, infra, connections, connectionsError, envs, 
         <p style={{ ...label, marginBottom: 2 }}>Vercel のつなぎ先</p>
         {vercel ? <p>Vercel のプロジェクト：{vercel.projectName}</p> : <p style={{ color: "#6B6458" }}>まだ結びつけていません。</p>}
         {vercel && vercel.state !== "ok" && <p style={{ color: "#B91C1C" }}>{VERCEL_STATE_TEXT[vercel.state]}つなぎ直しは、オーナーか管理者に依頼してください。</p>}
+        {vercel?.state === "ok" && vercel.protected != null && (
+          <p data-vercel-protection-text={vercel.protected ? "on" : "off"}>
+            {vercel.protected
+              ? "dev・stg などの URL：開くと Vercel のログインを求められます（オーナー・管理者が、ここで外せます）。"
+              : "dev・stg などの URL：Vercel にログインしなくても、誰でも見られます。"}
+          </p>
+        )}
       </div>
     );
   }
@@ -155,6 +165,9 @@ export function VercelLink({ orgId, infra, connections, connectionsError, envs, 
             </div>
           )}
       {linking && <p data-vercel-saving style={{ marginTop: 8, color: "#6B6458" }}><InlineLoading label="保存しています" size={12} /></p>}
+      {linkedHere && usable && !gone && !linking && (
+        <ProtectionSetting key={`${repo} ${vercel!.projectId} ${stamp}`} orgId={orgId} repo={repo} projectName={vercel!.projectName} shared={shared} />
+      )}
       {connections && list.length > 0 && <AutoNote auto={infra.vercelAuto} linked={!!vercel} list={list} picked={currentId}
         onPick={id => { setPicked(id); setLinkError(""); }} onNew={() => setDialog("new")} />}
       {conn && conn.state !== "ok" && (
@@ -185,6 +198,95 @@ export function VercelLink({ orgId, infra, connections, connectionsError, envs, 
       )}
     </div>
   );
+}
+
+/** 保護の範囲（Vercel の deploymentType）の呼び名 */
+const PROTECTION_LABEL: Record<string, string> = {
+  all: "All Deployments（本番も含めて、すべてを保護）",
+  preview: "Only Preview Deployments（プレビューだけを保護）",
+  prod_deployment_urls_and_all_previews: "Standard Protection（旧来の形：本番のデプロイの URL とプレビューを保護）",
+  [STANDARD_PROTECTION]: "Standard Protection（本番のドメイン以外を保護）",
+};
+
+/**
+ * dev・stg などの URL を、Vercel にログインしなくても誰でも見られるようにするチェック（KAIZEN202612-087）。
+ * 状態は DB に保存せず、開くたびに Vercel から読む（ssoProtection が null なら、付いた状態）。オーナー・管理者にだけ出す
+ */
+function ProtectionSetting({ orgId, repo, projectName, shared }: { orgId?: string | null; repo: string; projectName: string; shared: string }) {
+  const { toast } = useToast();
+  const [state, setState] = useState<{ value: VercelProtection } | { error: string } | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false); // BUG-05
+  const [asking, setAsking] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    fetchVercelProtection(orgId, repo)
+      .then(v => { if (alive) setState({ value: v }); })
+      .catch(e => { if (alive) setState({ error: message(e) }); });
+    return () => { alive = false; };
+  }, [orgId, repo]);
+
+  const change = async (open: boolean) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const v = await setVercelProtection(orgId, { repo, open });
+      setState({ value: v });
+      toast(open ? "dev・stg などの URL を、Vercel にログインしなくても見られるようにしました" : "dev・stg などの URL を開くと、Vercel のログインを求めるように戻しました");
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const wrap = (node: ReactNode) => <div data-vercel-protection={repo} style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid #EFEBE6" }}>{node}</div>;
+  if (!state) return wrap(<InlineLoading label="Vercel の保護の設定を読んでいます" size={12} />);
+  if ("error" in state) return wrap(<Box tone="red" title="Vercel の保護の設定を読めませんでした">{state.error}</Box>);
+  const { value } = state;
+  const open = !value.sso;
+  const other = value.sso && value.deploymentType !== STANDARD_PROTECTION;
+  const askText = [
+    "URL を知っていれば誰でも、このプロジェクトのプレビュー（dev・stg・作業用のブランチすべて）を開けるようになります。",
+    `Vercel の「${projectName}」の設定を変えます。同じ Vercel のプロジェクトを使う、ほかのリポジトリ・プロジェクトにも効きます。${shared}`,
+    other
+      ? value.deploymentType === "all"
+        ? "今は、本番も含めてすべてのデプロイを保護しています（All Deployments）。外すと、本番の保護も外れます。あとでチェックを外しても、元の All Deployments には戻らず、Standard Protection（本番のドメイン以外を保護）になります。"
+        : `今の保護の範囲は ${value.deploymentType ? PROTECTION_LABEL[value.deploymentType] ?? value.deploymentType : "分かりません"} です。あとでチェックを外すと、Standard Protection（本番のドメイン以外を保護）になります。`
+      : "",
+  ].filter(Boolean).join("\n");
+
+  return wrap(<>
+    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+      <label style={{ display: "flex", alignItems: "center", gap: 8, width: "fit-content", fontSize: 12.5, fontWeight: 600, color: "#1A1714", cursor: busy ? "progress" : "pointer", opacity: busy ? 0.55 : 1 }}>
+        <input type="checkbox" checked={open} disabled={busy}
+          onChange={e => { if (e.target.checked) setAsking(true); else void change(false); }}
+          style={{ width: 15, height: 15, accentColor: "#15803D", cursor: "inherit" }} />
+        dev・stg などの URL を、Vercel にログインしなくても誰でも見られるようにする
+      </label>
+      {busy && <span data-vercel-protection-saving style={{ fontSize: 12, color: "#6B6458" }}><InlineLoading label="Vercel の設定を変えています" size={12} /></span>}
+    </div>
+    <p style={{ color: "#6B6458", marginTop: 2 }}>
+      {open
+        ? "今は、URL を知っていれば誰でも、dev・stg などのプレビューを開けます。チェックを外すと、Vercel のログイン（Standard Protection）を求めるように戻します。"
+        : `今は、dev・stg などの URL を開くと、Vercel のログインを求められます（${value.deploymentType ? PROTECTION_LABEL[value.deploymentType] ?? value.deploymentType : "Vercel Authentication"}）。Vercel のチームのメンバーでない人は開けません。`}
+    </p>
+    {value.password && (
+      <div style={{ marginTop: 8 }}><Box tone="amber" title="パスワードでの保護もかかっています">
+        このプロジェクトには、パスワードでの保護（Password Protection）もかかっています。チェックを付けても、URL を開くとパスワードを求められます。パスワードでの保護は、このチェックでは変えません。Vercel の画面（Settings ＞ Deployment Protection）で変えてください。
+      </Box></div>
+    )}
+    {error && <div style={{ marginTop: 8 }}><Box tone="red" title="保護の設定を変えられませんでした">{error}</Box></div>}
+    {asking && (
+      <ConfirmDialog title="Vercel の保護を外す" confirmLabel="外す" confirmColor="#D97706" hasWarningText={false} zIndex={320}
+        message={askText} onConfirm={() => change(true)} onClose={() => setAsking(false)} />
+    )}
+  </>);
 }
 
 /**
