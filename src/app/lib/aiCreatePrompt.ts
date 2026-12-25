@@ -30,6 +30,11 @@ export type AiCreateTarget =
     projectName: string;
     /** フォルダの中・フォルダのメニューから開いたとき */
     folder: { id: string; name: string } | null;
+    /**
+     * Wiki のページのメニューから開いたとき。そのページの子ページとして取り込む（KAIZEN202612-090 手直し）。
+     * folder とは一緒に使わない（API は parentPageId と folderId の両方を受け付けない）
+     */
+    parentPage?: { id: string; name: string } | null;
     /** 議事録の出席者の照合に使う名前 */
     memberNames?: string[];
   }
@@ -167,7 +172,10 @@ function knowledgeFormat(): string {
 function buildDocImportPrompt(ctx: AiCreatePromptContext, target: Exclude<AiCreateTarget, { kind: "tickets" }>): string {
   const key = ctx.plainKey ?? KEY_PLACEHOLDER;
   const kindLabel = AI_CREATE_KIND_LABEL[target.kind];
-  const folderLine = target.folder ? `フォルダ「${target.folder.name}」の中（folderId: \`${target.folder.id}\`）` : "いちばん上（フォルダの外）";
+  const parentPage = target.kind === "wiki" && !target.folder ? (target.parentPage ?? null) : null;
+  const folderLine = target.folder ? `フォルダ「${target.folder.name}」の中（folderId: \`${target.folder.id}\`）`
+    : parentPage ? `ページ「${parentPage.name}」の子ページ（parentPageId: \`${parentPage.id}\`）`
+      : "いちばん上（フォルダの外）";
   const placeLine = target.kind === "client-notes"
     ? `クライアント「${target.clientName}」のメモ（clientId: \`${target.clientId}\`）の、${folderLine}`
     : `プロジェクト「${target.projectName}」の${kindLabel}の、${folderLine}`;
@@ -180,6 +188,7 @@ function buildDocImportPrompt(ctx: AiCreatePromptContext, target: Exclude<AiCrea
   const bodyExample: Record<string, unknown> = { kind: target.kind };
   if (target.kind === "client-notes") bodyExample.clientId = target.clientId;
   if (target.folder) bodyExample.folderId = target.folder.id;
+  if (parentPage) bodyExample.parentPageId = parentPage.id;
   bodyExample.items = [{ title: target.kind === "minutes" || target.kind === "client-notes" ? "20261226_定例" : "設計メモ", markdown: "# …\n…" }];
 
   return `# Dev Ticket に${kindLabel}を作って取り込む
@@ -219,14 +228,14 @@ ${JSON.stringify(bodyExample, null, 2)}
 | 項目 | 内容 |
 |---|---|
 | kind | \`${target.kind}\`（変えない） |
-${target.kind === "client-notes" ? `| clientId | \`${target.clientId}\`（変えない） |\n` : ""}| folderId | ${target.folder ? `\`${target.folder.id}\`（変えない）` : "送らない（いちばん上に入る）"} |
-| items[].title | ${target.kind === "wiki" ? "ページのタイトル" : target.kind === "knowledge" ? "資料名" : "見出しが無いときのタイトル。MD のファイル名にあたる（日付を入れると開催日にも使われる）"} |
+${target.kind === "client-notes" ? `| clientId | \`${target.clientId}\`（変えない） |\n` : ""}| folderId | ${target.folder ? `\`${target.folder.id}\`（変えない）` : parentPage ? "送らない（下の parentPageId と一緒に送ると 400 になる）" : "送らない（いちばん上に入る）"} |
+${parentPage ? `| parentPageId | \`${parentPage.id}\`（変えない。ページ「${parentPage.name}」の子ページになる） |\n` : ""}| items[].title | ${target.kind === "wiki" ? "ページのタイトル" : target.kind === "knowledge" ? "資料名" : "見出しが無いときのタイトル。MD のファイル名にあたる（日付を入れると開催日にも使われる）"} |
 | items[].markdown | MD の本文（文字列）。1件 200,000文字まで |
 
 応答（201）:
 
 \`\`\`json
-{ "ok": true, "kind": "${target.kind}", "count": 1, "folder": ${target.folder ? `{ "id": "${target.folder.id}", "name": "${target.folder.name}" }` : "null"}, "created": [{ "id": "…", "title": "…", "url": "https://…" }], "skipped": [], "warnings": [] }
+{ "ok": true, "kind": "${target.kind}", "count": 1, "folder": ${target.folder ? `{ "id": "${target.folder.id}", "name": "${target.folder.name}" }` : "null"}, ${parentPage ? `"parentPage": { "id": "${parentPage.id}", "name": "${parentPage.name}" }, ` : ""}"created": [{ "id": "…", "title": "…", "url": "https://…" }], "skipped": [], "warnings": [] }
 \`\`\`
 
 | status | 意味 |
@@ -234,7 +243,7 @@ ${target.kind === "client-notes" ? `| clientId | \`${target.clientId}\`（変え
 | 400 | 入力の誤り（items が空・markdown が無い・51件以上 など）。エラー文に沿って直して送り直してよい |
 | 401 | APIキーが無効 |
 | 403 | APIキーの権限が「読み取りのみ」／キーを発行した人に、${kindLabel}を作る権限が無い |
-| 404 | 取り込み先（フォルダ・クライアント）が見つからない |
+| 404 | 取り込み先（${parentPage ? "親にするページ" : "フォルダ・クライアント"}）が見つからない |
 
 - 401・403・404 が返ったら、内容を変えて送り直さず、エラー文をそのまま利用者に伝えて止まる。
 - 同じ MD を2回送らない（2件できてしまう）。応答が届かなかったときは、利用者に画面で確かめてもらってから送り直す。

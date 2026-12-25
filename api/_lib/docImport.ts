@@ -3,6 +3,7 @@
 //   POST /api/v1/doc-import
 //   { "kind": "minutes" | "wiki" | "client-notes" | "knowledge",
 //     "folderId": "…（任意。フォルダの中に入れるとき）",
+//     "parentPageId": "…（任意。kind が wiki のときだけ。そのページの子ページにするとき。folderId とは一緒に送れない）",
 //     "clientId": "…（kind が client-notes のときだけ。必須）",
 //     "items": [ { "title": "…", "markdown": "…" }, … ] }   … 1件ずつでも、まとめてでも（MAX_IMPORT_ITEMS 件まで）
 //
@@ -291,6 +292,14 @@ export function createDocImportHandler(deps: DocImportDeps) {
     const parsed = readItems(body);
     if (!parsed.ok) return res.status(400).json({ error: parsed.error });
     const folderId = str(body?.folderId);
+    // KAIZEN202612-090 手直し：Wiki はページの下にも子ページを作れる（画面の「MDから追加」と同じ）
+    const parentPageId = str(body?.parentPageId);
+    if (parentPageId && kind !== "wiki") {
+      return res.status(400).json({ error: "parentPageId は kind が wiki のときだけ使えます（ほかはフォルダの中に入れる folderId を使ってください）" });
+    }
+    if (parentPageId && folderId) {
+      return res.status(400).json({ error: "folderId と parentPageId は、どちらか一方だけを送ってください" });
+    }
 
     const ownerRes = await resolveKeyOwner(sb, key);
     if (!ownerRes.ok) {
@@ -361,11 +370,20 @@ export function createDocImportHandler(deps: DocImportDeps) {
         if (!f) return res.status(404).json({ error: `Wiki のフォルダ「${folderId}」が、このAPIキーのプロジェクトに見つかりません` });
         folder = { id: String(f.id), name: String(f.title || "無題のフォルダ") };
       }
-      // 並びは画面と同じく、同じフォルダの中の今の数のあとに足す
+      let parentPage: { id: string; name: string } | null = null;
+      if (parentPageId) {
+        const { data: p, error } = await sb.from("wiki_pages").select("id, title")
+          .eq("project_id", key.project_id).eq("id", parentPageId).eq("is_folder", false).maybeSingle();
+        if (error && !/invalid input syntax/i.test(error.message)) return res.status(500).json({ error: error.message });
+        if (!p) return res.status(404).json({ error: `Wiki のページ「${parentPageId}」が、このAPIキーのプロジェクトに見つかりません` });
+        parentPage = { id: String(p.id), name: String(p.title || "無題のページ") };
+      }
+      const parentId = folder?.id ?? parentPage?.id ?? null;
+      // 並びは画面と同じく、同じ親（フォルダ・ページ）の中の今の数のあとに足す
       let siblings = 0;
       {
         let q = sb.from("wiki_pages").select("id", { count: "exact", head: true }).eq("project_id", key.project_id);
-        q = folder ? q.eq("parent_id", folder.id) : q.is("parent_id", null);
+        q = parentId ? q.eq("parent_id", parentId) : q.is("parent_id", null);
         const { count } = await q;
         siblings = count ?? 0;
       }
@@ -373,7 +391,7 @@ export function createDocImportHandler(deps: DocImportDeps) {
       parsed.items.forEach((it, index) => {
         if (it.markdown.length > MD_MAX_LENGTH) { skipped.push({ index, title: it.title, reason: "内容が大きすぎます" }); return; }
         rows.push({
-          id: crypto.randomUUID(), project_id: key.project_id, parent_id: folder?.id ?? null,
+          id: crypto.randomUUID(), project_id: key.project_id, parent_id: parentId,
           title: wikiTitle(it.title), content: markdownFileToHtml(it.markdown) ?? "", is_folder: false,
           sort_order: siblings + rows.length,
           created_by: owner.name || null, updated_by: owner.name || null,
@@ -383,7 +401,7 @@ export function createDocImportHandler(deps: DocImportDeps) {
       const { error } = await sb.from("wiki_pages").insert(rows);
       if (error) return res.status(500).json({ error: `Wiki の作成に失敗しました: ${error.message}` });
       return res.status(201).json({
-        ok: true, kind, count: rows.length, folder, skipped, warnings,
+        ok: true, kind, count: rows.length, folder, ...(parentPage ? { parentPage } : {}), skipped, warnings,
         created: rows.map(r => ({
           id: r.id, title: r.title,
           url: slug ? pageUrl(`/${encodeURIComponent(slug)}/wiki/pages/${encodeURIComponent(String(r.id))}`) : null,
