@@ -5657,6 +5657,15 @@ async function prodBranchOf(
 }
 
 /**
+ * Vercel のログインを求める保護（Vercel Authentication）がかかっているか（KAIZEN202612-087）。
+ * DB には保存せず、本番のブランチの控え（prod_info）と同じ読み直しの間隔で Vercel のプロジェクトから読む。分からなければ null
+ */
+async function vercelSso(sb: SupabaseClient, link: VercelLink | null): Promise<boolean | null> {
+  if (!link) return null;
+  return (await vercelProd(sb, link))?.sso ?? null;
+}
+
+/**
  * GET /api/github/flow-state?projectId=&repo=&light=1&reload=1
  *
  * どのチケットがどのブランチ・どの親まで入っているかを、GitHub の今の状態から読んで返す。
@@ -5670,6 +5679,7 @@ async function prodBranchOf(
  * envSettings … 環境の設定（ENHA2-062）。null なら DB の準備がまだなので、画面は環境を追加・編集する入口を出さない
  * vercel.dbs … 環境ごとに選んだ DB の接続先（名前と進み具合だけ。値は入れない）。null なら DB の準備がまだ
  * vercel  … Vercel 連携（ENHA2-063）。結びつけていなければ null。state が ok 以外なら、画面に「つなぎ直してください」を出す
+ * vercel.protected … Vercel のログインを求める保護がかかっているか。分からなければ null（KAIZEN202612-087）
  * places  … 環境ごとの場所（KAIZEN202612-050）。未設定の環境は null。places そのものが null なら DB の準備がまだ（今までどおりに出す）
  * deploys … 環境ごとのメモと、GitHub Actions から自動でセットした環境のワークフロー名（KAIZEN202612-082）。places と同じく、DB の準備がまだなら null
  * prod.pending … 本番のブランチを変えたあとで、まだ公開されていない（公開しているのは prod.live）
@@ -5697,6 +5707,7 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
     vercelUrls(sb, vercel, topo.parents, { fresh: req.query?.reload === "1" }), loadEnvDbs(sb, vercel),
   ]) : [{}, null];
   const autoUrls = withoutElsewhere(readUrls, places);
+  const sso = await vercelSso(sb, vercel);
   return res.status(200).json({
     ready: true, repo: ctx.repo, parents: topo.parents, defaultBranch,
     envs: topo.envs, next: topo.next, entry: topo.entry, base: topo.base, configured: topo.configured,
@@ -5704,7 +5715,7 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
     prod: { branch: prod.branch, help: prod.help, live: prod.live, pending: prod.pending }, releaseBranch: prod.branch ?? defaultBranch,
     urls: { ...prod.urls, ...autoUrls, ...envUrls }, envUrls,
     envSettings: topo.ready ? topo.settings : null,
-    vercel: vercel && { state: vercel.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel, dbs },
+    vercel: vercel && { state: vercel.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel, dbs, protected: sso },
     places: places && Object.fromEntries(topo.parents.map(b => [b, placeOf(places, vercel, b).place])),
     // 「AIで実装」「AIで手直し」の手順書のデプロイの手順に使う（KAIZEN202612-082）。
     // memo … インフラのメモ（デプロイの手順）／workflow … GitHub Actions から自動でセットした環境のワークフロー名
@@ -5801,6 +5812,7 @@ async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, re
   const after = auto?.places ?? places;
   const current = Object.fromEntries(topo.parents.map(b => [b, placeOf(after, link, b)])) as EnvPlaces;
   const autoUrls = withoutElsewhere(readUrls, after);
+  const sso = await vercelSso(sb, link);
   const sqlTargets = link?.sqlFolder !== undefined ? (await listTargets(sb, link!)).filter(t => t.isProduction) : null;
   // インフラの「データベース」（KAIZEN202612-060）。新しい表と SQL の表が無ければ null（今までどおり、Vercel の欄だけを出す）
   const home = await sqlReady(sb) ? await loadDbHome(sb, ctx.organizationId, ctx.repo, link).catch(e => { console.error("[flow-places] db", (e as Error)?.message); return null; }) : null;
@@ -5815,7 +5827,7 @@ async function handleFlowPlaces(sb: SupabaseClient, caller: Caller, req: any, re
     prod: { branch: prod.branch, help: null, live: prod.live, pending: prod.pending },
     urls: { ...prod.urls, ...autoUrls, ...envUrls }, envUrls,
     vercel: link && {
-      state: link.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel, dbs,
+      state: link.conn.state, urls: autoUrls, canChangeProd: prod.fromVercel, dbs, protected: sso,
       projectId: link.projectId, projectName: link.projectName, connectionId: link.conn.id, connectionName: link.conn.name,
       // 本番の環境で SQL を流す接続先（KAIZEN202612-054）
       sqlProd: sqlTargets && {

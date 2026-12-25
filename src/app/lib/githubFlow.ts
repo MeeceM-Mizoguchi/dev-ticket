@@ -82,6 +82,8 @@ export interface FlowState {
     canChangeProd: boolean;
     /** 環境（親のブランチ）ごとに選んだ DB の接続先。無ければ（null）DB の準備がまだなので、入口を出さない */
     dbs?: Record<string, FlowEnvDb> | null;
+    /** Vercel のログインを求める保護（Vercel Authentication）がかかっているか。分からなければ null。古いサーバーの応答には無い（KAIZEN202612-087） */
+    protected?: boolean | null;
   } | null;
   /** 環境（親のブランチ）ごとに動いている場所。未設定は null。places そのものが null なら DB の準備がまだ（KAIZEN202612-050） */
   places?: Record<string, Place | null> | null;

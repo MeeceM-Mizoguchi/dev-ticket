@@ -507,7 +507,12 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
 
   const parentOptions = parents.map(b => ({ value: b, label: b === flow.prod.branch ? `${b}（本番）` : b }));
   // 環境がつなぐ DB の確認・選択は、プロジェクトの設定の「インフラ」だけで行う（KAIZEN202612-070）
-  const trunk = (b: string, children: ReactNode) => <Trunk name={b} prod={b === flow.prod.branch} url={flow.urls[b]} onEditUrl={flow.envUrls ? () => setUrlOf(b) : undefined}>{children}</Trunk>;
+  // Vercel の保護がかかったままなら、Vercel から読み取った環境の URL の横に案内を出す。本番のブランチの URL には出さない（KAIZEN202612-087）
+  const needsLogin = (b: string) => !!flow.vercel?.protected && b !== flow.prod.branch && !!flow.vercel.urls[b] && flow.urls[b] === flow.vercel.urls[b];
+  const trunk = (b: string, children: ReactNode) => (
+    <Trunk name={b} prod={b === flow.prod.branch} url={flow.urls[b]} onEditUrl={flow.envUrls ? () => setUrlOf(b) : undefined}
+      loginNote={needsLogin(b) ? `Vercel のログインが必要${isAdmin ? "（設定の「インフラ」で外せます）" : "（オーナー・管理者が設定で外せます）"}` : undefined}>{children}</Trunk>
+  );
 
   return (
     <div style={{ paddingBottom: 40 }} data-branch-board="">
@@ -666,10 +671,12 @@ function Pane({ title, select, highlight, children, onDragOver, onDragLeave, onD
 
 
 /** 親のブランチの幹：上にブランチ名と環境の URL、縦の線に沿って入っているもの */
-function Trunk({ name, prod, url, onEditUrl, children }: {
+function Trunk({ name, prod, url, onEditUrl, loginNote, children }: {
   name: string; prod: boolean; url?: string; children: ReactNode;
   /** 環境の URL の登録・編集。渡さなければ入口を出さない（DB の準備がまだ） */
   onEditUrl?: () => void;
+  /** URL を開くと Vercel のログインを求められるときの案内（KAIZEN202612-087） */
+  loginNote?: string;
 }) {
   return (
     <div>
@@ -680,6 +687,7 @@ function Trunk({ name, prod, url, onEditUrl, children }: {
           <a href={url} target="_blank" rel="noreferrer" title={url}
             style={{ fontSize: 10.5, color: C.blue, fontFamily: MONO, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{url}</a>
         )}
+        {url && loginNote && <span data-vercel-login-note={name} style={{ fontSize: 10.5, color: "#92400E", flexShrink: 0, whiteSpace: "nowrap" }}>{loginNote}</span>}
         {onEditUrl && (
           <span style={{ flexShrink: 0, display: "inline-flex" }}>
             <SmallBtn onClick={onEditUrl} title={`${name} の環境の URL を${url ? "編集" : "登録"}します`}>{url ? "編集" : "＋ URL を登録"}</SmallBtn>

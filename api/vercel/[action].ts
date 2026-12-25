@@ -8,6 +8,9 @@
 //   POST /api/vercel/rename     { orgId?, connectionId, name }
 //   POST /api/vercel/link       { orgId?, repo, vercelProjectId, connectionId? } → 紐づける（vercelProjectId が空なら外す）
 //   POST /api/vercel/disconnect { orgId?, connectionId? }                        → 接続を消す。使っている所があれば消さずに止める
+//   GET  /api/vercel/protection?orgId=&repo=          → 結びつけた Vercel のプロジェクトの、ログインを求める保護の今の状態（KAIZEN202612-087）
+//   POST /api/vercel/protect    { orgId?, repo, open } → open が true なら保護を外す。false なら Standard Protection に戻す
+//                                                        （状態は DB に保存せず、毎回 Vercel から読む）
 //
 // 接続は組織で複数持てる（KAIZEN202612-050）。SQL（add_infra_places_KAIZEN202612-050.sql）を当てる前は今までどおり1つだけで、
 // connectionId・name は使わず、disconnect は紐づけも一緒に消す。
@@ -18,8 +21,8 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { encryptSecret } from "../_lib/secretBox.js";
 import {
-  atConnection, callSaved, callVercel, connectionFor, forgetProd, isMissingTable, listProjects, loadConnections, multiReady, reconnectMessage, teamsOf, tokenExpiry,
-  vercelReady, VercelError, type VercelConnection,
+  atConnection, callSaved, callVercel, changeProtection, connectionFor, forgetProd, isMissingTable, listProjects, loadConnections, loadLink, multiReady, readProtection,
+  reconnectMessage, teamsOf, tokenExpiry, vercelReady, VercelError, type VercelConnection, type VercelLink,
 } from "../_lib/vercel.js";
 import { rememberUnlink } from "../_lib/vercelAutoLink.js";
 
@@ -268,7 +271,25 @@ async function handleDisconnect(sb: SupabaseClient, orgId: string, body: any, re
   return res.status(200).json({ ok: true });
 }
 
-const METHODS: Record<string, "GET" | "POST"> = { status: "GET", projects: "GET", connect: "POST", rename: "POST", link: "POST", disconnect: "POST" };
+/** リポジトリに結びつけた Vercel のプロジェクト（この組織のもの）。結びつけが無い・キーが使えないときは止める */
+async function linkedProject(sb: SupabaseClient, orgId: string, rawRepo: unknown): Promise<VercelLink> {
+  const repo = String(rawRepo ?? "").trim();
+  if (!repo) throw new HttpError(400, "リポジトリを指定してください。");
+  const link = await loadLink(sb, orgId, repo);
+  if (!link) throw new HttpError(404, `リポジトリ「${repo}」は、Vercel のプロジェクトに結びつけていません。画面を読み直してください。`);
+  if (link.conn.state !== "ok") throw new HttpError(409, reconnectMessage(link.conn.state));
+  return link;
+}
+
+async function handleProtect(sb: SupabaseClient, orgId: string, body: any, res: any) {
+  if (typeof body.open !== "boolean") throw new HttpError(400, "外すか戻すかを指定してください。");
+  const link = await linkedProject(sb, orgId, body.repo);
+  return res.status(200).json({ ok: true, protection: await changeProtection(sb, link, body.open) });
+}
+
+const METHODS: Record<string, "GET" | "POST"> = {
+  status: "GET", projects: "GET", connect: "POST", rename: "POST", link: "POST", disconnect: "POST", protection: "GET", protect: "POST",
+};
 
 export default async function handler(req: any, res: any) {
   res.setHeader("Cache-Control", "no-store");
@@ -296,6 +317,8 @@ export default async function handler(req: any, res: any) {
     if (action === "link") return await handleLink(sb, caller, orgId, body, res);
     if (action === "rename") return await handleRename(sb, orgId, body, res);
     if (action === "disconnect") return await handleDisconnect(sb, orgId, body, res);
+    if (action === "protection") return res.status(200).json({ protection: await readProtection(sb, await linkedProject(sb, orgId, req.query?.repo)) });
+    if (action === "protect") return await handleProtect(sb, orgId, body, res);
     const conn = usable(pickConnection(await loadConnections(sb, orgId), String(req.query?.connectionId ?? "")));
     return res.status(200).json({ projects: await listProjects(p => callSaved(sb, conn, p)) });
   } catch (e) {
