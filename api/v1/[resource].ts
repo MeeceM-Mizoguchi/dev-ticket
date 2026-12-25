@@ -60,6 +60,7 @@ import { createDocHandlers, loadVisibleFiles, fileFolderPath } from "../_lib/res
 import { createWbsHandlers } from "../_lib/wbsApi.js";
 import { htmlToText, decodeEntities, attrOf } from "../_lib/htmlText.js";
 import { slackMentionsByName } from "../_lib/slackMention.js";
+import { postTicketComment } from "../_lib/ticketComment.js";
 // 検証用に、これまでどおりここからも export する
 export { htmlToText };
 
@@ -1756,98 +1757,14 @@ async function handleCreateComment(sb: SupabaseClient, key: ApiKeyRow, body: any
   const found = await lookupTicket(sb, key, { wbs, id }, "id, wbs, title, status, parent_id, created_by");
   if (!found.ok) return res.status(found.status).json({ error: found.error });
   const row = found.row;
-  const warnings: string[] = [];
 
-  const { data: project } = await sb
-    .from("projects")
-    .select("slug, organization_id, slack_access_token, slack_channel, slack_notifications_enabled")
-    .eq("id", key.project_id).maybeSingle();
-
-  // プランのコメント件数の上限（画面と同じく comment_type = comment の件数で数える）
-  const orgId = (project?.organization_id as string | null | undefined) ?? key.organization_id;
-  if (orgId) {
-    const { data: org } = await sb.from("organizations").select("plan_id").eq("id", orgId).maybeSingle();
-    if (org?.plan_id) {
-      const { data: plan } = await sb
-        .from("plans").select("max_comments_per_ticket").eq("id", org.plan_id).maybeSingle();
-      const max = (plan?.max_comments_per_ticket as number | null | undefined) ?? null;
-      if (max !== null) {
-        const { count, error: countError } = await sb
-          .from("ticket_comments").select("id", { count: "exact", head: true })
-          .eq("ticket_id", row.id).eq("comment_type", "comment");
-        if (countError) return res.status(500).json({ error: countError.message });
-        if ((count ?? 0) >= max) {
-          return res.status(409).json({
-            error: `「${row.wbs}」のコメントがプランの上限（${max}件）に達しているため、登録できません`,
-          });
-        }
-      }
-    }
-  }
-
-  // 知らせる相手：起票者。子チケットで空なら親チケットの起票者
-  let recipient = String(row.created_by ?? "").trim();
-  if (!recipient && row.parent_id) {
-    const { data: parent } = await sb
-      .from("sprint_tickets").select("created_by").eq("id", row.parent_id).maybeSingle();
-    recipient = String(parent?.created_by ?? "").trim();
-  }
-
-  const actor = key.created_by || "API連携";
-  const via = `AIからの確認（API連携（${esc(key.name)}））`;
-  // 先頭の「@起票者名」は、コメント欄で候補を選んだときと同じメンションの印で書く。
-  // 画面では緑のメンションの表示になり、「確認済み」チェックの対象になる（BRU25-006）
-  const head = recipient
-    ? `<p><span data-type="mention" class="mention" data-id="${esc(recipient)}">@${esc(recipient)}</span> ${via}</p>`
-    : `<p>${via}</p>`;
-  const commentId = newCommentId();
-  const { error: insertError } = await sb.from("ticket_comments").insert({
-    id: commentId, ticket_id: row.id, user_name: actor,
-    content: head + mdToHtml(text),
-    ticket_status: row.status, comment_type: "comment", images: [],
+  // 登録・通知は共通の処理（api/_lib/ticketComment.ts。ticket-sql-run の知らせも使う。KAIZEN202612-086）
+  const posted = await postTicketComment(sb, {
+    key, ticket: row, via: `AIからの確認（API連携（${key.name}））`, html: mdToHtml(text), plain: text,
+    notifyTitle: actor => `${actor}さん（AI）から確認の質問があります`,
   });
-  if (insertError) return res.status(500).json({ error: `コメントの登録に失敗しました: ${insertError.message}` });
-
-  const slug = String(project?.slug ?? "");
-  const origin = appPublicOrigin();
-  const url = origin && slug ? `${origin}/${encodeURIComponent(slug)}/${encodeURIComponent(row.wbs)}` : null;
-
-  // コメントは登録済みなので、通知の失敗で応答を落とさず warnings に入れる
-  if (!recipient) {
-    warnings.push("起票者が不明のため通知していません");
-  } else {
-    const title = `${actor}さん（AI）から確認の質問があります`;
-    const { error: notifyError } = await sb.from("notifications").insert({
-      user_name: recipient, type: "mention",
-      title,
-      body: `${row.wbs}: ${row.title}`,
-      ticket_id: row.id, ticket_wbs: row.wbs, ticket_title: row.title,
-      project_slug: slug || null, is_read: false,
-    });
-    if (notifyError) warnings.push(`起票者への通知に失敗しました: ${notifyError.message}`);
-
-    // Slack は notifyAssignSlack と同じ作り（プロジェクトで有効なときだけ。プロジェクトの組織の人だけをメンション）
-    if (project?.slack_notifications_enabled && project?.slack_channel && project?.slack_access_token) {
-      try {
-        const mention = (await slackMentionsByName(sb, [recipient], project.organization_id))(recipient);
-        const label = escapeSlackText(`${row.wbs}: ${row.title}`);
-        const link = url ? `<${url}|${label}>` : label;
-        const plain = text.replace(/\s+/g, " ").trim();
-        const excerpt = escapeSlackText(plain.length > 300 ? `${plain.slice(0, 300)}…` : plain);
-        const slackRes = await fetch("https://slack.com/api/chat.postMessage", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${project.slack_access_token}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ channel: project.slack_channel, text: `*${escapeSlackText(title)}*\n${mention} ${link}\n${excerpt}` }),
-        });
-        const json = await slackRes.json() as { ok: boolean; error?: string };
-        if (!json.ok) warnings.push(`Slack への通知に失敗しました: ${json.error ?? "unknown"}`);
-      } catch (e) {
-        warnings.push(`Slack への通知に失敗しました: ${(e as Error)?.message ?? String(e)}`);
-      }
-    }
-  }
-
-  return res.status(201).json({ ok: true, wbs: row.wbs, commentId, url, warnings });
+  if (!posted.ok) return res.status(posted.status).json({ error: posted.error });
+  return res.status(201).json({ ok: true, wbs: row.wbs, commentId: posted.commentId, url: posted.url, warnings: posted.warnings });
 }
 
 // ── 本文のHTMLを安全な形にする（ENHA2-057） ─────────────────

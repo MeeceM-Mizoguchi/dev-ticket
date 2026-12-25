@@ -82,7 +82,7 @@ export function AiSqlOptionCompact({ s, note }: { s: AiSqlState; note?: ReactNod
             ? <p data-ai-sql-reason={plan.reason.code} style={{ marginTop: note ? 6 : 0, color: C.amber }}>{plan.reason.text}</p>
             : (
               <p style={{ marginTop: note ? 6 : 0 }}>
-                {plan.sqlFirst ? "SQL を全部流せたときだけマージします。データや列を消す・書き換える SQL があるときは、流さずに止まります。" : "マージしたあとに、AI が Dev Ticket の API を呼んで流します。"}
+                {plan.sqlFirst ? "SQL を全部流せたときだけマージします。正しい SQL でなかったときは、流さずに止まり、起票者へコメントで知らせます。" : "マージしたあとに、AI が Dev Ticket の API を呼んで流します。"}
                 流すのは Dev Ticket で、AI に接続文字列は渡しません。
               </p>
             )}
@@ -121,7 +121,7 @@ export function AiSqlOption({ s }: { s: AiSqlState }) {
         ? <p data-ai-sql-reason={plan.reason.code} style={{ fontSize: 11, color: C.amber, lineHeight: 1.7 }}>{plan.reason.text}</p>
         : (
           <p style={{ fontSize: 11, color: "#9E9690", lineHeight: 1.65 }}>
-            {plan.sqlFirst ? "SQL を全部流せたときだけマージします。データや列を消す・書き換える SQL があるときは、流さずに止まります。" : "マージしたあとに、AI が Dev Ticket の API を呼んで流します。"}
+            {plan.sqlFirst ? "SQL を全部流せたときだけマージします。正しい SQL でなかったときは、流さずに止まり、起票者へコメントで知らせます。" : "マージしたあとに、AI が Dev Ticket の API を呼んで流します。"}
             流すのは Dev Ticket で、AI に接続文字列は渡しません。
           </p>
         )}

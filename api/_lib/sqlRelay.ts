@@ -12,7 +12,8 @@
 // ============================================================
 import crypto from "crypto";
 import { RELAY_CODE } from "./relayCode.js";
-import { CHECK_BROKEN, connectError, isRdsHost, judgeCheck, parseSqlUrl, RUN_TEXT, sqlErrorText, SqlConnError, TIMEOUT, type PgTarget, type SqlOutcome } from "./sqlConn.js";
+import { CHECK_BROKEN, connectError, isRdsHost, isSqlFault, judgeCheck, parseSqlUrl, rawOutcome, RUN_TEXT, sqlErrorText, SqlConnError, TIMEOUT, type PgTarget, type SqlOutcome } from "./sqlConn.js";
+import { splitSql } from "./sqlScan.js";
 
 /**
  * 中継役の設定の進み具合と、入力した値（パスワードと秘密の値は入れない。秘密の値は、別に暗号化して持つ）。
@@ -170,6 +171,7 @@ const RELAY_TEXT = {
   broken: (name: string) => `中継役が途中で止まりました。AWS の Lambda の画面で、関数「${name}」の「モニタリング」の「CloudWatch のログを表示」を確かめてください。`,
   noAnswer: "中継役から返事がありませんでした。時間をおいて、もう一度お試しください。",
   old: "中継役が依頼を読めませんでした。設定ファイルを作り直し、AWS の CloudFormation で、スタックを新しいファイルで更新してください。",
+  oldRaw: "この SQL は、トランザクションで包まずに流す必要がありますが、中継役がその流し方に対応していません（2026年12月25日より前に作った中継役）。接続先の画面で設定ファイルを作り直し、AWS の CloudFormation で、スタックを新しいファイルで更新してください。",
   runUnknown: "中継役の返事が途中で切れたため、SQL が DB に残ったかが分かりません。DB を見て、変わっているかを確かめてください。",
 };
 
@@ -251,7 +253,36 @@ export async function relayRun(ref: RelayRef, name: string, url: string, raw: st
     case "failed":
       if (b.why === "late") return { state: "failed", error: TIMEOUT(maxMs) };
       if (b.why === "rollback") return { state: "failed", error: RUN_TEXT.rollback };
-      return { state: "failed", error: sqlErrorText(b.pg ?? {}, text, maxMs) };
+      return { state: "failed", error: sqlErrorText(b.pg ?? {}, text, maxMs), ...(isSqlFault(b.pg) ? { bad: true } : {}) };
     default: return { state: "unknown", error: RELAY_TEXT.runUnknown };
   }
+}
+
+/**
+ * SQL のファイル1本を、中継役に、トランザクションで包まずに1文ずつ流してもらう（runSqlTextRaw と同じ結果を返す。KAIZEN202612-086）。
+ * 文に分けるのは Dev Ticket の側。この流し方を知らない古い中継役は、依頼を読めずに断る（何も流れない）
+ */
+export async function relayRunRaw(ref: RelayRef, name: string, url: string, raw: string, maxMs: number): Promise<SqlOutcome> {
+  let t: PgTarget;
+  try { t = parseSqlUrl(url); } catch (e) { return { state: "failed", error: (e as Error).message }; }
+  const text = raw.replace(/^\uFEFF/, "");
+  const stmts = splitSql(text);
+  const a = await post(ref, { op: "raw", url: relaySqlUrl(t, t.password), sqls: stmts.map(s => s.text), maxMs }, maxMs + 15_000);
+  if ("lost" in a) return a.lost === "unreached" ? { state: "failed", error: RELAY_TEXT.unreached } : { state: "unknown", error: RELAY_TEXT.runUnknown };
+  if (a.status >= 500) return { state: "unknown", error: `${RELAY_TEXT.runUnknown}${RELAY_TEXT.broken(name)}` };
+  if (a.status === 400) return { state: "failed", error: `${RELAY_TEXT.oldRaw}この SQL は流れていません。` };
+  const failed = relayFailure(a, name);
+  if (failed) return { state: "failed", error: `${failed.message}この SQL は流れていません。` };
+  const b = a.body ?? {};
+  if (b.state === "connect") return { state: "failed", error: connectError(b.err ?? {}, t, true).message };
+  const ok = (n: unknown) => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= stmts.length;
+  const at = (n: unknown) => Number.isInteger(n) && (n as number) >= 0 && (n as number) < stmts.length;
+  switch (b.state) {
+    case "success": return { state: "success" };
+    case "busy": return { state: "busy" };
+    case "open": if (ok(b.done)) return rawOutcome({ state: "open", done: b.done }, stmts, text, maxMs); break;
+    case "lost": if (at(b.at) && ok(b.done)) return rawOutcome({ state: "lost", at: b.at, done: b.done }, stmts, text, maxMs); break;
+    case "failed": if (at(b.at) && ok(b.done)) return rawOutcome({ state: "failed", at: b.at, done: b.done, pg: b.pg ?? {} }, stmts, text, maxMs); break;
+  }
+  return { state: "unknown", error: RELAY_TEXT.runUnknown };
 }

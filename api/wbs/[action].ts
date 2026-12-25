@@ -9,8 +9,10 @@
 //   POST /api/wbs/purge         {projectId, sheetId}         … 削除したWBSの、Storage に残ったファイルを消す
 //   POST /api/wbs/delete        {sheetId}                    … WBSを削除する（論理削除。中身とバックアップを Storage へ。KAIZEN2611-022）
 //   POST /api/wbs/undelete      {sheetId}                    … 削除したWBSを元に戻す（KAIZEN2611-022）
-//   POST /api/wbs/proposal-apply  {proposalId, ops?}         … AI からの更新の案を反映する（KAIZEN2611-015）
+//   POST /api/wbs/proposal-apply  {proposalId, ops?, expectedVersion?, resolutions?} … AI からの更新の案を反映する（KAIZEN2611-015）
 //                                  ops は比べる画面で値を直したときの操作（KAIZEN202612-005）。無ければ案のまま
+//                                  KAIZEN202612-085 案が変える項目だけを今の値と比べる。ぶつかった項目は 409（code: conflicts）で返し、
+//                                  resolutions（項目ごとの選択）を付けて送り直すと反映する。expectedVersion は前の値を持たない案に使う
 //   POST /api/wbs/proposal-reject {proposalId}               … AI からの更新の案を取り消す（KAIZEN2611-015）
 //   POST /api/wbs/apply-ops {sheetId, expectedVersion, ops}  … インポートの「変わったところだけ反映する」（KAIZEN2611-016）
 //   POST /api/wbs/proposal-share {proposalId, snapshot}      … 案の見るだけのリンクを発行する（KAIZEN202612-006）
@@ -20,6 +22,8 @@
 //   POST /api/wbs/proposal-review-request {proposalId, reviewerIds, ops, edits, allowReviewerEdit?} … 確認を依頼する（KAIZEN202612-027・037）
 //   POST /api/wbs/proposal-review-answer {reviewId, answer, reason?, version?, ops?, edits?} … OK（直して OK を含む）・差し戻し。全員の OK で反映する（KAIZEN202612-027・037）
 //   POST /api/wbs/proposal-review-cancel {reviewId}          … 確認依頼を取り下げる（依頼した人だけ。KAIZEN202612-027）
+//   POST /api/wbs/proposal-review-resolve {reviewId, resolutions?, expectedVersion?} … 全員 OK でぶつかった項目があった依頼を、
+//                                  依頼した人が選んで反映する（KAIZEN202612-085）
 //                                  確認依頼中の案は、proposal-apply・proposal-reject で 409（code: reviewing）
 //
 // 画面からの呼び出しの認証は、ログイン中の人の Supabase のアクセストークンだけ（APIキーは受けない）。
@@ -329,7 +333,12 @@ async function handleProposalDecide(sb: SupabaseClient, userId: string, body: an
       error: `この案は確認依頼中のため、${action === "apply" ? "反映" : "取り消し"}できません。依頼を取り下げてから操作してください`, code: "reviewing",
     });
   }
-  if (action === "apply" && body?.ops !== undefined) return handleProposalApplyEdited(sb, userId, proposalId, body.ops, res);
+  if (action === "apply") {
+    // KAIZEN202612-085 案が変える項目だけを今の値と比べて反映する（SQL を流す前は、下の今までの反映に戻る）
+    const v2 = await handleProposalApplyV2(sb, userId, proposalId, body, res);
+    if (v2 !== "missing") return v2;
+    if (body?.ops !== undefined) return handleProposalApplyEdited(sb, userId, proposalId, body.ops, res);
+  }
   const { data: result, error } = await sb.rpc("wbs_proposal_decide", { p_user_id: userId, p_proposal_id: proposalId, p_action: action });
   if (error) {
     if (error.code === "PGRST202" || error.code === "42883" || /wbs_proposal_decide/.test(error.message ?? "")) {
@@ -353,6 +362,87 @@ async function handleProposalDecide(sb: SupabaseClient, userId: string, body: an
     const f = failure(result);
     return res.status(f.status).json(f.body);
   }
+  return res.status(200).json({ ok: true, version: result.version ?? null });
+}
+
+// ── KAIZEN202612-085 案が変える項目だけで判定して反映する ──────────
+// body: { proposalId, ops?, expectedVersion?, resolutions? }
+//   ops … 比べる画面で直した値を重ねた操作（無ければ案のまま）
+//   expectedVersion … 画面を開いたときの版の番号。前の値を持たない今ある案（この修正の前に受け取った案）だけに使う
+//   resolutions … ぶつかった項目の選択 { key: { choice: "proposal"|"current", token } }
+// 判定・反映前のバックアップ・反映・ログの書き込みは、DB の関数 wbs_proposal_apply_v2 が1回の処理で行う。
+// 関数がまだ無い（SQL 未適用）ときは "missing" を返し、呼んだ側が今までの反映を行う
+const MAX_RESOLUTIONS = 5000;
+
+function readResolutions(v: unknown): Record<string, { choice: string; token: string }> | null {
+  if (v === undefined || v === null) return {};
+  if (typeof v !== "object" || Array.isArray(v)) return null;
+  const out: Record<string, { choice: string; token: string }> = {};
+  const entries = Object.entries(v as Record<string, unknown>);
+  if (entries.length > MAX_RESOLUTIONS) return null;
+  for (const [k, raw] of entries) {
+    const r = raw as { choice?: unknown; token?: unknown } | null;
+    if (!r || (r.choice !== "proposal" && r.choice !== "current")) return null;
+    out[k] = { choice: r.choice, token: typeof r.token === "string" ? r.token : "" };
+  }
+  return out;
+}
+
+function readExpectedVersion(v: unknown): number | null {
+  return Number.isInteger(v) && Number(v) >= 0 ? Number(v) : null;
+}
+
+function isMissingRpc(error: { code?: string; message?: string } | null, fn: string): boolean {
+  return !!error && (error.code === "PGRST202" || error.code === "42883" || new RegExp(fn).test(error.message ?? ""));
+}
+
+/** 案の反映（項目ごとに比べる版）が「できなかった」ときの応答 */
+function proposalApplyFailure(res: any, result: any) {
+  const reason = String(result?.reason ?? "");
+  if (reason === "not_found") return res.status(404).json({ error: "案が見つかりません", code: reason });
+  if (reason === "decided") {
+    return res.status(409).json({ error: result?.status === "applied" ? "この案はすでに反映されています" : "この案はすでに取り消されています", code: reason });
+  }
+  if (reason === "conflict") {
+    const conflicts = Array.isArray(result?.conflicts) ? result.conflicts : [];
+    if (conflicts.length > 0) {
+      return res.status(409).json({
+        error: "案を作ったあとに、案が変える項目がほかの人に変えられていました。項目ごとに、どちらの値にするかを選んでください", code: "conflicts", conflicts,
+      });
+    }
+    if (result?.stale) {
+      return res.status(409).json({
+        error: "画面を開いたあとに WBS が変わったため、反映していません。読み直してから、もう一度反映してください", code: "stale",
+        editedByName: result?.editedByName ?? "", editedAt: result?.editedAt ?? null,
+      });
+    }
+    return res.status(409).json({
+      error: "案のあとに WBS が変わったため反映できません", code: reason,
+      editedByName: result?.editedByName ?? "", editedAt: result?.editedAt ?? null,
+    });
+  }
+  if (reason === "invalid") return res.status(422).json({ error: `反映できない変更がありました（${String(result?.detail ?? "")}）。WBS は何も変えていません`, code: reason });
+  const f = failure(result);
+  return res.status(f.status).json(f.body);
+}
+
+async function handleProposalApplyV2(sb: SupabaseClient, userId: string, proposalId: string, body: any, res: any): Promise<any> {
+  const ops = body?.ops;
+  if (ops !== undefined) {
+    if (!Array.isArray(ops) || ops.length === 0) return res.status(400).json({ error: "反映する変更がありません" });
+    if (ops.length > MAX_APPLY_OPS) return res.status(400).json({ error: `一度に反映できる変更は ${MAX_APPLY_OPS} 件までです` });
+  }
+  const resolutions = readResolutions(body?.resolutions);
+  if (!resolutions) return res.status(400).json({ error: "resolutions の形が正しくありません" });
+  const { data: result, error } = await sb.rpc("wbs_proposal_apply_v2", {
+    p_user_id: userId, p_proposal_id: proposalId, p_ops: ops === undefined ? null : ops,
+    p_resolutions: resolutions, p_expected_version: readExpectedVersion(body?.expectedVersion),
+  });
+  if (error) {
+    if (isMissingRpc(error, "wbs_proposal_apply_v2")) return "missing";
+    return res.status(500).json({ error: `反映に失敗しました: ${error.message}` });
+  }
+  if (!result?.ok) return proposalApplyFailure(res, result);
   return res.status(200).json({ ok: true, version: result.version ?? null });
 }
 
@@ -614,7 +704,8 @@ async function reviewTarget(sb: SupabaseClient, req: any, sheetId: string, proje
 /** 自動で反映できなかった理由（ベル・Slack・画面に出す文） */
 function reviewFailText(reason: string): string {
   switch (reason) {
-    case "conflict": return "案を作ったあとに WBS が変わっていたため";
+    // KAIZEN202612-085 案が変える項目を、ほかの人が別の値に変えていた（依頼した人が選んで反映できる）
+    case "conflict": return "案が変える項目を、ほかの人が別の値に変えていたため";
     case "locked": return "WBS がロック中のため";
     case "archived": return "WBS がアーカイブ済みのため";
     case "forbidden": return "依頼した人に WBS を編集する権限が無いため";
@@ -786,6 +877,14 @@ async function handleReviewAnswer(sb: SupabaseClient, userId: string, body: any,
             body: `${who}さんが ${sheet}の更新の案を差し戻しました。理由：${reason}`,
             slackText: `${who}さんが ${sheet}の AI からの更新の案を差し戻しました。\n理由：${reason}`,
           }
+          : String(result.reason ?? "") === "conflict"
+            // KAIZEN202612-085 ぶつかった項目があるときは自動で反映せず、依頼した人が案の画面で選んで反映する（確認依頼はやり直さない）
+            ? {
+              type: "status" as const,
+              title: "確認依頼した案に、ぶつかった項目があります",
+              body: `全員が OK しましたが、案が変える項目をほかの人が別の値に変えていたため、${sheet}に自動では反映していません。案の画面で「この内容で反映」を押し、ぶつかった項目を選んで反映してください（確認依頼のやり直しは要りません）`,
+              slackText: `全員が OK しましたが、ぶつかった項目があるため、${sheet}に AI からの更新の案を自動では反映していません。案の画面で、ぶつかった項目を選んで反映してください（確認依頼のやり直しは要りません）`,
+            }
           : {
             type: "status" as const,
             title: "確認依頼した案を WBS に反映できませんでした",
@@ -800,6 +899,33 @@ async function handleReviewAnswer(sb: SupabaseClient, userId: string, body: any,
     ok: true, result: outcome, reason: result.reason ?? null,
     failText: outcome === "failed" ? reviewFailText(String(result.reason ?? "")) : null,
   });
+}
+
+// ── POST /api/wbs/proposal-review-resolve {reviewId, resolutions?, expectedVersion?}（KAIZEN202612-085） ──
+// 確認依頼の全員 OK でぶつかった項目があり、自動で反映しなかった依頼を、依頼した人がぶつかった項目を選んで反映する。
+// 反映するのは依頼の内容（直して OK で直した値を含む）。確認依頼はやり直さない。New の印も DB の関数が付ける
+const REVIEW_RESOLVE_MISSING = "ぶつかった項目を選んで反映する仕組み（supabase/add_wbs_proposal_field_check_KAIZEN202612-085.sql）が、まだデータベースに作られていません。管理者に SQL の適用を依頼してください";
+
+async function handleReviewResolve(sb: SupabaseClient, userId: string, body: any, res: any) {
+  const reviewId = typeof body?.reviewId === "string" ? body.reviewId.trim() : "";
+  if (!/^[0-9a-f-]{36}$/i.test(reviewId)) return res.status(400).json({ error: "reviewId は必須です" });
+  const resolutions = readResolutions(body?.resolutions);
+  if (!resolutions) return res.status(400).json({ error: "resolutions の形が正しくありません" });
+  const { data: result, error } = await sb.rpc("wbs_proposal_review_resolve", {
+    p_user_id: userId, p_review_id: reviewId, p_resolutions: resolutions, p_expected_version: readExpectedVersion(body?.expectedVersion),
+  });
+  if (error) {
+    if (isMissingRpc(error, "wbs_proposal_review_resolve")) return res.status(503).json({ error: REVIEW_RESOLVE_MISSING, code: "missing" });
+    return res.status(500).json({ error: `反映に失敗しました: ${error.message}` });
+  }
+  if (!result?.ok) {
+    const r = String(result?.reason ?? "");
+    if (r === "not_found") return res.status(404).json({ error: "確認依頼が見つかりません", code: r });
+    if (r === "forbidden") return res.status(403).json({ error: "ぶつかった項目を選んで反映できるのは、確認依頼をした人だけです", code: r });
+    if (r === "closed") return res.status(409).json({ error: "この確認依頼は、ぶつかった項目を選んで反映する状態ではありません（反映済み・取り下げ済みなど）", code: r });
+    return proposalApplyFailure(res, result);
+  }
+  return res.status(200).json({ ok: true, version: result.version ?? null });
 }
 
 // ── POST /api/wbs/proposal-review-cancel {reviewId} ── 依頼を取り下げる（依頼した人だけ）
@@ -922,6 +1048,8 @@ export default async function handler(req: any, res: any) {
     "proposal-review-request": handleReviewRequest,
     "proposal-review-answer": handleReviewAnswer,
     "proposal-review-cancel": handleReviewCancel,
+    // KAIZEN202612-085 全員 OK でぶつかった項目があった依頼を、依頼した人が選んで反映する
+    "proposal-review-resolve": handleReviewResolve,
     delete: handleDelete, undelete: handleUndelete,
   };
   const run = handlers[action];

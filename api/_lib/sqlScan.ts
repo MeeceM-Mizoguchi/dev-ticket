@@ -1,7 +1,9 @@
 // ============================================================
 // SQL のファイルを、流す前に文字で調べる（KAIZEN202612-054）。
 //
-// ・自動では流せないもの … 自分で begin・commit を書いているもの、トランザクションの中で流せないもの
+// ・正しい SQL ではないもの … psql だけで使える命令（\ で始まる行）。流さない
+// ・トランザクションで包まずに流すもの … 自分で begin・commit を書いているもの、トランザクションの中で流せないもの（KAIZEN202612-086。
+//   前は自動では流さなかった）。1文ずつ流すので、途中で失敗すると、それより前の文は DB に残る
 // ・赤い印を付けるもの … データ・テーブル・列を消す、書き換えるもの。文字の検索なので漏れることがある（印が無い＝安全、ではない）
 // コメントと文字列の中は見ない。ただし、文字列を組み立てて実行する（execute）ものは、文字列の中も見る
 // ============================================================
@@ -9,10 +11,15 @@
 /** 元の文の中の位置と、見つけた言葉 */
 export interface SqlMark { start: number; end: number; word: string }
 export interface SqlScan {
-  /** 自動では流せない理由。流せるなら null */
+  /** 正しい SQL ではない理由（流さない）。無ければ null */
   stop: string | null;
+  /** トランザクションで包まずに流す理由。包んで流すなら null（KAIZEN202612-086） */
+  raw: string | null;
   marks: SqlMark[];
 }
+
+/** 1つの文。start・end … 元の文の中の位置（終わりの ; を含む） */
+export interface SqlStatement { start: number; end: number; text: string }
 
 interface Token { kind: "code" | "comment" | "string" | "ident" | "dollar"; start: number; end: number }
 
@@ -91,20 +98,47 @@ const DANGER: [RegExp, string][] = [
   [/\balter\s+(?:column\s+)?[\w$\u0080-\uffff]+\s+(?:set\s+data\s+)?type\b/gi, "列の型の変更"],
 ];
 
+/**
+ * 文に分ける（KAIZEN202612-086）。区切りは、コメント・文字列・$$ の外の ; だけ。
+ * begin atomic … end（SQL で書く関数の中身）の中の ; では区切らない。中身の無い文（空白・コメントだけ）は入れない
+ */
+export function splitSql(text: string): SqlStatement[] {
+  const list = tokens(text);
+  const code = only(text, list, ["code"]);
+  const out: SqlStatement[] = [];
+  const push = (start: number, end: number) => {
+    if (code.slice(start, end).replace(/[;\uFEFF]/g, "").trim()) out.push({ start, end, text: text.slice(start, end) });
+  };
+  let start = 0, atomic = 0;
+  for (const m of code.matchAll(/;|\bbegin\s+atomic\b|\bcase\b|\bend\b/gi)) {
+    const w = m[0].toLowerCase();
+    if (w === ";") {
+      if (atomic) continue;
+      push(start, m.index! + 1);
+      start = m.index! + 1;
+    } else if (w.startsWith("begin")) atomic++;
+    else if (atomic && w === "case") atomic++;
+    else if (atomic && w === "end") atomic--;
+  }
+  push(start, text.length);
+  return out;
+}
+
 export function scanSql(text: string): SqlScan {
   const list = tokens(text);
   // 名前の " は、印を探すときに邪魔になるので、中身だけを残す
   const unquote = (s: string) => s.replace(/"([^"\n]*)"/g, (_, n: string) => `_${n.replace(/\W/g, "_")}_`);
 
-  // 文の区切りは、コメント・文字列・$$ の外の ; だけ
-  let stop: string | null = null;
-  for (const one of only(text, list, ["code", "ident"]).split(";")) {
-    const s = one.replace(/^\uFEFF/, "").trim();
-    if (!s) continue;
-    if (TX.test(s)) { stop = "自分で begin・commit などを書いているので、自動では流せません。"; break; }
+  const plain = only(text, list, ["code", "ident"]);
+  const stop = /^[ \t\uFEFF]*\\/m.test(only(text, list, ["code"]))
+    ? "psql だけで使える命令（\\ で始まる行）があります。psql の命令は DB には流せないので、SQL の文だけにしてください。"
+    : null;
+  let raw: string | null = null;
+  for (const one of splitSql(text)) {
+    const s = plain.slice(one.start, one.end).replace(/^\uFEFF/, "").replace(/;\s*$/, "").trim();
+    if (TX.test(s)) { raw = "自分で begin・commit などを書いているので、トランザクションで包まずに、1文ずつ書かれたとおりに流します。"; break; }
     const bad = NO_TX.find(([re]) => re.test(s));
-    if (bad) { stop = `トランザクションの中で流せない文（${bad[1]}）があるので、自動では流せません。`; break; }
-    if (/^\\/.test(s)) { stop = "psql だけで使える命令（\\ で始まる行）があるので、自動では流せません。"; break; }
+    if (bad) { raw = `トランザクションの中で流せない文（${bad[1]}）があるので、トランザクションで包まずに、1文ずつ流します。`; break; }
   }
 
   const found: SqlMark[] = [];
@@ -131,5 +165,5 @@ export function scanSql(text: string): SqlScan {
   };
   inside(text, 0);
   found.sort((a, b) => a.start - b.start || b.end - a.end);
-  return { stop, marks: found.filter((m, i) => !found.slice(0, i).some(x => m.start < x.end)) };
+  return { stop, raw, marks: found.filter((m, i) => !found.slice(0, i).some(x => m.start < x.end)) };
 }
