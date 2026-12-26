@@ -51,7 +51,7 @@ import { authenticateApiKey, SCOPE_LABEL, type ApiKeyRow } from "../_lib/apiKeyA
 import {
   addFlowTickets, aiBusyOf, baseMergeOf, bundlesOf, commitsOf, edgesOf, enterError, envListError, loadFlowEnvs, FIX_BRANCH_RE, findFlowBranch, findFlowMerge, flowMergeMethod, flowReady, isInside, isParentName, knownInside, loadEnvUrls, loadFlowRows, lowerParents,
   markImplemented, needsFixBranch, parseEnvUrl, patchFlowBranch, prodBranchFor, reachesProd, readFlow, readHead, readTopo, releaseFlowTickets, saveEnvUrl, saveFlowBranch, saveFlowEnvs,
-  saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, vercelProdOf, walkEntries, type BaseMerge, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowRows, type FlowTopo,
+  saveFlowMerge, ticketIdsOf, ticketsEnteredBy, touchFlow, vercelProdOf, lastBranchOf, walkEntries, type BaseMerge, type FlowBranchRow, type FlowEnv, type FlowGh, type FlowMergeRow, type FlowRows, type FlowTopo,
 } from "../_lib/githubFlow.js";
 import { actionsWorkflowOf, autoSetPlaces, decidedByUser, guessPlaces, isElsewhere, isPlace, loadEnvPlaces, MEMO_MAX, PLACE_LABEL, placeOf, placesBase, withoutElsewhere, type EnvPlaces, type SavedPlaces } from "../_lib/envPlaces.js";
 import * as server from "../_lib/serverDeploy.js";
@@ -2127,9 +2127,12 @@ const DEPLOY_PROJECT_COLUMNS =
 /** 控えてある本番のブランチ（"プロジェクト|リポジトリ" → 名前）。GitHub は呼ばない */
 async function savedProdBranches(sb: SupabaseClient, projectIds: string[]): Promise<Map<string, string>> {
   if (!projectIds.length || !await flowReady(sb)) return new Map();
-  const { data } = await sb.from("github_flow_repos").select("project_id, repo, prod_branch").in("project_id", projectIds);
-  return new Map(((data ?? []) as any[]).filter(r => r.prod_branch)
-    .map(r => [`${r.project_id}|${String(r.repo).toLowerCase()}`, String(r.prod_branch)]));
+  // KAIZEN202612-095 最後のブランチを設定していれば、そちらを優先する（列がまだ無いときは本番のブランチだけを読む）
+  const first = await sb.from("github_flow_repos").select("project_id, repo, prod_branch, last_branch").in("project_id", projectIds);
+  let data: any[] | null = first.data as any[] | null;
+  if (first.error) data = (await sb.from("github_flow_repos").select("project_id, repo, prod_branch").in("project_id", projectIds)).data as any[] | null;
+  return new Map(((data ?? []) as any[]).filter(r => r.last_branch || r.prod_branch)
+    .map(r => [`${r.project_id}|${String(r.repo).toLowerCase()}`, String(r.last_branch || r.prod_branch)]));
 }
 
 /** 画面に返す前に、控えてある本番のブランチの名前を view へ添える */
@@ -2489,6 +2492,7 @@ export default async function handler(req: any, res: any) {
       case "server-resume":
       case "server-stop": return await handleServer(sb, caller, resource, req, res);
       case "flow-envs":  return await handleFlowEnvs(sb, caller, req, res);
+      case "flow-last-branch": return await handleFlowLastBranch(sb, caller, req, res);
       case "flow-prod-preview": return await handleFlowProdPreview(sb, caller, req, res);
       case "flow-prod":  return await handleFlowProd(sb, caller, req, res);
       case "flow-dbs":       return await handleFlowDbs(sb, caller, req, res, "list");
@@ -6912,6 +6916,35 @@ async function handleFlowProd(sb: SupabaseClient, caller: Caller, req: any, res:
 }
 
 /** 環境の設定を変えられるのは、オーナー・管理者だけ（ENHA2-062） */
+/**
+ * POST /api/github/flow-last-branch { projectId, repo?, branch }
+ *
+ * 最後のブランチ（本番に出るブランチ）を決める（KAIZEN202612-095）。オーナー・管理者だけ。
+ * branch が空なら未設定に戻す（Vercel の設定か GitHub のデプロイの記録から分かった本番のブランチを使う）。
+ * 決められるのは、GitHub にあるブランチだけ。Vercel の設定・GitHub のブランチは変えない
+ */
+async function handleFlowLastBranch(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  assertFlowAdmin(caller);
+  const { body, ctx, f } = await flowContext(sb, caller, req, "view");
+  const branch = String(body.branch ?? "").trim().replace(/^refs\/heads\//, "") || null;
+  if (branch) {
+    const bad = branchNameError(branch);
+    if (bad) throw new HttpError(400, bad);
+    if (!await readHead(f, branch)) throw new HttpError(409, `ブランチ「${branch}」が GitHub にありません。`);
+  }
+  const { error } = await sb.from("github_flow_repos").upsert(
+    { project_id: ctx.id, repo: ctx.repo, last_branch: branch }, { onConflict: "project_id,repo" });
+  if (error) {
+    if (/last_branch/.test(error.message)) {
+      throw new HttpError(409, "最後のブランチを保存する準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。");
+    }
+    throw new Error(error.message);
+  }
+  await touchFlow(sb, ctx.id, ctx.repo);
+  await writeLog(sb, ctx, caller, "update_last_branch", 0, "ok", branch ? `最後のブランチ → ${branch}` : "最後のブランチ → 未設定");
+  return res.status(200).json({ ok: true, branch });
+}
+
 function assertFlowAdmin(caller: Caller) {
   if (caller.role !== "owner" && caller.role !== "admin") {
     throw new HttpError(403, "環境を追加・編集できるのは、オーナーと管理者だけです。");
@@ -7300,8 +7333,15 @@ async function afterFlowMerges(
     const f = repoGh(token, repo);
     const defaultBranch = await defaultBranchOf(token, repo, project.defaultBranch);
     const topo = await readTopo(sb, f, project.id, repo, defaultBranch);
-    if (topo.parents.length === 1 && !opts.closeInSimple) return [];
     const release = (await prodBranchFor(sb, f, project.id, repo, defaultBranch, { strict: true, parents: topo.heads })).branch ?? defaultBranch;
+    // KAIZEN202612-095 最後のブランチに入ったチケットは、受入待ちのままでもリリースノートに入れる（リリース日はマージした日）。
+    // 親が main だけのリポジトリ（MP Core など）は、ステータスを AI・人が進めるので、ここで日付だけを入れる
+    if (topo.parents.length === 1 && !opts.closeInSimple) {
+      for (const pr of prs.filter(p => !recs.get(Number(p.number))?.pull_down && String(p.base?.ref ?? "") === release)) {
+        await stampLastMerge(sb, project.id, Number(pr.number), release, String(pr.merged_at), await ticketsLinkedTo(sb, project.id, repo, Number(pr.number)), opts.actor);
+      }
+      return [];
+    }
     const landed = prs.filter(p => !recs.get(Number(p.number))?.pull_down && reachesProd(topo, release, String(p.base?.ref ?? "")));
     // KAIZEN202612-091 本番でない親のブランチに入ったPR（本番から下ろしただけのものは除く）
     const staged = prs.filter(p => {
@@ -7330,6 +7370,8 @@ async function afterFlowMerges(
           source_branch: row.source_branch, target_branch: row.target_branch, head_branch: row.head_branch, ticket_ids: ids,
         });
       }
+      // KAIZEN202612-095 最後のブランチに入れたPRなら、先にリリース日をマージした日にする（advanceToRelease は空のときだけ日付を入れる）
+      if (target === release) await stampLastMerge(sb, project.id, number, release, String(pr.merged_at), ids, opts.actor);
       // リリース待ち → クローズ（syncProjectReleases）は、本番に入れたPRの紐付けを見て進める
       await linkPairs(sb, project.id, repo, ids.map(ticketId => ({ pull: mapPull(pr), ticketId, reason: `${target} に入れたPR` })));
       out.push(...await advanceToRelease(sb, token, project, repo, number, target, ids, opts.actor));
@@ -7338,6 +7380,65 @@ async function afterFlowMerges(
   } catch (e) {
     console.error("[github flow] after merge", repo, (e as Error)?.message);
     return [];
+  }
+}
+
+/** PRに紐づいたチケット（ticket_github_links）。親が main だけのリポジトリで、最後のブランチに入ったチケットを知るために使う */
+async function ticketsLinkedTo(sb: SupabaseClient, projectId: string, repo: string, number: number): Promise<string[]> {
+  const hasRepo = await hasLinkRepoColumn(sb);
+  let q = sb.from("ticket_github_links").select("ticket_id")
+    .eq("project_id", projectId).eq("kind", "pull").eq("number", number);
+  if (hasRepo) q = q.or(`repo.eq."${repo}",repo.is.null`);
+  const { data, error } = await q.order("ticket_id", { ascending: true });
+  if (error) { console.error("[github flow] last merge links", error.message); return []; }
+  return Array.from(new Set(((data ?? []) as any[]).map(l => String(l.ticket_id))));
+}
+
+/**
+ * 最後のブランチ（本番に出るブランチ）に入ったチケットの、リリース日とマージした日時を記録する（KAIZEN202612-095）。
+ * ・リリースノートは、受入待ちでも last_merged_at があるチケットを出す。リリース日はマージした日（日本時間）にする
+ * ・子チケットのPRなら、その親チケットに記録する。すでに記録がある・クローズ済み・取下のものは変えない（最初にマージした日のまま）
+ * ・本番反映の確認が gate のプロジェクトでは記録しない。マージしただけでは本番に届いたか分からないため
+ *   （本番に届いたものは、今までどおりリリース待ち → クローズでリリースノートに入る）
+ * ・SQL（add_ticket_close_condition_last_branch_KAIZEN202612-095.sql）を当てる前は何もしない。失敗してもマージの結果は変えない
+ */
+async function stampLastMerge(
+  sb: SupabaseClient, projectId: string, number: number, target: string, mergedAt: string, ids: string[], actor: string,
+): Promise<void> {
+  try {
+    if (!ids.length || !mergedAt || Number.isNaN(Date.parse(mergedAt))) return;
+    if (await anyDeployGate(sb, projectId)) return;
+    const cols = "id, wbs, parent_id, status, release_date, last_merged_at";
+    const { data: rows, error } = await sb.from("sprint_tickets").select(cols).in("id", ids)
+      .order("created_at", { ascending: true }).order("id", { ascending: true });
+    if (error) return; // 列がまだ無い
+    const parentIds = Array.from(new Set(((rows ?? []) as any[]).map(r => String(r.parent_id || r.id))));
+    if (!parentIds.length) return;
+    const { data: parents, error: parentError } = await sb.from("sprint_tickets").select(cols)
+      .in("id", parentIds).is("parent_id", null).order("created_at", { ascending: true }).order("id", { ascending: true });
+    if (parentError) return;
+    const day = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(mergedAt));
+    const comments: Record<string, unknown>[] = [];
+    for (const p of (parents ?? []) as any[]) {
+      if (p.last_merged_at || ["released", "withdrawn"].includes(String(p.status))) continue;
+      const { data: updated, error: updateError } = await sb.from("sprint_tickets")
+        .update({ last_merged_at: new Date(mergedAt).toISOString(), release_date: day, is_release_date_undecided: false })
+        .eq("id", p.id).is("last_merged_at", null).select("id");
+      if (updateError) { console.error("[github flow] last merge", p.wbs, updateError.message); continue; }
+      if (!updated?.length) continue;
+      comments.push({
+        id: `CMT-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ticket_id: p.id, user_name: actor,
+        content: `<p>PR #${number} で最後のブランチ（${escHtml(target)}）に入ったため、リリースノートに入れました（リリース日 ${p.release_date && p.release_date !== day ? `${String(p.release_date).slice(5).replace("-", "/")} → ` : ""}${day.slice(5).replace("-", "/")}）</p>`,
+        ticket_status: p.status, comment_type: "status_change", images: [],
+      });
+    }
+    if (comments.length) {
+      const { error: commentError } = await sb.from("ticket_comments").insert(comments);
+      if (commentError) console.error("[github flow] last merge history", commentError.message);
+    }
+  } catch (e) {
+    console.error("[github flow] last merge", (e as Error)?.message);
   }
 }
 
@@ -7500,7 +7601,8 @@ async function unfinishedElsewhere(
     const { data: saved } = await sb.from("github_flow_repos").select("prod_branch")
       .eq("project_id", project.id).eq("repo", other).maybeSingle();
     const set = await vercelProdOf(sb, project.id, other, { strict: true });
-    const release = String(set?.branch || (saved as any)?.prod_branch || entry.defaultBranch || "main");
+    const last = await lastBranchOf(sb, project.id, other);
+    const release = String(last || set?.branch || (saved as any)?.prod_branch || entry.defaultBranch || "main");
     // 変えたばかりでまだ公開されていないときは、今公開しているブランチにも入っているかを見る
     const needs = prodPending(set) ? [release, set!.live!] : [release];
     const edges = edgesOf(rows, other);

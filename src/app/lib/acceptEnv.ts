@@ -12,6 +12,19 @@ export const FIXED_ACCEPT_ENVS = ["main", "production"];
 const DEFAULT_ENVS = ["dev", "stg"];
 
 /** 画面に出す名前。「受入待ち(dev)」。環境が空なら「受入待ち」 */
+/**
+ * 受入待ちの OK ボタンの名前（KAIZEN202612-095）。クローズの条件に書いた確認の種類に合わせる。
+ * 例：「本番でテストする」→ テストOK／「検証環境で動作確認する」→ 動作確認OK／書いていない・ほか → 受入OK
+ * 確認の種類のプロジェクトごとの設定は作らない（2026/12/26 の決定）
+ */
+export function acceptOkLabel(closeCondition: string | null | undefined): string {
+  const s = String(closeCondition ?? "");
+  if (/受入|受け入れ|UAT/i.test(s)) return "受入OK";
+  if (/テスト|試験/.test(s)) return "テストOK";
+  if (/動作確認|確認/.test(s)) return "動作確認OK";
+  return "受入OK";
+}
+
 export function acceptStatusLabel(env: string | null | undefined): string {
   return env ? `受入待ち(${env})` : "受入待ち";
 }

@@ -123,6 +123,10 @@ export interface SprintTicket {
   implementedBranch?: string | null;
   // 受入待ち（verifying）のときの、反映された環境の名前（KAIZEN202612-094）。空は環境が分からない受入待ち。受入待ちから変わると DB のトリガーが消す
   acceptEnv?: string | null;
+  // KAIZEN202612-095 クローズの条件（何をしたらクローズか）。受入待ちの OK ボタンの名前を決める。親チケットだけ
+  closeCondition?: string | null;
+  // KAIZEN202612-095 最後のブランチ（本番に出るブランチ）にマージした日時。受入待ちでもリリースノートに出す目印
+  lastMergedAt?: string | null;
   // PR未紐付けアラートを出さない（PR不要と人が確定したチケット）。
   // アラート自体は「リリース待ち以降 かつ 関連PR0件」から導出するので、この値は抑止だけを担う
   prLinkWaived?: boolean;

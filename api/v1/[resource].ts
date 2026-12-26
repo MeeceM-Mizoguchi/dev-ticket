@@ -485,6 +485,7 @@ interface TicketInput {
   parentWbs?: unknown;
   parentId?: unknown;
   prLinkWaived?: unknown;
+  closeCondition?: unknown;
   actualHours?: unknown;
   startedAt?: unknown;
   completedAt?: unknown;
@@ -522,6 +523,10 @@ interface NormalizedTicket {
    * 指定なしのものは、リクエスト直下の prLinkWaived（それも無ければ false）で登録する。
    */
   prLinkWaived: boolean | null;
+  /**
+   * クローズの条件（KAIZEN202612-095。何をしたらクローズか）。null は指定なし（列ごと insert に含めない）。親チケットだけ
+   */
+  closeCondition: string | null;
   /**
    * 完了済みの作業を後から登録するときの実績（BRU22-005）。null は指定なし。
    * 指定なしの項目は insert に列ごと含めない（本番DBに無い列を全件に足して登録が全滅した BRU21-002 の再発防止）。
@@ -649,6 +654,14 @@ function normalizeTicket(input: TicketInput, ctx: NormalizeCtx, isChild: boolean
     warn(`prLinkWaived「${String(input.prLinkWaived)}」は true / false ではないため無視しました`);
   }
 
+  // クローズの条件（KAIZEN202612-095）。親チケットだけ。文字でなければ無視する
+  let closeCondition: string | null = null;
+  if (input.closeCondition !== undefined && input.closeCondition !== null && input.closeCondition !== "") {
+    if (isChild) warn("closeCondition は親チケットだけのため無視しました");
+    else if (typeof input.closeCondition !== "string") warn(`closeCondition「${String(input.closeCondition)}」は文字ではないため無視しました`);
+    else if (input.closeCondition.trim()) closeCondition = input.closeCondition.trim().slice(0, MAX_CLOSE_CONDITION_LENGTH);
+  }
+
   // ── 実績（BRU22-005）。読めない・負・順番が逆の値は、その項目だけ無視して warnings に出す（登録は止めない）
   const given = (v: unknown) => v !== undefined && v !== null && v !== "";
 
@@ -720,7 +733,7 @@ function normalizeTicket(input: TicketInput, ctx: NormalizeCtx, isChild: boolean
 
   return {
     title, status, priority, categoryId, assignee, startDate, dueDate,
-    estimatedHours, descriptionHtml, children, parentWbs, parentId, prLinkWaived,
+    estimatedHours, descriptionHtml, children, parentWbs, parentId, prLinkWaived, closeCondition,
     actualHours, startedAt, completedAt, pullRequests,
   };
 }
@@ -1180,6 +1193,14 @@ async function handleTicketDetail(sb: SupabaseClient, key: ApiKeyRow, query: any
     for (const r of (rnrRows ?? []) as any[]) if (r.release_not_required === true) releaseNotRequiredIds.add(r.id as string);
   }
   const implementedBranches = await implementedBranchesOf(sb, [...all, ...linkedRows]);
+  // クローズの条件（KAIZEN202612-095）。後から足した列なので別に引く。列が無い環境では null として返す
+  const closeConditions = new Map<string, string>();
+  {
+    const { data: ccRows, error: ccError } = await sb.from("sprint_tickets").select("id, close_condition")
+      .in("id", [...all, ...linkedRows].map(t => t.id as string));
+    if (ccError) console.warn("[api/v1] close_condition:", ccError.message);
+    for (const r of (ccRows ?? []) as any[]) if (r.close_condition) closeConditions.set(r.id as string, String(r.close_condition));
+  }
 
   const toView = (t: any) => {
     const isChild = !!t.parent_id;
@@ -1232,6 +1253,8 @@ async function handleTicketDetail(sb: SupabaseClient, key: ApiKeyRow, query: any
       prLinkWaived: t.pr_link_waived === true,
       // リリース不要（作業のみ）。true のチケットはクローズ済みで、リリースノートに出ない（KAIZEN2611-006）
       releaseNotRequired: releaseNotRequiredIds.has(t.id),
+      // クローズの条件（何をしたらクローズか。KAIZEN202612-095）。null は未記入。親チケットだけ
+      closeCondition: closeConditions.get(t.id) ?? null,
       // 本文の下の画像欄の画像だけ（images は本文に貼られた画像も含む）。外す・並べ替えるときに使う
       attachedImages: Array.isArray(t.images) ? t.images.filter((u: unknown) => typeof u === "string" && !!u) : [],
       reviewer: t.reviewer_name || null,
@@ -2133,7 +2156,10 @@ const UPDATE_KEYS = new Set([
   "wbs", "id", "updatedAt", "title", "labels", "priority", "prLinkWaived", "category", "assignee",
   "startDate", "dueDate", "description", "descriptionHtml", "attachedImages", "actualHours", "actualHoursBreakdown",
   "releaseDate", "releaseDateUndecided", "operationVerified", "status", "reviewer", "releaseNotRequired",
+  "closeCondition",
 ]);
+/** クローズの条件の文字数の上限（KAIZEN202612-095） */
+const MAX_CLOSE_CONDITION_LENGTH = 2000;
 /** 本文のHTMLの上限。古い本文には画像が data: のまま埋め込まれているものがあり、Markdown より大きくなる */
 const MAX_DESCRIPTION_HTML_LENGTH = 2_000_000;
 const MAX_LABELS = 3;
@@ -2299,6 +2325,26 @@ export async function handleUpdateTicket(sb: SupabaseClient, key: ApiKeyRow, bod
   }
 
   // ── PR不要 ──
+  // ── クローズの条件（KAIZEN202612-095）。親チケットだけ。空文字・null で消す。後から足した列なので、送られたときだけ読み書きする
+  if (has("closeCondition")) {
+    if (isChild) {
+      warnings.push("closeCondition は親チケットだけのため無視しました");
+    } else if (b.closeCondition !== null && typeof b.closeCondition !== "string") {
+      warnings.push(`closeCondition「${String(b.closeCondition)}」は文字ではないため変えていません`);
+    } else {
+      const { data: cc, error: ccError } = await sb.from("sprint_tickets").select("close_condition").eq("id", row.id).maybeSingle();
+      if (ccError) {
+        return res.status(500).json({ error: `クローズの条件を読めませんでした（supabase/add_ticket_close_condition_last_branch_KAIZEN202612-095.sql が未適用の可能性があります）: ${ccError.message}` });
+      }
+      const cur = String((cc as any)?.close_condition ?? "");
+      const next = typeof b.closeCondition === "string" ? b.closeCondition.trim().slice(0, MAX_CLOSE_CONDITION_LENGTH) : "";
+      if (next !== cur) {
+        patch.close_condition = next || null;
+        changes.push(`クローズの条件 ${cur ? `「${cur}」` : "なし"} → ${next ? `「${next}」` : "なし"}`);
+      }
+    }
+  }
+
   if (has("prLinkWaived")) {
     if (typeof b.prLinkWaived !== "boolean") warnings.push(`prLinkWaived「${String(b.prLinkWaived)}」は true / false ではないため変えていません`);
     else if (b.prLinkWaived !== (row.pr_link_waived === true)) {
@@ -3154,6 +3200,8 @@ async function handleCreateTickets(sb: SupabaseClient, key: ApiKeyRow, body: any
     images: [], parent_id: parentId,
     // 列は not null default false。指定なしは既定値と同じ false を書く（行ごとに列をそろえるため省略しない）
     pr_link_waived: t.prLinkWaived ?? defaultPrLinkWaived,
+    // クローズの条件（KAIZEN202612-095）も、指定があるときだけ列を含める（SQL を当てる前でも、指定が無ければ登録できる）
+    ...(t.closeCondition ? { close_condition: t.closeCondition } : {}),
     // 実績（BRU22-005）は指定があるときだけ列を含める。どの行にも指定が無ければ、送る列は改修前と同じになる。
     // 行ごとに列が違うときは、supabase-js が全行の列の和で送り、指定の無い行は null（＝未設定。既定値と同じ）になる
     ...(t.actualHours !== null ? { actual_work_hours: t.actualHours } : {}),

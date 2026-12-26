@@ -9,7 +9,7 @@ import { Sparkles, KeyRound } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { copyText } from "@/lib/clipboard";
 import { buildCommentAnchor, buildCommentLink, parseCommentAnchor } from "@/app/lib/commentLink";
-import { TICKET_STATUSES, getTicketStatusMeta, getStatusMeta, ticketStatusLabel, labelCls, validateParentStatusChange, htmlToMarkdown, computeSprintStatus, getSprintStatusMeta, calcTicketActualHours, calcWorkingHours, formatPersonDays, isBlankRichText } from "@/app/lib/helpers";
+import { TICKET_STATUSES, getTicketStatusMeta, getStatusMeta, ticketStatusLabel, labelCls, inputCls, validateParentStatusChange, htmlToMarkdown, computeSprintStatus, getSprintStatusMeta, calcTicketActualHours, calcWorkingHours, formatPersonDays, isBlankRichText } from "@/app/lib/helpers";
 import { calcHoldHours, HOLD_START_MARKER, HOLD_END_MARKER } from "@/app/lib/holdHours";
 import { fetchAssignmentSegments, previewCurrentShare, applyHandoverDetails, saveAssigneeHours } from "@/app/lib/handover";
 import { HandoverDialog, type HandoverResult } from "@/app/components/tickets/HandoverDialog";
@@ -17,7 +17,7 @@ import type { AssigneeHoursState } from "@/app/components/tickets/AssigneeHoursF
 import { syncSprintStatusInDb } from "@/app/lib/syncSprintStatus";
 import { syncProjectStatusBySprintId } from "@/app/lib/syncProjectStatus";
 import { CustomSelect, type SelectOption } from "@/app/components/shared/CustomSelect";
-import { acceptStatusLabel, loadAcceptEnvChoices } from "@/app/lib/acceptEnv";
+import { acceptOkLabel, acceptStatusLabel, loadAcceptEnvChoices } from "@/app/lib/acceptEnv";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useAlert } from "@/app/contexts/AlertContext";
 import { usePlan } from "@/app/contexts/PlanContext";
@@ -58,7 +58,7 @@ import { TicketPrSection, type TicketPrState } from "@/app/components/github/Tic
 import { TicketBranchSection } from "@/app/components/branches/TicketBranchSection";
 import { PrLinkLeaveDialog } from "@/app/components/github/PrLinkLeaveDialog";
 import { recordMilestoneFromTicketStatus, fetchMilestones } from "@/app/hooks/useProject";
-import { closeAsReleased, isWaivedReleaseDue, waivedReleaseHistoryHtml, type WaivedReleaseTarget } from "@/app/lib/releaseAutoClose";
+import { closeAsReleased, isWaivedReleaseDue, todayJst, waivedReleaseHistoryHtml, type WaivedReleaseTarget } from "@/app/lib/releaseAutoClose";
 import { fireSlackNotify, slackTicketLink } from "@/app/utils/slackNotify";
 import { escStack } from "@/app/lib/escStack";
 import { submitOnEnter } from "@/app/lib/submitKey";
@@ -414,6 +414,17 @@ export function TicketDetailPanel({
   const [acceptEnv, setAcceptEnv] = useState<string | null>(ticket?.acceptEnv ?? null);
   useEffect(() => { setAcceptEnv(ticket?.acceptEnv ?? null); }, [ticket?.id, ticket?.acceptEnv]);
   const [acceptEnvChoices, setAcceptEnvChoices] = useState<string[]>([]);
+  // KAIZEN202612-095 クローズの条件（何をしたらクローズか）と、受入待ちの OK ボタン
+  const [closeCondition, setCloseCondition] = useState(ticket?.closeCondition ?? "");
+  const savedCloseConditionRef = useRef(ticket?.closeCondition ?? "");
+  const closeConditionDraftRef = useRef(ticket?.closeCondition ?? "");
+  useEffect(() => {
+    setCloseCondition(ticket?.closeCondition ?? "");
+    savedCloseConditionRef.current = ticket?.closeCondition ?? "";
+    closeConditionDraftRef.current = ticket?.closeCondition ?? "";
+  }, [ticket?.id, ticket?.closeCondition]);
+  const acceptOkBusyRef = useRef(false); // BUG-05
+  const [acceptOkBusy, setAcceptOkBusy] = useState(false);
   useEffect(() => {
     let alive = true;
     void loadAcceptEnvChoices(projectId).then(c => { if (alive) setAcceptEnvChoices(c); });
@@ -793,6 +804,12 @@ export function TicketDetailPanel({
         setAiImplementingSince(t.aiImplementingSince ?? null);
         setPrLinkWaived(t.prLinkWaived ?? false);
         setReleaseNotRequired(t.releaseNotRequired ?? false);
+        // KAIZEN202612-095 入力の途中（保存前）なら上書きしない
+        if (closeConditionDraftRef.current === savedCloseConditionRef.current) {
+          setCloseCondition(t.closeCondition ?? "");
+          closeConditionDraftRef.current = t.closeCondition ?? "";
+        }
+        savedCloseConditionRef.current = t.closeCondition ?? "";
         setPrefixes(t.prefixes ?? []);
       });
   }, []);
@@ -1567,6 +1584,58 @@ export function TicketDetailPanel({
       syncSprint();
     } finally {
       acceptBusyRef.current = false;
+    }
+  };
+
+  /**
+   * クローズの条件を保存する（KAIZEN202612-095）。欄から離れたときに、変わっていれば書く
+   */
+  const saveCloseCondition = async (raw: string) => {
+    if (!ticket || ticket.parentId || !isSupabaseEnabled || !canEdit) return;
+    const next = raw.trim();
+    if (next === savedCloseConditionRef.current.trim()) return;
+    const { error } = await supabase!.from("sprint_tickets").update({ close_condition: next || null }).eq("id", ticket.id);
+    if (error) { showAlert(`クローズの条件を保存できませんでした（${error.message}）`, "保存できません"); return; }
+    savedCloseConditionRef.current = next;
+    closeConditionDraftRef.current = next;
+    setCloseCondition(next);
+    onUpdated?.();
+    emitMine();
+  };
+
+  /**
+   * 受入待ちの OK ボタン（KAIZEN202612-095）。押したらクローズにする。
+   * リリース日は、最後のブランチにマージしたときに入った日のまま変えない。空のときだけ今日（日本時間）を入れる（今までのクローズと同じ）。
+   * 二重に押しても、ref と「受入待ちのときだけ更新する」条件で、クローズは1回だけになる
+   */
+  const handleAcceptOk = async () => {
+    if (!ticket || ticket.parentId || !isSupabaseEnabled) return;
+    if (acceptOkBusyRef.current) return;
+    const validErr = validateParentStatusChange("released", childTickets);
+    if (validErr) { showAlert(validErr, "変更できません"); return; }
+    acceptOkBusyRef.current = true;
+    setAcceptOkBusy(true);
+    try {
+      const label = acceptOkLabel(closeCondition);
+      const today = todayJst();
+      const keepDate = !!releaseDate && !isReleaseDateUndecided;
+      const r = await closeAsReleased(ticket.id, {
+        expectStatus: "verifying",
+        extra: keepDate ? {} : { release_date: today, is_release_date_undecided: false },
+      });
+      if (!r.ok) {
+        showAlert(r.error ?? "ステータスが受入待ちではなくなっていたため、クローズにしませんでした。画面を読み直してください", "変更できません");
+        return;
+      }
+      setStatus("released");
+      setProgress(100);
+      if (!keepDate) { setReleaseDate(today); setIsReleaseDateUndecided(false); }
+      await addComment(`<p>${label}：ステータスを「${acceptStatusLabel(acceptEnv)}」から「クローズ」に変更しました${keepDate ? "" : `、リリース日を ${today.slice(5).replace("-", "/")} にしました`}</p>`, "status_change", [], "released");
+      onUpdated?.();
+      syncSprint();
+    } finally {
+      acceptOkBusyRef.current = false;
+      setAcceptOkBusy(false);
     }
   };
 
@@ -3597,8 +3666,20 @@ export function TicketDetailPanel({
               {actionBtn.label} →
             </button>
           )}
-          {/* 動作確認待ち（KAIZEN202612-093）も、確認が済んだら UAT完了と同じくここからクローズへ進める */}
-          {!ticket.parentId && (status === "uat" || status === "verifying") && isAssignee && !showReReviewForm && (
+          {/* KAIZEN202612-095 受入待ちは、クローズの条件の確認が済んだら OK ボタンでクローズにする。
+              名前はクローズの条件に書いた確認の種類に合わせる（受入OK・テストOK など）。リリース日はマージした日のまま */}
+          {!ticket.parentId && status === "verifying" && (isAssignee || canEdit) && (
+            <div data-accept-ok="" style={{ marginTop: 10 }}>
+              <button onClick={() => { void handleAcceptOk(); }} disabled={acceptOkBusy}
+                style={{ width: "100%", padding: "8px 0", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "1.5px solid rgba(5,150,105,0.33)", cursor: acceptOkBusy ? "wait" : "pointer", background: acceptOkBusy ? "#F4F5F6" : "#ECFDF5", color: acceptOkBusy ? "#B0A9A4" : "#059669" }}>
+                {acceptOkBusy ? <InlineLoading label="クローズにしています" size={12} /> : `${acceptOkLabel(closeCondition)}（クローズにする） →`}
+              </button>
+              <p style={{ fontSize: 11, color: "#6B7280", marginTop: 6, lineHeight: 1.6, whiteSpace: "pre-wrap" as const }}>
+                {closeCondition.trim() ? `クローズの条件：${closeCondition.trim()}` : "クローズの条件は書かれていません（下の「クローズの条件」の欄に書けます）"}
+              </p>
+            </div>
+          )}
+          {!ticket.parentId && status === "uat" && isAssignee && !showReReviewForm && (
             <div style={{ marginTop: 10 }}>
               {/* 日付入力 + ボタン 横並び */}
               <div style={{ display: "flex", alignItems: "stretch", gap: 8 }}>
@@ -3760,6 +3841,23 @@ export function TicketDetailPanel({
                   />
                 </div>
               </div>
+
+              {/* クローズの条件（KAIZEN202612-095）。親チケットだけ。受入待ちの OK ボタンの名前は、ここに書いた確認の種類で決まる */}
+              {!ticket.parentId && (
+                <div data-close-condition="" style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.07)", borderRadius: 10, padding: "10px 12px" }}>
+                  <p style={{ fontSize: 9, color: "#B0A9A4", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.07em", marginBottom: 6 }}>クローズの条件</p>
+                  <textarea
+                    value={closeCondition}
+                    disabled={!canEdit || !isSupabaseEnabled}
+                    rows={2}
+                    placeholder={canEdit ? "何をしたらクローズか（例：検証環境で動作確認する／本番でテストする）" : "なし"}
+                    onChange={e => { setCloseCondition(e.target.value); closeConditionDraftRef.current = e.target.value; }}
+                    onBlur={e => { void saveCloseCondition(e.target.value); }}
+                    className={inputCls}
+                    style={{ width: "100%", resize: "vertical" as const, fontSize: 12, lineHeight: 1.6, minHeight: 44 }}
+                  />
+                </div>
+              )}
 
               {/* 分類 */}
               <div style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.07)", borderRadius: 10, padding: "10px 12px", opacity: canEdit ? 1 : 0.65, pointerEvents: canEdit ? "auto" : "none" }}>

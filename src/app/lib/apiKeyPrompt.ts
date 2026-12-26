@@ -197,6 +197,7 @@ const TICKET_UPDATE_FIELDS_SPEC = `### 修正で送れる項目（送った項�
 | attachedImages | 本文の下の画像のURLの配列 | \`ticket.attachedImages\` から外す・並べ替えるだけ。新しいURLは追加されない |
 | prLinkWaived | true / false | PR不要。リリース待ちでリリース日が今日（日本時間）以前なら、付けるとクローズになる |
 | releaseNotRequired | true / false | 親チケットだけ。リリース不要（作業のみ）。\`true\` でその場でクローズになり、リリースノートに出ない（\`false\` にしてもクローズのまま） |
+| closeCondition | クローズの条件の文字（2000文字まで）。消すときは \`null\` か空文字 | 親チケットだけ。何をしたらクローズか（例：検証環境で動作確認する）。受入待ちの OK ボタンの名前（受入OK・テストOK など）が決まる。今の値は \`ticket.closeCondition\` |
 | actualHours | 実績工数（時間・小数第1位まで） | 子チケットは \`null\` で自動計測に戻る |
 | actualHoursBreakdown | 親チケットの工程ごとの実績（5つの数値の配列：着手→レビュー依頼／レビュー依頼→承認／承認→STG／STG→UAT／UAT→リリース） | 送ると合計が実績工数になる |
 | releaseDate / releaseDateUndecided | \`YYYY/MM/DD\` ／ true | リリース待ちのとき、または status をクローズにするときだけ。クローズにしてリリース日が空なら、その日（日本時間）が入る |
@@ -302,6 +303,7 @@ ${buildKeySection(ctx.plainKey)}
 | dueDate | | \`YYYY/MM/DD\` | 空欄 |
 | estimatedHours | | 時間数（整数） | 0 |${ACTUAL_TABLE_ROWS}
 | description | | 本文（Markdown 文字列） | 空欄 |
+| closeCondition | | 親チケットだけ。クローズの条件（何をしたらクローズか。例：検証環境で動作確認する／本番でテストする）。受入待ちの OK ボタンの名前（受入OK・テストOK など）がこれで決まる。受入条件に確認（受入テスト・動作確認）があれば、その確認を書く | 空欄 |
 | children | | 子チケットの配列（同じ形・1階層まで） | なし |
 | parentWbs | | **既に登録されているチケット**のWBS（例: \`T-012\`）。指定するとその子として登録される | 新しい親チケットとして登録 |${PULL_REQUESTS_TABLE_ROW}${prLinkWaivedTableRow(ctx)}
 
