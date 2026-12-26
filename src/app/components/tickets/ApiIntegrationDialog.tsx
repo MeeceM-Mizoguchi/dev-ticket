@@ -42,6 +42,7 @@ import {
   type SampleLang, type SampleKind, type BacklogSampleKind,
 } from "@/app/lib/apiSamples";
 import { AiImplementPanel } from "@/app/components/tickets/AiImplementDialog";
+import { RunbookRunsSection } from "@/app/components/tickets/RunbookRunsSection";
 import { AiFixPanel, useFixBranches } from "@/app/components/tickets/AiFixPanel";
 import { MD_STATUS_LABELS, MD_PRIORITY_LABELS } from "@/app/lib/mdTickets/parse";
 import { BtnSpinner, InlineLoading } from "@/app/components/shared/PageLoader";
@@ -1321,7 +1322,7 @@ export function ApiIntegrationDialog({
     );
 
     // 左に発行の入力欄、右にキーの一覧と取り扱いの注意（KAIZEN202612-079。発行の欄をはじめから開くので、注意は右の列に置く）
-    return <SplitColumns gap={14} left={issueSection} right={<>{listSection}{handlingSection}</>} />;
+    return <SplitColumns gap={14} left={issueSection} right={<>{listSection}<RunbookRunsSection projectId={projectId} />{handlingSection}</>} />;
   };
 
   // ── 描画 ──────────────────────────────────────────────────────

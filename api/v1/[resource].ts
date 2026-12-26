@@ -65,6 +65,7 @@ import { slackMentionsByName } from "../_lib/slackMention.js";
 import { PAUSED_LABEL, pauseTicket, postTicketComment, type CommentRecipient } from "../_lib/ticketComment.js";
 import { createDocImportHandler } from "../_lib/docImport.js";
 import { acceptEnvChoices, acceptStatusLabel, matchAcceptEnv, parseAcceptStatus } from "../_lib/acceptEnv.js";
+import { fillRunKey, renderRunbookEntry, renderRunbookStep, toRunbookRun } from "../_lib/runbook.js";
 // 検証用に、これまでどおりここからも export する
 export { htmlToText };
 
@@ -3564,8 +3565,40 @@ const wbsHandlers = createWbsHandlers({ appOrigin: appPublicOrigin });
 // KAIZEN202612-090-1 議事録・Wiki・クライアントのメモ・ナレッジノートへの MD の取り込み
 const handleDocImport = createDocImportHandler({ appOrigin: appPublicOrigin });
 
+// ── GET /api/v1/runbook（KAIZEN202612-098-1） ────────────────────
+// 手順書の入口（?run=<実行ID>）と、段階ごとの手順（&step=<段階>）を Markdown の原文で返す。
+// 権限（scope）は問わない（「登録のみ」のキーで動く手順書もあるため）。実行の記録はキーと同じプロジェクトのものだけ返す。
+// 取りに行った記録を runbook_fetches に残す。
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function handleRunbook(sb: SupabaseClient, key: ApiKeyRow, req: any, res: any) {
+  const runId = String(req.query?.run ?? "").trim();
+  const step = req.query?.step === undefined ? null : String(req.query.step).trim();
+  if (!UUID_RE.test(runId)) return res.status(400).json({ error: "run（実行ID）を指定してください" });
+  const { data, error } = await sb.from("runbook_runs").select("*").eq("id", runId).eq("project_id", key.project_id).maybeSingle();
+  if (error && !/runbook_runs/.test(error.message ?? "")) return res.status(500).json({ error: error.message });
+  // 別のプロジェクトの実行IDは、存在するかどうかも分からないように 404 にする
+  if (!data) return res.status(404).json({ error: "手順書が見つかりません。画面からコピーし直してください" });
+  const run = toRunbookRun(data);
+  if (run.revoked_at) return res.status(410).json({ error: "この手順書は取り消されています。画面からコピーし直してください" });
+  if (new Date(run.expires_at).getTime() < Date.now()) {
+    return res.status(410).json({ error: "この手順書は有効期限が切れています（発行から7日）。画面からコピーし直してください" });
+  }
+  const proto = String(req.headers?.["x-forwarded-proto"] ?? "https").split(",")[0].trim() || "https";
+  const host = String(req.headers?.["x-forwarded-host"] ?? req.headers?.host ?? "").split(",")[0].trim();
+  const baseUrl = host ? `${proto}://${host}` : "";
+  const md = step ? renderRunbookStep(run, baseUrl, step) : renderRunbookEntry(run, baseUrl);
+  if (md === null) return res.status(404).json({ error: `段階「${step}」はありません。入口（step を付けない URL）を取り直して、段階の一覧を確かめてください` });
+  // 取りに行った記録。残せなくても手順は返す
+  await sb.from("runbook_fetches").insert({ run_id: run.id, step });
+  const header: string = req.headers?.authorization || req.headers?.Authorization || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+  return res.status(200).send(fillRunKey(md, token));
+}
+
 const KNOWN_RESOURCES = [
-  "tickets", "context", "ticket", "ticket-status", "ticket-update", "ticket-pull", "ticket-comment", "backlog",
+  "tickets", "context", "runbook", "ticket", "ticket-status", "ticket-update", "ticket-pull", "ticket-comment", "backlog",
   "wbs-sheets", "wbs", "wbs-update", "wbs-proposal", "doc-import",
   ...Object.keys(RESEARCH_HANDLERS), ...Object.keys(DOC_HANDLERS),
 ];
@@ -3595,6 +3628,15 @@ export default async function handler(req: any, res: any) {
   if (resource === "context") {
     if (req.method !== "GET") return res.status(405).json({ error: "GET を使ってください" });
     return handleContext(sb, auth.key, res);
+  }
+
+  if (resource === "runbook") {
+    if (req.method !== "GET") return res.status(405).json({ error: "GET を使ってください" });
+    try {
+      return await handleRunbook(sb, auth.key, req, res);
+    } catch (e: any) {
+      return res.status(500).json({ error: `処理中にエラーが発生しました: ${e?.message ?? String(e)}` });
+    }
   }
 
   const scope = auth.key.scope;

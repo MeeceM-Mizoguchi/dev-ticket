@@ -94,7 +94,7 @@ function mapRow(row: Record<string, unknown>): ApiKeyRow {
  * Vite の開発サーバーは api/ を実行しないため、`npm run dev` ではHTMLが返る。
  * JSONとして読めなかった場合はその旨を伝えるメッセージにする。
  */
-async function postApi<T>(action: "create" | "reveal" | "research-key" | "research-key-create", body: unknown): Promise<
+export async function postApi<T>(action: "create" | "reveal" | "research-key" | "research-key-create" | "runbook-create" | "runbook-revoke", body: unknown): Promise<
   { ok: true; data: T } | { ok: false; error: string; code?: string }
 > {
   const { data: { session } } = await supabase!.auth.getSession();
