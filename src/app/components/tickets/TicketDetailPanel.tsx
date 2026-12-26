@@ -17,6 +17,7 @@ import type { AssigneeHoursState } from "@/app/components/tickets/AssigneeHoursF
 import { syncSprintStatusInDb } from "@/app/lib/syncSprintStatus";
 import { syncProjectStatusBySprintId } from "@/app/lib/syncProjectStatus";
 import { CustomSelect, type SelectOption } from "@/app/components/shared/CustomSelect";
+import { acceptStatusLabel, loadAcceptEnvChoices } from "@/app/lib/acceptEnv";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useAlert } from "@/app/contexts/AlertContext";
 import { usePlan } from "@/app/contexts/PlanContext";
@@ -409,6 +410,16 @@ export function TicketDetailPanel({
   const [isMoveLoading, setIsMoveLoading] = useState(false);
 
   const [status, setStatus] = useState<TicketStatus>(ticket?.status ?? "todo");
+  // KAIZEN202612-094 受入待ちの環境の名前（「受入待ち(dev)」の dev）と、このプロジェクトで選べる環境
+  const [acceptEnv, setAcceptEnv] = useState<string | null>(ticket?.acceptEnv ?? null);
+  useEffect(() => { setAcceptEnv(ticket?.acceptEnv ?? null); }, [ticket?.id, ticket?.acceptEnv]);
+  const [acceptEnvChoices, setAcceptEnvChoices] = useState<string[]>([]);
+  useEffect(() => {
+    let alive = true;
+    void loadAcceptEnvChoices(projectId).then(c => { if (alive) setAcceptEnvChoices(c); });
+    return () => { alive = false; };
+  }, [projectId]);
+  const acceptBusyRef = useRef(false);
   const [priority, setPriority] = useState<Priority>(ticket?.priority ?? "medium");
   const [assignee, setAssignee] = useState<string>(ticket?.assignee ?? "");
   const [assigneeOpen, setAssigneeOpen] = useState(false);
@@ -1524,6 +1535,39 @@ export function TicketDetailPanel({
     await addComment(`<p>${btn.label}：ステータスを「${newLabel}」に変更しました</p>`, "status_change", [], newStatus as TicketStatus);
     onUpdated?.();
     syncSprint();
+  };
+
+  /**
+   * 受入待ち(環境名)にする（KAIZEN202612-094）。受入待ちのときは、環境だけを変える。
+   * マイルストーンは動かさない（受入待ちは確認が済んだことにはしない。useProject の STATUS_TO_MILESTONE に入れていない）
+   */
+  const handleSetAccept = async (env: string) => {
+    if (!ticket || ticket.parentId || !isSupabaseEnabled) return;
+    if (acceptBusyRef.current) return;
+    if (status === "verifying" && env === (acceptEnv ?? "")) return;
+    const validErr = status === "verifying" ? null : validateParentStatusChange("verifying", childTickets);
+    if (validErr) { showAlert(validErr, "変更できません"); return; }
+    acceptBusyRef.current = true;
+    try {
+      const fromLabel = status === "verifying" ? acceptStatusLabel(acceptEnv) : (TICKET_STATUSES.find(s => s.value === status)?.label ?? status);
+      const toLabel = acceptStatusLabel(env);
+      if (status !== "verifying") {
+        const p = STATUS_PROGRESS["verifying"];
+        const { error } = await supabase!.from("sprint_tickets").update({ status: "verifying", progress: p }).eq("id", ticket.id);
+        if (error) { showAlert(error.message, "変更できません"); return; }
+        setStatus("verifying");
+        setProgress(p);
+      }
+      // 環境の名前はステータスとは別に書く（ステータスを変えると DB のトリガーが消すため、変えたあとに書く）
+      const { error: envError } = await supabase!.from("sprint_tickets").update({ accept_env: env }).eq("id", ticket.id).eq("status", "verifying");
+      if (envError) showAlert(`受入待ちの環境を記録できませんでした（${envError.message}）`, "記録できません");
+      else setAcceptEnv(env);
+      await addComment(`<p>ステータスを「${fromLabel}」から「${envError ? acceptStatusLabel(null) : toLabel}」に変更しました</p>`, "status_change", [], "verifying");
+      onUpdated?.();
+      syncSprint();
+    } finally {
+      acceptBusyRef.current = false;
+    }
   };
 
   // 🌟 追加(BRU9-042): 子チケットではマイルストーン記録を呼ばない。
@@ -3616,8 +3660,19 @@ export function TicketDetailPanel({
                   <p style={{ fontSize: 9, color: "#B0A9A4", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.07em", marginBottom: 6 }}>ステータス</p>
                   <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
                     <div style={{ width: 7, height: 7, borderRadius: "50%", background: smeta?.color }} />
-                    <span style={{ fontSize: 12, fontWeight: 600, color: smeta?.color }}>{smeta ? (status === "implemented" ? ticketStatusLabel(status, ticket.implementedBranch) : smeta.label) : null}</span>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: smeta?.color }}>{smeta ? (status === "implemented" || status === "verifying" ? ticketStatusLabel(status, ticket.implementedBranch, acceptEnv) : smeta.label) : null}</span>
                   </div>
+                  {/* KAIZEN202612-094 受入待ち(環境名)にする・環境を選び直す。親チケットだけ。
+                      選べる環境は、ブランチ管理の環境と main・production（受入待ちのための設定画面は作らない） */}
+                  {!ticket.parentId && canEdit && isSupabaseEnabled && acceptEnvChoices.length > 0
+                    && !["todo", "on-hold", "withdrawn"].includes(status) && (
+                    <div data-accept-env-select="" style={{ marginTop: 8 }}>
+                      <p style={{ fontSize: 10, color: "#9E9690", marginBottom: 4 }}>{status === "verifying" ? "受入待ちの環境" : "受入待ちにする"}</p>
+                      <CustomSelect value={status === "verifying" ? (acceptEnv ?? "") : ""} placeholder="環境を選ぶ"
+                        options={acceptEnvChoices.map(e => ({ value: e, label: acceptStatusLabel(e) }))}
+                        onChange={v => { void handleSetAccept(v); }} />
+                    </div>
+                  )}
                   {status === "released" && (
                     <span style={{ fontSize: 10, fontWeight: 700, color: "#059669", marginTop: 5, display: "inline-block", background: "#DCFCE7", borderRadius: 4, padding: "1px 6px" }}>リリース済み{releaseDate ? ` ${releaseDate.replace(/-/g, "/")}` : ""}</span>
                   )}

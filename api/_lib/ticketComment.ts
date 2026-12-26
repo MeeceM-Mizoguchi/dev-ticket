@@ -146,7 +146,7 @@ export const PAUSED_LABEL = "実装中断（コメントあり）";
 const PAUSE_FROM = ["todo", "in-progress", "implemented"];
 
 const STATUS_NAME: Record<string, string> = {
-  "in-review": "レビュー中", "review-done": "レビュー完了", "stg-test": "STG完了", uat: "UAT完了", verifying: "動作確認待ち",
+  "in-review": "レビュー中", "review-done": "レビュー完了", "stg-test": "STG完了", uat: "UAT完了", verifying: "受入待ち",
   "waiting-release": "リリース待ち", released: "クローズ", closed: "対応完了", done: "対応完了",
   "on-hold": "保留中", withdrawn: "取下",
 };

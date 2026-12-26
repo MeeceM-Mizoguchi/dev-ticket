@@ -55,7 +55,7 @@ const STATUS_LABELS: Record<string, { label: string; bg: string; color: string }
   'implemented': { label: '実装完了', bg: '#ECFEFF', color: '#0891B2' },
   'paused': { label: '実装中断（コメントあり）', bg: '#FDF2F8', color: '#BE185D' },
   'uat': { label: 'UAT', bg: '#FFF7ED', color: '#EA580C' },
-  'verifying': { label: '動作確認待ち', bg: '#FFFBEB', color: '#B45309' },
+  'verifying': { label: '受入待ち', bg: '#FFFBEB', color: '#B45309' },
   'done': { label: '完了', bg: '#ECFDF5', color: '#059669' },
   'closed': { label: 'クローズ', bg: '#F1F5F9', color: '#64748B' },
   'waiting-release': { label: 'リリース待ち', color: "#7C3AED", bg: "#F5F3FF" },
@@ -334,8 +334,8 @@ export function Dashboard() {
     { key: 'レビュー完了', statuses: ['review-done'] },
     { key: 'STG完了', statuses: ['stg-test'] },
     { key: 'UAT完了', statuses: ['uat'] },
-    // KAIZEN202612-093 マージ済みで、受入条件の確認だけが残っている
-    { key: '動作確認待ち', statuses: ['verifying'] },
+    // KAIZEN202612-093 マージ済みで、受入条件の確認だけが残っている（KAIZEN202612-094 で「受入待ち」に呼び直した）
+    { key: '受入待ち', statuses: ['verifying'] },
     { key: 'クローズ', statuses: TERMINAL_STATUSES }, // システム標準のクローズ定義に完全同期
   ] as const;
 

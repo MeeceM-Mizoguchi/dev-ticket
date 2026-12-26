@@ -13,11 +13,14 @@ export function needsOperationCheck(t: Pick<SprintTicket, "status" | "parentId" 
 }
 
 /**
- * 「動作確認待ち」の絞り込み（スプリント一覧・チケット検索）に入れるか（KAIZEN202612-093）。
- * クローズ後の印（needsOperationCheck）に加えて、まだクローズしていないステータス「動作確認待ち」も入れる
+ * 「受入待ち」の絞り込み（スプリント一覧・チケット検索）に入れるか（KAIZEN202612-094）。
+ * KAIZEN202612-093 では、ステータスの「動作確認待ち」をクローズ後の印と同じ「動作確認待ち」の絞り込みに入れていた。
+ * ステータスを「受入待ち」に呼び直したので、絞り込みも分けた（「動作確認待ち」の絞り込みは、クローズ後の印だけ）。
+ * env を渡すと、その環境の受入待ちだけ（"" は環境が空の受入待ち）
  */
-export function waitsForOperationCheck(t: Pick<SprintTicket, "status" | "parentId" | "operationCheckRequired" | "isOperationVerified">): boolean {
-  return (t.status === "verifying" && !t.parentId) || needsOperationCheck(t);
+export function waitsForAcceptance(t: Pick<SprintTicket, "status" | "parentId" | "acceptEnv">, env?: string): boolean {
+  if (t.status !== "verifying" || t.parentId) return false;
+  return env === undefined || (t.acceptEnv ?? "") === env;
 }
 
 export const OPERATION_CHECK_TITLE = "クローズ後の動作確認がまだです。確認したら、チケット詳細の「動作確認」を押してください";

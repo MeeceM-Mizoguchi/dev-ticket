@@ -1,6 +1,7 @@
 import { useState, useMemo, useEffect, useLayoutEffect, useRef } from "react";
 import { ChevronDown, ChevronRight, Trash2, Plus, Pencil, GitBranch, X, FolderKanban, Save, Download } from "lucide-react";
 import type { Sprint, SprintTicket, SortCol } from "@/app/types";
+import { acceptStatusLabel } from "@/app/lib/acceptEnv";
 import { formatDate, getSprintStatusMeta, sprintProgress, TICKET_STATUSES, getTicketStatusMeta, ticketStatusLabel, computeSprintStatus, sprintHasPending, htmlToText, calcTicketActualHours, formatPersonDays } from "@/app/lib/helpers";
 import { SelBox } from "@/app/components/sprints/SelBox";
 import { useBulkTicketActions } from "@/app/components/sprints/useBulkTicketActions";
@@ -21,7 +22,7 @@ import { useAlert } from "@/app/contexts/AlertContext";
 import { CreateTicketMenu, useCreateTicketMenu, buildCreateTicketDisabled, type BulkCreateMode } from "@/app/components/sprints/CreateTicketMenu";
 import { needsPrLink, prLinkAlertTitle } from "@/app/lib/prLinkAlert";
 import { PrMissingChip } from "@/app/components/github/PrMissingChip";
-import { OperationCheckChip, needsOperationCheck, waitsForOperationCheck } from "@/app/components/tickets/OperationCheckChip";
+import { OperationCheckChip, needsOperationCheck, waitsForAcceptance } from "@/app/components/tickets/OperationCheckChip";
 import { AiImplementingChip, isAiImplementing } from "@/app/components/tickets/AiImplementingChip";
 // 列見出し（並び替え＋値のチェックボックス）はチケット一覧検索と共通
 import { ColumnFilter } from "@/app/components/shared/ColumnFilter";
@@ -91,12 +92,15 @@ const LOCAL_STORAGE_KEY = "sprint_accordion_states";
 
 // KAIZEN202612-020 スプリントの帯に置く、ボタン1つの絞り込み。
 // always が false のものは、当てはまる親チケットがあるとき・押している間だけ出す
-type QuickFilterKey = "notClosed" | "notOnHold" | "notWithdrawn" | "unacked" | "opCheck" | "aiImpl";
+type QuickFilterKey = "notClosed" | "notOnHold" | "notWithdrawn" | "unacked" | "accept" | "opCheck" | "aiImpl";
 const QUICK_FILTERS: Array<{ key: QuickFilterKey; label: string; always: boolean }> = [
   { key: "notClosed", label: "クローズ以外", always: true },
   { key: "notOnHold", label: "保留以外", always: true },
   { key: "notWithdrawn", label: "取下以外", always: true },
   { key: "unacked", label: "未確認", always: false },
+  // KAIZEN202612-094 ステータスの「受入待ち」（環境ごとには、ステータスの列の絞り込みで絞る）。
+  // 「動作確認待ち」は、クローズ後の動作確認の印（KAIZEN202612-017）だけ
+  { key: "accept", label: "受入待ち", always: false },
   { key: "opCheck", label: "動作確認待ち", always: false },
   { key: "aiImpl", label: "AI実装中", always: false },
 ];
@@ -502,8 +506,14 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
         return [...new Set(sprintTickets.map(t => t.title))].sort((a, b) => a.localeCompare(b, "ja")).map(v => ({ value: v, label: v }));
       case "description":
         return [...new Set(sprintTickets.map(t => htmlToText(t.description)).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ja")).map(v => ({ value: v, label: v }));
-      case "status":
-        return TICKET_STATUSES.map(s => ({ value: s.value, label: s.label }));
+      case "status": {
+        // KAIZEN202612-094 受入待ちは、環境ごとに選べるようにする（値は「verifying:環境名」。環境が空なら「verifying:」）
+        const envs = [...new Set(sprintTickets.filter(t => t.status === "verifying").map(t => t.acceptEnv ?? ""))]
+          .sort((a, b) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)));
+        return TICKET_STATUSES.flatMap(s => s.value !== "verifying"
+          ? [{ value: s.value, label: s.label }]
+          : (envs.length ? envs : [""]).map(e => ({ value: `verifying:${e}`, label: e ? acceptStatusLabel(e) : "受入待ち（環境なし）" })));
+      }
       case "priority":
         return [{ value: "high", label: "高" }, { value: "medium", label: "中" }, { value: "low", label: "低" }];
       case "assignee":
@@ -578,8 +588,9 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
       case "notOnHold": return t.status !== "on-hold";
       case "notWithdrawn": return t.status !== "withdrawn";
       case "unacked": return unackedWithChildren(t, tickets) > 0;
-      // ステータスの「動作確認待ち」も入れる（KAIZEN202612-093）
-      case "opCheck": return waitsForOperationCheck(t);
+      // KAIZEN202612-094 ステータスの受入待ちは「受入待ち」に分けた。こちらはクローズ後の動作確認の印だけ
+      case "accept": return waitsForAcceptance(t);
+      case "opCheck": return needsOperationCheck(t);
       case "aiImpl": return isAiImplementing(t);
     }
   };
@@ -605,7 +616,8 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
         wbs: t.wbs,
         title: t.title,
         description: htmlToText(t.description),
-        status: t.status,
+        // 受入待ちは環境ごとに絞れるよう、環境の名前を付けた値で比べる（KAIZEN202612-094）
+        status: t.status === "verifying" ? `verifying:${t.acceptEnv ?? ""}` : t.status,
         priority: t.priority,
         assignee: t.assignee || "",
         startDate: t.startDate || "",
@@ -975,7 +987,7 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                             </span>
                           </div>
 
-                          <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 10, fontWeight: 600, padding: "2px 8px", borderRadius: 20, background: tsm.bg, color: tsm.color, width: "fit-content", whiteSpace: "nowrap" as const }}>{ticketStatusLabel(t.status, t.implementedBranch)}</span></div>
+                          <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 10, fontWeight: 600, padding: "2px 8px", borderRadius: 20, background: tsm.bg, color: tsm.color, width: "fit-content", whiteSpace: "nowrap" as const }}>{ticketStatusLabel(t.status, t.implementedBranch, t.acceptEnv)}</span></div>
                           <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 10, fontWeight: 600, padding: "2px 8px", borderRadius: 20, background: priBg, color: priColor, width: "fit-content" }}>{priLabel}</span></div>
                           <TicketAssigneeCell assignee={t.assignee} history={assigneeHistory.get(t.id)} />
                           <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 10, color: "#B0A9A4", fontFamily: "var(--font-mono)" }}>{formatDate(t.startDate)}</span></div>
@@ -1037,7 +1049,7 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                                 </span>
                               </div>
 
-                              <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 9, fontWeight: 600, padding: "2px 7px", borderRadius: 20, background: ctsm.bg, color: ctsm.color, width: "fit-content", whiteSpace: "nowrap" as const }}>{ticketStatusLabel(child.status, child.implementedBranch)}</span></div>
+                              <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 9, fontWeight: 600, padding: "2px 7px", borderRadius: 20, background: ctsm.bg, color: ctsm.color, width: "fit-content", whiteSpace: "nowrap" as const }}>{ticketStatusLabel(child.status, child.implementedBranch, child.acceptEnv)}</span></div>
                               <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 9, fontWeight: 600, padding: "2px 7px", borderRadius: 20, background: cPriBg, color: cPriColor, width: "fit-content" }}>{cPriLabel}</span></div>
                             </div>
                           );

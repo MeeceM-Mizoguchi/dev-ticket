@@ -64,6 +64,7 @@ import { htmlToText, decodeEntities, attrOf } from "../_lib/htmlText.js";
 import { slackMentionsByName } from "../_lib/slackMention.js";
 import { PAUSED_LABEL, pauseTicket, postTicketComment, type CommentRecipient } from "../_lib/ticketComment.js";
 import { createDocImportHandler } from "../_lib/docImport.js";
+import { acceptEnvChoices, acceptStatusLabel, matchAcceptEnv, parseAcceptStatus } from "../_lib/acceptEnv.js";
 // 検証用に、これまでどおりここからも export する
 export { htmlToText };
 
@@ -84,8 +85,8 @@ const MAX_COMMENTS_PER_TICKET = 200;
 // ── ステータス／優先度の写像（src/app/lib/mdTickets/parse.ts と同じ内容） ──
 // GET /api/v1/context の「使えるステータス」。KAIZEN202612-091 で「STG完了」を外し、「実装中断（コメントあり）」を足した
 // （「STG完了」は下の STATUS_BY_LABEL で受け付け続ける。前にコピーした手順書が失敗しないようにするため）
-// KAIZEN202612-093 で「動作確認待ち」を足した
-const STATUS_LABELS = ["未着手", "進行中", "実装中断（コメントあり）", "レビュー中", "レビュー完了", "UAT完了", "動作確認待ち", "クローズ"];
+// KAIZEN202612-093 で「動作確認待ち」を足した。KAIZEN202612-094 で「受入待ち(環境名)」に置き換えた（「動作確認待ち」も受け付け続ける）
+const STATUS_LABELS = ["未着手", "進行中", "実装中断（コメントあり）", "レビュー中", "レビュー完了", "UAT完了", "受入待ち(環境名)", "クローズ"];
 const PRIORITY_LABELS = ["高", "中", "低"];
 
 const STATUS_BY_LABEL: Record<string, string> = {
@@ -97,7 +98,7 @@ const STATUS_BY_LABEL: Record<string, string> = {
   "uat完了": "uat",
   "クローズ": "closed",
   "実装中断コメントあり": "paused", "実装中断": "paused",
-  "動作確認待ち": "verifying",
+  "動作確認待ち": "verifying", "受入待ち": "verifying",
   // AI が英語で返した場合の受け皿
   todo: "todo", notstarted: "todo", inprogress: "in-progress", inreview: "in-review",
   reviewdone: "review-done", stg: "stg-test", stgtest: "stg-test", uat: "uat",
@@ -118,12 +119,17 @@ const STATUS_LABEL_BY_VALUE: Record<string, string> = {
   "waiting-release": "リリース待ち", released: "クローズ", "on-hold": "保留中", withdrawn: "取下",
   // KAIZEN202612-091 実装完了は、入ったブランチ名を添えて「実装完了 (dev)」と返す（statusLabelWithBranch）
   implemented: "実装完了", paused: "実装中断（コメントあり）",
-  // KAIZEN202612-093 マージ済みで、受入条件の確認だけが残っている（まだクローズしていない）
-  verifying: "動作確認待ち",
+  // KAIZEN202612-093 マージ済みで、受入条件の確認だけが残っている（まだクローズしていない）。
+  // KAIZEN202612-094 で「受入待ち」に呼び直した。環境の名前を添えて「受入待ち(dev)」と返す（statusLabelWithBranch）
+  verifying: "受入待ち",
 };
 
-/** 実装完了のときは、入ったブランチ名を添える（KAIZEN202612-091）。ブランチ名が分からなければ「実装完了」だけ */
+/**
+ * 実装完了のときは、入ったブランチ名を添える（KAIZEN202612-091）。ブランチ名が分からなければ「実装完了」だけ。
+ * 受入待ちのときは、反映された環境の名前を添えて「受入待ち(dev)」にする（KAIZEN202612-094）。環境が空なら「受入待ち」だけ
+ */
 function statusLabelWithBranch(label: string, status: string, branch: string | null | undefined): string {
+  if (status === "verifying") return acceptStatusLabel(branch);
   return status === "implemented" && branch ? `${label} (${branch})` : label;
 }
 
@@ -134,10 +140,18 @@ function statusLabelWithBranch(label: string, status: string, branch: string | n
 async function implementedBranchesOf(sb: SupabaseClient, rows: { id: unknown; status: unknown }[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   const ids = rows.filter(r => r.status === "implemented").map(r => String(r.id));
-  if (!ids.length) return out;
-  const { data, error } = await sb.from("sprint_tickets").select("id, implemented_branch").in("id", ids);
-  if (error) { console.warn("[api/v1] implemented_branch:", error.message); return out; }
-  for (const r of (data ?? []) as any[]) if (r.implemented_branch) out.set(String(r.id), String(r.implemented_branch));
+  if (ids.length) {
+    const { data, error } = await sb.from("sprint_tickets").select("id, implemented_branch").in("id", ids);
+    if (error) console.warn("[api/v1] implemented_branch:", error.message);
+    for (const r of (data ?? []) as any[]) if (r.implemented_branch) out.set(String(r.id), String(r.implemented_branch));
+  }
+  // KAIZEN202612-094 受入待ちのチケットは、環境の名前（accept_env）を同じ形で返す。列が無い DB では空のまま
+  const acceptIds = rows.filter(r => r.status === "verifying").map(r => String(r.id));
+  if (acceptIds.length) {
+    const { data, error } = await sb.from("sprint_tickets").select("id, accept_env").in("id", acceptIds);
+    if (error) console.warn("[api/v1] accept_env:", error.message);
+    for (const r of (data ?? []) as any[]) if (r.accept_env) out.set(String(r.id), String(r.accept_env));
+  }
   return out;
 }
 
@@ -555,9 +569,12 @@ function normalizeTicket(input: TicketInput, ctx: NormalizeCtx, isChild: boolean
 
   let status = "todo";
   if (typeof input.status === "string" && input.status.trim()) {
-    const mapped = STATUS_BY_LABEL[normalizeValue(input.status)];
+    // KAIZEN202612-094「受入待ち(環境名)」は括弧を落とす前に見分ける。登録では環境の名前を記録しない（ticket-status で付ける）
+    const accept = parseAcceptStatus(input.status);
+    const mapped = accept ? "verifying" : STATUS_BY_LABEL[normalizeValue(input.status)];
     if (mapped) status = mapped;
     else warn(`ステータス「${input.status}」は候補にないため未着手にしました`);
+    if (accept?.env) warn(`受入待ちの環境「${accept.env}」は、登録では記録しません。環境を付けるときは、登録のあとに ticket-status で「受入待ち(${accept.env})」を送ってください`);
   }
 
   let priority = "medium";
@@ -1186,6 +1203,8 @@ async function handleTicketDetail(sb: SupabaseClient, key: ApiKeyRow, query: any
       title: t.title,
       status: statusLabelWithBranch(statusLabelFor(t.status, isChild), t.status, implementedBranches.get(String(t.id))),
       ...(t.status === "implemented" ? { implementedBranch: implementedBranches.get(String(t.id)) ?? null } : {}),
+      // KAIZEN202612-094 受入待ちの環境の名前（空なら null）
+      ...(t.status === "verifying" ? { acceptEnv: implementedBranches.get(String(t.id)) ?? null } : {}),
       priority: PRIORITY_LABEL_BY_VALUE[t.priority] ?? t.priority,
       assignee: t.assignee || null,
       category: categoryNameById.get(t.category_id) ?? null,
@@ -1334,7 +1353,7 @@ const STATUS_TARGET_BY_LABEL: Record<string, StatusTarget> = {
   "クローズ": "released", released: "released",
   "対応完了": "closed", "完了": "closed", closed: "closed", done: "closed",
   "実装中断コメントあり": "paused", "実装中断": "paused", paused: "paused",
-  "動作確認待ち": "verifying", verifying: "verifying",
+  "動作確認待ち": "verifying", verifying: "verifying", "受入待ち": "verifying",
 };
 
 /** 子チケットに指定できる行き先 */
@@ -1344,7 +1363,29 @@ const CHILD_STATUS_TARGETS: StatusTarget[] = ["in-progress", "closed", "paused"]
 const PAUSE_FROM_STATUSES = ["todo", "in-progress", "implemented"];
 
 const STATUS_TARGET_LIST_TEXT =
-  "進行中 / レビュー中 / レビュー完了 / UAT完了 / 動作確認待ち / リリース待ち / クローズ / 実装中断（コメントあり）（親チケット）、進行中 / 対応完了 / 実装中断（コメントあり）（子チケット）";
+  "進行中 / レビュー中 / レビュー完了 / UAT完了 / 受入待ち(環境名) / リリース待ち / クローズ / 実装中断（コメントあり）（親チケット）、進行中 / 対応完了 / 実装中断（コメントあり）（子チケット）";
+
+/**
+ * 「受入待ち(環境名)」の環境を決める（KAIZEN202612-094）。
+ *   env が null（「受入待ち」「動作確認待ち」だけ）… 環境が空の受入待ちにして、warnings で環境を付けるよう知らせる
+ *   プロジェクトに無い環境 … error（ステータスは変えない）
+ */
+async function resolveAcceptEnv(sb: SupabaseClient, projectId: string, env: string | null, raw: string): Promise<{ env: string | null; warning?: string } | { error: string }> {
+  const choices = await acceptEnvChoices(sb, projectId);
+  if (env == null) {
+    return { env: null, warning: `「${raw}」は環境が付いていないため、環境が空の「受入待ち」にしました。反映された環境が分かるときは「受入待ち(環境名)」で送ってください（このプロジェクトで選べる環境：${choices.join(" / ")}）` };
+  }
+  const matched = matchAcceptEnv(choices, env);
+  if (!matched) return { error: `環境「${env}」は、このプロジェクトの環境にありません。選べるのは ${choices.map(c => `受入待ち(${c})`).join(" / ")} です（環境は、ブランチ管理に登録した環境と main・production です）` };
+  return { env: matched };
+}
+
+/** 受入待ちの環境の名前を書く。ステータスの更新とは別に書く（列が無い DB でも、ステータスの更新は失敗させないため） */
+async function writeAcceptEnv(sb: SupabaseClient, id: string, env: string | null): Promise<string | null> {
+  const { error } = await sb.from("sprint_tickets").update({ accept_env: env }).eq("id", id).eq("status", "verifying");
+  if (error) return `受入待ちの環境の名前を記録できませんでした（supabase/add_ticket_accept_env_KAIZEN202612-094.sql が未適用の可能性があります）: ${error.message}`;
+  return null;
+}
 
 /** 親をこのステータスにするとき、子に求める最低ランク（helpers.ts の PARENT_STATUS_MIN_CHILD_RANK と同じ値） */
 const PARENT_STATUS_MIN_CHILD_RANK: Record<string, number> = {
@@ -1399,7 +1440,9 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
   const id = typeof body?.id === "string" ? body.id.trim() : "";
   const rawStatus = typeof body?.status === "string" ? body.status.trim() : "";
 
-  const requested = STATUS_TARGET_BY_LABEL[normalizeValue(rawStatus)];
+  // KAIZEN202612-094「受入待ち(環境名)」。括弧を落とす前に環境の名前を取り出す
+  const accept = parseAcceptStatus(rawStatus);
+  const requested = accept ? "verifying" as StatusTarget : STATUS_TARGET_BY_LABEL[normalizeValue(rawStatus)];
   if (!requested) {
     if (/^実装完了/.test(normalizeValue(rawStatus)) || normalizeValue(rawStatus) === "implemented") {
       return res.status(400).json({
@@ -1447,8 +1490,41 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
     }
   }
 
-  const fromLabel = statusLabelFor(current, isChild);
-  const toLabel = statusLabelFor(target, isChild);
+  // KAIZEN202612-094 受入待ちの環境。プロジェクトに無い環境なら、ステータスを変えずに理由を返す
+  let acceptEnv: string | null = null;
+  let currentAcceptEnv: string | null = null;
+  if (target === "verifying") {
+    const resolved = await resolveAcceptEnv(sb, key.project_id, accept?.env ?? null, rawStatus);
+    if ("error" in resolved) return res.status(400).json({ error: resolved.error });
+    acceptEnv = resolved.env;
+    if (resolved.warning) warnings.push(resolved.warning);
+    if (current === "verifying") {
+      const { data: envRow } = await sb.from("sprint_tickets").select("accept_env").eq("id", row.id).maybeSingle();
+      currentAcceptEnv = (envRow as any)?.accept_env ?? null;
+    }
+  }
+
+  const fromLabel = current === "verifying" ? acceptStatusLabel(currentAcceptEnv) : statusLabelFor(current, isChild);
+  const toLabel = target === "verifying" ? acceptStatusLabel(acceptEnv) : statusLabelFor(target, isChild);
+
+  // 受入待ちのまま、環境だけを変える（KAIZEN202612-094）。環境を付けずに送られたときは、今の環境を残す
+  if (target === "verifying" && current === "verifying") {
+    if (acceptEnv == null || acceptEnv === currentAcceptEnv) {
+      return res.status(200).json({
+        ok: true, changed: false, wbs: row.wbs, status: fromLabel, parentStarted: null,
+        message: `すでに「${fromLabel}」のため変更していません`, ...(warnings.length > 0 ? { warnings } : {}),
+      });
+    }
+    const envWarning = await writeAcceptEnv(sb, String(row.id), acceptEnv);
+    if (envWarning) return res.status(500).json({ error: envWarning });
+    const { error: histError } = await sb.from("ticket_comments").insert({
+      id: newCommentId(), ticket_id: row.id, user_name: key.created_by || "API連携",
+      content: `<p>API連携（${esc(key.name)}）：ステータスを「${fromLabel}」から「${toLabel}」に変更しました</p>`,
+      ticket_status: "verifying", comment_type: "status_change", images: [],
+    });
+    if (histError) warnings.push(`コメント欄への履歴の記録に失敗しました: ${histError.message}`);
+    return res.status(200).json({ ok: true, changed: true, wbs: row.wbs, from: fromLabel, status: toLabel, parentStarted: null, warnings });
+  }
 
   // 実装中断は、未着手・進行中・実装完了のときだけ（KAIZEN202612-091）
   if (target === "paused" && current !== "paused" && !PAUSE_FROM_STATUSES.includes(current)) {
@@ -1464,6 +1540,7 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
   // （api/github の advanceToRelease）。受入条件の確認が残っているときは、AI がそこから「動作確認待ち」に戻せるようにする
   const reverifying = target === "verifying" && (current === "released" || current === "waiting-release");
   if (reverifying) warnings.push(`マージのあと自動で「${fromLabel}」になっていたため、「${toLabel}」に戻しました。確認が済んだら「クローズ」にしてください`);
+  // KAIZEN202612-094 本番でないブランチにマージしたあとは自動で「実装完了」（順位 1.5）になる。そこからの受入待ちは前へ進むので、上の判定のままでよい
 
   // 後ろへは戻さない。同じステータスへの再送もここで止まる
   if (!reopening && !pausing && !reverifying && (STATUS_RANK[current] ?? 0) >= STATUS_RANK[target]) {
@@ -1566,6 +1643,11 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
   if (target === "in-progress") {
     const startedParentId = parentStarted ? String(row.parent_id) : null;
     await markAiImplementing(sb, startedParentId ? [row.id, startedParentId] : [row.id]);
+  }
+  // KAIZEN202612-094 受入待ちの環境の名前
+  if (target === "verifying" && acceptEnv) {
+    const envWarning = await writeAcceptEnv(sb, String(row.id), acceptEnv);
+    if (envWarning) warnings.push(envWarning);
   }
 
   // ステータス自体は変わっているので、履歴の失敗で応答を落とさない
@@ -2074,15 +2156,15 @@ const UPDATE_STATUS_BY_LABEL: Record<string, UpdateStatusOp> = {
   "対応完了": { kind: "set", target: "closed" }, "完了": { kind: "set", target: "closed" }, closed: { kind: "set", target: "closed" },
   // KAIZEN202612-091 実装中断（コメントあり）。「実装完了」はマージで自動で付くだけなので受け付けない
   "実装中断コメントあり": { kind: "set", target: "paused" }, "実装中断": { kind: "set", target: "paused" }, paused: { kind: "set", target: "paused" },
-  // KAIZEN202612-093 動作確認待ち（親だけ）
-  "動作確認待ち": { kind: "set", target: "verifying" }, verifying: { kind: "set", target: "verifying" },
+  // KAIZEN202612-093 動作確認待ち（親だけ）。KAIZEN202612-094 で「受入待ち(環境名)」に呼び直した（環境は parseAcceptStatus で取り出す）
+  "動作確認待ち": { kind: "set", target: "verifying" }, verifying: { kind: "set", target: "verifying" }, "受入待ち": { kind: "set", target: "verifying" },
   "保留": { kind: "hold" }, "保留中": { kind: "hold" }, "保留する": { kind: "hold" }, onhold: { kind: "hold" },
   "保留解除": { kind: "unhold" }, "保留を解除": { kind: "unhold" },
   "取下": { kind: "withdraw" }, "取下げ": { kind: "withdraw" }, "取り下げ": { kind: "withdraw" }, "取下する": { kind: "withdraw" }, withdrawn: { kind: "withdraw" },
   "取下解除": { kind: "unwithdraw" }, "取下げ解除": { kind: "unwithdraw" }, "取り下げ解除": { kind: "unwithdraw" },
 };
 const UPDATE_STATUS_LIST_TEXT =
-  "未着手 / 進行中 / レビュー中 / レビュー完了 / UAT完了 / 動作確認待ち / リリース待ち / クローズ（親）／ 未着手 / 進行中 / 対応完了（子）／ 実装中断（コメントあり） / 保留 / 保留解除 / 取下 / 取下解除";
+  "未着手 / 進行中 / レビュー中 / レビュー完了 / UAT完了 / 受入待ち(環境名) / リリース待ち / クローズ（親）／ 未着手 / 進行中 / 対応完了（子）／ 実装中断（コメントあり） / 保留 / 保留解除 / 取下 / 取下解除";
 
 /** 保留・取下を解除するとき、残しておいた進捗率から元のステータスを決める（TicketDetailPanel の getStatusFromProgress と同じ） */
 function statusFromProgress(progress: number): string {
@@ -2373,8 +2455,14 @@ export async function handleUpdateTicket(sb: SupabaseClient, key: ApiKeyRow, bod
 
   // ── ステータス ──
   let statusOp: UpdateStatusOp | null = null;
+  let updateAccept: { env: string | null } | null = null;
+  /** 受入待ちにしたあとに書く環境の名前（KAIZEN202612-094） */
+  let acceptEnvTarget: string | null = null;
   if (has("status")) {
-    statusOp = typeof b.status === "string" ? UPDATE_STATUS_BY_LABEL[normalizeValue(b.status)] ?? null : null;
+    // KAIZEN202612-094「受入待ち(環境名)」は、括弧を落とす前に環境の名前を取り出す
+    updateAccept = typeof b.status === "string" ? parseAcceptStatus(b.status) : null;
+    statusOp = updateAccept ? { kind: "set", target: "verifying" }
+      : typeof b.status === "string" ? UPDATE_STATUS_BY_LABEL[normalizeValue(b.status)] ?? null : null;
     if (!statusOp) {
       const v = typeof b.status === "string" ? normalizeValue(b.status) : "";
       if (/^実装完了/.test(v) || v === "implemented") {
@@ -2481,6 +2569,23 @@ export async function handleUpdateTicket(sb: SupabaseClient, key: ApiKeyRow, bod
     if (!isChild && target === "closed") {
       return res.status(400).json({ error: `「${row.wbs}」は親チケットです。「対応完了」にできるのは子チケットだけです（親は「クローズ」を指定します）` });
     }
+    // KAIZEN202612-094 受入待ちの環境。プロジェクトに無い環境なら、何も変えずに理由を返す
+    if (target === "verifying") {
+      const resolved = await resolveAcceptEnv(sb, key.project_id, updateAccept?.env ?? null, String(b.status));
+      if ("error" in resolved) return res.status(400).json({ error: resolved.error });
+      if (resolved.warning) warnings.push(resolved.warning);
+      acceptEnvTarget = resolved.env;
+      if (current === "verifying") {
+        const { data: envRow } = await sb.from("sprint_tickets").select("accept_env").eq("id", row.id).maybeSingle();
+        const cur = (envRow as any)?.accept_env ?? null;
+        // 受入待ちのまま環境だけを変える。環境を付けずに送られたときは、今の環境を残す
+        if (acceptEnvTarget && acceptEnvTarget !== cur) {
+          patch.accept_env = acceptEnvTarget;
+          changes.push(`ステータス ${acceptStatusLabel(cur)} → ${acceptStatusLabel(acceptEnvTarget)}`);
+        }
+        acceptEnvTarget = null;
+      }
+    }
     // 本番反映の確認が gate のプロジェクトは、クローズの代わりにリリース待ちにとどめる（ticket-status と同じ）
     if (target === "released" && await hasDeployGate(sb, key.project_id, project?.deploy_check_mode)) {
       target = "waiting-release";
@@ -2557,7 +2662,7 @@ export async function handleUpdateTicket(sb: SupabaseClient, key: ApiKeyRow, bod
       statusPatch.status = target;
       statusPatch.progress = STATUS_PROGRESS[target] ?? 0;
       nextStatus = target;
-      statusText = `ステータス ${labelOf(current)} → ${labelOf(target)}`;
+      statusText = `ステータス ${labelOf(current)} → ${target === "verifying" ? acceptStatusLabel(acceptEnvTarget) : labelOf(target)}`;
     } else if (target === "in-review" && has("reviewer")) {
       warnings.push(`すでに「${labelOf(current)}」のため、レビュー依頼は送っていません`);
     }
@@ -2705,7 +2810,14 @@ export async function handleUpdateTicket(sb: SupabaseClient, key: ApiKeyRow, bod
     .from("sprint_tickets").update(patch).eq("id", row.id).eq("updated_at", updatedAt).select("id, updated_at");
   if (updateError) return res.status(500).json({ error: `チケットの更新に失敗しました: ${updateError.message}` });
   if (!updatedRows || updatedRows.length === 0) return conflict();
-  const newUpdatedAt = (updatedRows[0] as any).updated_at ?? null;
+  let newUpdatedAt = (updatedRows[0] as any).updated_at ?? null;
+  // KAIZEN202612-094 受入待ちにしたときの環境の名前。ステータスとは別に書く（列が無い DB でも更新を失敗させないため）
+  if (acceptEnvTarget && statusPatch.status === "verifying") {
+    const { data: envRows, error: envError } = await sb.from("sprint_tickets")
+      .update({ accept_env: acceptEnvTarget }).eq("id", row.id).eq("status", "verifying").select("updated_at");
+    if (envError) warnings.push(`受入待ちの環境の名前を記録できませんでした（supabase/add_ticket_accept_env_KAIZEN202612-094.sql が未適用の可能性があります）: ${envError.message}`);
+    else if (envRows?.[0]) newUpdatedAt = (envRows[0] as any).updated_at ?? newUpdatedAt;
+  }
 
   const actor = key.created_by || "API連携";
   const via = `API連携（${esc(key.name)}）`;

@@ -159,6 +159,12 @@ function TicketCard({ ticket, sprintId, onSelect, parentTicket, highlighted, can
             <span style={{ display: "inline-block", maxWidth: "100%", fontSize: 9, fontWeight: 700, padding: "1px 6px", borderRadius: 6, background: "#ECFEFF", color: "#0891B2", fontFamily: "var(--font-mono)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", verticalAlign: "bottom" }}>{ticket.implementedBranch}</span>
           </div>
         )}
+        {/* 受入待ちは、反映された環境の名前を出す（KAIZEN202612-094） */}
+        {ticket.status === "verifying" && ticket.acceptEnv && (
+          <div data-accept-env="" style={{ marginBottom: 4 }}>
+            <span style={{ display: "inline-block", maxWidth: "100%", fontSize: 9, fontWeight: 700, padding: "1px 6px", borderRadius: 6, background: "#FFFBEB", color: "#B45309", fontFamily: "var(--font-mono)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", verticalAlign: "bottom" }}>{ticket.acceptEnv}</span>
+          </div>
+        )}
         {/* 2行で切っているので、それより長いものはマウスオーバーで全文を出す */}
         <TruncatedText as="p" text={ticket.title}
           style={{ fontSize: 11, fontWeight: 600, color: "#1A1714", marginBottom: 6, lineHeight: 1.35, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" as const, whiteSpace: "normal" }} />

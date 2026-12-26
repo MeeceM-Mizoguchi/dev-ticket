@@ -193,8 +193,10 @@ function afterAllWork(selection: ImplementSelection): string {
 /** 「クローズ」を選んだときの断り。層Bが gate のプロジェクトでは API がリリース待ちにとどめる */
 const CLOSE_GATE_NOTE = "本番への反映を確認する設定（本番反映の確認が gate）のプロジェクトでは「リリース待ち」になり、本番への反映を確認できたら自動でクローズになります。";
 
-/** マージして「リリース待ち」「クローズ」まで進めるときの断り（KAIZEN202612-093） */
-const VERIFYING_PLAN_NOTE = "マージは済んだが、受入条件の確認（検証環境・本番・外部の準備が要るもの）だけが残っているときは、代わりに「動作確認待ち」にします（確認が済んだら、人が画面でクローズにするか、「AIで実装」をもう一度動かします）。";
+/**
+ * マージまで任せるときの断り（KAIZEN202612-093。KAIZEN202612-094 で「受入待ち(環境名)」にし、本番でない入れ先でも使うようにした）
+ */
+const VERIFYING_PLAN_NOTE = "マージは済んだが、受入条件の確認（検証環境・本番・外部の準備が要るもの）だけが残っているときは、マージした先の環境の「受入待ち(環境名)」にします（例：受入待ち(dev)。確認が済んだら、人が画面でクローズにするか、「AIで実装」をもう一度動かします）。";
 
 /** 「今回やってよい範囲」の表のセル。ステータスの更新には最後に進める値を添える */
 function scopeCell(step: ImplementStep, sel: ImplementSelection, finalAdvances: boolean): string {
@@ -274,11 +276,11 @@ export function statusPlan(selection: ImplementSelection, target: ImplementTarge
     ? `PRを作成しても${selection.merge ? "、マージしても" : ""}${target.childCount > 0 ? "、親チケットは" : ""}「進行中」のままです（レビュー中へは画面から人が進めます）。`
     : target.childCount > 0 ? "親チケットは「進行中」のままです。" : "そこから先へは進めません（「進行中」のままです）。";
   const advance = final === "進行中"
-    ? [keep]
+    ? [keep, ...(selection.merge && selection.status ? [VERIFYING_PLAN_NOTE] : [])]
     : [
       `すべての作業が終わったら（${afterAllWork(selection)}）、${target.childCount > 0 ? "親チケットを" : ""}「${final}」にします。`,
       ...(final === "クローズ" ? [CLOSE_GATE_NOTE] : []),
-      ...(selection.merge && MERGE_ONLY_FINAL_STATUSES.includes(final) ? [VERIFYING_PLAN_NOTE] : []),
+      ...(selection.merge ? [VERIFYING_PLAN_NOTE] : []),
     ];
 
   if (target.childCount > 0) {
@@ -999,16 +1001,19 @@ function questionRules(): string[] {
   ];
 }
 
-/** 「動作確認待ち」の表示名（KAIZEN202612-093）。POST /api/v1/ticket-status に送る名前そのもの */
-const VERIFYING_STATUS = "動作確認待ち";
+/**
+ * 「受入待ち(環境名)」の名前（KAIZEN202612-094。KAIZEN202612-093 の「動作確認待ち」を置き換えた）。
+ * POST /api/v1/ticket-status に送る名前そのもの。環境は、マージした先（入れ先のブランチ）の名前
+ */
+const acceptStatusOf = (baseName: string) => `受入待ち(${baseName})`;
 
 /**
- * 「動作確認待ち」を使う手順書か（KAIZEN202612-093）。
- * マージまで任せていて、最後のステータスが「リリース待ち」「クローズ」（本番に入れるときだけ選べる）のとき。
- * それより手前のステータスで止める手順書・本番でない入れ先では、クローズにしないので使わない
+ * 「受入待ち」を使う手順書か（KAIZEN202612-094）。
+ * ステータスの更新とマージを任せていて、親チケット（子チケットの無いものを含む）があるとき。
+ * KAIZEN202612-093 では最後のステータスが「リリース待ち」「クローズ」のときだけだったが、
+ * 本番でない入れ先（dev・stg など）でも、どの環境の確認を待っているかが分かるように使う
  */
-const usesVerifying = (sel: ImplementSelection, finalAdvances: boolean) =>
-  sel.status && sel.merge && finalAdvances && MERGE_ONLY_FINAL_STATUSES.includes(sel.finalStatus);
+const usesVerifying = (sel: ImplementSelection, hasParent: boolean) => sel.status && sel.merge && hasParent;
 
 /** 受入条件を確かめてから進む先の作業の名前（KAIZEN202612-093） */
 function completionGate(sel: ImplementSelection): string {
@@ -1035,20 +1040,56 @@ function completionRules(sel: ImplementSelection): string[] {
 }
 
 /**
- * 「最後のステータスにする」の手順に足す、動作確認待ちの決まり（KAIZEN202612-093）。
- * MP Core の PAYGENT-010・011・012、HENKOUKASYO-077 で、マージ済みで確認だけが残っているのに「進行中」のままにしていた
+ * 受入待ち(環境名)の決まり（KAIZEN202612-093 の動作確認待ちを、KAIZEN202612-094 で置き換えた）。
+ * MP Core の PAYGENT-010・011・012、HENKOUKASYO-077 で、マージ済みで確認だけが残っているのに「進行中」のままにしていた。
+ * final … 最後に進めるステータス（本番に入れるとき）。null は本番でない入れ先（それより先へは進めない）
  */
-function verifyingStatusNotes(final: FinalStatus): string[] {
+function verifyingStatusNotes(final: FinalStatus | null, baseName: string): string[] {
+  const accept = acceptStatusOf(baseName);
   return [
-    `- **マージは済んだが、受入条件の確認だけが残っているときは、「${final}」の代わりに「${VERIFYING_STATUS}」にする。**残っている確認とは、検証環境・本番で動かして確かめること、外部の準備（費用・お客様の確認・外部の環境）が済まないと確かめられないこと、人の判断や外部の準備が要って作れなかった項目のこと。AI が自分で確かめられないものが1つでも残っていたら、「${final}」にしない。`,
-    `- マージのあと、Dev Ticket が自動で「クローズ」（本番反映の確認が gate なら「リリース待ち」）にしていることがある。そのときも「${VERIFYING_STATUS}」を送れば、「${VERIFYING_STATUS}」に戻る（応答の ${c("warnings")} に、戻したことが入る）。`,
-    `- 「${VERIFYING_STATUS}」にしたチケットは、確認が済んだら、人が画面でクローズにするか、「AIで実装」をもう一度動かして AI に確かめさせる。Dev Ticket は、コメントを見て自動で AI を動かさない。どちらで進めるかを、作業を終えたときに残すコメントの「次のアクション」に書く。`,
+    final
+      ? `- **マージは済んだが、受入条件の確認だけが残っているときは、「${final}」の代わりに「${accept}」にする。**`
+      : `- **マージは済んだが、受入条件の確認だけが残っているときは、「${accept}」にする。**残っていなければ、ステータスは変えない（Dev Ticket が自動で付ける「実装完了 (${baseName})」のままにする）。`,
+    `  - 残っている確認とは、検証環境・本番で動かして確かめること、外部の準備（費用・お客様の確認・外部の環境）が済まないと確かめられないこと、人の判断や外部の準備が要って作れなかった項目のこと。${final ? `AI が自分で確かめられないものが1つでも残っていたら、「${final}」にしない。` : ""}`,
+    `  - 括弧の中の環境は、マージした先（${c(baseName)}）の名前にする。ほかの環境の名前にしない（プロジェクトに無い環境の名前だと、ステータスは変わらずにエラーになる）。`,
+    "  - **起票者の確認だけが残っているときも、「進行中」のままで止めない。**作るものが残っているときだけ「進行中」にする。",
+    ...(final ? [`- マージのあと、Dev Ticket が自動で「クローズ」（本番反映の確認が gate なら「リリース待ち」）にしていることがある。そのときも「${accept}」を送れば、「${accept}」に戻る（応答の ${c("warnings")} に、戻したことが入る）。`] : []),
+    `- 「${accept}」にしたチケットは、確認が済んだら、人が画面でクローズにするか、「AIで実装」をもう一度動かして AI に確かめさせる。Dev Ticket は、コメントを見て自動で AI を動かさない。どちらで進めるかを、作業を終えたときに残すコメントの「次のアクション」に書く。`,
   ];
 }
 
-/** 「実装する対象を決める」に足す、動作確認待ちのチケットをもう一度動かしたときの決まり（KAIZEN202612-093） */
-function verifyingRerunRule(final: FinalStatus): string {
-  return `- ステータスが「${VERIFYING_STATUS}」のチケットは、実装はマージ済みで、確認が残っている。前回の AI のコメントの「課題」「次のアクション」と、そのあとのコメントを読み、残っている確認（と、準備が済んで作れるようになった項目）だけを行う。確認が済んで残りが無ければ、「${final}」にする。新しく変えるコードが無ければ、ブランチ・コミット・プルリクエスト・マージは行わずに進める（そのことを報告に書く）。`;
+/** 「実装する対象を決める」に足す、受入待ちのチケットをもう一度動かしたときの決まり（KAIZEN202612-093・094） */
+function verifyingRerunRule(final: FinalStatus | null): string {
+  return `- ステータスが「受入待ち」（環境の名前つき。前の「動作確認待ち」も同じ）のチケットは、実装はマージ済みで、確認が残っている。前回の AI のコメントの「課題」「次のアクション」と、そのあとのコメントを読み、残っている確認（と、準備が済んで作れるようになった項目）だけを行う。${final ? `確認が済んで残りが無ければ、「${final}」にする。` : "確認が済んで残りが無くても、ステータスは変えない（クローズなどへは人が進める）。確かめた結果をコメントに書く。"}新しく変えるコードが無ければ、ブランチ・コミット・プルリクエスト・マージは行わずに進める（そのことを報告に書く）。`;
+}
+
+/**
+ * 担当が決まっていない作業の決まり（KAIZEN202612-094）。
+ * MP Core の HENKOUKASYO-077 で、担当が決まっていない本番での確認を AI が溝口宛てに頼み、
+ * PAYGENT-010 で、次の作業（検証環境に決済サービスを置く）を誰がするかを書かなかったため
+ */
+function unassignedWorkRules(): string[] {
+  return [
+    "- **担当が決まっていない作業を、AI が勝手に人へ振らない。**環境の準備・本番での確認など、チケット（本文・受入条件・コメント）に担当が書かれていない作業は、コメントに「担当が決まっていない」と書き、「次のアクション」で起票者に「誰がするか」を聞く（宛先は起票者。" + c("to") + " を付けない）。担当が書かれていれば聞かない。",
+    "- 受入条件にある環境（本番・検証環境など）がまだ無いときは、そのことを書き、起票者に「いつ・誰が確かめるか」を聞く。",
+  ];
+}
+
+/**
+ * 作業を終えたときのコメントの「内容」に書く、今の反映の状況（KAIZEN202612-094）。
+ * デプロイ済みかどうかは推測で書かず、GitHub だけで確かめる（プロジェクトごとの設定は作らない。2026/12/26 の決定）
+ */
+function deployStateLines(): string[] {
+  return [
+    "- 「内容」には、**今の反映の状況**を、次の4つの項目で必ず書く。",
+    "  - ブランチ：作業したブランチ",
+    "  - マージ先：ブランチ・プルリクエストの番号・コミット",
+    "  - 環境ごとのデプロイ：デプロイ済みか、まだか。まだなら理由（例：環境がまだ無い）",
+    "  - 動作確認：どの環境で、誰が、何を確かめたか（まだなら、まだと書く）",
+    "- デプロイ済みかどうかは推測で書かず、**GitHub で確かめてから書く。**確かめる場所は GitHub だけ：マージしたコミットの状態（" + c("gh api repos/{owner}/{repo}/commits/<SHA>/status") + "・" + c("gh api repos/{owner}/{repo}/commits/<SHA>/check-runs") + "）と、デプロイの記録（" + c('gh api "repos/{owner}/{repo}/deployments?sha=<SHA>"') + " と、その " + c("statuses") + "）。",
+    "  - GitHub にデプロイの記録が無い環境は、「デプロイの記録が無いので確かめられない」と書く（デプロイ済みとも、まだとも書かない）。",
+    "  - デプロイが終わっていないときは、「デプロイ中（確かめた時刻）」と書く。",
+  ];
 }
 
 /**
@@ -1059,6 +1100,8 @@ function doneCommentLines(sel: ImplementSelection, finalAdvances: boolean, bulk:
   return [
     `- ${bulk ? "チケットごとに、" : ""}すべての手順を終えたら（${afterAllWork(sel)}${finalAdvances ? "・ステータスを変えたあと" : ""}${!bulk && sel.merge ? "・デプロイを確かめたあと" : ""}）、下の「コメント登録の仕様」の ${c("ticket-comment")} で、結果をそのチケットのコメントに残す（${c("pause")} は付けない）。`,
     "- 書き方は、下の「コメントの書き方」の5つの見出し（概要／背景／内容／課題／次のアクション）に従う。「内容」に、受入条件の「作った／作っていない」の一覧" + (sel.merge ? "と、マージ" + (bulk ? "" : "・デプロイ") + "の結果" : "") + "を入れる。",
+    ...(sel.merge ? deployStateLines() : []),
+    ...unassignedWorkRules(),
     "- 宛先（" + c("to") + "）は、「次のアクション」で動く人に合わせる。起票者なら " + c("to") + " を付けない。実行者（AI を動かした人）なら " + c('"to": "executor"') + "。誰も何もしなくてよいとき（次のアクション：なし）は、" + c("to") + " を付けない。",
     "- 途中で止めた・飛ばしたチケットには、このコメントではなく、「実装する対象を決める」「失敗したときの進め方」のとおりのコメントを残す（同じ5つの見出しで書く）。",
   ];
@@ -1118,18 +1161,33 @@ const COMMENT_GOOD_EXAMPLE = [
 
 /**
  * 見本：マージは済んで、確認だけが残っているときのコメント（KAIZEN202612-093 のチケットに載っていた例）。
- * 最後の文は、「準備できた」のコメントで AI が自動では動かない（人が「AIで実装」をもう一度動かす）作りに合わせて書いた
+ * KAIZEN202612-094 で、受入待ち(環境名)・今の反映の状況を書き、担当が決まっていない作業（検証環境に決済サービスを置く）は
+ * 起票者に誰がするかを聞く形にした（MP Core の PAYGENT-010・HENKOUKASYO-077 の場面）
  */
 const COMMENT_VERIFYING_EXAMPLE = [
-  "**概要**：実装とマージは済んでいます。検証環境での確認だけが残っています（ステータス：動作確認待ち）。",
+  "**概要**：実装とマージは済んでいます。検証環境での確認だけが残っています（ステータス：受入待ち(main)）。",
   "",
-  "**背景**：受入条件に「試験用 ID 34585 で減額を試す」があり、AWS 検証環境に決済サービスがまだ置かれていません。そのため、まだ確かめられていません。",
+  "**背景**：受入条件に「試験用 ID 34585 で減額を試す」があり、AWS 検証環境に決済サービスがまだ置かれていません。そのため、まだ確かめられていません。決済サービスを置く作業は、チケットに担当が書かれていないので、担当が決まっていません。",
   "",
-  "**内容**：プルリクエスト（PR #290）をマージしました。減額のときの与信の取り直しと、締めでの請求額の使い方を変えました。自動テストはすべて通っています。",
+  "**内容**：減額のときの与信の取り直しと、締めでの請求額の使い方を変えました。自動テストはすべて通っています。",
   "",
-  "**課題**：なし",
+  "今の反映の状況：",
   "",
-  "**次のアクション**：溝口さんへ。AWS 検証環境に決済サービスを置いたら、このチケットに「準備できた」とコメントし、「AIで実装」をもう一度動かしてください。AI が ID 34585 で確かめて、問題が無ければクローズします。",
+  "- ブランチ：feature/PAYGENT-010",
+  "- マージ先：main（プルリクエスト PR #290、コミット 1a2b3c4）",
+  "- 環境ごとのデプロイ：main（検証環境の画面）はデプロイ済み（GitHub のデプロイの記録で確かめました）。本番は、環境がまだ無いので、デプロイしていません。",
+  "- 動作確認：まだです（検証環境に決済サービスが無いため）",
+  "",
+  "**課題**：検証環境に決済サービスを置く作業の担当が決まっていません。",
+  "",
+  "**次のアクション**：佐藤さんへ。下の質問1に答えてください。決済サービスが置かれたら、このチケットに「準備できた」とコメントし、「AIで実装」をもう一度動かしてください。AI が ID 34585 で確かめて、問題が無ければクローズします。",
+  "",
+  "1. AWS 検証環境に決済サービスを置くのは、誰にするか決めてください。",
+  "   - **案A（おすすめ）：インフラの担当者が置く。**置き方が分かる人が作業するので、早く確かめられます。",
+  "   - 案B：起票者が置く。",
+  "   - おすすめの理由：AWS の環境を変える権限が要るためです。",
+  "",
+  "返信の例：「質問1は案A（〇〇さん）」",
 ];
 
 /**
@@ -1146,7 +1204,7 @@ function commentWritingRules(): string[] {
     "",
     "**コメントは、次の5つの見出しで、この順に書く。**見出しは「**概要**：」のように太字にして、行の頭に置く。",
     "",
-    "1. **概要**：今の状態を1〜2文で書く（例：実装とマージは済んでいます。検証環境での確認だけが残っています（ステータス：動作確認待ち））。",
+    "1. **概要**：今の状態を1〜2文で書く（例：実装とマージは済んでいます。検証環境での確認だけが残っています（ステータス：受入待ち(main)））。",
     "2. **背景**：なぜその状態なのかを書く。「〜だったので、〜になった」と、原因と結果がつながる形で書く（例：受入条件に「試験用 ID で動かす」があり、検証環境の準備がまだなので、確かめられていません）。仕組みの説明で、理由の代わりにしない。",
     "3. **内容**：今回やったことを書く（プルリクエストの番号、変えた画面・機能、確かめたこと、受入条件の「作った／作っていない」の一覧）。",
     "4. **課題**：残っていること、作らなかったこととその理由を書く。無ければ「なし」と書く。",
@@ -1271,6 +1329,8 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
   // 最後に「進行中」より先へ進めるか。子チケットは対応完了までなので使わない
   const final = sel.finalStatus;
   const finalAdvances = sel.status && !target.isChild && final !== "進行中";
+  // KAIZEN202612-094 受入待ち(環境名)にできるのは親チケット（子チケットの無いものを含む）
+  const acceptTarget = !target.isChild;
   const flow = ctx.flow ?? null;
   const sql = sel.merge ? ctx.sql ?? null : null;
   // マージ先。入れ先を選んだとき（flow）は分岐元と違うことがある
@@ -1404,7 +1464,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
     "  - ステータスはそれ以上進めずに、そこで止まる。",
     "  - チャットでも、同じ質問と、コメントを登録したこと（応答の " + c("url") + "）を利用者に報告する。",
     ...questionRules(),
-    ...(usesVerifying(sel, finalAdvances) ? [verifyingRerunRule(final)] : []),
+    ...(usesVerifying(sel, acceptTarget) ? [verifyingRerunRule(finalAdvances ? final : null)] : []),
     "- 質問は、なるべくこの段階（実装に入る前）で行う。実装の途中で確認が必要になったときも、同じようにコメントで質問して止まる。",
   );
 
@@ -1509,7 +1569,9 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
       ...(sel.status
         ? [finalAdvances
           ? `- マージしたあと、次の手順でチケットを「${final}」にする。`
-          : "- **マージしたあと、ステータスはそれ以上変更しない**（リリース待ち・クローズなどへ進めるのは人が行う）。"]
+          : usesVerifying(sel, acceptTarget)
+            ? `- マージしたあと、受入条件の確認が残っているときだけ、次の手順でチケットを「${acceptStatusOf(baseName)}」にする。それ以外のステータスへは変更しない（リリース待ち・クローズなどへ進めるのは人が行う）。`
+            : "- **マージしたあと、ステータスはそれ以上変更しない**（リリース待ち・クローズなどへ進めるのは人が行う）。"]
         : []),
     );
   } else if (sel.pr) {
@@ -1524,7 +1586,16 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
       ...(hasChildren ? ["- 子チケットがすべて「対応完了」になってから行う（終わっていない子チケットがあると 409 になる）。"] : []),
       "- 途中の手順で止まったとき（検証が通らない・PRの作成やマージがエラーになった など）は、進めない。",
       ...finalStatusNotes(final),
-      ...(usesVerifying(sel, finalAdvances) ? verifyingStatusNotes(final) : []),
+      ...(usesVerifying(sel, acceptTarget) ? verifyingStatusNotes(final, baseName) : []),
+      "- 呼び方は下の「ステータス更新の仕様」を参照。",
+    );
+  } else if (usesVerifying(sel, acceptTarget)) {
+    // KAIZEN202612-094 本番でない入れ先でも、確認が残っていれば、どの環境の確認を待っているかが分かるようにする
+    step(`受入条件の確認が残っていたら「${acceptStatusOf(baseName)}」にする`,
+      `- マージしたあと、${c(ctx.wbs)} に受入条件の確認が残っているかを確かめる。`,
+      ...(hasChildren ? ["- 子チケットがすべて「対応完了」になってから行う（終わっていない子チケットがあると 409 になる）。"] : []),
+      "- 途中の手順で止まったとき（検証が通らない・PRの作成やマージがエラーになった など）は、進めない。",
+      ...verifyingStatusNotes(null, baseName),
       "- 呼び方は下の「ステータス更新の仕様」を参照。",
     );
   }
@@ -1604,7 +1675,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
       "| 進行中 | すべて | 着手するとき |",
       "| 対応完了 | 子チケットのみ | その子チケットの実装が終わったとき |",
       ...(finalAdvances ? [`| ${final} | 親チケットのみ | すべての作業が終わったとき（${afterAllWork(sel)}） |`] : []),
-      ...(usesVerifying(sel, finalAdvances) ? [`| ${VERIFYING_STATUS} | 親チケットのみ | マージは済んだが、受入条件の確認だけが残っているとき（「${final}」の代わりに送る） |`] : []),
+      ...(usesVerifying(sel, acceptTarget) ? [`| ${acceptStatusOf(baseName)} | 親チケットのみ | マージは済んだが、受入条件の確認だけが残っているとき${finalAdvances ? `（「${final}」の代わりに送る）` : ""}。括弧の中は、マージした先の環境の名前 |`] : []),
       "",
       finalStatusLimit(finalAdvances ? final : null),
       "",
@@ -1662,7 +1733,7 @@ export function bulkStatusPlan(selection: ImplementSelection, tickets: BulkImple
         : [
           `親チケット（子チケットの無いものを含む）は、そのチケットのすべての作業が終わったら（${afterAllWork(selection)}）「${final}」にします。`,
           ...(final === "クローズ" ? [CLOSE_GATE_NOTE] : []),
-          ...(selection.merge && MERGE_ONLY_FINAL_STATUSES.includes(final) ? [VERIFYING_PLAN_NOTE] : []),
+          ...(selection.merge ? [VERIFYING_PLAN_NOTE] : []),
         ]),
   ];
 }
@@ -1696,6 +1767,8 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
   // 最後に「進行中」より先へ進めるか。対象は親チケット（子チケットの無いものを含む）だけ
   const final = sel.finalStatus;
   const finalAdvances = sel.status && tickets.some(t => !t.isChild) && final !== "進行中";
+  // KAIZEN202612-094 受入待ち(環境名)にできるのは親チケット（子チケットの無いものを含む）
+  const acceptTarget = tickets.some(t => !t.isChild);
 
   const out: string[] = [];
   const add = (...lines: string[]) => out.push(...lines);
@@ -1842,7 +1915,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
     "  - そのチケットのステータスはそれ以上進めない。",
     "  - 最後の報告に、飛ばしたチケットと、コメントで質問したこと（質問の内容と応答の " + c("url") + "）を書く。",
     ...questionRules(),
-    ...(usesVerifying(sel, finalAdvances) ? [verifyingRerunRule(final)] : []),
+    ...(usesVerifying(sel, acceptTarget) ? [verifyingRerunRule(finalAdvances ? final : null)] : []),
     "- この手順書で前に止めた・飛ばしたチケットが終わらないとできないチケットは、着手せずに、「失敗したときの進め方」のとおりにコメントを残して、次のチケットへ進む。",
     "- 質問は、なるべくこの段階（ブランチを作る前・実装に入る前）で行う。実装の途中で確認が必要になったときも同じように飛ばすが、次のチケットへ変更を持ち込まないよう、先に次のことをする。",
     "  - そのチケットで変えたコードは、コミットせずに破棄して、作業ツリーを元に戻す（" + c("git restore .") + " と、新しく作ったファイルの削除）。破棄した変更の要点は、最後の報告に書く。",
@@ -1962,7 +2035,9 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
       ...(sel.status
         ? [finalAdvances
           ? `- マージしたあと、次の手順でチケットを「${final}」にする。`
-          : "- **マージしたあと、ステータスはそれ以上変更しない**（リリース待ち・クローズなどへ進めるのは人が行う）。"]
+          : usesVerifying(sel, acceptTarget)
+            ? `- マージしたあと、受入条件の確認が残っているときだけ、次の手順でチケットを「${acceptStatusOf(baseName)}」にする。それ以外のステータスへは変更しない（リリース待ち・クローズなどへ進めるのは人が行う）。`
+            : "- **マージしたあと、ステータスはそれ以上変更しない**（リリース待ち・クローズなどへ進めるのは人が行う）。"]
         : []),
     );
   } else if (sel.pr) {
@@ -1979,7 +2054,18 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
       "- 子チケットを持つ親は、子チケットがすべて「対応完了」になってから行う（終わっていない子チケットがあると 409 になる）。",
       "- 途中の手順で止まったとき（検証が通らない・PRの作成やマージがエラーになった など）は、進めない。",
       ...finalStatusNotes(final),
-      ...(usesVerifying(sel, finalAdvances) ? verifyingStatusNotes(final) : []),
+      ...(usesVerifying(sel, acceptTarget) ? verifyingStatusNotes(final, baseName) : []),
+      "- 呼び方は下の「ステータス更新の仕様」を参照。",
+    );
+  } else if (usesVerifying(sel, acceptTarget)) {
+    // KAIZEN202612-094 本番でない入れ先でも、確認が残っていれば、どの環境の確認を待っているかが分かるようにする
+    step(`受入条件の確認が残っていたら「${acceptStatusOf(baseName)}」にする`,
+      "- 親チケット（子チケットの無いものを含む）は、マージしたあと、受入条件の確認が残っているかを確かめる。",
+      ...(shared ? ["- 実装し終えたチケットを1件ずつ行う。飛ばしたチケットは行わない。"] : []),
+      "- 子チケットのときは行わない（子チケットは「対応完了」までにする）。",
+      "- 子チケットを持つ親は、子チケットがすべて「対応完了」になってから行う（終わっていない子チケットがあると 409 になる）。",
+      "- 途中の手順で止まったとき（検証が通らない・PRの作成やマージがエラーになった など）は、進めない。",
+      ...verifyingStatusNotes(null, baseName),
       "- 呼び方は下の「ステータス更新の仕様」を参照。",
     );
   }
@@ -2076,7 +2162,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
       "| 進行中 | すべて | 着手するとき |",
       "| 対応完了 | 子チケットのみ | その子チケットの実装が終わったとき |",
       ...(finalAdvances ? [`| ${final} | 親チケットのみ（子チケットの無いものを含む） | そのチケットのすべての作業が終わったとき（${afterAllWork(sel)}） |`] : []),
-      ...(usesVerifying(sel, finalAdvances) ? [`| ${VERIFYING_STATUS} | 親チケットのみ（子チケットの無いものを含む） | マージは済んだが、受入条件の確認だけが残っているとき（「${final}」の代わりに送る） |`] : []),
+      ...(usesVerifying(sel, acceptTarget) ? [`| ${acceptStatusOf(baseName)} | 親チケットのみ（子チケットの無いものを含む） | マージは済んだが、受入条件の確認だけが残っているとき${finalAdvances ? `（「${final}」の代わりに送る）` : ""}。括弧の中は、マージした先の環境の名前 |`] : []),
       "",
       finalStatusLimit(finalAdvances ? final : null),
       "",
