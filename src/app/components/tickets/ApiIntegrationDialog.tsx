@@ -25,7 +25,9 @@ import {
   ShieldCheck, Ban, Terminal, Globe, GitBranch,
 } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
-import { copyText as copyToClipboard } from "@/lib/clipboard";
+import { copyText as copyToClipboard, copyTextWhenReady } from "@/lib/clipboard";
+import { runbookEntryOrFull } from "@/app/lib/runbook";
+import { CurlAllowHint } from "@/app/components/shared/CurlAllowHint";
 import { escStack } from "@/app/lib/escStack";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
@@ -215,14 +217,41 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
       : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
         : null;
 
+  const copyingRef = useRef(false);
+  const [copying, setCopying] = useState(false);
   const handleCopy = async () => {
-    const ok = await copyToClipboard(prompt);
-    if (ok) {
-      toast(keyEmbedded ? "手順をコピーしました（APIキー入り）。AIに貼り、直したい内容を書き足してください" : "手順をコピーしました。AIに貼り、直したい内容を書き足してください");
-      setManualCopyText(null);
-    } else {
-      setManualCopyText(prompt);
-      toast("自動コピーできませんでした。下のテキストを手動でコピーしてください", "error");
+    // BUG-05 手順書の用意（一時キーの発行）の間に押し直されても、2回走らないようにする
+    if (copyingRef.current) return;
+    copyingRef.current = true;
+    setCopying(true);
+    try {
+      // キーを入れられるときは、手順書を段階に分けてサーバーに置き、入口の文（数行・一時キー入り）をコピーする（KAIZEN202612-098-3）
+      const textPromise = revealedKey && selectedKeyId
+        ? runbookEntryOrFull({
+          keyId: selectedKeyId, plainKey: revealedKey, kind: "ticket", title: `チケットを修正 ${ticket.wbs} ${ticket.title}`.trim(), full: prompt,
+          extra: "この文のあとに、利用者が直したい内容を書き足しています。",
+        })
+        : Promise.resolve(prompt);
+      let ok: boolean;
+      let copied: string;
+      try {
+        ok = await copyTextWhenReady(textPromise);
+        copied = await textPromise;
+      } catch (e) {
+        toast((e as Error)?.message ?? "手順書を用意できませんでした", "error");
+        return;
+      }
+      if (ok) {
+        toast(copied !== prompt ? "入口の文をコピーしました（一時キー入り）。AIに貼り、直したい内容を書き足してください"
+          : keyEmbedded ? "手順をコピーしました（APIキー入り）。AIに貼り、直したい内容を書き足してください" : "手順をコピーしました。AIに貼り、直したい内容を書き足してください");
+        setManualCopyText(null);
+      } else {
+        setManualCopyText(copied);
+        toast("自動コピーできませんでした。下のテキストを手動でコピーしてください", "error");
+      }
+    } finally {
+      copyingRef.current = false;
+      setCopying(false);
     }
   };
 
@@ -307,9 +336,10 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
               {revealing
                 ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます</>
                 : revealError ? `⚠ ${revealError}`
-                  : keyEmbedded ? "✅ 選択中のキーを埋め込んだ状態でコピーされます。APIキーを別に貼る必要はありません。"
+                  : keyEmbedded ? "✅ 数行の入口の文がコピーされます。AI は書かれた URL から段階ごとに手順を取りに行きます。キーは、選択中のキーと同じ権限で7日だけ使える一時キーが入ります（APIキーそのものは入りません）。"
                     : "キーを読み込めませんでした。"}
             </p>
+            {keyEmbedded && <div style={{ marginTop: 4 }}><CurlAllowHint /></div>}
           </div>
         )}
       </div>
@@ -339,7 +369,7 @@ function AiUpdatePanel({ ticket, projectId, projectName, keysRevision, onKeyIssu
       note={blockedReason && !revealError ? (!isChild && candidatesLoading ? <InlineLoading label={blockedReason} size={11} /> : blockedReason) : null}>
       <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason}
         waiting={loading || revealing || (!isChild && candidatesLoading)}
-        label={keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"} />
+        busy={copying} label={keyEmbedded ? "手順をコピー（一時キー入り）" : "手順をコピー"} />
     </AiDialogFooter>
   </>);
 }
@@ -446,7 +476,7 @@ export function ApiIntegrationDialog({
   const [formError, setFormError] = useState<string | null>(null);
 
   // 発行直後に大きく見せるための平文（あとから「APIキー」タブでも取り出せる）
-  const [issuedKey, setIssuedKey] = useState<{ plain: string; name: string; scope: ApiKeyScope } | null>(null);
+  const [issuedKey, setIssuedKey] = useState<{ id: string; plain: string; name: string; scope: ApiKeyScope } | null>(null);
 
   // 失効の確認
   const [revokeTarget, setRevokeTarget] = useState<ApiKeyRow | null>(null);
@@ -575,6 +605,44 @@ export function ApiIntegrationDialog({
   /** 「AIから使う」「AIで子チケット登録」でコピーするプロンプト（選んだキーを埋め込む） */
   const usagePrompt = buildPrompt(revealedKey ?? undefined, promptPrLinkWaived);
 
+  /**
+   * チケット登録のプロンプトをコピーする。キーを入れられるときは、手順書を段階に分けてサーバーに置き、
+   * 入口の文（数行・一時キー入り）をコピーする（KAIZEN202612-098-3）。表が無い DB では今までどおり全文
+   */
+  const promptCopyingRef = useRef(false);
+  const [promptCopying, setPromptCopying] = useState(false);
+  const copyPrompt = async (full: string, keyId: string | null, plainKey: string | null) => {
+    if (promptCopyingRef.current) return;
+    promptCopyingRef.current = true;
+    setPromptCopying(true);
+    try {
+      const title = isBacklog ? `バックログにチケットを登録（${projectName}）`
+        : parentWbs ? `子チケットを登録（${parentWbs} ${parentTitle}）`.trim() : `チケットを登録（${sprintName}）`;
+      const textPromise = keyId && plainKey
+        ? runbookEntryOrFull({ keyId, plainKey, kind: "ticket", title, full })
+        : Promise.resolve(full);
+      let ok: boolean;
+      let copied: string;
+      try {
+        ok = await copyTextWhenReady(textPromise);
+        copied = await textPromise;
+      } catch (e) {
+        toast((e as Error)?.message ?? "手順書を用意できませんでした", "error");
+        return;
+      }
+      if (ok) {
+        toast(copied !== full ? "入口の文をコピーしました（一時キー入り）。AIに貼り付けてください" : "プロンプトをコピーしました");
+        setManualCopyText(null);
+      } else {
+        setManualCopyText(copied);
+        toast("自動コピーできませんでした。下のテキストを手動でコピーしてください", "error");
+      }
+    } finally {
+      promptCopyingRef.current = false;
+      setPromptCopying(false);
+    }
+  };
+
   // ── 発行 ──────────────────────────────────────────────────────
   const handleIssue = async () => {
     if (!projectId) return;
@@ -590,7 +658,7 @@ export function ApiIntegrationDialog({
     setIssuing(false);
     if (!result.ok) { setFormError(result.error); return; }
 
-    setIssuedKey({ plain: result.result.plainKey, name: result.result.row.name, scope: result.result.row.scope });
+    setIssuedKey({ id: result.result.row.id, plain: result.result.plainKey, name: result.result.row.name, scope: result.result.row.scope });
     if (canCreateTickets(result.result.row)) {
       // 「使い方」タブへそのまま引き継ぐ（復号のための往復を省く）
       revealedForRef.current = result.result.row.id;
@@ -701,13 +769,13 @@ export function ApiIntegrationDialog({
         <div style={{ borderTop: "1px solid rgba(26,23,20,0.07)", paddingTop: 15 }}>
           <p style={{ fontSize: 12.5, fontWeight: 700, color: "#1A1714" }}>{isBacklog ? "AIにバックログへ登録してもらう場合" : "AIにチケットを登録してもらう場合"}</p>
           <SectionNote>
-            キーだけを渡してもAIは動きません。エンドポイント・JSONの形式・このプロジェクトのメンバー名や分類名を含んだプロンプトに、
-            <strong>上のAPIキーを埋め込んだ状態</strong>でコピーします。AIに貼るだけで登録できます。
-            文章の先頭に「## APIキー」の項目として入るので、<strong>キーを別にコピーする必要はありません。</strong>
+            キーだけを渡してもAIは動きません。エンドポイント・JSONの形式・このプロジェクトのメンバー名や分類名を含んだ手順書を段階に分けて置き、
+            <strong>数行の入口の文</strong>をコピーします。AIに貼るだけで、AI が段階ごとに手順を取りに行って登録します。
+            入口の文には、上のキーと同じ権限で7日だけ使える一時キーが入るので、<strong>キーを別にコピーする必要はありません。</strong>
           </SectionNote>
           <div style={{ marginTop: 10 }}>
-            <Btn onClick={() => void copy(buildPrompt(issuedKey.plain), "プロンプト")}>
-              <Sparkles style={{ width: 13, height: 13 }} />プロンプトをコピー（APIキー入り）
+            <Btn onClick={() => void copyPrompt(buildPrompt(issuedKey.plain), issuedKey.id, issuedKey.plain)} loading={promptCopying}>
+              <Sparkles style={{ width: 13, height: 13 }} />プロンプトをコピー（一時キー入り）
             </Btn>
           </div>
         </div>
@@ -808,9 +876,10 @@ export function ApiIntegrationDialog({
                   ? "⚠ このキーは以前の方式で発行されているため、プロンプトへ埋め込めません。「APIキー」タブで新しく発行し直してください。"
                   : `⚠ ${revealError.message}`)
                 : keyEmbedded
-                  ? "✅ 選択中のキーを埋め込んだ状態でコピーされます（文章の先頭の「## APIキー」）。キーを別にコピーして貼る必要はありません。"
+                  ? "✅ 数行の入口の文がコピーされます。AI は書かれた URL から段階ごとに手順を取りに行きます。キーは、選択中のキーと同じ権限で7日だけ使える一時キーが入ります（APIキーそのものは入りません）。"
                   : "キーを読み込めませんでした。"}
           </p>
+          {keyEmbedded && <div style={{ marginTop: 4 }}><CurlAllowHint /></div>}
         </div>
 
         {/* PR を作らない作業を登録したとき、リリース待ち以降で「プルリクエストが紐付いていません」が出ないようにする */}
@@ -1466,8 +1535,8 @@ export function ApiIntegrationDialog({
             : (
               <AiDialogFooter onClose={onClose} note={usageReady && revealing ? "キーを読み込んでいます" : null}>
                 {usageReady && (
-                  <CopyPromptButton onClick={() => void copy(usagePrompt, "プロンプト")} disabled={revealing} waiting={revealing}
-                    label={revealedKey ? "プロンプトをコピー（APIキー入り）" : "プロンプトをコピー"} />
+                  <CopyPromptButton onClick={() => void copyPrompt(usagePrompt, revealedKey ? selectedKeyId : null, revealedKey)} disabled={revealing} waiting={revealing}
+                    busy={promptCopying} label={revealedKey ? "プロンプトをコピー（一時キー入り）" : "プロンプトをコピー"} />
                 )}
               </AiDialogFooter>
             )}

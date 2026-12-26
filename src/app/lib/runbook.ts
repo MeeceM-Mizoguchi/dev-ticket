@@ -16,6 +16,7 @@
 //     止まったときの案内も参照にする。それ以外（すべてのチケットを終えたら・最後に報告する など）は段階にする
 //   ・「## 手順」以外の名前の手順の節（チケットごとの手順 など）の段階は、題に節の名前を付ける（どの繰り返しの段か分かるように）
 //   ・番号つきの手順が無い手順書は、「## 」の節をそれぞれ1つの段階にする
+//   ・どこにあっても、「APIキー」「接続情報」「今日の日付」の節は前置き、「補足」で始まる節は参照にする
 
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { postApi } from "@/app/lib/apiKeys";
@@ -31,6 +32,10 @@ export interface SplitRunbook { intro: string; steps: RunbookPart[]; refs: Runbo
 interface Section { title: string; lines: string[] }
 
 const NUMBERED_STEP = /^###\s+\d+\.\s*(.*)$/;
+/** どの段階でも使う節（キー・接続先・今日の日付）。どこにあっても前置き（入口の手順）に載せる */
+const GLOBAL_TITLE = /^(APIキー|接続情報|今日の日付)/;
+/** 必要なときに読む節。どこにあっても参照にする */
+const REF_TITLE = /^補足/;
 
 /** 見出しで分ける。コードの囲みの中の見出しは見出しとして扱わない */
 function sectionsOf(markdown: string): { preamble: string[]; sections: Section[]; numbered: boolean[][] } {
@@ -68,9 +73,15 @@ export function splitRunbook(markdown: string): SplitRunbook {
   const refs: { title: string; body: string }[] = [];
 
   if (firstProc < 0) {
-    sections.forEach(s => steps.push({ title: s.title, body: text(s.lines) }));
+    sections.forEach(s => {
+      if (GLOBAL_TITLE.test(s.title)) introParts.push(text(s.lines));
+      else if (REF_TITLE.test(s.title)) refs.push({ title: s.title, body: text(s.lines) });
+      else steps.push({ title: s.title, body: text(s.lines) });
+    });
   } else {
     sections.forEach((s, i) => {
+      if (GLOBAL_TITLE.test(s.title)) { introParts.push(text(s.lines)); return; }
+      if (REF_TITLE.test(s.title)) { refs.push({ title: s.title, body: text(s.lines) }); return; }
       if (i < firstProc) {
         if (s.title.startsWith("最初に")) steps.push({ title: s.title, body: text(s.lines) });
         else introParts.push(text(s.lines));
