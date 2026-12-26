@@ -35,6 +35,8 @@ import type { ProjectGithubRepo } from "@/app/types";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
 import { saveImplementConditions } from "@/app/lib/aiImplementConditions";
+import { BULK_RUNBOOK_NOTE, runbookEntryOrFull } from "@/app/lib/runbook";
+import { CurlAllowHint } from "@/app/components/shared/CurlAllowHint";
 import {
   listApiKeys, createApiKey, revealApiKey,
   isActiveKey, maskedKey, scopeLabel, canReadTickets, canUpdateStatus,
@@ -365,32 +367,61 @@ export function AiImplementPanel({
 
   /** 選んだブランチとチケットを記録してから、手順を返す。記録できなければ例外 */
   const reserveThenPrompt = async () => {
+    await branchTarget.reserve();
+    return prompt;
+  };
+
+  /** 入口の文（一時キー入り）をコピーしたか（KAIZEN202612-098-2）。false なら全文 */
+  const copiedEntryRef = useRef(false);
+  const notifyCopied = () => {
+    toast(copiedEntryRef.current ? "入口の文をコピーしました（一時キー入り）。AIに貼り付けてください"
+      : keyEmbedded ? "手順をコピーしました（APIキー入り）。AIに貼り付けてください" : "手順をコピーしました。AIに貼り付けてください");
+    setManualCopyText(null);
+  };
+
+  /**
+   * コピーする文。キーを入れられるときは、手順書を段階に分けてサーバーに置き、入口の文（数行・一時キー入り）にする（KAIZEN202612-098-2）。
+   * キーを入れられないとき（キーを見られない人）・表が無い DB では、今までどおり全文
+   */
+  const buildCopyText = async (): Promise<string> => {
+    const full = flow ? await reserveThenPrompt() : prompt;
+    copiedEntryRef.current = false;
+    if (!keyEmbedded || !revealedKey || !selectedKeyId) return full;
+    const title = bulk
+      ? `AIで実装（${bulk.length}件：${bulk.map(t => t.wbs).join("・")}）`
+      : `AIで実装 ${ticket?.wbs ?? ""} ${ticket?.title ?? ""}`.trim();
+    const text = await runbookEntryOrFull({
+      keyId: selectedKeyId, plainKey: revealedKey, kind: "implement", title, full, note: bulk ? BULK_RUNBOOK_NOTE : null,
+    });
+    copiedEntryRef.current = text !== full;
+    return text;
+  };
+
+  const handleCopy = async () => {
+    // BUG-05 記録・手順書の用意（一時キーの発行）の間に押し直されても、2回走らないようにする
+    if (reservingRef.current) return;
     reservingRef.current = true;
     setReserving(true);
     try {
-      await branchTarget.reserve();
-      return prompt;
+      await copyAndSave();
     } finally {
       reservingRef.current = false;
       setReserving(false);
     }
   };
 
-  const notifyCopied = () => {
-    toast(keyEmbedded ? "手順をコピーしました（APIキー入り）。AIに貼り付けてください" : "手順をコピーしました。AIに貼り付けてください");
-    setManualCopyText(null);
-  };
-
-  const handleCopy = async () => {
-    if (reservingRef.current) return;
+  const copyAndSave = async () => {
     setReserveError(null);
     let ok: boolean;
+    let copied: string;
     try {
       // 記録できないまま渡すと、番号の無いブランチ名では PR を作れないので、記録できたときだけ手順をコピーする。
-      // コピーは押した時点で始める。記録を待ってから始めると、ブラウザに断られることがある（KAIZEN202612-048）
-      ok = flow ? await copyTextWhenReady(reserveThenPrompt()) : await copyToClipboard(prompt);
+      // コピーは押した時点で始める。記録・手順書の用意を待ってから始めると、ブラウザに断られることがある（KAIZEN202612-048）
+      const textPromise = buildCopyText();
+      ok = await copyTextWhenReady(textPromise);
+      copied = await textPromise;
     } catch (e) {
-      // ここへ来るのは記録の失敗だけ（コピーの失敗は false で返る）
+      // ここへ来るのは記録・手順書の用意の失敗だけ（コピーの失敗は false で返る）
       setReserveError((e as Error)?.message ?? "ブランチを記録できませんでした。");
       return;
     }
@@ -413,7 +444,7 @@ export function AiImplementPanel({
     if (ok) {
       notifyCopied();
     } else {
-      setManualCopyText(prompt);
+      setManualCopyText(copied);
       toast("自動コピーできませんでした。下のテキストを手動でコピーしてください", "error");
     }
   };
@@ -526,9 +557,10 @@ export function AiImplementPanel({
             ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます</>
             : keyProblem ? `⚠ ${keyProblem}`
               : revealError ? `⚠ ${revealError}`
-                : keyEmbedded ? "✅ 選択中のキーを埋め込んだ状態でコピーされます。APIキーを別に貼る必要はありません。"
+                : keyEmbedded ? "✅ 数行の入口の文がコピーされます。AI は書かれた URL から段階ごとに手順を取りに行きます。キーは、選択中のキーと同じ権限で7日だけ使える一時キーが入ります（APIキーそのものは入りません）。"
                   : "キーを読み込めませんでした。"}
         </p>
+        {keyEmbedded && <div style={{ marginTop: 4 }}><CurlAllowHint /></div>}
         {/* ステータス更新・PR作成を選んだのに「すべて」のキーが無いときは、その場で発行できるようにする */}
         {keyProblem && canManage && !keys.some(canUpdateStatus) && (
           <div style={{ marginTop: 8 }}>
@@ -545,7 +577,7 @@ export function AiImplementPanel({
   /** 手順をコピーするボタン（モーダルではフッター、API連携のタブでは本文のいちばん下に置く。KAIZEN202612-065） */
   const copyButton = (
       <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason} waiting={copyWaiting} busy={reserving}
-        label={keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"} />
+        label={keyEmbedded ? "手順をコピー（一時キー入り）" : "手順をコピー"} />
   );
   const introText = (oneBranch: boolean) => (
         <p style={{ fontSize: 12.5, color: "#4B4640", lineHeight: 1.8 }}>
