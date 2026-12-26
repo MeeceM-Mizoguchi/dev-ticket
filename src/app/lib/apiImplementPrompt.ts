@@ -2558,3 +2558,49 @@ export function buildFixPrompt(ctx: FixPromptContext): string {
 
   return out.join("\n");
 }
+
+/** 続きの手順書のもとにしたコメント（KAIZEN202612-097） */
+export interface ContinueFromComment {
+  /** コメントへのリンク。作れないときは null */
+  url: string | null;
+  authorName: string;
+  /** コメントの本文（Markdown のテキスト） */
+  text: string;
+}
+
+/**
+ * コメントの「この返信で実装を続ける」でコピーする手順書（KAIZEN202612-097）。
+ * 前回「AIで実装」でコピーしたときの条件で作った手順書（buildImplementPrompt）の前に、
+ * 返信の内容と「前回止まったところから続ける」決まりを置く。手順書の本体は変えない。
+ */
+export function buildContinuePrompt(ctx: ImplementPromptContext, from: ContinueFromComment): string {
+  const detailUrl = `${ctx.baseUrl}/api/v1/ticket?wbs=${encodeURIComponent(ctx.wbs)}`;
+  const quoted = (from.text.trim() || "（本文なし）").split("\n").map(l => `> ${l}`).join("\n");
+  const branch = ctx.flow?.hotfix ? hotfixBranchOf(ctx.wbs) : ctx.flow?.branch ?? null;
+  const head = [
+    `# チケット「${ctx.wbs}」の実装を、返信の内容で続ける`,
+    "",
+    "このチケットは、前に「AIで実装」で途中まで進め、質問のコメントなどで止まっていました。",
+    "下の返信で答えが出たので、**前回止まったところから続けてください。**最初からやり直さない。",
+    "",
+    "## 続けるもとにした返信",
+    "",
+    `- 書いた人：${from.authorName || "（不明）"}`,
+    ...(from.url ? [`- リンク：${from.url}`] : []),
+    "",
+    quoted,
+    "",
+    "## 続けるときの決まり",
+    "",
+    `1. まず ${c(`GET ${detailUrl}`)} でチケットを読み直し、**これまでのコメントを全部読む**（前回の質問・止まった理由・ほかの返信を含む）。返信の答えだけでなく、前回までに決まったことも守る。`,
+    "2. どこまで終わっているか（ステータス・コミット・PR・マージ）を、チケットと git で確かめてから、残りの作業だけを進める。終わっている作業はやり直さない。",
+    branch
+      ? `3. ブランチは新しく作らない。前回のブランチ ${c(branch)} に切り替えて（手元に無ければ取ってきて）、そこに積む。`
+      : "3. ブランチは新しく作らない。前回と同じブランチで続ける。",
+    "4. このあとの手順書は、前回コピーしたときと同じ条件です。範囲・ステータス・マージ・SQL の扱いは、この手順書のとおりにする。",
+    "",
+    "---",
+    "",
+  ];
+  return head.join("\n") + buildImplementPrompt(ctx);
+}

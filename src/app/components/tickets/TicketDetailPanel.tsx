@@ -48,6 +48,7 @@ import { NewSprintDialog } from "@/app/components/sprints/NewSprintDialog";
 import { fetchSprintOrder, applySprintOrder } from "@/app/lib/sprintOrder";
 import { MdBulkCreateDialog } from "@/app/components/tickets/MdBulkCreateDialog";
 import { ApiIntegrationDialog } from "@/app/components/tickets/ApiIntegrationDialog";
+import { ContinueImplementDialog } from "@/app/components/tickets/ContinueImplementDialog";
 import { MoveToBacklogDialog } from "@/app/components/tickets/MoveToBacklogDialog";
 import { ReparentTicketDialog } from "@/app/components/tickets/ReparentTicketDialog";
 import { useTruncatedTip } from "@/app/components/shared/TruncatedText";
@@ -209,8 +210,10 @@ function pointToComment(targetEl: HTMLElement) {
 // コメント右端の三点リーダーメニュー（BRU10-049）。項目は「内容をコピー」「リンクをコピー」。
 // 開閉状態はこのコンポーネントが持つ。他の ⋯ を押した時点で前のメニューには
 // 「外側 mousedown」が届くので、同時に複数開くことはない。
-function CommentLinkMenu({ projectSlug, wbs, commentId, content, onError }: {
+function CommentLinkMenu({ projectSlug, wbs, commentId, content, onError, onContinue }: {
   projectSlug: string; wbs: string; commentId: string; content: string; onError: (message: string) => void;
+  /** 「この返信で実装を続ける」を押したとき（KAIZEN202612-097）。渡さなければ出さない */
+  onContinue?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -304,6 +307,15 @@ function CommentLinkMenu({ projectSlug, wbs, commentId, content, onError }: {
             <Link2 style={{ width: 12, height: 12, color: "#0284C7" }} />
             リンクをコピー
           </button>
+          {onContinue && (
+            <button onClick={() => { setOpen(false); onContinue(); }}
+              style={{ display: "flex", alignItems: "center", gap: 7, width: "100%", padding: "7px 9px", background: "transparent", border: "none", borderRadius: 6, cursor: "pointer", fontSize: 11, fontWeight: 600, color: "#1A1714", whiteSpace: "nowrap" }}
+              onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#F5F3FF"; }}
+              onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}>
+              <Sparkles style={{ width: 12, height: 12, color: "#7C3AED" }} />
+              この返信で実装を続ける
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -370,6 +382,8 @@ export function TicketDetailPanel({
   const canEdit = userRole === "owner" || userRole === "admin" || userRole === "project-manager" || !!effectivePermissions?.canEditDelete || !!effectivePermissions?.canEdit;
   // API連携で子チケットを登録できるか（スプリント画面の「API連携」と同じ条件。buildCreateTicketDisabled）
   const canRegisterChildrenByApi = canEdit && canManageApiKeys && !!ticket && !ticket.parentId && plan.featureBulkCreate;
+  // コメントの「この返信で実装を続ける」は、「AIで実装」（API連携のボタン）と同じ条件で出す（KAIZEN202612-097）
+  const canContinueImplement = canEdit && !!projectId && isSupabaseEnabled;
   const hasReviewPermission = effectivePermissions.canReview;
   const hasSkipReviewPermission = effectivePermissions.canSkipReview;
 
@@ -559,6 +573,8 @@ export function TicketDetailPanel({
   // API連携（スプリント画面の「API連携」と同じモーダル）。「AIで実装」タブを初めに開く。
   // AIにこのチケットを読み取らせて実装させる手順と、子チケットを登録させる手順（親チケット番号入り）をコピーする
   const [showApiIntegration, setShowApiIntegration] = useState(false);
+  // コメントの「この返信で実装を続ける」で開く確認（KAIZEN202612-097）。続けるもとにしたコメント
+  const [continueFrom, setContinueFrom] = useState<{ id: string; authorName: string; content: string } | null>(null);
 
   // 🌟 追加(BRU11-046): 子チケットの実績工数の合計。
   // 一覧の各行に出しているバッジ（ChildHoursBadge）と同じ計算をそのまま足し上げる。
@@ -3102,6 +3118,19 @@ export function TicketDetailPanel({
           onClose={() => setShowApiIntegration(false)}
         />
       )}
+      {continueFrom && projectId && (
+        <ContinueImplementDialog
+          ticket={{ id: ticket.id, wbs: ticket.wbs, title: ticket.title, parentId: ticket.parentId }}
+          childCount={childTickets.length}
+          projectId={projectId}
+          projectName={breadcrumbProjName}
+          projectSlug={projectSlug ?? ""}
+          comment={continueFrom}
+          zIndex={330}
+          onClose={() => setContinueFrom(null)}
+          onOpenAiImplement={() => { setContinueFrom(null); setShowApiIntegration(true); }}
+        />
+      )}
       <style>{`@keyframes slideInPanel{from{transform:translateX(102%)}to{transform:translateX(0)}}@keyframes slideInPanel2{from{transform:translateX(102%)}to{transform:translateX(0)}}@keyframes slideInPanelChild{from{transform:translateX(102%)}to{transform:translateX(0)}}@keyframes slideInPanelChild2{from{transform:translateX(102%)}to{transform:translateX(0)}}@keyframes slideOutPanel{from{transform:translateX(0)}to{transform:translateX(102%)}}@keyframes commentRingPulse{0%{box-shadow:0 0 0 0 rgba(249,115,22,0)}22%{box-shadow:0 0 0 4px rgba(249,115,22,0.55),0 0 18px 3px rgba(249,115,22,0.35)}50%{box-shadow:0 0 0 2px rgba(249,115,22,0.28),0 0 9px 2px rgba(249,115,22,0.18)}74%{box-shadow:0 0 0 4px rgba(249,115,22,0.50),0 0 18px 3px rgba(249,115,22,0.32)}100%{box-shadow:0 0 0 0 rgba(249,115,22,0)}}.comment-ring-pulse{animation:commentRingPulse 2s ease-out; border-radius:8px;}.reply-comment-wrapper blockquote{cursor:pointer !important; transition:background-color 0.15s, border-color 0.15s;}.reply-comment-wrapper blockquote:hover{background-color:#FFFBEB !important; border-color:#FDE68A !important;}`}</style>
 
       {/* Image preview modal — ←→キー / 左右の矢印で同じ並びの画像を送れる */}
@@ -4652,7 +4681,8 @@ export function TicketDetailPanel({
                                 <CornerDownRight style={{ width: 11, height: 11 }} />
                               </button>
                               {projectSlug && ticket.wbs && (
-                                <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={c.id} content={c.content} onError={showAlert} />
+                                <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={c.id} content={c.content} onError={showAlert}
+                                onContinue={canContinueImplement ? () => setContinueFrom({ id: c.id, authorName: c.authorName, content: c.content }) : undefined} />
                               )}
                             </div>
                           </div>
@@ -4750,7 +4780,8 @@ export function TicketDetailPanel({
                                       </button>
                                     )}
                                     {projectSlug && ticket.wbs && (
-                                      <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={reply.id} content={reply.content} onError={showAlert} />
+                                      <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={reply.id} content={reply.content} onError={showAlert}
+                                onContinue={canContinueImplement ? () => setContinueFrom({ id: reply.id, authorName: reply.authorName, content: reply.content }) : undefined} />
                                     )}
                                   </div>
                                 </div>
@@ -4987,7 +5018,8 @@ export function TicketDetailPanel({
                               <CornerDownRight style={{ width: 11, height: 11 }} />
                             </button>
                             {projectSlug && ticket.wbs && (
-                              <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={c.id} content={c.content} onError={showAlert} />
+                              <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={c.id} content={c.content} onError={showAlert}
+                                onContinue={canContinueImplement ? () => setContinueFrom({ id: c.id, authorName: c.authorName, content: c.content }) : undefined} />
                             )}
                           </div>
                         </div>
@@ -5102,7 +5134,8 @@ export function TicketDetailPanel({
                                     <CornerDownRight style={{ width: 11, height: 11 }} />
                                   </button>
                                   {projectSlug && ticket.wbs && (
-                                    <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={reply.id} content={reply.content} onError={showAlert} />
+                                    <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={reply.id} content={reply.content} onError={showAlert}
+                                onContinue={canContinueImplement ? () => setContinueFrom({ id: reply.id, authorName: reply.authorName, content: reply.content }) : undefined} />
                                   )}
                                 </div>
                               </div>

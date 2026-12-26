@@ -34,6 +34,7 @@ import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import type { ProjectGithubRepo } from "@/app/types";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
+import { saveImplementConditions } from "@/app/lib/aiImplementConditions";
 import {
   listApiKeys, createApiKey, revealApiKey,
   isActiveKey, maskedKey, scopeLabel, canReadTickets, canUpdateStatus,
@@ -138,7 +139,7 @@ export function AiImplementPanel({
   // 一覧の一括操作から2列で開いたとき（1件だけ選んだときも）は、「どこまでやりますか」の各行の説明文を「？」の中へ移して1行ずつにする。
   // 「実装するチケット」の一覧の分だけ左の列が高くなり、説明文があると入りきらないため（KAIZEN202612-084）。1つのチケットから開いたときは今までどおり
   const compactSteps = !!split && !!bulk;
-  const { userRole } = useAuth();
+  const { userRole, userName } = useAuth();
   const { toast } = useToast();
   const canManage = userRole === "admin" || userRole === "owner";
 
@@ -396,6 +397,18 @@ export function AiImplementPanel({
     // コピーしたら、そのときのチェックの値をチケットへ保存する（コピーし直したら、最後のコピーの値になる）
     void saveOperationCheck(projectId, parentWbsList, operationCheck).then(err => {
       if (err) toast(`「クローズ後に動作確認する」を保存できませんでした（${err}）`, "error");
+    });
+    // コピーした条件をチケットごとに残す。コメントの「この返信で実装を続ける」が使う（KAIZEN202612-097）。キーは id だけを残す
+    void saveImplementConditions({
+      projectId, wbsList,
+      condition: {
+        selection, operationCheck, repo, defaultBranch, flow,
+        sql: selection.merge ? aiSql.sql ?? null : null, deploy: deploy ?? null,
+      },
+      apiKeyId: keyEmbedded ? selectedKeyId : null,
+      copiedBy: userName || null,
+    }).then(err => {
+      if (err) toast(`コピーした条件を保存できませんでした（${err}）`, "error");
     });
     if (ok) {
       notifyCopied();
