@@ -28,7 +28,9 @@ import {
 } from "lucide-react";
 import { backfillFileTexts } from "@/app/lib/projectFiles";
 import { isSupabaseEnabled, supabase } from "@/lib/supabase";
-import { copyText } from "@/lib/clipboard";
+import { copyText, copyTextWhenReady } from "@/lib/clipboard";
+import { runbookEntryOrFull } from "@/app/lib/runbook";
+import { CurlAllowHint } from "@/app/components/shared/CurlAllowHint";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
 import { mapProject } from "@/app/lib/mappers";
@@ -157,6 +159,8 @@ export function ResearchPage() {
   const [question, setQuestion] = useState("");
   /** 自分のキーの平文。undefined = まだ確かめていない / null = 無い */
   const [ownKey, setOwnKey] = useState<string | null | undefined>(undefined);
+  // 自分のキーの id。手順書を段階に分けて配るときの元のキー（KAIZEN202612-098-6）
+  const [ownKeyId, setOwnKeyId] = useState<string | null>(null);
   const [copying, setCopying] = useState(false);
   const copyingRef = useRef(false);
   const [keyConfirm, setKeyConfirm] = useState(false);
@@ -254,7 +258,7 @@ export function ResearchPage() {
   useEffect(() => {
     if (!projectId) return;
     let cancelled = false;
-    void getResearchApiKey(projectId).then(r => { if (!cancelled && r.ok) setOwnKey(r.plainKey); });
+    void getResearchApiKey(projectId).then(r => { if (!cancelled && r.ok) { setOwnKey(r.plainKey); setOwnKeyId(r.keyId); } });
     return () => { cancelled = true; };
   }, [projectId]);
 
@@ -273,20 +277,35 @@ export function ResearchPage() {
   }, [manualCopyText]);
 
   // ── コピー ────────────────────────────────────────────────────
-  const createAndCopy = useCallback(async (plainKey: string) => {
+  const createAndCopy = useCallback(async (plainKey: string, keyId: string | null) => {
     const q = question.trim();
-    const created = await createResearchJob({ projectId, organizationId: project?.organizationId ?? userOrgId ?? null, userId, question: q });
-    if (!created.ok) { toast(created.error, "error"); return; }
-    const job = created.job;
-    prevStatusRef.current.set(job.id, job.status);
-    setJobs(prev => [job, ...prev]);
-    setSelectedId(job.id);
-    const prompt = buildResearchPrompt({
-      baseUrl: window.location.origin, projectName: project?.name ?? slug, plainKey, jobId: job.id, question: q,
-    });
-    const ok = await copyText(prompt);
-    if (ok) toast("コピーしました");
-    else setManualCopyText(prompt);
+    // 調査を作り、手順書を段階に分けてサーバーに置き、入口の文（数行・一時キー入り）をコピーする（KAIZEN202612-098-6）。
+    // コピーは押した時点で始める（用意を待ってから始めると、ブラウザに断られることがある）
+    let full = "";
+    const textPromise = (async () => {
+      const created = await createResearchJob({ projectId, organizationId: project?.organizationId ?? userOrgId ?? null, userId, question: q });
+      if (!created.ok) throw new Error(created.error);
+      const job = created.job;
+      prevStatusRef.current.set(job.id, job.status);
+      setJobs(prev => [job, ...prev]);
+      setSelectedId(job.id);
+      full = buildResearchPrompt({
+        baseUrl: window.location.origin, projectName: project?.name ?? slug, plainKey, jobId: job.id, question: q,
+      });
+      if (!keyId) return full;
+      return runbookEntryOrFull({ keyId, plainKey, kind: "research", title: `高度検索：${q.length > 60 ? `${q.slice(0, 60)}…` : q}`, full });
+    })();
+    let ok: boolean;
+    let copied: string;
+    try {
+      ok = await copyTextWhenReady(textPromise);
+      copied = await textPromise;
+    } catch (e) {
+      toast((e as Error)?.message ?? "プロンプトを用意できませんでした", "error");
+      return;
+    }
+    if (ok) toast(copied !== full ? "入口の文をコピーしました（一時キー入り）" : "コピーしました");
+    else setManualCopyText(copied);
   }, [question, projectId, project?.organizationId, project?.name, userOrgId, userId, slug, toast]);
 
   const canCopy = !!question.trim() && !!projectId && !copying && !issuing;
@@ -298,19 +317,22 @@ export function ResearchPage() {
     setCopying(true);
     try {
       let plain = ownKey;
+      let keyId = ownKeyId;
       if (plain === undefined) {
         const r = await getResearchApiKey(projectId);
         if (!r.ok) { toast(r.error, "error"); return; }
         plain = r.plainKey;
         setOwnKey(plain);
+        setOwnKeyId(r.keyId);
+        keyId = r.keyId;
       }
       if (!plain) { setKeyConfirm(true); return; }
-      await createAndCopy(plain);
+      await createAndCopy(plain, keyId);
     } finally {
       copyingRef.current = false;
       setCopying(false);
     }
-  }, [question, projectId, ownKey, createAndCopy, toast]);
+  }, [question, projectId, ownKey, ownKeyId, createAndCopy, toast]);
 
   const handleIssueAndCopy = useCallback(async () => {
     if (issuingRef.current) return;
@@ -320,9 +342,10 @@ export function ResearchPage() {
       const r = await createResearchApiKey(projectId);
       if (!r.ok) { toast(r.error, "error"); return; }
       setOwnKey(r.plainKey);
+      setOwnKeyId(r.keyId);
       setKeyConfirm(false);
       toast("APIキー「高度検索用」を発行しました");
-      await createAndCopy(r.plainKey);
+      await createAndCopy(r.plainKey, r.keyId);
     } finally {
       issuingRef.current = false;
       setIssuing(false);
@@ -584,7 +607,8 @@ export function ResearchPage() {
             ) : (
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 12, gap: 12 }}>
               <p style={{ fontSize: 11.5, color: "#9E9690" }}>
-                コピーしたプロンプトを、ターミナルで動く AI（Claude Code・Gemini CLI など）に貼って実行してください。⌘/Ctrl+Enter でもコピーできます。
+                コピーした入口の文を、ターミナルで動く AI（Claude Code・Gemini CLI など）に貼って実行してください。AI が段階ごとに手順を取りに行きます。⌘/Ctrl+Enter でもコピーできます。
+                <span style={{ display: "inline-block", marginLeft: 6 }}><CurlAllowHint /></span>
               </p>
               <button type="button" onClick={() => void handleCopy()} disabled={!canCopy}
                 style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "10px 18px", fontSize: 13, fontWeight: 700, color: "#FFFFFF", background: GREEN, border: "none", borderRadius: 10, cursor: canCopy ? "pointer" : "not-allowed", opacity: canCopy ? 1 : 0.45, whiteSpace: "nowrap", flexShrink: 0 }}>

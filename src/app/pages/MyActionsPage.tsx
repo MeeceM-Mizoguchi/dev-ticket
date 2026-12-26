@@ -53,6 +53,7 @@ const STATUS_COLOR: Record<string, { bg: string; text: string; border: string }>
   "implemented": { bg: "#ECFEFF", text: "#0891B2", border: "#A5F3FC" },
   "paused": { bg: "#FDF2F8", text: "#BE185D", border: "#FBCFE8" },
   "uat": { bg: "#EEF2FF", text: "#4F46E5", border: "#C7D2FE" },
+  "verifying": { bg: "#FFFBEB", text: "#B45309", border: "#FDE68A" },
   "done": { bg: "#F0FDF4", text: "#059669", border: "#A7F3D0" },
   "closed": { bg: "#F3F4F6", text: "#6B7280", border: "#D1D5DB" },
 };
@@ -1357,7 +1358,8 @@ export function MyActionsPage() {
   // 実装完了・実装中断（コメントあり）も、まだ自分の手元にある作業として進行中に入れる（KAIZEN202612-091）
   const inProgress = assignedTickets.filter(t => (t.status === "in-progress" || t.status === "implemented" || t.status === "paused") && t.progress >= 0);
   const inReview = assignedTickets.filter(t => t.status === "in-review" && t.progress >= 0);
-  const testing = assignedTickets.filter(t => ["review-done", "stg-test", "uat"].includes(t.status) && t.progress >= 0);
+  // 受入待ち（KAIZEN202612-093 の動作確認待ち）も、確かめる段階のチケットとしてここに入れる
+  const testing = assignedTickets.filter(t => ["review-done", "stg-test", "uat", "verifying"].includes(t.status) && t.progress >= 0);
 
   const pendingReview = reviewTickets.filter(t => t.status === "in-review" && t.progress >= 0);
   const revisionRequested = reviewTickets.filter(t => t.status === "in-progress" && (t.reviewRound ?? 0) > 0 && t.progress >= 0);

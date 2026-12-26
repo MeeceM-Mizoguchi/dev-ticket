@@ -4,7 +4,7 @@
 // AI に渡す手順書（apiKeyPrompt.ts / apiImplementPrompt.ts）とは読者が違う。あちらは AI 向けの仕様書、
 // こちらは人間が自分のコードへ写すためのもの。
 //
-// サンプルは9種類（登録・読み取り・修正・ステータス更新・PR紐づけ・PR作成・マージ・SQLの実行・DB の件数）。読み取り以降は、
+// サンプルは10種類（登録・読み取り・修正・ステータス更新・PR紐づけ・PR作成・マージ・SQLの実行・DB の件数・コメント）。読み取り以降は、
 // AI を通さずに外部のシステムからも同じ API を使えることを見せるためのもの。
 // PR作成・マージ（BRU21-001）は api/github/[resource].ts にあり、PRとマージコミットが Dev Ticket の bot 名義になる。
 // SQLの実行（KAIZEN202612-054）も同じファイルにあり、接続文字列を渡さずに、Dev Ticket に登録した DB へ流す。
@@ -24,7 +24,7 @@ export const SAMPLE_LANGS: { id: SampleLang; label: string }[] = [
 ];
 
 /** サンプルの種類（どの API を叩くか） */
-export type SampleKind = "create" | "read" | "update" | "status" | "pull" | "pull-create" | "merge" | "sql-run" | "sql-count";
+export type SampleKind = "create" | "read" | "update" | "status" | "pull" | "pull-create" | "merge" | "sql-run" | "sql-count" | "comment";
 
 /**
  * 種類ごとの説明。画面ではサンプルの上に「必要な権限」と注意を出す。
@@ -54,6 +54,7 @@ export const SAMPLE_KINDS: { id: SampleKind; label: string; endpoint: string; pe
       "メンバーにいない担当者・登録されていない分類は変えずに warnings に理由を返します。担当者を変えても通知は送りません",
       "ステータスは画面のボタンと同じ動きです。レビュー中にして reviewer を指定すると、レビュアーに依頼の通知が届きます",
       "releaseNotRequired: true（リリース不要・作業のみ）を送ると、親チケットがその場でクローズになり、リリースノートに出なくなります",
+      "closeCondition（親チケットだけ）で、クローズの条件（何をしたらクローズか。例：検証環境で動作確認する）を書けます。受入待ちのチケットの OK ボタンの名前（受入OK・テストOK など）は、ここに書いた確認の種類で決まります",
       "PR不要のリリース待ちのチケットは、releaseDate・prLinkWaived を変えた結果、リリース日が今日（日本時間）以前ならクローズになります",
       "変えた内容は、チケットのコメント欄に履歴として1件残ります",
     ],
@@ -62,7 +63,8 @@ export const SAMPLE_KINDS: { id: SampleKind; label: string; endpoint: string; pe
     id: "status", label: "ステータス更新", endpoint: "POST /api/v1/ticket-status",
     permission: "すべて",
     notes: [
-      "変更できる先は、親チケットが「進行中」「実装中断（コメントあり）」「レビュー中」「レビュー完了」「UAT完了」「リリース待ち」「クローズ」、子チケットが「進行中」「実装中断（コメントあり）」「対応完了」です",
+      "変更できる先は、親チケットが「進行中」「実装中断（コメントあり）」「レビュー中」「レビュー完了」「UAT完了」「受入待ち(環境名)」「リリース待ち」「クローズ」、子チケットが「進行中」「実装中断（コメントあり）」「対応完了」です",
+      "「受入待ち(環境名)」は、マージは済んだが、受入条件の確認（検証環境・本番・外部の準備が要るもの）だけが残っている親チケットに付けます（例：受入待ち(dev)）。環境名は、ブランチ管理に登録した環境と main・production から選びます。プロジェクトに無い環境名を送ると、ステータスは変わらずにエラーになります。子チケットがすべて対応完了していることが要ります。マージのあと自動で「クローズ」「リリース待ち」になっていても、受入待ちに戻せます。「動作確認待ち」（前の名前）や環境の無い「受入待ち」を送ると、環境が空の受入待ちになります",
       "「実装完了 (dev／stg／main)」は、本番でないブランチへマージされたときに自動で付きます。API からは指定できません",
       "「実装中断（コメントあり）」は、未着手・進行中・実装完了のチケットだけにできます。「進行中」を送ると作業を再開できます",
       "前にしか進みません。すでに同じか先のステータスなら何もせず、changed: false が返ります",
@@ -120,6 +122,19 @@ export const SAMPLE_KINDS: { id: SampleKind; label: string; endpoint: string; pe
       "読み取り専用で流し、終わったら必ず取り消します。文を2つ以上書いたとき・delete・update などを書いたときは、DB は変わらず 409 になります。1回 10秒までです",
       "select の誤りのときは 409 で、DB のエラーの文を返します。sqlFault は返さず、チケットにコメントも入れません",
       "productionDb が今の設定と違うときは、読まずに 409 になります。キーを発行した人に GitHub のマージ権限が無いと 403 になります",
+    ],
+  },
+  {
+    id: "comment", label: "コメント", endpoint: "POST /api/v1/ticket-comment",
+    permission: "すべて",
+    notes: [
+      "チケットにコメントを登録し、知らせる人にコメントの先頭のメンション・ベル・Slack（プロジェクトで有効なとき）で知らせます",
+      "to … 知らせる相手。author（起票者。省くとこちら）か executor（実行者＝APIキーを発行した人）",
+      "notify … ほかに知らせるメンバーの名前の配列（10人まで）。名前はプロジェクトのメンバーの名前（担当者と同じ。GET /api/v1/context で取れます）。同じ名前のメンバーが2人いると見分けられません",
+      "notify だけを送ると、notify の人だけに知らせます（起票者には知らせません）。to も送ると、to の相手と notify の人の両方に知らせます。同じ人は1回だけ知らせます",
+      "メンバーにいない名前は知らせず、コメントは登録して warnings に理由を返します。notify の名前で知らせられる人が1人もいないときは、to の相手（既定は起票者）に知らせます",
+      "応答の notified に、実際に知らせた人の一覧が入ります",
+      "pause: true を付けると、チケットのステータスが「実装中断（コメントあり）」になります（質問して止まるとき）",
     ],
   },
 ];
@@ -455,6 +470,7 @@ const UPDATE_RULES = [
   "・見積工数は開始日・期限日から「日数×8時間」で自動で計算し直す（estimatedHours は送れない）",
   "・status は画面のボタンと同じ動き。レビュー中にして reviewer を指定すると、レビュアーへ通知が届く",
   "・releaseNotRequired: true（リリース不要・作業のみ）で親チケットはその場でクローズ（リリースノートに出ない）",
+  "・closeCondition（親チケットだけ）でクローズの条件（何をしたらクローズか）を書ける。受入待ちの OK ボタンの名前（受入OK・テストOK など）が決まる",
   "・PR不要のリリース待ちは、releaseDate・prLinkWaived を変えてリリース日が今日（日本時間）以前ならクローズ",
 ];
 
@@ -590,7 +606,8 @@ update_ticket(latest["wbs"], latest["updatedAt"], status="レビュー中", revi
 // ── ステータス更新（POST /api/v1/ticket-status） ──────────────────
 
 const STATUS_RULES = [
-  "変更できる先: 進行中・実装中断（コメントあり）（親・子）／レビュー中・レビュー完了・UAT完了・リリース待ち・クローズ（親チケットのみ）／対応完了（子チケットのみ）",
+  "変更できる先: 進行中・実装中断（コメントあり）（親・子）／レビュー中・レビュー完了・UAT完了・受入待ち(環境名)・リリース待ち・クローズ（親チケットのみ）／対応完了（子チケットのみ）",
+  "・受入待ち(環境名)は、マージ済みで受入条件の確認だけが残っているとき（例：受入待ち(dev)。環境名はブランチ管理の環境と main・production）。自動で クローズ・リリース待ち になっていても戻せる",
   "・実装完了 (dev／stg／main) はマージで自動で付くので指定できない。実装中断（コメントあり）からは「進行中」を送ると再開できる",
   "・前にしか進まない。すでに同じか先のステータスなら何もせず changed: false が返る",
   "・本番反映の確認が gate のプロジェクトでは、クローズはリリース待ちになる（warnings に理由。反映を確認できたら自動でクローズ）",
@@ -1196,6 +1213,91 @@ used = count_rows("${wbs}", "dev", False, "select id from orders where product_i
 print(used)`;
 }
 
+// ── コメントを登録して知らせる（POST /api/v1/ticket-comment。BRU25-001・KAIZEN202612-092・096） ─────
+
+const COMMENT_RULES = [
+  "body … コメントの本文（Markdown）。必須",
+  "to … author（起票者。省くとこちら）／executor（実行者＝APIキーを発行した人）",
+  "notify … ほかに知らせるメンバーの名前の配列（10人まで）。notify だけなら notify の人だけ、to も送れば両方に知らせる",
+  "メンバーにいない名前は知らせず warnings に理由が入る（コメントは登録される）。応答の notified が実際に知らせた人",
+  "pause … true でステータスを「実装中断（コメントあり）」にする（質問して止まるとき）",
+];
+
+function commentCurlSample(c: SampleContext, key: string, wbs: string): string {
+  return `# 権限: すべて（「登録のみ」「読み取りのみ」のキーでは 403）
+#
+${commentLines("#", COMMENT_RULES)}
+curl -X POST ${c.baseUrl}/api/v1/ticket-comment \\
+  -H "Authorization: Bearer ${key}" \\
+  -H "Content-Type: application/json" \\
+  -d '{ "wbs": "${wbs}", "body": "検証環境の準備をお願いします", "notify": ["山田太郎", "佐藤花子"] }'
+
+# 応答の例
+# { "ok": true, "wbs": "${wbs}", "commentId": "CMT-…", "url": "https://…", "to": "author", "notified": ["山田太郎", "佐藤花子"], "status": "進行中", "warnings": [] }`;
+}
+
+function commentJsSample(c: SampleContext, wbs: string): string {
+  return `// 権限: すべて（「登録のみ」「読み取りのみ」のキーでは 403）
+//
+${commentLines("//", COMMENT_RULES)}
+const API_KEY = process.env.DEV_TICKET_API_KEY;
+
+async function postComment(wbs, body, notify) {
+  const res = await fetch("${c.baseUrl}/api/v1/ticket-comment", {
+    method: "POST",
+    headers: {
+      "Authorization": \`Bearer \${API_KEY}\`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ wbs, body, notify }),
+  });
+
+  const json = await res.json();
+  if (!res.ok) throw new Error(\`\${res.status}: \${json.error}\`);
+  if (json.warnings.length) console.warn(json.warnings); // メンバーにいない名前 など
+  return json.notified; // 実際に知らせた人
+}
+
+// ── ここから下が「自分のシステム」で使う部分 ──
+const notified = await postComment("${wbs}", "検証環境の準備をお願いします", ["山田太郎", "佐藤花子"]);
+console.log(notified);`;
+}
+
+function commentPythonSample(c: SampleContext, wbs: string): string {
+  return `# 権限: すべて（「登録のみ」「読み取りのみ」のキーでは 403）
+#
+${commentLines("#", COMMENT_RULES)}
+import os
+import requests
+
+API_KEY = os.environ["DEV_TICKET_API_KEY"]
+BASE_URL = "${c.baseUrl}"
+
+
+def post_comment(wbs, body, notify):
+    res = requests.post(
+        f"{BASE_URL}/api/v1/ticket-comment",
+        headers={
+            "Authorization": f"Bearer {API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={"wbs": wbs, "body": body, "notify": notify},
+        timeout=60,
+    )
+
+    data = res.json()
+    if not res.ok:
+        raise RuntimeError(f"{res.status_code}: {data.get('error')}")
+    if data["warnings"]:
+        print(data["warnings"])  # メンバーにいない名前 など
+    return data["notified"]  # 実際に知らせた人
+
+
+# ── ここから下が「自分のシステム」で使う部分 ──
+notified = post_comment("${wbs}", "検証環境の準備をお願いします", ["山田太郎", "佐藤花子"])
+print(notified)`;
+}
+
 export function buildApiSample(lang: SampleLang, ctx: SampleContext, kind: SampleKind = "create"): string {
   const key = ctx.plainKey ?? KEY_PLACEHOLDER;
   const wbs = ctx.wbs ?? "T-012";
@@ -1222,6 +1324,9 @@ export function buildApiSample(lang: SampleLang, ctx: SampleContext, kind: Sampl
   }
   if (kind === "merge") {
     return lang === "js" ? mergeJsSample(ctx, wbs) : lang === "python" ? mergePythonSample(ctx, wbs) : mergeCurlSample(ctx, key, wbs);
+  }
+  if (kind === "comment") {
+    return lang === "js" ? commentJsSample(ctx, wbs) : lang === "python" ? commentPythonSample(ctx, wbs) : commentCurlSample(ctx, key, wbs);
   }
   if (lang === "js") return jsSample(ctx);
   if (lang === "python") return pythonSample(ctx);

@@ -25,7 +25,7 @@ import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
 import { useScrollRestore } from "@/app/hooks/useScrollRestore";
 import { useUnackedCommentCounts } from "@/app/lib/commentAck";
-import { needsOperationCheck } from "@/app/components/tickets/OperationCheckChip";
+import { needsOperationCheck, waitsForAcceptance } from "@/app/components/tickets/OperationCheckChip";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 // ENHA2-048 チケット一覧検索。
@@ -203,9 +203,12 @@ export function TicketSearchPage() {
   // （列で絞ったあとの一覧から作ると、選んだ値しか候補に残らず選び直せなくなる）
   const criteriaRows = useMemo(() => {
     const base = filterRows(rows, criteria);
-    if (!criteria.unackedOnly && !criteria.operationCheckOnly) return base;
+    if (!criteria.unackedOnly && !criteria.operationCheckOnly && !criteria.acceptOnly) return base;
     return base.filter(r =>
       (!criteria.unackedOnly || (unackedWithChildren.get(r.ticket.id) ?? 0) > 0)
+      // KAIZEN202612-094 ステータスの受入待ちは「受入待ち」に分けた（環境ごとには、ステータスの列で絞る）。
+      // 「動作確認待ち」は、クローズ後の動作確認の印だけ
+      && (!criteria.acceptOnly || waitsForAcceptance(r.ticket))
       && (!criteria.operationCheckOnly || needsOperationCheck(r.ticket)));
   }, [rows, criteria, unackedWithChildren]);
 

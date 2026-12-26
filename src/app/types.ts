@@ -59,7 +59,9 @@ export interface RoleDefinition {
 export type ProjectStatus = "planning" | "in-progress" | "completed" | "on-hold";
 // implemented … 実装完了（本番でない親のブランチに入ったとき自動で付く。入ったブランチ名は implementedBranch）
 // paused … 実装中断（コメントあり）（AI が質問して止まったときなど）。KAIZEN202612-091
-export type TicketStatus = "todo" | "in-progress" | "implemented" | "paused" | "in-review" | "review-done" | "stg-test" | "uat" | "done" | "closed" | "waiting-release" | "released" | "on-hold" | "withdrawn";
+// verifying … 受入待ち（マージは済んだが、受入条件の確認だけが残っている。まだクローズしていない）。KAIZEN202612-093 の「動作確認待ち」を
+//             KAIZEN202612-094 で「受入待ち」に呼び直した。反映された環境の名前は acceptEnv（「受入待ち(dev)」のように出す）
+export type TicketStatus = "todo" | "in-progress" | "implemented" | "paused" | "in-review" | "review-done" | "stg-test" | "uat" | "verifying" | "done" | "closed" | "waiting-release" | "released" | "on-hold" | "withdrawn";
 export type Priority = "low" | "medium" | "high";
 export type MemberStatus = "active" | "inactive" | "invited";
 export type NotificationType = "mention" | "assign" | "review_request" | "review_withdrawn" | "revision_request" | "review_approved" | "status" | "comment";
@@ -119,6 +121,12 @@ export interface SprintTicket {
   aiImplementingSince?: string | null;
   // 実装完了のときに入ったブランチ名（KAIZEN202612-091）。「実装完了 (dev)」のように出す。実装完了から変わると DB のトリガーが消す
   implementedBranch?: string | null;
+  // 受入待ち（verifying）のときの、反映された環境の名前（KAIZEN202612-094）。空は環境が分からない受入待ち。受入待ちから変わると DB のトリガーが消す
+  acceptEnv?: string | null;
+  // KAIZEN202612-095 クローズの条件（何をしたらクローズか）。受入待ちの OK ボタンの名前を決める。親チケットだけ
+  closeCondition?: string | null;
+  // KAIZEN202612-095 最後のブランチ（本番に出るブランチ）にマージした日時。受入待ちでもリリースノートに出す目印
+  lastMergedAt?: string | null;
   // PR未紐付けアラートを出さない（PR不要と人が確定したチケット）。
   // アラート自体は「リリース待ち以降 かつ 関連PR0件」から導出するので、この値は抑止だけを担う
   prLinkWaived?: boolean;

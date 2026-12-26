@@ -32,6 +32,7 @@ const STATUS_META: Record<string, { label: string; color: string }> = {
   "implemented": { label: "実装完了", color: "#0891B2" },
   "paused": { label: "実装中断（コメントあり）", color: "#BE185D" },
   "uat": { label: "UAT", color: "#EA580C" },
+  "verifying": { label: "受入待ち", color: "#B45309" },
   "done": { label: "完了", color: "#059669" },
   "closed": { label: "クローズ", color: "#64748B" },
   "waiting-release": { label: "リリース待ち", color: "#7C3AED" },

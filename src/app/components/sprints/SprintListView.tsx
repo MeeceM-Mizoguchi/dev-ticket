@@ -1,6 +1,7 @@
 import { useState, useMemo, useEffect, useLayoutEffect, useRef } from "react";
 import { ChevronDown, ChevronRight, Trash2, Plus, Pencil, GitBranch, X, FolderKanban, Save, Download } from "lucide-react";
 import type { Sprint, SprintTicket, SortCol } from "@/app/types";
+import { acceptStatusLabel } from "@/app/lib/acceptEnv";
 import { formatDate, getSprintStatusMeta, sprintProgress, TICKET_STATUSES, getTicketStatusMeta, ticketStatusLabel, computeSprintStatus, sprintHasPending, htmlToText, calcTicketActualHours, formatPersonDays } from "@/app/lib/helpers";
 import { SelBox } from "@/app/components/sprints/SelBox";
 import { useBulkTicketActions } from "@/app/components/sprints/useBulkTicketActions";
@@ -21,7 +22,7 @@ import { useAlert } from "@/app/contexts/AlertContext";
 import { CreateTicketMenu, useCreateTicketMenu, buildCreateTicketDisabled, type BulkCreateMode } from "@/app/components/sprints/CreateTicketMenu";
 import { needsPrLink, prLinkAlertTitle } from "@/app/lib/prLinkAlert";
 import { PrMissingChip } from "@/app/components/github/PrMissingChip";
-import { OperationCheckChip, needsOperationCheck } from "@/app/components/tickets/OperationCheckChip";
+import { OperationCheckChip, needsOperationCheck, waitsForAcceptance } from "@/app/components/tickets/OperationCheckChip";
 import { AiImplementingChip, isAiImplementing } from "@/app/components/tickets/AiImplementingChip";
 // 列見出し（並び替え＋値のチェックボックス）はチケット一覧検索と共通
 import { ColumnFilter } from "@/app/components/shared/ColumnFilter";
@@ -91,15 +92,79 @@ const LOCAL_STORAGE_KEY = "sprint_accordion_states";
 
 // KAIZEN202612-020 スプリントの帯に置く、ボタン1つの絞り込み。
 // always が false のものは、当てはまる親チケットがあるとき・押している間だけ出す
-type QuickFilterKey = "notClosed" | "notOnHold" | "notWithdrawn" | "unacked" | "opCheck" | "aiImpl";
+type QuickFilterKey = "notClosed" | "notOnHold" | "notWithdrawn" | "unacked" | "accept" | "opCheck" | "aiImpl";
 const QUICK_FILTERS: Array<{ key: QuickFilterKey; label: string; always: boolean }> = [
   { key: "notClosed", label: "クローズ以外", always: true },
   { key: "notOnHold", label: "保留以外", always: true },
   { key: "notWithdrawn", label: "取下以外", always: true },
   { key: "unacked", label: "未確認", always: false },
+  // KAIZEN202612-094 ステータスの「受入待ち」（環境ごとには、ステータスの列の絞り込みで絞る）。
+  // 「動作確認待ち」は、クローズ後の動作確認の印（KAIZEN202612-017）だけ
+  { key: "accept", label: "受入待ち", always: false },
   { key: "opCheck", label: "動作確認待ち", always: false },
   { key: "aiImpl", label: "AI実装中", always: false },
 ];
+
+// KAIZEN202612-099 表の列の幅（px）
+const SEL_COL_W = 28;     // チェックボックス
+const ARROW_COL_W = 20;   // 子チケットの展開の矢印（押せる所は 20×20px）
+const CLOSED_COL_W = 68;  // クローズ日（見出しの「クローズ日」と並び替えの印が収まる幅）
+const TAIL_COL_W = 52;    // 見出しの右端（「フィルタ全解除」「保存」の 22px のボタン2つ）
+const TITLE_MIN_W = 160;  // チケット名に残す最低の幅
+
+// KAIZEN202612-099 表の No の列には、WBS番号からスプリントの識別子を外した番号だけを出す（KAIZEN202612-098 → 098、子は 098-3）。
+// 頭がそのスプリントの識別子と違う番号（移動してきたチケットなど）は、取り違えないよう全文を出す。
+// チケット詳細・チケット検索などほかの画面は、今のまま「識別子-番号」で出す
+function ticketNoLabel(wbs: string, identifier?: string | null): string {
+  if (!identifier) return wbs;
+  const head = `${identifier}-`;
+  return wbs.startsWith(head) && wbs.length > head.length ? wbs.slice(head.length) : wbs;
+}
+
+// No の列の幅は、その表でいちばん長い番号に合わせる（子チケットを閉じていても、開いたときに幅が変わらないよう子も数える）。
+// 等幅の 10px の文字を 1字 6.4px とし、右に出る「!」（工数未入力・PR未紐付け）の分を足す。見出しの「NO」と印が入る 40px を下限にする
+function noColumnWidth(sprint: Sprint): number {
+  let maxLen = 0;
+  for (const t of sprint.tickets) maxLen = Math.max(maxLen, ticketNoLabel(t.wbs, sprint.identifier).length);
+  return Math.max(40, Math.ceil(maxLen * 6.4) + 14);
+}
+
+// KAIZEN202612-100 帯の絞り込みボタンの押した状態を、ブラウザに保存する（開閉の状態 sprint_accordion_states と同じ書き方）。
+// 値は「スプリントID → 押したボタンのキーの配列」。列のフィルタ・Myフィルタの保存には混ぜない（KAIZEN202612-020）
+const QUICK_FILTER_STORAGE_KEY = "sprint_quick_filters";
+const QUICK_FILTER_KEYS = new Set<string>(QUICK_FILTERS.map(f => f.key));
+
+function readQuickFilterStore(): Record<string, unknown> {
+  try {
+    const saved = localStorage.getItem(QUICK_FILTER_STORAGE_KEY);
+    const parsed: unknown = saved ? JSON.parse(saved) : {};
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch (e) {
+    // 壊れた値（JSON でない文字など）は無いものとして扱う
+    return {};
+  }
+}
+
+// 画面を出す前（state の初期値）に読む。知らないキー・配列でない値は捨てる
+function loadQuickFilters(): Record<string, Set<QuickFilterKey>> {
+  const result: Record<string, Set<QuickFilterKey>> = {};
+  for (const [sprintId, keys] of Object.entries(readQuickFilterStore())) {
+    if (!Array.isArray(keys)) continue;
+    const set = new Set<QuickFilterKey>(keys.filter((k): k is QuickFilterKey => typeof k === "string" && QUICK_FILTER_KEYS.has(k)));
+    if (set.size > 0) result[sprintId] = set;
+  }
+  return result;
+}
+
+// 押す・外すたびに、そのスプリントの分だけ書き換える。全部外したスプリントは保存から消す
+function saveQuickFilters(sprintId: string, keys: Set<QuickFilterKey>) {
+  try {
+    const store = readQuickFilterStore();
+    if (keys.size > 0) store[sprintId] = Array.from(keys);
+    else delete store[sprintId];
+    localStorage.setItem(QUICK_FILTER_STORAGE_KEY, JSON.stringify(store));
+  } catch (e) { }
+}
 
 function SkeletonBlock({ w, h, radius }: { w: number | string; h: number; radius?: number }) {
   return <div className="skeleton-shimmer" style={{ width: w, height: h, borderRadius: radius ?? 6, flexShrink: 0 }} />;
@@ -367,7 +432,8 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
   const [sprintFilters, setSprintFilters] = useState<Record<string, Record<string, Set<string>>>>({});
   // KAIZEN202612-020 帯のボタンの絞り込み。Myフィルタ（sprintFilters を保存する）に内部のキーが
   // 混ざらないよう、列のフィルタとは別に持つ。スプリントごとに独立
-  const [sprintQuickFilters, setSprintQuickFilters] = useState<Record<string, Set<QuickFilterKey>>>({});
+  // KAIZEN202612-100 保存した押した状態を初期値で当てる（表示のあとで切り替えると一覧がちらつくため）
+  const [sprintQuickFilters, setSprintQuickFilters] = useState<Record<string, Set<QuickFilterKey>>>(loadQuickFilters);
   const [openCol, setOpenCol] = useState<string>("");
 
   // KAIZEN202612-021 絞り込み・開閉で表が短くなると画面が上へ流れ、操作したスプリントが見えなくなる。
@@ -489,21 +555,42 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
       if (label.length > maxChars) maxChars = label.length;
     }
     // 全角想定の文字幅＋アバター(24px)とすき間
-    return Math.max(110, Math.min(260, Math.ceil(maxChars * 11) + 34));
+    // KAIZEN202612-099 上限は 180px（260px だと、ノートPCでチケット名の列が残らない）
+    return Math.max(110, Math.min(180, Math.ceil(maxChars * 11) + 34));
   }, [sprints, assigneeHistory]);
+
+  // KAIZEN202612-099 表の幅を測り、列の幅を px で決める（狭い画面で縮める順番を決めるため。測る前は CSS の minmax で並べる）
+  const listRef = useRef<HTMLDivElement>(null);
+  const [listW, setListW] = useState(0);
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const update = () => setListW(el.clientWidth);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [loading, sprints.length === 0]);
 
   const getColOptions = (currentSprint: Sprint, col: string): Array<{ value: string; label: string }> => {
     const sprintTickets = currentSprint.tickets || [];
 
     switch (col) {
       case "wbs":
-        return [...new Set(sprintTickets.map(t => t.wbs))].sort().map(v => ({ value: v, label: v }));
+        // KAIZEN202612-099 候補は番号だけで出す（絞り込みの比べ方は今のまま全文）
+        return Array.from(new Set<string>(sprintTickets.map(t => t.wbs))).sort().map(v => ({ value: v, label: ticketNoLabel(v, currentSprint.identifier) }));
       case "title":
         return [...new Set(sprintTickets.map(t => t.title))].sort((a, b) => a.localeCompare(b, "ja")).map(v => ({ value: v, label: v }));
       case "description":
         return [...new Set(sprintTickets.map(t => htmlToText(t.description)).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ja")).map(v => ({ value: v, label: v }));
-      case "status":
-        return TICKET_STATUSES.map(s => ({ value: s.value, label: s.label }));
+      case "status": {
+        // KAIZEN202612-094 受入待ちは、環境ごとに選べるようにする（値は「verifying:環境名」。環境が空なら「verifying:」）
+        const envs = [...new Set(sprintTickets.filter(t => t.status === "verifying").map(t => t.acceptEnv ?? ""))]
+          .sort((a, b) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)));
+        return TICKET_STATUSES.flatMap(s => s.value !== "verifying"
+          ? [{ value: s.value, label: s.label }]
+          : (envs.length ? envs : [""]).map(e => ({ value: `verifying:${e}`, label: e ? acceptStatusLabel(e) : "受入待ち（環境なし）" })));
+      }
       case "priority":
         return [{ value: "high", label: "高" }, { value: "medium", label: "中" }, { value: "low", label: "低" }];
       case "assignee":
@@ -578,6 +665,8 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
       case "notOnHold": return t.status !== "on-hold";
       case "notWithdrawn": return t.status !== "withdrawn";
       case "unacked": return unackedWithChildren(t, tickets) > 0;
+      // KAIZEN202612-094 ステータスの受入待ちは「受入待ち」に分けた。こちらはクローズ後の動作確認の印だけ
+      case "accept": return waitsForAcceptance(t);
       case "opCheck": return needsOperationCheck(t);
       case "aiImpl": return isAiImplementing(t);
     }
@@ -586,8 +675,9 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
   const toggleQuick = (sprintId: string, key: QuickFilterKey) => {
     scrollAnchorRef.current = sprintId;
     setSprintQuickFilters(prev => {
-      const next = new Set(prev[sprintId] ?? []);
+      const next = new Set<QuickFilterKey>(prev[sprintId] ?? []);
       if (next.has(key)) next.delete(key); else next.add(key);
+      saveQuickFilters(sprintId, next);
       return { ...prev, [sprintId]: next };
     });
   };
@@ -604,7 +694,8 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
         wbs: t.wbs,
         title: t.title,
         description: htmlToText(t.description),
-        status: t.status,
+        // 受入待ちは環境ごとに絞れるよう、環境の名前を付けた値で比べる（KAIZEN202612-094）
+        status: t.status === "verifying" ? `verifying:${t.acceptEnv ?? ""}` : t.status,
         priority: t.priority,
         assignee: t.assignee || "",
         startDate: t.startDate || "",
@@ -701,7 +792,40 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
 
   const COLS = ["wbs", "title", "description", "category", "status", "priority", "assignee", "startDate", "dueDate", "closedDate"] as const;
   const COL_LABELS = ["No", "チケット名", "チケット詳細", "分類", "ステータス", "優先度", "担当者", "開始日", "期限日", "クローズ日"];
-  const GRID = `32px 72px 1fr 1fr ${dynamicCategoryColumnWidth}px 110px 56px ${dynamicAssigneeColumnWidth}px 68px 68px 68px 60px 32px`;
+  // KAIZEN202612-099 列は「チェックボックス｜展開の矢印｜No｜チケット名｜チケット詳細｜分類｜ステータス｜優先度｜担当者｜開始日｜期限日｜クローズ日｜実績｜（フィルタのボタン）」。
+  // どの画面の大きさでも列は非表示にせず、横スクロールも出さない。幅が足りないときは、
+  // 分類・担当者・開始日・期限日が縮み（最小 80・110・56・56px）、次にチケット詳細が 0 まで縮む。チケット名には最低 160px を残す。
+  const gridFor = (sprint: Sprint) => {
+    const noW = noColumnWidth(sprint);
+    const fixed = SEL_COL_W + ARROW_COL_W + noW + 110 + 56 + CLOSED_COL_W + 60 + TAIL_COL_W;
+    const flexMin = [80, 110, 56, 56];
+    const flexMax = [dynamicCategoryColumnWidth, dynamicAssigneeColumnWidth, 68, 68];
+    const tail = (c: number[], detail: string, title: string) =>
+      `${SEL_COL_W}px ${ARROW_COL_W}px ${noW}px ${title} ${detail} ${c[0]}px 110px 56px ${c[1]}px ${c[2]}px ${c[3]}px ${CLOSED_COL_W}px 60px ${TAIL_COL_W}px`;
+    // 測る前（初回の描画）は、CSS に任せて並べる
+    if (!listW) {
+      return `${SEL_COL_W}px ${ARROW_COL_W}px ${noW}px minmax(${TITLE_MIN_W}px, 1fr) minmax(0, 1fr) minmax(80px, ${flexMax[0]}px) 110px 56px minmax(110px, ${flexMax[1]}px) minmax(56px, 68px) minmax(56px, 68px) ${CLOSED_COL_W}px 60px ${TAIL_COL_W}px`;
+    }
+    // 行の中で使える幅＝外枠(1px×2)と行の左右の padding(16px×2)と列のすき間(8px×13)を引いたもの
+    const rest = listW - 2 - 32 - 8 * 13 - fixed;
+    const minSum = flexMin.reduce((a, b) => a + b, 0);
+    const maxSum = flexMax.reduce((a, b) => a + b, 0);
+    const textComfort = TITLE_MIN_W * 2;
+    if (rest - maxSum >= textComfort) {
+      // 広い画面：縮む列は上限のまま。残りをチケット名とチケット詳細で半分ずつ
+      const half = Math.floor((rest - maxSum) / 2);
+      return tail(flexMax, `${half}px`, "minmax(0, 1fr)");
+    }
+    if (rest - minSum >= textComfort) {
+      // 中くらい：チケット名・チケット詳細は 160px ずつ。縮む列を上限と最小の間で同じ割合で縮める
+      const ratio = (rest - textComfort - minSum) / Math.max(1, maxSum - minSum);
+      const cols = flexMin.map((mn, i) => Math.floor(mn + (flexMax[i] - mn) * ratio));
+      return tail(cols, `${TITLE_MIN_W}px`, "minmax(0, 1fr)");
+    }
+    // 狭い画面：縮む列は最小。チケット名は 160px を残し、チケット詳細が 0 まで縮む
+    const detail = Math.max(0, rest - minSum - TITLE_MIN_W);
+    return tail(flexMin, `${detail}px`, `minmax(${TITLE_MIN_W}px, 1fr)`);
+  };
 
   return (
     <div>
@@ -712,9 +836,10 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
         return sprint ? sprintTip.render(<SprintInfoTip sprint={sprint} />) : null;
       })()}
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <div ref={listRef} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         {sprints.map(sprint => {
           const isExp = expanded.has(sprint.id);
+          const GRID = gridFor(sprint);
           const computedStatus = computeSprintStatus(sprint);
           const sm = getSprintStatusMeta(computedStatus);
           const showPendingBadge = computedStatus === "completed" && sprintHasPending(sprint);
@@ -736,16 +861,18 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
             <div key={sprint.id} data-sprint-id={sprint.id} style={{ borderRadius: 12, border: flashSprintId === sprint.id ? "1px solid #F59E0B" : "1px solid rgba(26,23,20,0.08)", boxShadow: flashSprintId === sprint.id ? "0 0 0 3px rgba(245,158,11,0.35)" : "0 1px 2px rgba(0,0,0,0.04)", transition: "box-shadow 0.3s, border-color 0.3s" }}>
               <div style={{ position: "sticky", top: stickyTop ?? 0, zIndex: openCol.startsWith(`${sprint.id}:`) ? 100 : 10 }}>
                 <div
-                  style={{ display: "flex", alignItems: "center", gap: 10, padding: "13px 16px", background: "#F9F8F6", cursor: "pointer", borderBottom: isExp ? "1px solid rgba(26,23,20,0.06)" : "none", borderRadius: isExp ? "12px 12px 0 0" : 12 }}
+                  style={{ display: "flex", alignItems: "center", gap: 10, padding: "9px 16px", background: "#F9F8F6", cursor: "pointer", borderBottom: isExp ? "1px solid rgba(26,23,20,0.06)" : "none", borderRadius: isExp ? "12px 12px 0 0" : 12 }}
                   onClick={() => toggle(sprint.id)}>
                   <ChevronDown style={{ width: 13, height: 13, color: "#B0A9A4", transform: isExp ? "rotate(0deg)" : "rotate(-90deg)", transition: "transform 0.2s", flexShrink: 0 }} />
-                  <div style={{ flex: 1, minWidth: 0 }}>
+                  {/* KAIZEN202612-099 スプリント名の欄には最低 240px を残す（右側は折り返さずに詰める） */}
+                  <div style={{ flex: 1, minWidth: 240 }}>
                   {/* KAIZEN2611-028 ボタンの上で出ると邪魔なので、名前・ゴール・進捗バーの左ブロックだけで反応させる */}
                   <div {...sprintTip.bind(sprint.id)}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 2, minWidth: 0, overflow: "hidden" }}>
                       {/* 全文は上のツールチップで出すので、見切れツールチップ（TruncatedText）は重ねない */}
                       <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 14, fontWeight: 700, color: "#1A1714", fontFamily: "var(--font-heading)" }}>{sprint.name}</span>
-                      <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 20, background: sm.bg, color: sm.color }}>{sm.label}</span>
+                      {/* KAIZEN202612-099 札は折り返さない（2段になると見出しが高くなる）。狭いときはスプリント名の側が「…」で縮む */}
+                      <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 20, background: sm.bg, color: sm.color, whiteSpace: "nowrap", flexShrink: 0 }}>{sm.label}</span>
                       {sprint.isManualStatus && (
                         <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 20, background: "#FFFBEB", color: "#D97706", border: "1px solid rgba(217,119,6,0.25)", whiteSpace: "nowrap" }}>手動</span>
                       )}
@@ -754,10 +881,10 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                       )}
                     </div>
                     {sprint.goal && <p style={{ fontSize: 11, color: "#A09790", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{sprint.goal}</p>}
-                    <div style={{ marginTop: 6 }}><ProgressBar value={progress} /></div>
+                    <div style={{ marginTop: 5 }}><ProgressBar value={progress} /></div>
                   </div>
                   {/* KAIZEN202612-020 ボタン1つの絞り込み。ツールチップの範囲の外に置き、押しても開閉しない */}
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }} onClick={e => e.stopPropagation()}>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }} onClick={e => e.stopPropagation()}>
                     {QUICK_FILTERS.map(({ key, label, always }) => {
                       const on = activeQuick.has(key);
                       const count = sprintParents.filter(t => matchesQuick(key, t, sprint.tickets)).length;
@@ -772,7 +899,8 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                     })}
                   </div>
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 20, flexShrink: 0, marginLeft: 16 }}>
+                  {/* KAIZEN202612-099 右側は折り返さず1段に収める。狭い画面ほどすき間を詰める（1280px で 10px、1480px 以上で 20px） */}
+                  <div style={{ display: "flex", alignItems: "center", gap: "clamp(10px, calc((100vw - 1280px) / 20 + 10px), 20px)", flexShrink: 0, marginLeft: 12, whiteSpace: "nowrap" as const }}>
                     {[{ label: "チケット", value: sprint.tickets.length }, { label: "完了", value: done }, { label: "工数(h)", value: totalHours }, { label: "進捗", value: `${progress}%` }].map(({ label, value }) => (
                       <div key={label} style={{ textAlign: "center" as const }}>
                         <p style={{ fontSize: 16, fontWeight: 800, color: "#1A1714", fontFamily: "var(--font-heading)", letterSpacing: "-0.02em" }}>{value}</p>
@@ -780,10 +908,10 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                       </div>
                     ))}
                     {plan.featureActualMonitor && <SprintActualHours actualHours={actualHours} />}
-                    <span style={{ fontSize: 10, color: "#B0A9A4", fontFamily: "var(--font-mono)", whiteSpace: "nowrap" as const }}>{formatDate(sprint.startDate)} → {formatDate(sprint.endDate)}</span>
+                    <span style={{ fontSize: 10, color: "#B0A9A4", fontFamily: "var(--font-mono)", whiteSpace: "nowrap" as const }}>{formatDate(sprint.startDate)}→{formatDate(sprint.endDate)}</span>
 
                     <button onClick={e => { e.stopPropagation(); setMyFilterSprintId(sprint.id); }}
-                      style={{ display: "flex", alignItems: "center", gap: 5, padding: "5px 10px", fontSize: 11, fontWeight: 600, color: "#059669", background: "#ECFDF5", border: "1px solid rgba(5,150,105,0.20)", borderRadius: 7, cursor: "pointer" }}
+                      style={{ display: "flex", alignItems: "center", gap: 5, padding: "5px 9px", fontSize: 11, fontWeight: 600, color: "#059669", background: "#ECFDF5", border: "1px solid rgba(5,150,105,0.20)", borderRadius: 7, cursor: "pointer", whiteSpace: "nowrap" as const }}
                       onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#D1FAE5"; }}
                       onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "#ECFDF5"; }}>
                       <FolderKanban style={{ width: 11, height: 11 }} />Myフィルタ
@@ -791,7 +919,7 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
 
                     <PlanTooltip text="現在のプランではご利用できません" active={!plan.featureCsvExport} placement="bottom-left">
                       <button onClick={e => { e.stopPropagation(); if (plan.featureCsvExport) void downloadSprintCsv(sprint, displayTickets, getCategoryLabel); }}
-                        style={{ display: "flex", alignItems: "center", gap: 5, padding: "5px 10px", fontSize: 11, fontWeight: 600, color: plan.featureCsvExport ? "#059669" : "#9CA3AF", background: plan.featureCsvExport ? "#ECFDF5" : "#F3F4F6", border: `1px solid ${plan.featureCsvExport ? "rgba(5,150,105,0.20)" : "rgba(156,163,175,0.30)"}`, borderRadius: 7, cursor: plan.featureCsvExport ? "pointer" : "not-allowed" }}
+                        style={{ display: "flex", alignItems: "center", gap: 5, padding: "5px 9px", fontSize: 11, fontWeight: 600, color: plan.featureCsvExport ? "#059669" : "#9CA3AF", background: plan.featureCsvExport ? "#ECFDF5" : "#F3F4F6", border: `1px solid ${plan.featureCsvExport ? "rgba(5,150,105,0.20)" : "rgba(156,163,175,0.30)"}`, borderRadius: 7, cursor: plan.featureCsvExport ? "pointer" : "not-allowed", whiteSpace: "nowrap" as const }}
                         onMouseEnter={e => { if (plan.featureCsvExport) (e.currentTarget as HTMLElement).style.background = "#D1FAE5"; }}
                         onMouseLeave={e => { if (plan.featureCsvExport) (e.currentTarget as HTMLElement).style.background = "#ECFDF5"; }}>
                         <Download style={{ width: 11, height: 11 }} />CSVダウンロード
@@ -803,7 +931,7 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                       return (
                         <PlanTooltip text="現在のプランではこれ以上作成できません" active={ticketAtLimit}>
                           <button onClick={e => { e.stopPropagation(); if (!ticketAtLimit) createMenu.open(sprint.id, e.currentTarget); }}
-                            style={{ display: "flex", alignItems: "center", gap: 4, padding: "5px 10px", fontSize: 11, fontWeight: 600, color: ticketAtLimit ? "#9CA3AF" : "#7C3AED", background: ticketAtLimit ? "#F3F4F6" : "#F5F3FF", border: `1px solid ${ticketAtLimit ? "rgba(156,163,175,0.30)" : "rgba(124,58,237,0.20)"}`, borderRadius: 7, cursor: ticketAtLimit ? "not-allowed" : "pointer" }}
+                            style={{ display: "flex", alignItems: "center", gap: 4, padding: "5px 9px", whiteSpace: "nowrap" as const, fontSize: 11, fontWeight: 600, color: ticketAtLimit ? "#9CA3AF" : "#7C3AED", background: ticketAtLimit ? "#F3F4F6" : "#F5F3FF", border: `1px solid ${ticketAtLimit ? "rgba(156,163,175,0.30)" : "rgba(124,58,237,0.20)"}`, borderRadius: 7, cursor: ticketAtLimit ? "not-allowed" : "pointer" }}
                             onMouseEnter={e => { if (!ticketAtLimit) (e.currentTarget as HTMLElement).style.background = "#EDE9FE"; }}
                             onMouseLeave={e => { if (!ticketAtLimit) (e.currentTarget as HTMLElement).style.background = "#F5F3FF"; }}>
                             <Plus style={{ width: 11, height: 11 }} />新規チケット
@@ -835,10 +963,12 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                   const allSel = visibleIds.length > 0 && visibleIds.every(id => selectedTicketIds.has(id));
                   const someSel = !allSel && visibleIds.some(id => selectedTicketIds.has(id));
                   return (
-                    <div style={{ display: "grid", gridTemplateColumns: GRID, padding: "7px 16px", background: "#F4F5F6", gap: 8, alignItems: "center", borderBottom: "1px solid rgba(26,23,20,0.08)", boxShadow: "0 2px 4px rgba(0,0,0,0.04)" }}>
-                      {/* KAIZEN2611-023 押せる範囲を、見出しの行の高さいっぱい・左端までに広げる（行の padding: 7px 16px） */}
-                      <SelBox checked={allSel} indeterminate={someSel} hit={{ y: 7, left: 16 }}
+                    <div style={{ display: "grid", gridTemplateColumns: GRID, padding: "6px 16px", background: "#F4F5F6", gap: 8, alignItems: "center", borderBottom: "1px solid rgba(26,23,20,0.08)", boxShadow: "0 2px 4px rgba(0,0,0,0.04)" }}>
+                      {/* KAIZEN2611-023 押せる範囲を、見出しの行の高さいっぱい・左端までに広げる（行の padding: 6px 16px） */}
+                      <SelBox checked={allSel} indeterminate={someSel} hit={{ y: 6, left: 16 }}
                         onClick={e => { e.stopPropagation(); bulk.setSelection(displayTickets, !allSel); }} />
+                      {/* KAIZEN202612-099 展開の矢印の列（見出しは空） */}
+                      <div />
                       {COLS.map((col, idx) => (
                         <ColumnFilter key={col} col={col}
                           label={COL_LABELS[idx]}
@@ -939,19 +1069,24 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                           onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = rowAlert ? "#FFF5F5" : isSel ? "#F0FDF4" : baseBg; }}>
                           {/* KAIZEN2611-023 行の padding（10px 16px）の分まで押せる。ここを押してもチケット詳細は開かない */}
                           <SelBox checked={isSel} hit={{ y: 10, left: 16 }} onClick={e => { e.stopPropagation(); bulk.toggleTicket(t.id); }} />
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 4 }}>
+                          {/* KAIZEN202612-099 展開の矢印はチェックボックスと別の列。押せる所は 20×20px。子が無い行も列を空けて、番号の始まる位置をそろえる */}
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+                            {hasChildren && (
+                              <button onClick={toggleTicket} title={isTicketExpanded ? "子チケットを閉じる" : "子チケットを開く"} aria-expanded={isTicketExpanded}
+                                style={{ width: ARROW_COL_W, height: ARROW_COL_W, padding: 0, border: "none", borderRadius: 5, background: "transparent", cursor: "pointer", color: "#B0A9A4", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                                {isTicketExpanded ? <ChevronDown style={{ width: 12, height: 12 }} /> : <ChevronRight style={{ width: 12, height: 12 }} />}
+                              </button>
+                            )}
+                          </div>
+                          {/* KAIZEN202612-099 番号だけを出す。マウスを乗せると全文（識別子-番号） */}
+                          <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+                            <span title={t.wbs} style={{ fontSize: 10, color: "#059669", fontFamily: "var(--font-mono)", fontWeight: 700, whiteSpace: "nowrap" }}>{ticketNoLabel(t.wbs, sprint.identifier)}</span>
                             {rowAlert && (
                               <span
                                 title={alertTitle}
                                 style={{ fontSize: 11, fontWeight: 800, color: "#EF4444", lineHeight: 1, flexShrink: 0, cursor: "default", userSelect: "none" }}
                               >!</span>
                             )}
-                            {hasChildren ? (
-                              <button onClick={toggleTicket} style={{ padding: 2, border: "none", background: "transparent", cursor: "pointer", color: "#B0A9A4", display: "flex", alignItems: "center" }}>
-                                {isTicketExpanded ? <ChevronDown style={{ width: 10, height: 10 }} /> : <ChevronRight style={{ width: 10, height: 10 }} />}
-                              </button>
-                            ) : <span style={{ width: 14 }} />}
-                            <span style={{ fontSize: 10, color: "#059669", fontFamily: "var(--font-mono)", fontWeight: 700, whiteSpace: "nowrap" }}>{t.wbs}</span>
                           </div>
                           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                             <div style={{ width: 4, height: 4, borderRadius: "50%", background: priColor, flexShrink: 0 }} />
@@ -969,12 +1104,10 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                           <span style={{ fontSize: 11, color: "#9C9490", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{htmlToText(t.description) || "—"}</span>
 
                           <div style={{ display: "flex", justifyContent: "start", minWidth: 0, paddingLeft: 4 }}>
-                            <span style={{ fontSize: 11, color: "#4B4744", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", width: "100%", textAlign: "left" }}>
-                              {displayCategory}
-                            </span>
+                            <TruncatedText text={displayCategory} style={{ fontSize: 11, color: "#4B4744", width: "100%", textAlign: "left" }} />
                           </div>
 
-                          <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 10, fontWeight: 600, padding: "2px 8px", borderRadius: 20, background: tsm.bg, color: tsm.color, width: "fit-content", whiteSpace: "nowrap" as const }}>{ticketStatusLabel(t.status, t.implementedBranch)}</span></div>
+                          <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 10, fontWeight: 600, padding: "2px 8px", borderRadius: 20, background: tsm.bg, color: tsm.color, width: "fit-content", whiteSpace: "nowrap" as const }}>{ticketStatusLabel(t.status, t.implementedBranch, t.acceptEnv)}</span></div>
                           <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 10, fontWeight: 600, padding: "2px 8px", borderRadius: 20, background: priBg, color: priColor, width: "fit-content" }}>{priLabel}</span></div>
                           <TicketAssigneeCell assignee={t.assignee} history={assigneeHistory.get(t.id)} />
                           <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 10, color: "#B0A9A4", fontFamily: "var(--font-mono)" }}>{formatDate(t.startDate)}</span></div>
@@ -1013,15 +1146,18 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                           return (
                             <div key={child.id} onClick={() => onSelectTicket?.(child)}
                               data-wbs={child.wbs}
-                              style={{ display: "grid", gridTemplateColumns: GRID, padding: "8px 16px 8px 32px", gap: 8, alignItems: "center", borderTop: "1px solid rgba(26,23,20,0.04)", cursor: onSelectTicket ? "pointer" : "default", background: childBaseBg, transition: "background 0.1s", opacity: (child.status === "closed" || child.status === "released" || child.status === "on-hold" || child.status === "withdrawn") ? 0.65 : 1, outline: childNeedsPr ? "1.5px solid rgba(239,68,68,0.30)" : "none", outlineOffset: "-1px" }}
+                              style={{ display: "grid", gridTemplateColumns: GRID, padding: "8px 16px", gap: 8, alignItems: "center", borderTop: "1px solid rgba(26,23,20,0.04)", cursor: onSelectTicket ? "pointer" : "default", background: childBaseBg, transition: "background 0.1s", opacity: (child.status === "closed" || child.status === "released" || child.status === "on-hold" || child.status === "withdrawn") ? 0.65 : 1, outline: childNeedsPr ? "1.5px solid rgba(239,68,68,0.30)" : "none", outlineOffset: "-1px" }}
                               onMouseEnter={e => { if (onSelectTicket) (e.currentTarget as HTMLElement).style.background = (child.status === "on-hold" || child.status === "withdrawn") ? "#ECECEB" : "#EEF7F3"; }}
                               onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = childBaseBg; }}>
-                              {/* KAIZEN2611-023 子の行の padding（8px 16px 8px 32px）の分まで押せる（字下げの部分も） */}
-                              <SelBox checked={isChildSel} hit={{ y: 8, left: 32 }} onClick={e => { e.stopPropagation(); bulk.toggleTicket(child.id); }} />
-                              <div style={{ display: "flex", justifyContent: "center" }}>
-                                <span style={{ fontSize: 9, color: "#059669", fontFamily: "var(--font-mono)", fontWeight: 700, whiteSpace: "nowrap" }}>{child.wbs}</span>
+                              {/* KAIZEN2611-023 子の行の padding（8px 16px）の分まで押せる */}
+                              <SelBox checked={isChildSel} hit={{ y: 8, left: 16 }} onClick={e => { e.stopPropagation(); bulk.toggleTicket(child.id); }} />
+                              {/* KAIZEN202612-099 展開の矢印の列（子の行は空） */}
+                              <div />
+                              {/* 「098-3」の形（親の番号と枝番）。マウスを乗せると全文 */}
+                              <div style={{ display: "flex", alignItems: "center", minWidth: 0 }}>
+                                <span title={child.wbs} style={{ fontSize: 9, color: "#059669", fontFamily: "var(--font-mono)", fontWeight: 700, whiteSpace: "nowrap" }}>{ticketNoLabel(child.wbs, sprint.identifier)}</span>
                               </div>
-                              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, paddingLeft: 4 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, paddingLeft: 12 }}>
                                 <div style={{ width: 1, height: 12, background: "rgba(26,23,20,0.15)", flexShrink: 0 }} />
                                 <TruncatedText text={child.title} style={{ fontSize: 11, fontWeight: 400, color: "#4B4744" }} />
                                 <UnackedCommentChip count={unackedCounts.get(child.id) ?? 0} compact />
@@ -1031,12 +1167,10 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
                               <span style={{ fontSize: 11, color: "#9C9490", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }}>{htmlToText(child.description) || "—"}</span>
 
                               <div style={{ display: "flex", justifyContent: "start", minWidth: 0, paddingLeft: 4 }}>
-                                <span style={{ fontSize: 11, color: "#4B4744", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", width: "100%", textAlign: "left" }}>
-                                  {childCategory}
-                                </span>
+                                <TruncatedText text={childCategory} style={{ fontSize: 11, color: "#4B4744", width: "100%", textAlign: "left" }} />
                               </div>
 
-                              <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 9, fontWeight: 600, padding: "2px 7px", borderRadius: 20, background: ctsm.bg, color: ctsm.color, width: "fit-content", whiteSpace: "nowrap" as const }}>{ticketStatusLabel(child.status, child.implementedBranch)}</span></div>
+                              <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 9, fontWeight: 600, padding: "2px 7px", borderRadius: 20, background: ctsm.bg, color: ctsm.color, width: "fit-content", whiteSpace: "nowrap" as const }}>{ticketStatusLabel(child.status, child.implementedBranch, child.acceptEnv)}</span></div>
                               <div style={{ display: "flex", justifyContent: "center" }}><span style={{ fontSize: 9, fontWeight: 600, padding: "2px 7px", borderRadius: 20, background: cPriBg, color: cPriColor, width: "fit-content" }}>{cPriLabel}</span></div>
                             </div>
                           );

@@ -109,7 +109,7 @@ function toMinuteSlug(createdAt: string | null | undefined): string {
 
 const STATUS_LABELS: Record<string, string> = {
   "todo": "未着手", "in-progress": "進行中", "in-review": "レビュー中",
-  "review-done": "レビュー完了", "stg-test": "STGテスト", "uat": "UAT",
+  "review-done": "レビュー完了", "stg-test": "STGテスト", "uat": "UAT", "verifying": "受入待ち",
   "implemented": "実装完了", "paused": "実装中断（コメントあり）",
   "done": "完了", "closed": "クローズ", "planning": "計画中",
   "active": "進行中", "completed": "完了", "delayed": "遅延", "on-hold": "保留",

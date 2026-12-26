@@ -94,7 +94,7 @@ function mapRow(row: Record<string, unknown>): ApiKeyRow {
  * Vite の開発サーバーは api/ を実行しないため、`npm run dev` ではHTMLが返る。
  * JSONとして読めなかった場合はその旨を伝えるメッセージにする。
  */
-async function postApi<T>(action: "create" | "reveal" | "research-key" | "research-key-create", body: unknown): Promise<
+export async function postApi<T>(action: "create" | "reveal" | "research-key" | "research-key-create" | "runbook-create" | "runbook-revoke", body: unknown): Promise<
   { ok: true; data: T } | { ok: false; error: string; code?: string }
 > {
   const { data: { session } } = await supabase!.auth.getSession();
@@ -213,21 +213,23 @@ export async function revealApiKey(
  */
 export async function getResearchApiKey(
   projectId: string,
-): Promise<{ ok: true; plainKey: string | null } | { ok: false; error: string }> {
+): Promise<{ ok: true; plainKey: string | null; keyId: string | null } | { ok: false; error: string }> {
   if (!isSupabaseEnabled) return { ok: false, error: "この環境では利用できません" };
   const res = await postApi<{ plainKey?: string; key: Record<string, unknown> | null }>("research-key", { projectId });
   if (!res.ok) return { ok: false, error: res.error };
-  return { ok: true, plainKey: res.data.key && res.data.plainKey ? res.data.plainKey : null };
+  const found = !!(res.data.key && res.data.plainKey);
+  // keyId は、手順書を段階に分けて配るときの元のキー（KAIZEN202612-098-6）
+  return { ok: true, plainKey: found ? res.data.plainKey! : null, keyId: found ? String(res.data.key!.id ?? "") || null : null };
 }
 
 /** 高度検索用の「読み取りのみ」のキーを自分で発行する（すでにあれば、それを返す） */
 export async function createResearchApiKey(
   projectId: string,
-): Promise<{ ok: true; plainKey: string } | { ok: false; error: string }> {
+): Promise<{ ok: true; plainKey: string; keyId: string | null } | { ok: false; error: string }> {
   if (!isSupabaseEnabled) return { ok: false, error: "この環境ではAPIキーを発行できません" };
-  const res = await postApi<{ plainKey: string }>("research-key-create", { projectId });
+  const res = await postApi<{ plainKey: string; key?: Record<string, unknown> | null }>("research-key-create", { projectId });
   if (!res.ok) return { ok: false, error: res.error };
-  return { ok: true, plainKey: res.data.plainKey };
+  return { ok: true, plainKey: res.data.plainKey, keyId: res.data.key?.id ? String(res.data.key.id) : null };
 }
 
 // ── 失効 ──────────────────────────────────────────────────────

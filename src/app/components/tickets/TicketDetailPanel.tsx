@@ -9,7 +9,7 @@ import { Sparkles, KeyRound } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { copyText } from "@/lib/clipboard";
 import { buildCommentAnchor, buildCommentLink, parseCommentAnchor } from "@/app/lib/commentLink";
-import { TICKET_STATUSES, getTicketStatusMeta, getStatusMeta, ticketStatusLabel, labelCls, validateParentStatusChange, htmlToMarkdown, computeSprintStatus, getSprintStatusMeta, calcTicketActualHours, calcWorkingHours, formatPersonDays, isBlankRichText } from "@/app/lib/helpers";
+import { TICKET_STATUSES, getTicketStatusMeta, getStatusMeta, ticketStatusLabel, labelCls, inputCls, validateParentStatusChange, htmlToMarkdown, computeSprintStatus, getSprintStatusMeta, calcTicketActualHours, calcWorkingHours, formatPersonDays, isBlankRichText } from "@/app/lib/helpers";
 import { calcHoldHours, HOLD_START_MARKER, HOLD_END_MARKER } from "@/app/lib/holdHours";
 import { fetchAssignmentSegments, previewCurrentShare, applyHandoverDetails, saveAssigneeHours } from "@/app/lib/handover";
 import { HandoverDialog, type HandoverResult } from "@/app/components/tickets/HandoverDialog";
@@ -17,6 +17,7 @@ import type { AssigneeHoursState } from "@/app/components/tickets/AssigneeHoursF
 import { syncSprintStatusInDb } from "@/app/lib/syncSprintStatus";
 import { syncProjectStatusBySprintId } from "@/app/lib/syncProjectStatus";
 import { CustomSelect, type SelectOption } from "@/app/components/shared/CustomSelect";
+import { acceptOkLabel, acceptStatusLabel, loadAcceptEnvChoices } from "@/app/lib/acceptEnv";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useAlert } from "@/app/contexts/AlertContext";
 import { usePlan } from "@/app/contexts/PlanContext";
@@ -47,6 +48,7 @@ import { NewSprintDialog } from "@/app/components/sprints/NewSprintDialog";
 import { fetchSprintOrder, applySprintOrder } from "@/app/lib/sprintOrder";
 import { MdBulkCreateDialog } from "@/app/components/tickets/MdBulkCreateDialog";
 import { ApiIntegrationDialog } from "@/app/components/tickets/ApiIntegrationDialog";
+import { ContinueImplementDialog } from "@/app/components/tickets/ContinueImplementDialog";
 import { MoveToBacklogDialog } from "@/app/components/tickets/MoveToBacklogDialog";
 import { ReparentTicketDialog } from "@/app/components/tickets/ReparentTicketDialog";
 import { useTruncatedTip } from "@/app/components/shared/TruncatedText";
@@ -57,7 +59,7 @@ import { TicketPrSection, type TicketPrState } from "@/app/components/github/Tic
 import { TicketBranchSection } from "@/app/components/branches/TicketBranchSection";
 import { PrLinkLeaveDialog } from "@/app/components/github/PrLinkLeaveDialog";
 import { recordMilestoneFromTicketStatus, fetchMilestones } from "@/app/hooks/useProject";
-import { closeAsReleased, isWaivedReleaseDue, waivedReleaseHistoryHtml, type WaivedReleaseTarget } from "@/app/lib/releaseAutoClose";
+import { closeAsReleased, isWaivedReleaseDue, todayJst, waivedReleaseHistoryHtml, type WaivedReleaseTarget } from "@/app/lib/releaseAutoClose";
 import { fireSlackNotify, slackTicketLink } from "@/app/utils/slackNotify";
 import { escStack } from "@/app/lib/escStack";
 import { submitOnEnter } from "@/app/lib/submitKey";
@@ -79,6 +81,8 @@ const STATUS_PROGRESS: Record<TicketStatus | "pending", number> = {
   "waiting-release": 100, released: 100,
   // KAIZEN202612-091
   implemented: 20, paused: 10,
+  // KAIZEN202612-093
+  verifying: 90,
 };
 
 // 初回ロードのオーバーレイ制御値。
@@ -206,8 +210,10 @@ function pointToComment(targetEl: HTMLElement) {
 // コメント右端の三点リーダーメニュー（BRU10-049）。項目は「内容をコピー」「リンクをコピー」。
 // 開閉状態はこのコンポーネントが持つ。他の ⋯ を押した時点で前のメニューには
 // 「外側 mousedown」が届くので、同時に複数開くことはない。
-function CommentLinkMenu({ projectSlug, wbs, commentId, content, onError }: {
+function CommentLinkMenu({ projectSlug, wbs, commentId, content, onError, onContinue }: {
   projectSlug: string; wbs: string; commentId: string; content: string; onError: (message: string) => void;
+  /** 「この返信で実装を続ける」を押したとき（KAIZEN202612-097）。渡さなければ出さない */
+  onContinue?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -301,6 +307,15 @@ function CommentLinkMenu({ projectSlug, wbs, commentId, content, onError }: {
             <Link2 style={{ width: 12, height: 12, color: "#0284C7" }} />
             リンクをコピー
           </button>
+          {onContinue && (
+            <button onClick={() => { setOpen(false); onContinue(); }}
+              style={{ display: "flex", alignItems: "center", gap: 7, width: "100%", padding: "7px 9px", background: "transparent", border: "none", borderRadius: 6, cursor: "pointer", fontSize: 11, fontWeight: 600, color: "#1A1714", whiteSpace: "nowrap" }}
+              onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "#F5F3FF"; }}
+              onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}>
+              <Sparkles style={{ width: 12, height: 12, color: "#7C3AED" }} />
+              この返信で実装を続ける
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -367,6 +382,8 @@ export function TicketDetailPanel({
   const canEdit = userRole === "owner" || userRole === "admin" || userRole === "project-manager" || !!effectivePermissions?.canEditDelete || !!effectivePermissions?.canEdit;
   // API連携で子チケットを登録できるか（スプリント画面の「API連携」と同じ条件。buildCreateTicketDisabled）
   const canRegisterChildrenByApi = canEdit && canManageApiKeys && !!ticket && !ticket.parentId && plan.featureBulkCreate;
+  // コメントの「この返信で実装を続ける」は、「AIで実装」（API連携のボタン）と同じ条件で出す（KAIZEN202612-097）
+  const canContinueImplement = canEdit && !!projectId && isSupabaseEnabled;
   const hasReviewPermission = effectivePermissions.canReview;
   const hasSkipReviewPermission = effectivePermissions.canSkipReview;
 
@@ -407,6 +424,27 @@ export function TicketDetailPanel({
   const [isMoveLoading, setIsMoveLoading] = useState(false);
 
   const [status, setStatus] = useState<TicketStatus>(ticket?.status ?? "todo");
+  // KAIZEN202612-094 受入待ちの環境の名前（「受入待ち(dev)」の dev）と、このプロジェクトで選べる環境
+  const [acceptEnv, setAcceptEnv] = useState<string | null>(ticket?.acceptEnv ?? null);
+  useEffect(() => { setAcceptEnv(ticket?.acceptEnv ?? null); }, [ticket?.id, ticket?.acceptEnv]);
+  const [acceptEnvChoices, setAcceptEnvChoices] = useState<string[]>([]);
+  // KAIZEN202612-095 クローズの条件（何をしたらクローズか）と、受入待ちの OK ボタン
+  const [closeCondition, setCloseCondition] = useState(ticket?.closeCondition ?? "");
+  const savedCloseConditionRef = useRef(ticket?.closeCondition ?? "");
+  const closeConditionDraftRef = useRef(ticket?.closeCondition ?? "");
+  useEffect(() => {
+    setCloseCondition(ticket?.closeCondition ?? "");
+    savedCloseConditionRef.current = ticket?.closeCondition ?? "";
+    closeConditionDraftRef.current = ticket?.closeCondition ?? "";
+  }, [ticket?.id, ticket?.closeCondition]);
+  const acceptOkBusyRef = useRef(false); // BUG-05
+  const [acceptOkBusy, setAcceptOkBusy] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void loadAcceptEnvChoices(projectId).then(c => { if (alive) setAcceptEnvChoices(c); });
+    return () => { alive = false; };
+  }, [projectId]);
+  const acceptBusyRef = useRef(false);
   const [priority, setPriority] = useState<Priority>(ticket?.priority ?? "medium");
   const [assignee, setAssignee] = useState<string>(ticket?.assignee ?? "");
   const [assigneeOpen, setAssigneeOpen] = useState(false);
@@ -535,6 +573,8 @@ export function TicketDetailPanel({
   // API連携（スプリント画面の「API連携」と同じモーダル）。「AIで実装」タブを初めに開く。
   // AIにこのチケットを読み取らせて実装させる手順と、子チケットを登録させる手順（親チケット番号入り）をコピーする
   const [showApiIntegration, setShowApiIntegration] = useState(false);
+  // コメントの「この返信で実装を続ける」で開く確認（KAIZEN202612-097）。続けるもとにしたコメント
+  const [continueFrom, setContinueFrom] = useState<{ id: string; authorName: string; content: string } | null>(null);
 
   // 🌟 追加(BRU11-046): 子チケットの実績工数の合計。
   // 一覧の各行に出しているバッジ（ChildHoursBadge）と同じ計算をそのまま足し上げる。
@@ -780,6 +820,12 @@ export function TicketDetailPanel({
         setAiImplementingSince(t.aiImplementingSince ?? null);
         setPrLinkWaived(t.prLinkWaived ?? false);
         setReleaseNotRequired(t.releaseNotRequired ?? false);
+        // KAIZEN202612-095 入力の途中（保存前）なら上書きしない
+        if (closeConditionDraftRef.current === savedCloseConditionRef.current) {
+          setCloseCondition(t.closeCondition ?? "");
+          closeConditionDraftRef.current = t.closeCondition ?? "";
+        }
+        savedCloseConditionRef.current = t.closeCondition ?? "";
         setPrefixes(t.prefixes ?? []);
       });
   }, []);
@@ -1522,6 +1568,91 @@ export function TicketDetailPanel({
     await addComment(`<p>${btn.label}：ステータスを「${newLabel}」に変更しました</p>`, "status_change", [], newStatus as TicketStatus);
     onUpdated?.();
     syncSprint();
+  };
+
+  /**
+   * 受入待ち(環境名)にする（KAIZEN202612-094）。受入待ちのときは、環境だけを変える。
+   * マイルストーンは動かさない（受入待ちは確認が済んだことにはしない。useProject の STATUS_TO_MILESTONE に入れていない）
+   */
+  const handleSetAccept = async (env: string) => {
+    if (!ticket || ticket.parentId || !isSupabaseEnabled) return;
+    if (acceptBusyRef.current) return;
+    if (status === "verifying" && env === (acceptEnv ?? "")) return;
+    const validErr = status === "verifying" ? null : validateParentStatusChange("verifying", childTickets);
+    if (validErr) { showAlert(validErr, "変更できません"); return; }
+    acceptBusyRef.current = true;
+    try {
+      const fromLabel = status === "verifying" ? acceptStatusLabel(acceptEnv) : (TICKET_STATUSES.find(s => s.value === status)?.label ?? status);
+      const toLabel = acceptStatusLabel(env);
+      if (status !== "verifying") {
+        const p = STATUS_PROGRESS["verifying"];
+        const { error } = await supabase!.from("sprint_tickets").update({ status: "verifying", progress: p }).eq("id", ticket.id);
+        if (error) { showAlert(error.message, "変更できません"); return; }
+        setStatus("verifying");
+        setProgress(p);
+      }
+      // 環境の名前はステータスとは別に書く（ステータスを変えると DB のトリガーが消すため、変えたあとに書く）
+      const { error: envError } = await supabase!.from("sprint_tickets").update({ accept_env: env }).eq("id", ticket.id).eq("status", "verifying");
+      if (envError) showAlert(`受入待ちの環境を記録できませんでした（${envError.message}）`, "記録できません");
+      else setAcceptEnv(env);
+      await addComment(`<p>ステータスを「${fromLabel}」から「${envError ? acceptStatusLabel(null) : toLabel}」に変更しました</p>`, "status_change", [], "verifying");
+      onUpdated?.();
+      syncSprint();
+    } finally {
+      acceptBusyRef.current = false;
+    }
+  };
+
+  /**
+   * クローズの条件を保存する（KAIZEN202612-095）。欄から離れたときに、変わっていれば書く
+   */
+  const saveCloseCondition = async (raw: string) => {
+    if (!ticket || ticket.parentId || !isSupabaseEnabled || !canEdit) return;
+    const next = raw.trim();
+    if (next === savedCloseConditionRef.current.trim()) return;
+    const { error } = await supabase!.from("sprint_tickets").update({ close_condition: next || null }).eq("id", ticket.id);
+    if (error) { showAlert(`クローズの条件を保存できませんでした（${error.message}）`, "保存できません"); return; }
+    savedCloseConditionRef.current = next;
+    closeConditionDraftRef.current = next;
+    setCloseCondition(next);
+    onUpdated?.();
+    emitMine();
+  };
+
+  /**
+   * 受入待ちの OK ボタン（KAIZEN202612-095）。押したらクローズにする。
+   * リリース日は、最後のブランチにマージしたときに入った日のまま変えない。空のときだけ今日（日本時間）を入れる（今までのクローズと同じ）。
+   * 二重に押しても、ref と「受入待ちのときだけ更新する」条件で、クローズは1回だけになる
+   */
+  const handleAcceptOk = async () => {
+    if (!ticket || ticket.parentId || !isSupabaseEnabled) return;
+    if (acceptOkBusyRef.current) return;
+    const validErr = validateParentStatusChange("released", childTickets);
+    if (validErr) { showAlert(validErr, "変更できません"); return; }
+    acceptOkBusyRef.current = true;
+    setAcceptOkBusy(true);
+    try {
+      const label = acceptOkLabel(closeCondition);
+      const today = todayJst();
+      const keepDate = !!releaseDate && !isReleaseDateUndecided;
+      const r = await closeAsReleased(ticket.id, {
+        expectStatus: "verifying",
+        extra: keepDate ? {} : { release_date: today, is_release_date_undecided: false },
+      });
+      if (!r.ok) {
+        showAlert(r.error ?? "ステータスが受入待ちではなくなっていたため、クローズにしませんでした。画面を読み直してください", "変更できません");
+        return;
+      }
+      setStatus("released");
+      setProgress(100);
+      if (!keepDate) { setReleaseDate(today); setIsReleaseDateUndecided(false); }
+      await addComment(`<p>${label}：ステータスを「${acceptStatusLabel(acceptEnv)}」から「クローズ」に変更しました${keepDate ? "" : `、リリース日を ${today.slice(5).replace("-", "/")} にしました`}</p>`, "status_change", [], "released");
+      onUpdated?.();
+      syncSprint();
+    } finally {
+      acceptOkBusyRef.current = false;
+      setAcceptOkBusy(false);
+    }
   };
 
   // 🌟 追加(BRU9-042): 子チケットではマイルストーン記録を呼ばない。
@@ -2987,6 +3118,19 @@ export function TicketDetailPanel({
           onClose={() => setShowApiIntegration(false)}
         />
       )}
+      {continueFrom && projectId && (
+        <ContinueImplementDialog
+          ticket={{ id: ticket.id, wbs: ticket.wbs, title: ticket.title, parentId: ticket.parentId }}
+          childCount={childTickets.length}
+          projectId={projectId}
+          projectName={breadcrumbProjName}
+          projectSlug={projectSlug ?? ""}
+          comment={continueFrom}
+          zIndex={330}
+          onClose={() => setContinueFrom(null)}
+          onOpenAiImplement={() => { setContinueFrom(null); setShowApiIntegration(true); }}
+        />
+      )}
       <style>{`@keyframes slideInPanel{from{transform:translateX(102%)}to{transform:translateX(0)}}@keyframes slideInPanel2{from{transform:translateX(102%)}to{transform:translateX(0)}}@keyframes slideInPanelChild{from{transform:translateX(102%)}to{transform:translateX(0)}}@keyframes slideInPanelChild2{from{transform:translateX(102%)}to{transform:translateX(0)}}@keyframes slideOutPanel{from{transform:translateX(0)}to{transform:translateX(102%)}}@keyframes commentRingPulse{0%{box-shadow:0 0 0 0 rgba(249,115,22,0)}22%{box-shadow:0 0 0 4px rgba(249,115,22,0.55),0 0 18px 3px rgba(249,115,22,0.35)}50%{box-shadow:0 0 0 2px rgba(249,115,22,0.28),0 0 9px 2px rgba(249,115,22,0.18)}74%{box-shadow:0 0 0 4px rgba(249,115,22,0.50),0 0 18px 3px rgba(249,115,22,0.32)}100%{box-shadow:0 0 0 0 rgba(249,115,22,0)}}.comment-ring-pulse{animation:commentRingPulse 2s ease-out; border-radius:8px;}.reply-comment-wrapper blockquote{cursor:pointer !important; transition:background-color 0.15s, border-color 0.15s;}.reply-comment-wrapper blockquote:hover{background-color:#FFFBEB !important; border-color:#FDE68A !important;}`}</style>
 
       {/* Image preview modal — ←→キー / 左右の矢印で同じ並びの画像を送れる */}
@@ -3290,7 +3434,7 @@ export function TicketDetailPanel({
                 {/* 未着手に戻す（BRU25-003）。親は進行中〜リリース待ち、子は進行中のときだけ。担当者以外でも押せる */}
                 {canEdit && (isChildTicket
                   ? (status === "in-progress" || status === "paused")
-                  : ["in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat", "waiting-release"].includes(status)) && (
+                  : ["in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat", "verifying", "waiting-release"].includes(status)) && (
                   <button onClick={handleResetToTodo}
                     style={{
                       display: "flex", alignItems: "center", gap: 4,
@@ -3551,6 +3695,19 @@ export function TicketDetailPanel({
               {actionBtn.label} →
             </button>
           )}
+          {/* KAIZEN202612-095 受入待ちは、クローズの条件の確認が済んだら OK ボタンでクローズにする。
+              名前はクローズの条件に書いた確認の種類に合わせる（受入OK・テストOK など）。リリース日はマージした日のまま */}
+          {!ticket.parentId && status === "verifying" && (isAssignee || canEdit) && (
+            <div data-accept-ok="" style={{ marginTop: 10 }}>
+              <button onClick={() => { void handleAcceptOk(); }} disabled={acceptOkBusy}
+                style={{ width: "100%", padding: "8px 0", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "1.5px solid rgba(5,150,105,0.33)", cursor: acceptOkBusy ? "wait" : "pointer", background: acceptOkBusy ? "#F4F5F6" : "#ECFDF5", color: acceptOkBusy ? "#B0A9A4" : "#059669" }}>
+                {acceptOkBusy ? <InlineLoading label="クローズにしています" size={12} /> : `${acceptOkLabel(closeCondition)}（クローズにする） →`}
+              </button>
+              <p style={{ fontSize: 11, color: "#6B7280", marginTop: 6, lineHeight: 1.6, whiteSpace: "pre-wrap" as const }}>
+                {closeCondition.trim() ? `クローズの条件：${closeCondition.trim()}` : "クローズの条件は書かれていません（下の「クローズの条件」の欄に書けます）"}
+              </p>
+            </div>
+          )}
           {!ticket.parentId && status === "uat" && isAssignee && !showReReviewForm && (
             <div style={{ marginTop: 10 }}>
               {/* 日付入力 + ボタン 横並び */}
@@ -3613,8 +3770,19 @@ export function TicketDetailPanel({
                   <p style={{ fontSize: 9, color: "#B0A9A4", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.07em", marginBottom: 6 }}>ステータス</p>
                   <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
                     <div style={{ width: 7, height: 7, borderRadius: "50%", background: smeta?.color }} />
-                    <span style={{ fontSize: 12, fontWeight: 600, color: smeta?.color }}>{smeta ? (status === "implemented" ? ticketStatusLabel(status, ticket.implementedBranch) : smeta.label) : null}</span>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: smeta?.color }}>{smeta ? (status === "implemented" || status === "verifying" ? ticketStatusLabel(status, ticket.implementedBranch, acceptEnv) : smeta.label) : null}</span>
                   </div>
+                  {/* KAIZEN202612-094 受入待ち(環境名)にする・環境を選び直す。親チケットだけ。
+                      選べる環境は、ブランチ管理の環境と main・production（受入待ちのための設定画面は作らない） */}
+                  {!ticket.parentId && canEdit && isSupabaseEnabled && acceptEnvChoices.length > 0
+                    && !["todo", "on-hold", "withdrawn"].includes(status) && (
+                    <div data-accept-env-select="" style={{ marginTop: 8 }}>
+                      <p style={{ fontSize: 10, color: "#9E9690", marginBottom: 4 }}>{status === "verifying" ? "受入待ちの環境" : "受入待ちにする"}</p>
+                      <CustomSelect value={status === "verifying" ? (acceptEnv ?? "") : ""} placeholder="環境を選ぶ"
+                        options={acceptEnvChoices.map(e => ({ value: e, label: acceptStatusLabel(e) }))}
+                        onChange={v => { void handleSetAccept(v); }} />
+                    </div>
+                  )}
                   {status === "released" && (
                     <span style={{ fontSize: 10, fontWeight: 700, color: "#059669", marginTop: 5, display: "inline-block", background: "#DCFCE7", borderRadius: 4, padding: "1px 6px" }}>リリース済み{releaseDate ? ` ${releaseDate.replace(/-/g, "/")}` : ""}</span>
                   )}
@@ -3702,6 +3870,23 @@ export function TicketDetailPanel({
                   />
                 </div>
               </div>
+
+              {/* クローズの条件（KAIZEN202612-095）。親チケットだけ。受入待ちの OK ボタンの名前は、ここに書いた確認の種類で決まる */}
+              {!ticket.parentId && (
+                <div data-close-condition="" style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.07)", borderRadius: 10, padding: "10px 12px" }}>
+                  <p style={{ fontSize: 9, color: "#B0A9A4", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.07em", marginBottom: 6 }}>クローズの条件</p>
+                  <textarea
+                    value={closeCondition}
+                    disabled={!canEdit || !isSupabaseEnabled}
+                    rows={2}
+                    placeholder={canEdit ? "何をしたらクローズか（例：検証環境で動作確認する／本番でテストする）" : "なし"}
+                    onChange={e => { setCloseCondition(e.target.value); closeConditionDraftRef.current = e.target.value; }}
+                    onBlur={e => { void saveCloseCondition(e.target.value); }}
+                    className={inputCls}
+                    style={{ width: "100%", resize: "vertical" as const, fontSize: 12, lineHeight: 1.6, minHeight: 44 }}
+                  />
+                </div>
+              )}
 
               {/* 分類 */}
               <div style={{ background: "#FFF", border: "1px solid rgba(26,23,20,0.07)", borderRadius: 10, padding: "10px 12px", opacity: canEdit ? 1 : 0.65, pointerEvents: canEdit ? "auto" : "none" }}>
@@ -4496,7 +4681,8 @@ export function TicketDetailPanel({
                                 <CornerDownRight style={{ width: 11, height: 11 }} />
                               </button>
                               {projectSlug && ticket.wbs && (
-                                <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={c.id} content={c.content} onError={showAlert} />
+                                <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={c.id} content={c.content} onError={showAlert}
+                                onContinue={canContinueImplement ? () => setContinueFrom({ id: c.id, authorName: c.authorName, content: c.content }) : undefined} />
                               )}
                             </div>
                           </div>
@@ -4594,7 +4780,8 @@ export function TicketDetailPanel({
                                       </button>
                                     )}
                                     {projectSlug && ticket.wbs && (
-                                      <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={reply.id} content={reply.content} onError={showAlert} />
+                                      <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={reply.id} content={reply.content} onError={showAlert}
+                                onContinue={canContinueImplement ? () => setContinueFrom({ id: reply.id, authorName: reply.authorName, content: reply.content }) : undefined} />
                                     )}
                                   </div>
                                 </div>
@@ -4831,7 +5018,8 @@ export function TicketDetailPanel({
                               <CornerDownRight style={{ width: 11, height: 11 }} />
                             </button>
                             {projectSlug && ticket.wbs && (
-                              <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={c.id} content={c.content} onError={showAlert} />
+                              <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={c.id} content={c.content} onError={showAlert}
+                                onContinue={canContinueImplement ? () => setContinueFrom({ id: c.id, authorName: c.authorName, content: c.content }) : undefined} />
                             )}
                           </div>
                         </div>
@@ -4946,7 +5134,8 @@ export function TicketDetailPanel({
                                     <CornerDownRight style={{ width: 11, height: 11 }} />
                                   </button>
                                   {projectSlug && ticket.wbs && (
-                                    <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={reply.id} content={reply.content} onError={showAlert} />
+                                    <CommentLinkMenu projectSlug={projectSlug} wbs={ticket.wbs} commentId={reply.id} content={reply.content} onError={showAlert}
+                                onContinue={canContinueImplement ? () => setContinueFrom({ id: reply.id, authorName: reply.authorName, content: reply.content }) : undefined} />
                                   )}
                                 </div>
                               </div>
