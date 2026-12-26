@@ -129,6 +129,43 @@ function noColumnWidth(sprint: Sprint): number {
   return Math.max(40, Math.ceil(maxLen * 6.4) + 14);
 }
 
+// KAIZEN202612-100 帯の絞り込みボタンの押した状態を、ブラウザに保存する（開閉の状態 sprint_accordion_states と同じ書き方）。
+// 値は「スプリントID → 押したボタンのキーの配列」。列のフィルタ・Myフィルタの保存には混ぜない（KAIZEN202612-020）
+const QUICK_FILTER_STORAGE_KEY = "sprint_quick_filters";
+const QUICK_FILTER_KEYS = new Set<string>(QUICK_FILTERS.map(f => f.key));
+
+function readQuickFilterStore(): Record<string, unknown> {
+  try {
+    const saved = localStorage.getItem(QUICK_FILTER_STORAGE_KEY);
+    const parsed: unknown = saved ? JSON.parse(saved) : {};
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch (e) {
+    // 壊れた値（JSON でない文字など）は無いものとして扱う
+    return {};
+  }
+}
+
+// 画面を出す前（state の初期値）に読む。知らないキー・配列でない値は捨てる
+function loadQuickFilters(): Record<string, Set<QuickFilterKey>> {
+  const result: Record<string, Set<QuickFilterKey>> = {};
+  for (const [sprintId, keys] of Object.entries(readQuickFilterStore())) {
+    if (!Array.isArray(keys)) continue;
+    const set = new Set<QuickFilterKey>(keys.filter((k): k is QuickFilterKey => typeof k === "string" && QUICK_FILTER_KEYS.has(k)));
+    if (set.size > 0) result[sprintId] = set;
+  }
+  return result;
+}
+
+// 押す・外すたびに、そのスプリントの分だけ書き換える。全部外したスプリントは保存から消す
+function saveQuickFilters(sprintId: string, keys: Set<QuickFilterKey>) {
+  try {
+    const store = readQuickFilterStore();
+    if (keys.size > 0) store[sprintId] = Array.from(keys);
+    else delete store[sprintId];
+    localStorage.setItem(QUICK_FILTER_STORAGE_KEY, JSON.stringify(store));
+  } catch (e) { }
+}
+
 function SkeletonBlock({ w, h, radius }: { w: number | string; h: number; radius?: number }) {
   return <div className="skeleton-shimmer" style={{ width: w, height: h, borderRadius: radius ?? 6, flexShrink: 0 }} />;
 }
@@ -395,7 +432,8 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
   const [sprintFilters, setSprintFilters] = useState<Record<string, Record<string, Set<string>>>>({});
   // KAIZEN202612-020 帯のボタンの絞り込み。Myフィルタ（sprintFilters を保存する）に内部のキーが
   // 混ざらないよう、列のフィルタとは別に持つ。スプリントごとに独立
-  const [sprintQuickFilters, setSprintQuickFilters] = useState<Record<string, Set<QuickFilterKey>>>({});
+  // KAIZEN202612-100 保存した押した状態を初期値で当てる（表示のあとで切り替えると一覧がちらつくため）
+  const [sprintQuickFilters, setSprintQuickFilters] = useState<Record<string, Set<QuickFilterKey>>>(loadQuickFilters);
   const [openCol, setOpenCol] = useState<string>("");
 
   // KAIZEN202612-021 絞り込み・開閉で表が短くなると画面が上へ流れ、操作したスプリントが見えなくなる。
@@ -637,8 +675,9 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
   const toggleQuick = (sprintId: string, key: QuickFilterKey) => {
     scrollAnchorRef.current = sprintId;
     setSprintQuickFilters(prev => {
-      const next = new Set(prev[sprintId] ?? []);
+      const next = new Set<QuickFilterKey>(prev[sprintId] ?? []);
       if (next.has(key)) next.delete(key); else next.add(key);
+      saveQuickFilters(sprintId, next);
       return { ...prev, [sprintId]: next };
     });
   };
