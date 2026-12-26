@@ -14,7 +14,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { KeyRound, Loader2, Sparkles, Terminal, Globe, Paperclip, X, AlertCircle } from "lucide-react";
 import { isSupabaseEnabled } from "@/lib/supabase";
-import { copyText as copyToClipboard } from "@/lib/clipboard";
+import { copyTextWhenReady } from "@/lib/clipboard";
+import { runbookEntryOrFull } from "@/app/lib/runbook";
+import { CurlAllowHint } from "@/app/components/shared/CurlAllowHint";
 import { escStack } from "@/app/lib/escStack";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
@@ -210,20 +212,39 @@ export function AiCreateDialog({ target, keyProjects, zIndexBase = 320, onClose 
           : !request.trim() ? "作るものを書いてください"
             : null;
 
-  const handleCopy = async () => {
+  /**
+   * entry … コマンドを実行できる AI 向け。キーを入れられるときは、手順書を段階に分けてサーバーに置き、入口の文（数行・一時キー入り）をコピーする（KAIZEN202612-098-4）
+   * full  … ブラウザの AI 向け。今までどおり全文をコピーする（curl で手順を取りに行けないため）
+   */
+  const [copying, setCopying] = useState(false);
+  const handleCopy = async (mode: "entry" | "full" = "entry") => {
     if (copyingRef.current) return;
     copyingRef.current = true;
+    setCopying(true);
     try {
-      const ok = await copyToClipboard(prompt);
+      const textPromise = mode === "entry" && revealedKey && selectedKeyId
+        ? runbookEntryOrFull({ keyId: selectedKeyId, plainKey: revealedKey, kind: "create", title: `AIで作成（${kindLabel}）`, full: prompt })
+        : Promise.resolve(prompt);
+      let ok: boolean;
+      let copied: string;
+      try {
+        ok = await copyTextWhenReady(textPromise);
+        copied = await textPromise;
+      } catch (e) {
+        toast((e as Error)?.message ?? "手順書を用意できませんでした", "error");
+        return;
+      }
       if (ok) {
-        toast(keyEmbedded ? "プロンプトをコピーしました（APIキー入り）。AIに貼ってください" : "プロンプトをコピーしました。AIに貼ってください");
+        toast(copied !== prompt ? "入口の文をコピーしました（一時キー入り）。AIに貼ってください"
+          : keyEmbedded ? "プロンプトをコピーしました（APIキー入り）。AIに貼ってください" : "プロンプトをコピーしました。AIに貼ってください");
         setManualCopyText(null);
       } else {
-        setManualCopyText(prompt);
+        setManualCopyText(copied);
         toast("自動コピーできませんでした。下のテキストを手動でコピーしてください", "error");
       }
     } finally {
       copyingRef.current = false;
+      setCopying(false);
     }
   };
 
@@ -406,9 +427,10 @@ export function AiCreateDialog({ target, keyProjects, zIndexBase = 320, onClose 
                   {revealing
                     ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます</>
                     : revealError ? `⚠ ${revealError}`
-                      : keyEmbedded ? "✅ 選択中のキーを埋め込んだ状態でコピーされます。APIキーを別に貼る必要はありません。"
+                      : keyEmbedded ? "✅ コマンドを実行できる AI（Claude Code など）には、数行の入口の文がコピーされます。キーは、選択中のキーと同じ権限で7日だけ使える一時キーが入ります。ブラウザの AI には「ブラウザの AI 用（全文）」でコピーしてください。"
                         : "キーを読み込めませんでした。"}
                 </p>
+                {keyEmbedded && <div style={{ marginTop: 4 }}><CurlAllowHint /></div>}
               </div>
             )}
           </div>
@@ -434,9 +456,16 @@ export function AiCreateDialog({ target, keyProjects, zIndexBase = 320, onClose 
           )}
         </>} />
       <AiDialogFooter onClose={onClose} note={blockedReason && !revealError ? blockedReason : null}>
-        <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason}
-          waiting={loading || revealing}
-          label={keyEmbedded ? "プロンプトをコピー（APIキー入り）" : "プロンプトをコピー"} />
+        {keyEmbedded && (
+          <button type="button" onClick={() => void handleCopy("full")} disabled={!!blockedReason || copying}
+            title="コマンドを実行できないブラウザの AI（Gemini・ChatGPT・Claude など）に貼るときは、今までどおり全文（APIキー入り）をコピーします"
+            style={{ padding: "9px 14px", fontSize: 12, fontWeight: 700, color: "#6B6458", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.12)", borderRadius: 9, cursor: blockedReason || copying ? "not-allowed" : "pointer", opacity: blockedReason ? 0.5 : 1, whiteSpace: "nowrap" }}>
+            ブラウザの AI 用（全文）
+          </button>
+        )}
+        <CopyPromptButton onClick={() => void handleCopy("entry")} disabled={!!blockedReason}
+          waiting={loading || revealing} busy={copying}
+          label={keyEmbedded ? "プロンプトをコピー（一時キー入り）" : "プロンプトをコピー"} />
       </AiDialogFooter>
     </AiDialogFrame>
   );

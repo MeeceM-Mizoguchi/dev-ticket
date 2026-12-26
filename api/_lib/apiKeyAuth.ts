@@ -11,6 +11,7 @@
 //   ・supabase/add_api_key_scopes.sql  （api_keys.scope）
 import type { SupabaseClient } from "@supabase/supabase-js";
 import crypto from "crypto";
+import { resolveRunKey } from "./runbook.js";
 
 const KEY_PREFIX = "dvt_live_";
 /** 1キーあたり: RATE_WINDOW_SEC 秒間に RATE_LIMIT 回まで */
@@ -38,6 +39,8 @@ export interface ApiKeyRow {
   expires_at: string | null;
   revoked_at: string | null;
   scope: KeyScope;
+  /** 一時キー（KAIZEN202612-098）で呼ばれたときの実行ID。元の APIキーで呼ばれたときは無い */
+  run_id?: string;
 }
 
 export type ApiKeyAuthResult =
@@ -64,11 +67,23 @@ export async function authenticateApiKey(sb: SupabaseClient, req: any): Promise<
   const hash = crypto.createHash("sha256").update(token).digest("hex");
   // 列を名指しせず * で引く。scope 列は後から足したもので、名指しすると
   // add_api_key_scopes.sql を流す前の環境では全キーが「無効」になってしまう。
-  const { data: key } = await sb
+  let { data: key } = await sb
     .from("api_keys")
     .select("*")
     .eq("key_hash", hash)
     .maybeSingle();
+
+  // KAIZEN202612-098 api_keys に無ければ、手順書の実行ごとに発行した一時キーかを調べる。
+  // 一時キーは元の APIキーとして扱う（権限・失効・期限切れ・アーカイブ・レート制限は元のキーのもの）
+  let runId: string | undefined;
+  if (!key) {
+    const run = await resolveRunKey(sb, hash);
+    if (run.kind === "error") return { ok: false, status: 401, error: run.error };
+    if (run.kind === "ok") {
+      runId = run.runId;
+      ({ data: key } = await sb.from("api_keys").select("*").eq("id", run.apiKeyId).maybeSingle());
+    }
+  }
 
   if (!key) return { ok: false, status: 401, error: "APIキーが無効です" };
   if (key.revoked_at) return { ok: false, status: 401, error: "このAPIキーは失効しています" };
@@ -109,6 +124,7 @@ export async function authenticateApiKey(sb: SupabaseClient, req: any): Promise<
       organization_id: key.organization_id ?? null, created_by: key.created_by ?? null,
       expires_at: key.expires_at ?? null, revoked_at: key.revoked_at ?? null,
       scope: scopeOf(key.scope),
+      ...(runId ? { run_id: runId } : {}),
     },
   };
 }

@@ -363,6 +363,11 @@ export function fetchFlowEnvDb(p: FlowAt & { branch: string }) {
   return callGithub<{ db: FlowEnvDb | null }>("flow-env-db-status", { body: p });
 }
 
+/** 最後のブランチ（本番に出るブランチ）を決める（KAIZEN202612-095。オーナー・管理者だけ）。branch が空なら未設定に戻す */
+export function saveLastBranch(p: FlowAt & { branch: string | null }) {
+  return callGithub<{ ok: true; branch: string | null }>("flow-last-branch", { body: p });
+}
+
 /** 環境の設定をまとめて書き換える（オーナー・管理者だけ）。before … 画面で見ていた設定（ほかの人の変更を消さないため） */
 export function saveFlowEnvs(p: FlowAt & { envs: FlowEnv[]; before: FlowEnv[] }) {
   return callGithub<{ ok: true; envs: FlowEnv[] }>("flow-envs", { body: p });

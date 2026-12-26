@@ -17,6 +17,7 @@
 //   2. dvt_live_ で始まる dev-ticket の APIキー（外部連携。api/v1 と同じもの）
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import crypto from "crypto";
+import { resolveRunKey } from "./runbook.js";
 
 const API_KEY_PREFIX = "dvt_live_";
 
@@ -62,11 +63,19 @@ export async function authenticateCaller(
   // ── APIキー ──
   if (token.startsWith(API_KEY_PREFIX)) {
     const hash = crypto.createHash("sha256").update(token).digest("hex");
-    const { data: key } = await sb
+    let { data: key } = await sb
       .from("api_keys")
       .select("project_id, expires_at, revoked_at")
       .eq("key_hash", hash)
       .maybeSingle();
+    // KAIZEN202612-098 手順書の実行ごとに発行した一時キーは、元の APIキーとして扱う
+    if (!key) {
+      const run = await resolveRunKey(sb, hash);
+      if (run.kind === "error") return { ok: false, status: 401, error: run.error };
+      if (run.kind === "ok") {
+        ({ data: key } = await sb.from("api_keys").select("project_id, expires_at, revoked_at").eq("id", run.apiKeyId).maybeSingle());
+      }
+    }
 
     if (!key) return { ok: false, status: 401, error: "APIキーが無効です" };
     if (key.revoked_at) return { ok: false, status: 401, error: "このAPIキーは失効しています" };

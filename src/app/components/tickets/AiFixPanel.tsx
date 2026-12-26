@@ -14,7 +14,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, Terminal, KeyRound, AlertTriangle } from "lucide-react";
 import { isSupabaseEnabled, supabase } from "@/lib/supabase";
-import { copyText as copyToClipboard } from "@/lib/clipboard";
+import { copyText as copyToClipboard, copyTextWhenReady } from "@/lib/clipboard";
+import { runbookEntryOrFull } from "@/app/lib/runbook";
+import { CurlAllowHint } from "@/app/components/shared/CurlAllowHint";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
@@ -304,20 +306,38 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
   const [promptOpen, setPromptOpen] = useState(false);
   const [manualCopyText, setManualCopyText] = useState<string | null>(null);
   const copyingRef = useRef(false);
+  const [copying, setCopying] = useState(false);
   const handleCopy = async () => {
     // 二重押しで2回コピー・2回の通知にならないようにする（BUG-05）
     if (blockedReason || copyingRef.current) return;
     copyingRef.current = true;
+    setCopying(true);
     try {
-      const ok = await copyToClipboard(prompt);
+      // キーを入れられるときは、手順書を段階に分けてサーバーに置き、入口の文（数行・一時キー入り）をコピーする（KAIZEN202612-098-2）。
+      // コピーは押した時点で始める（用意を待ってから始めると、ブラウザに断られることがある）
+      const useRunbook = keyEmbedded && !!revealedKey && !!selectedKeyId;
+      const textPromise = useRunbook
+        ? runbookEntryOrFull({ keyId: selectedKeyId, plainKey: revealedKey!, kind: "implement", title: `AIで直す ${ticket.wbs} ${ticket.title}`.trim(), full: prompt })
+        : Promise.resolve(prompt);
+      let ok: boolean;
+      let copied: string;
+      try {
+        ok = await copyTextWhenReady(textPromise);
+        copied = await textPromise;
+      } catch (e) {
+        toast((e as Error)?.message ?? "手順書を用意できませんでした", "error");
+        return;
+      }
       if (ok) {
-        toast(keyEmbedded ? "手順をコピーしました（APIキー入り）。AIに貼り付けてください" : "手順をコピーしました。AIに貼り付けてください");
+        toast(copied !== prompt ? "入口の文をコピーしました（一時キー入り）。AIに貼り付けてください"
+          : keyEmbedded ? "手順をコピーしました（APIキー入り）。AIに貼り付けてください" : "手順をコピーしました。AIに貼り付けてください");
         setManualCopyText(null);
       } else {
-        setManualCopyText(prompt);
+        setManualCopyText(copied);
         toast("自動コピーできませんでした。下のテキストを手動でコピーしてください", "error");
       }
     } finally {
+      setCopying(false);
       copyingRef.current = false;
     }
   };
@@ -461,9 +481,10 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
                 ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます</>
                 : keyProblem ? `⚠ ${keyProblem}`
                   : revealError ? `⚠ ${revealError}`
-                    : keyEmbedded ? "✅ 選択中のキーを埋め込んだ状態でコピーされます。APIキーを別に貼る必要はありません。"
+                    : keyEmbedded ? "✅ 数行の入口の文がコピーされます。キーは、選択中のキーと同じ権限で7日だけ使える一時キーが入ります（APIキーそのものは入りません）。"
                       : "キーを読み込めませんでした。"}
             </p>
+            {keyEmbedded && <div style={{ marginTop: 4 }}><CurlAllowHint /></div>}
             {keyProblem && canManage && !keys.some(canUpdateStatus) && (
               <div style={{ marginTop: 8 }}>
                 {issueButton}
@@ -513,8 +534,8 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
             {blockedReason}
           </span>
         : null}>
-      <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason} waiting={copyWaiting}
-        label={keyEmbedded ? "手順書をコピー（APIキー入り）" : "手順書をコピー"} />
+      <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason} waiting={copyWaiting} busy={copying}
+        label={keyEmbedded ? "手順書をコピー（一時キー入り）" : "手順書をコピー"} />
     </AiDialogFooter>
   </>);
 }

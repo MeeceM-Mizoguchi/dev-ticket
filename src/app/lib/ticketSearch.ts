@@ -1,4 +1,5 @@
 import type { Sprint, SprintTicket } from "@/app/types";
+import { acceptStatusLabel } from "@/app/lib/acceptEnv";
 import { TICKET_STATUSES, calcTicketActualHours, compareWbs, formatDate, formatPersonDays, getTicketStatusMeta, htmlToText } from "@/app/lib/helpers";
 
 // ENHA2-048 チケット一覧検索。
@@ -47,6 +48,8 @@ export interface TicketSearchCriteria {
    */
   unackedOnly: boolean;
   operationCheckOnly: boolean;
+  /** KAIZEN202612-094 ステータスが受入待ちのチケットだけ */
+  acceptOnly: boolean;
 }
 
 /** まっさらな条件。中に入れ子のオブジェクトを持つので、使うたびに作り直す。 */
@@ -66,6 +69,7 @@ export function emptyCriteria(): TicketSearchCriteria {
     includeChildren: true,
     unackedOnly: false,
     operationCheckOnly: false,
+    acceptOnly: false,
   };
 }
 
@@ -79,7 +83,7 @@ export function hasAnyCriteria(c: TicketSearchCriteria): boolean {
   return c.keyword.trim() !== "" || anySpan || anyDate
     || c.statuses.length > 0 || c.priorities.length > 0 || c.assignees.length > 0
     || c.categories.length > 0 || c.sprintIds.length > 0 || !c.includeChildren
-    || c.unackedOnly || c.operationCheckOnly;
+    || c.unackedOnly || c.operationCheckOnly || c.acceptOnly;
 }
 
 /** 表の1行。チケット単体では出せない情報（スプリント名・分類名・実績）を添えて持ち回る。 */
@@ -270,7 +274,8 @@ export function columnValueOf(row: TicketSearchRow, col: SearchSortCol): string 
     case "wbs": return t.wbs;
     case "title": return t.title;
     case "category": return row.categoryLabel;
-    case "status": return normalizedStatus(t);
+    // 受入待ちは環境ごとに絞れるよう、環境の名前を付けた値にする（KAIZEN202612-094）
+    case "status": { const s = normalizedStatus(t); return s === "verifying" ? `verifying:${t.acceptEnv ?? ""}` : s; }
     case "priority": return t.priority;
     case "assignee": return t.assignee || "";
     // スプリントは同名が作れてしまうのでIDで持つ（表示だけ名前にする）
@@ -286,7 +291,7 @@ export function columnValueOf(row: TicketSearchRow, col: SearchSortCol): string 
 export function columnLabelOf(row: TicketSearchRow, col: SearchSortCol): string {
   const t = row.ticket;
   switch (col) {
-    case "status": return getTicketStatusMeta(t.status, t.progress).label;
+    case "status": return normalizedStatus(t) === "verifying" ? (t.acceptEnv ? acceptStatusLabel(t.acceptEnv) : "受入待ち（環境なし）") : getTicketStatusMeta(t.status, t.progress).label;
     case "priority": return t.priority === "high" ? "高" : t.priority === "medium" ? "中" : "低";
     case "sprint": return row.sprint.name;
     case "startDate": case "dueDate": case "closedDate": {
@@ -318,8 +323,9 @@ export function columnOptionsOf(rows: TicketSearchRow[], col: SearchSortCol): { 
   else if (col === "actual") opts.sort((a, b) => Number(a.value) - Number(b.value));
   else if (col === "priority") opts.sort((a, b) => ({ high: 0, medium: 1, low: 2 }[a.value] ?? 3) - ({ high: 0, medium: 1, low: 2 }[b.value] ?? 3));
   else if (col === "status") {
-    const rank = new Map(TICKET_STATUSES.map((s, i) => [s.value, i]));
-    opts.sort((a, b) => (rank.get(a.value) ?? 99) - (rank.get(b.value) ?? 99));
+    const rank = new Map<string, number>(TICKET_STATUSES.map((s, i) => [s.value, i] as [string, number]));
+    const base = (v: string) => v.split(":")[0];
+    opts.sort((a, b) => ((rank.get(base(a.value)) ?? 99) - (rank.get(base(b.value)) ?? 99)) || a.label.localeCompare(b.label, "ja"));
   } else opts.sort((a, b) => a.label.localeCompare(b.label, "ja"));
 
   if (hasBlank) opts.push({ value: "", label: BLANK_LABEL });

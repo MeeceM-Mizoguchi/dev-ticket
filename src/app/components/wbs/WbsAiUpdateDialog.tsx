@@ -10,7 +10,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Sparkles, Loader2, ChevronRight, ChevronDown, KeyRound, Terminal, X } from "lucide-react";
 import { isSupabaseEnabled } from "@/lib/supabase";
-import { copyText as copyToClipboard } from "@/lib/clipboard";
+import { copyTextWhenReady } from "@/lib/clipboard";
+import { runbookEntryOrFull } from "@/app/lib/runbook";
+import { CurlAllowHint } from "@/app/components/shared/CurlAllowHint";
 import { escStack } from "@/app/lib/escStack";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
@@ -139,16 +141,44 @@ export function WbsAiUpdateDialog({ sheet, projectId, projectName, onClose }: {
       : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
         : null;
 
+  const copyingRef = useRef(false);
+  const [copying, setCopying] = useState(false);
   const handleCopy = useCallback(async () => {
-    const ok = await copyToClipboard(prompt);
-    if (ok) {
-      toast(keyEmbedded ? "手順をコピーしました（APIキー入り）。文字起こしと一緒にAIへ貼り付けてください" : "手順をコピーしました。文字起こしと一緒にAIへ貼り付けてください");
-      setManualCopyText(null);
-    } else {
-      setManualCopyText(prompt);
-      toast("自動コピーできませんでした。下のテキストを手動でコピーしてください", "error");
+    // BUG-05 手順書の用意（一時キーの発行）の間に押し直されても、2回走らないようにする
+    if (copyingRef.current) return;
+    copyingRef.current = true;
+    setCopying(true);
+    try {
+      // キーを入れられるときは、手順書を段階に分けてサーバーに置き、入口の文（数行・一時キー入り）をコピーする（KAIZEN202612-098-5）。
+      // 文字起こしは、今までどおり利用者が一緒に貼る
+      const textPromise = revealedKey && selectedKeyId
+        ? runbookEntryOrFull({
+          keyId: selectedKeyId, plainKey: revealedKey, kind: "wbs", title: `WBS「${sheet.name}」の AIで更新（${projectName}）`, full: prompt,
+          extra: "この文のあとに、利用者が会議の文字起こしなどを貼っています。",
+        })
+        : Promise.resolve(prompt);
+      let ok: boolean;
+      let copied: string;
+      try {
+        ok = await copyTextWhenReady(textPromise);
+        copied = await textPromise;
+      } catch (e) {
+        toast((e as Error)?.message ?? "手順書を用意できませんでした", "error");
+        return;
+      }
+      if (ok) {
+        toast(copied !== prompt ? "入口の文をコピーしました（一時キー入り）。文字起こしと一緒にAIへ貼り付けてください"
+          : keyEmbedded ? "手順をコピーしました（APIキー入り）。文字起こしと一緒にAIへ貼り付けてください" : "手順をコピーしました。文字起こしと一緒にAIへ貼り付けてください");
+        setManualCopyText(null);
+      } else {
+        setManualCopyText(copied);
+        toast("自動コピーできませんでした。下のテキストを手動でコピーしてください", "error");
+      }
+    } finally {
+      copyingRef.current = false;
+      setCopying(false);
     }
-  }, [prompt, keyEmbedded, toast]);
+  }, [prompt, keyEmbedded, toast, revealedKey, selectedKeyId, sheet.name, projectName]);
 
   // ── 描画 ──────────────────────────────────────────────────────
   const sectionTitle: React.CSSProperties = { fontSize: 11, fontWeight: 700, color: "#6B6458", marginBottom: 7 };
@@ -201,9 +231,10 @@ export function WbsAiUpdateDialog({ sheet, projectId, projectName, onClose }: {
           {revealing
             ? <><Loader2 className="animate-spin" style={{ width: 12, height: 12, color: GREEN, flexShrink: 0, marginTop: 2 }} />キーを読み込んでいます</>
             : revealError ? `⚠ ${revealError}`
-              : keyEmbedded ? "✅ 選択中のキーを埋め込んだ状態でコピーされます。APIキーを別に貼る必要はありません。"
+              : keyEmbedded ? "✅ 数行の入口の文がコピーされます。キーは、選択中のキーと同じ権限で7日だけ使える一時キーが入ります（APIキーそのものは入りません）。"
                 : "キーを読み込めませんでした。"}
         </p>
+        {keyEmbedded && <div style={{ marginTop: 4 }}><CurlAllowHint /></div>}
         <p style={{ fontSize: 10.5, color: "#9E9690", marginTop: 2, lineHeight: 1.7 }}>
           WBS は、キーを発行した人の権限で読み書きされます（その人がこの WBS を編集できる必要があります）。
         </p>
@@ -258,8 +289,8 @@ export function WbsAiUpdateDialog({ sheet, projectId, projectName, onClose }: {
 
           <div>
             {/* キーの読み込み中は、ボタンにぐるぐるを出す（KAIZEN202612-080） */}
-            <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason} waiting={loading || revealing}
-              label={keyEmbedded ? "手順をコピー（APIキー入り）" : "手順をコピー"} />
+            <CopyPromptButton onClick={() => void handleCopy()} disabled={!!blockedReason} waiting={loading || revealing} busy={copying}
+              label={keyEmbedded ? "手順をコピー（一時キー入り）" : "手順をコピー"} />
             {blockedReason && <p style={{ fontSize: 11, color: "#9E9690", marginTop: 7, lineHeight: 1.7 }}>{blockedReason}</p>}
           </div>
 

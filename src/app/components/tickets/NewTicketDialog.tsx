@@ -104,6 +104,8 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
   const [dueDate, setDueDate] = useState("");
   const [estimatedHours, setEstimatedHours] = useState(0);
   const [description, setDescription] = useState("");
+  // KAIZEN202612-095 クローズの条件（何をしたらクローズか）。親チケットだけ
+  const [closeCondition, setCloseCondition] = useState("");
   const ticketId = useRef<string>(`T-${Date.now()}`);
   const [images, setImages] = useState<string[]>([]);
   const [imageDragOver, setImageDragOver] = useState(false);
@@ -390,6 +392,7 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
     setDueDate("");
     setEstimatedHours(0);
     setDescription("");
+    setCloseCondition("");
     setImages([]);
     setPendingFiles([]);
     setCategoryId("");
@@ -659,6 +662,8 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
         parent_id: parentTicketId || null,
         prefixes,
         dev_scale: devScale,
+        // KAIZEN202612-095 書いたときだけ列を含める（SQL を当てる前でも、書かなければ登録できる）
+        ...(!parentTicketId && closeCondition.trim() ? { close_condition: closeCondition.trim() } : {}),
       });
       if (insErr2) throw insErr2;
       await uploadPendingFiles(ticketId.current);
@@ -1068,6 +1073,17 @@ export function NewTicketDialog({ sprintId, projectId, projectSlug, onClose, onC
                   onChange={v => handleDateChange("due", v)}
                   min={startDate || effectiveSprintStart} max={effectiveSprintEnd} />
               </div>
+
+              {/* KAIZEN202612-095 クローズの条件。受入待ちの OK ボタンの名前（受入OK・テストOK など）はここで決まる */}
+              {!isChildMode && (
+                <div data-close-condition="">
+                  <label className={labelCls}>クローズの条件</label>
+                  <textarea className={inputCls} rows={2} value={closeCondition}
+                    placeholder="何をしたらクローズか（例：検証環境で動作確認する／本番でテストする）"
+                    onChange={e => setCloseCondition(e.target.value)}
+                    style={{ resize: "vertical" as const, lineHeight: 1.6 }} />
+                </div>
+              )}
 
               <div>
                 <label className={labelCls}>見積工数（開始・終了日から自動計算）</label>

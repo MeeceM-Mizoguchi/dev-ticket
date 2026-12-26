@@ -1358,7 +1358,7 @@ export function MyActionsPage() {
   // 実装完了・実装中断（コメントあり）も、まだ自分の手元にある作業として進行中に入れる（KAIZEN202612-091）
   const inProgress = assignedTickets.filter(t => (t.status === "in-progress" || t.status === "implemented" || t.status === "paused") && t.progress >= 0);
   const inReview = assignedTickets.filter(t => t.status === "in-review" && t.progress >= 0);
-  // 動作確認待ち（KAIZEN202612-093）も、確かめる段階のチケットとしてここに入れる
+  // 受入待ち（KAIZEN202612-093 の動作確認待ち）も、確かめる段階のチケットとしてここに入れる
   const testing = assignedTickets.filter(t => ["review-done", "stg-test", "uat", "verifying"].includes(t.status) && t.progress >= 0);
 
   const pendingReview = reviewTickets.filter(t => t.status === "in-review" && t.progress >= 0);

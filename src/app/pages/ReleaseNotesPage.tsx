@@ -5,6 +5,7 @@ import type { ElementType } from "react";
 import { ReleaseGanttView } from "@/app/components/releases/ReleaseGanttView";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { closeWaivedIfDue } from "@/app/lib/releaseAutoClose";
+import { acceptStatusLabel } from "@/app/lib/acceptEnv";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { TicketDetailPanel } from "@/app/components/tickets/TicketDetailPanel";
 import { mapSprintTicket, mapProject } from "@/app/lib/mappers";
@@ -223,15 +224,19 @@ export function ReleaseNotesPage() {
       // 繰り返し読んでも順番が崩れないよう、created_at に加えて id でも並べる（BUG-01）。
       const PAGE = 1000;
       const data: any[] = [];
+      let withAccept = true;
       for (let from = 0; ; from += PAGE) {
         const { data: page, error } = await (supabase as NonNullable<typeof supabase>)
           .from("sprint_tickets")
           .select("*, sprints!inner(id, project_id, projects!inner(id, slug, name))")
-          .in("status", ["waiting-release", "released"])
+          // KAIZEN202612-095 最後のブランチにマージ済み（last_merged_at あり）の受入待ちも出す。日付はマージした日
+          .or(withAccept ? "status.in.(waiting-release,released),and(status.eq.verifying,last_merged_at.not.is.null)" : "status.in.(waiting-release,released)")
           .order("created_at", { ascending: true })
           .order("id", { ascending: true })
           .range(from, from + PAGE - 1);
 
+        // 列（last_merged_at）がまだ無いときは、今までどおりリリース待ち・クローズだけを読み直す
+        if (error && withAccept && /last_merged_at/.test(error.message)) { withAccept = false; data.length = 0; from = -PAGE; continue; }
         if (error) { console.error("[ReleaseNotes] load error:", error.message); return; }
         data.push(...(page ?? []));
         if ((page ?? []).length < PAGE) break;
@@ -682,6 +687,7 @@ export function ReleaseNotesPage() {
                 <p style={{ fontSize: 13, color: "#A09790", textAlign: "center", padding: "32px 0" }}>チケットがありません</p>
               ) : listItems.map(item => {
                 const isReleased = item.ticket.status === "released";
+                const isAccept = item.ticket.status === "verifying"; // KAIZEN202612-095 最後のブランチにマージ済みの受入待ち
                 return (
                   <button key={item.ticket.id} onClick={() => {
                     setListNeedsSlideIn(false);
@@ -695,6 +701,7 @@ export function ReleaseNotesPage() {
                       <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 3 }}>
                         <span style={{ fontSize: 10, color: "#B0A9A4", fontFamily: "var(--font-mono)", background: "#F4F5F6", padding: "1px 6px", borderRadius: 4, flexShrink: 0 }}>{item.ticket.wbs}</span>
                         {isReleased && <span style={{ fontSize: 9, fontWeight: 700, padding: "1px 6px", borderRadius: 20, background: "#DCFCE7", color: "#16A34A" }}>リリース済み</span>}
+                        {isAccept && <span data-accept-release="" style={{ fontSize: 9, fontWeight: 700, padding: "1px 6px", borderRadius: 20, background: "#FEF3C7", color: "#B45309" }}>{acceptStatusLabel(item.ticket.acceptEnv)}</span>}
                         {isReleased && item.ticket.isOperationVerified && <span style={{ fontSize: 9, fontWeight: 700, padding: "1px 6px", borderRadius: 20, background: "#D1FAE5", color: "#059669", border: "1px solid rgba(5,150,105,0.25)" }}>動作確認済み</span>}
                       </div>
                       <TruncatedText as="p" text={item.ticket.title}
@@ -719,7 +726,9 @@ export function ReleaseNotesPage() {
           fontSize: 11, fontWeight: 600, padding: "4px 9px", borderRadius: 6,
           whiteSpace: "nowrap", boxShadow: "0 2px 8px rgba(0,0,0,0.25)",
         }}>
-          すでにリリース済みです
+          {items.find(i => i.ticket.id === dragTooltipId)?.ticket.status === "verifying"
+            ? "受入待ちです（リリース日は、最後のブランチにマージした日のまま動かせません）"
+            : "すでにリリース済みです"}
         </div>
       )}
 
@@ -917,12 +926,13 @@ export function ReleaseNotesPage() {
                 }}>
                   {dayItems.slice(0, MAX_DISPLAY).map(item => {
                     const isReleased = item.ticket.status === "released";
+                const isAccept = item.ticket.status === "verifying"; // KAIZEN202612-095 最後のブランチにマージ済みの受入待ち
                     const label = `${item.ticket.wbs} ${item.ticket.title}`;
                     return (
                       <div key={item.ticket.id}
                         draggable
                         onDragStart={e => {
-                          if (isReleased) {
+                          if (isReleased || isAccept) {
                             isDraggingReleasedRef.current = true;
                             e.dataTransfer.setData("text/plain", "");
                             setDragTooltipId(item.ticket.id);
@@ -932,7 +942,7 @@ export function ReleaseNotesPage() {
                           }
                         }}
                         onDragEnd={() => {
-                          if (isReleased) {
+                          if (isReleased || isAccept) {
                             isDraggingReleasedRef.current = false;
                             setDragTooltipId(null);
                           } else {
@@ -946,24 +956,24 @@ export function ReleaseNotesPage() {
                           setSelectedTicket(item.ticket);
                           setListPanelOpen(false);
                         }}
-                        onMouseEnter={!isReleased ? (e => { (e.currentTarget as HTMLElement).style.background = "#E5E7EB"; }) : undefined}
-                        onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = isReleased ? "#F0FDF4" : "#F4F5F6"; }}
+                        onMouseEnter={!isReleased && !isAccept ? (e => { (e.currentTarget as HTMLElement).style.background = "#E5E7EB"; }) : undefined}
+                        onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = isReleased ? "#F0FDF4" : isAccept ? "#FFFBEB" : "#F4F5F6"; }}
                         style={{
                           flex: "0 0 22px", // 🌟 修正: 高さを絶対に22pxに固定（Squish防止）
                           height: 22,
                           boxSizing: "border-box", // 🌟 修正: ボーダー等を高さに含める
-                          fontSize: 10, fontWeight: 500, color: isReleased ? "#16A34A" : "#1A1714",
-                          background: isReleased ? "#F0FDF4" : "#F4F5F6",
+                          fontSize: 10, fontWeight: 500, color: isReleased ? "#16A34A" : isAccept ? "#B45309" : "#1A1714",
+                          background: isReleased ? "#F0FDF4" : isAccept ? "#FFFBEB" : "#F4F5F6",
                           borderRadius: 5, padding: "0 6px", // 🌟 修正: 縦paddingをなくしflexのalignItemsで中央揃え
                           overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
                           cursor: "pointer", userSelect: "none",
-                          border: `1px solid ${isReleased ? "rgba(22,163,74,0.2)" : "transparent"}`,
+                          border: `1px solid ${isReleased ? "rgba(22,163,74,0.2)" : isAccept ? "rgba(180,83,9,0.25)" : "transparent"}`,
                           display: "flex", alignItems: "center", gap: 3,
                           transition: "background 0.1s",
                         }}>
                         <GripVertical style={{ width: 9, height: 9, color: isReleased ? "rgba(22,163,74,0.4)" : "#B0A9A4", flexShrink: 0 }} />
                         {/* 16文字で切っているので、全文はマウスオーバーで見せる */}
-                        <TruncatedText text={label} always style={{ flex: 1 }}>{truncateText(label, 16)}</TruncatedText>
+                        <TruncatedText text={isAccept ? `${label}（${acceptStatusLabel(item.ticket.acceptEnv)}）` : label} always style={{ flex: 1 }}>{truncateText(label, 16)}</TruncatedText>
                       </div>
                     );
                   })}
@@ -1020,11 +1030,12 @@ export function ReleaseNotesPage() {
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
             {undecidedItems.map(item => {
               const isReleased = item.ticket.status === "released";
+                const isAccept = item.ticket.status === "verifying"; // KAIZEN202612-095 最後のブランチにマージ済みの受入待ち
               return (
                 <div key={item.ticket.id}
                   draggable
                   onDragStart={e => {
-                    if (isReleased) {
+                    if (isReleased || isAccept) {
                       isDraggingReleasedRef.current = true;
                       e.dataTransfer.setData("text/plain", "");
                       setDragTooltipId(item.ticket.id);
@@ -1034,7 +1045,7 @@ export function ReleaseNotesPage() {
                     }
                   }}
                   onDragEnd={() => {
-                    if (isReleased) {
+                    if (isReleased || isAccept) {
                       isDraggingReleasedRef.current = false;
                       setDragTooltipId(null);
                     } else {

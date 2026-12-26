@@ -30,9 +30,8 @@ export function TicketAssigneeCell({
     return (
       <div style={{ display: "flex", alignItems: "center", gap: 5, overflow: "hidden" }}>
         <Avatar name={assignee} size="xs" />
-        <span style={{ fontSize, color: "#6B6458", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-          {assignee || "—"}
-        </span>
+        {/* KAIZEN202612-099 狭い画面で列が縮んだときも、マウスを乗せると全文が読めるようにする */}
+        <TruncatedText text={assignee || "—"} style={{ fontSize, color: "#6B6458", minWidth: 0 }} />
       </div>
     );
   }

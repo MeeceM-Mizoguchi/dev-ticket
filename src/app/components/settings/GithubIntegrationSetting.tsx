@@ -21,6 +21,7 @@ import { invalidateGithubAccessCache } from "@/app/hooks/useGithubAccess";
 import { githubPermsFrom, toLegacyGithubLevel } from "@/app/lib/githubPerms";
 import { projectSettingsPath } from "@/app/lib/projectSettingsLink";
 import { GithubDeployCheckSetting } from "./GithubDeployCheckSetting";
+import { LastBranchSetting } from "./LastBranchSetting";
 import { OrgWideNote, ReadOnlyNote } from "./parts";
 import { fetchReposForProjects, saveProjectRepos, validateRepoDrafts, type ProjectRepoDraft } from "@/app/lib/githubRepos";
 import type {
@@ -970,6 +971,13 @@ export function GithubIntegrationSetting({ projectId, projectSlug, isAdmin, orgI
             <SectionTitle no="③" title="マージ前のチェックと、本番反映の確認" />
             <GithubDeployCheckSetting projectId={projectId} reloadKey={repoVersion} onDirtyChange={setDeployDirty}
               onSaved={() => { if (isAdmin) void loadOverview(); }} />
+
+            {/* KAIZEN202612-095 最後のブランチ（本番に出るブランチ）。ここにマージしたチケットは受入待ちでもリリースノートに入る */}
+            {savedRepoCount > 0 && (
+              <div style={{ marginTop: 16, borderTop: "1px solid rgba(26,23,20,0.07)", paddingTop: 14 }}>
+                <LastBranchSetting projectId={projectId} reloadKey={repoVersion} isAdmin={isAdmin} />
+              </div>
+            )}
 
             {isAdmin && savedRepoCount > 0 && (
               <div style={{ marginTop: 16, borderTop: "1px solid rgba(26,23,20,0.07)", paddingTop: 14 }}>

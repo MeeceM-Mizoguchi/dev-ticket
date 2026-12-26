@@ -13,7 +13,7 @@ import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
 import { useGithubAccess } from "@/app/hooks/useGithubAccess";
 import { fetchProjectRepos, mainRepoOf, repoLabel } from "@/app/lib/githubRepos";
-import { getTicketStatusMeta } from "@/app/lib/helpers";
+import { getTicketStatusMeta, ticketStatusLabel } from "@/app/lib/helpers";
 import type { ProjectSettingsItem } from "@/app/lib/projectSettingsLink";
 import { flowLines, prevParents, type FlowBranchNode, type FlowKind, type FlowNode, type FlowStopped } from "@/app/lib/githubFlow";
 import type { ProjectGithubRepo, SprintTicket } from "@/app/types";
@@ -320,8 +320,9 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
     if (t.status === "waiting-release") return <Chip tone="prod">リリース待ち</Chip>;
     // 実装中断（コメントあり）は回答待ちなので、どのブランチに入っていても先に出す（KAIZEN202612-091）
     if (t.status === "paused") return <Chip tone="gray">{getTicketStatusMeta(t.status).label}</Chip>;
-    // 動作確認待ちは、確認が済めばクローズできるので、入ったブランチより先に出す（KAIZEN202612-093）
-    if (t.status === "verifying") return <Chip tone="amber">{getTicketStatusMeta(t.status).label}</Chip>;
+    // 受入待ち（KAIZEN202612-093 の動作確認待ち）は、確認が済めばクローズできるので、入ったブランチより先に出す。
+    // 環境の名前を添えて「受入待ち(dev)」と出す（KAIZEN202612-094）
+    if (t.status === "verifying") return <Chip tone="amber">{ticketStatusLabel(t.status, null, t.acceptEnv)}</Chip>;
     if (f) return <Chip tone="blue">実装完了 ({f.in[f.in.length - 1] ?? f.branch})</Chip>;
     return <Chip tone="gray">{getTicketStatusMeta(t.status).label}</Chip>;
   };

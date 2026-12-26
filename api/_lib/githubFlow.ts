@@ -609,7 +609,19 @@ const prodMemory = new Map<string, { at: number; value: ProdResult }>();
  * fromVercel … Vercel の設定から決めたか／live … 今公開しているブランチ（Vercel から読めたときだけ）
  * pending … branch の内容が、まだ公開されていない
  */
-export type ProdState = ProdResult & { fromVercel: boolean; live: string | null; pending: boolean };
+export type ProdState = ProdResult & { fromVercel: boolean; live: string | null; pending: boolean; fromSetting?: boolean };
+
+/**
+ * プロジェクトの設定で決めた「最後のブランチ」（本番に出るブランチ。KAIZEN202612-095）。未設定・列がまだ無いときは null
+ */
+export async function lastBranchOf(sb: SupabaseClient, projectId: string, repo: string): Promise<string | null> {
+  if (!await flowReady(sb)) return null;
+  const { data, error } = await sb.from("github_flow_repos").select("last_branch")
+    .eq("project_id", projectId).eq("repo", repo).maybeSingle();
+  if (error) return null; // SQL（add_ticket_close_condition_last_branch_KAIZEN202612-095.sql）を当てる前
+  const v = String((data as any)?.last_branch ?? "").trim();
+  return v || null;
+}
 
 /**
  * 本番のブランチ。Vercel のプロジェクトに結びつけていれば Vercel の設定から、無ければ GitHub のデプロイの記録から決める。
@@ -620,6 +632,12 @@ export async function prodBranchFor(
   sb: SupabaseClient, gh: FlowGh, projectId: string, repo: string, defaultBranch: string,
   opts?: { fresh?: boolean; strict?: boolean; parents?: Map<string, string> },
 ): Promise<ProdState> {
+  // KAIZEN202612-095 最後のブランチを設定していれば、それを本番のブランチとして使う（Vercel・デプロイの記録より優先）
+  const last = await lastBranchOf(sb, projectId, repo);
+  if (last) {
+    const rec = await recordedProd(sb, gh, projectId, repo, defaultBranch, opts).catch(() => null);
+    return { branch: last, help: null, urls: rec?.urls ?? {}, fromVercel: false, live: null, pending: false, fromSetting: true };
+  }
   const set = await vercelProdOf(sb, projectId, repo, opts);
   if (!set?.branch) return { ...await recordedProd(sb, gh, projectId, repo, defaultBranch, opts), fromVercel: false, live: null, pending: false };
   // URL の③（デプロイの記録）のために読む。本番のブランチは分かっているので、読めなくても止めない

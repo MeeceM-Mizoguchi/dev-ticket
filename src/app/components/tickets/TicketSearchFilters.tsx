@@ -264,6 +264,14 @@ export function TicketSearchFilters({
           未確認コメントあり
         </label>
 
+        {/* KAIZEN202612-094 ステータスの受入待ち。環境ごとには、表のステータスの列で絞る */}
+        <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#4B4744", cursor: "pointer", paddingBottom: 9, userSelect: "none" }}>
+          <input type="checkbox" checked={criteria.acceptOnly}
+            onChange={e => patch({ acceptOnly: e.target.checked })}
+            style={{ width: 14, height: 14, accentColor: "#059669", cursor: "pointer" }} />
+          受入待ち
+        </label>
+
         <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#4B4744", cursor: "pointer", paddingBottom: 9, userSelect: "none" }}>
           <input type="checkbox" checked={criteria.operationCheckOnly}
             onChange={e => patch({ operationCheckOnly: e.target.checked })}
