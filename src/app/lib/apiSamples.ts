@@ -4,7 +4,7 @@
 // AI に渡す手順書（apiKeyPrompt.ts / apiImplementPrompt.ts）とは読者が違う。あちらは AI 向けの仕様書、
 // こちらは人間が自分のコードへ写すためのもの。
 //
-// サンプルは9種類（登録・読み取り・修正・ステータス更新・PR紐づけ・PR作成・マージ・SQLの実行・DB の件数）。読み取り以降は、
+// サンプルは10種類（登録・読み取り・修正・ステータス更新・PR紐づけ・PR作成・マージ・SQLの実行・DB の件数・コメント）。読み取り以降は、
 // AI を通さずに外部のシステムからも同じ API を使えることを見せるためのもの。
 // PR作成・マージ（BRU21-001）は api/github/[resource].ts にあり、PRとマージコミットが Dev Ticket の bot 名義になる。
 // SQLの実行（KAIZEN202612-054）も同じファイルにあり、接続文字列を渡さずに、Dev Ticket に登録した DB へ流す。
@@ -24,7 +24,7 @@ export const SAMPLE_LANGS: { id: SampleLang; label: string }[] = [
 ];
 
 /** サンプルの種類（どの API を叩くか） */
-export type SampleKind = "create" | "read" | "update" | "status" | "pull" | "pull-create" | "merge" | "sql-run" | "sql-count";
+export type SampleKind = "create" | "read" | "update" | "status" | "pull" | "pull-create" | "merge" | "sql-run" | "sql-count" | "comment";
 
 /**
  * 種類ごとの説明。画面ではサンプルの上に「必要な権限」と注意を出す。
@@ -122,6 +122,19 @@ export const SAMPLE_KINDS: { id: SampleKind; label: string; endpoint: string; pe
       "読み取り専用で流し、終わったら必ず取り消します。文を2つ以上書いたとき・delete・update などを書いたときは、DB は変わらず 409 になります。1回 10秒までです",
       "select の誤りのときは 409 で、DB のエラーの文を返します。sqlFault は返さず、チケットにコメントも入れません",
       "productionDb が今の設定と違うときは、読まずに 409 になります。キーを発行した人に GitHub のマージ権限が無いと 403 になります",
+    ],
+  },
+  {
+    id: "comment", label: "コメント", endpoint: "POST /api/v1/ticket-comment",
+    permission: "すべて",
+    notes: [
+      "チケットにコメントを登録し、知らせる人にコメントの先頭のメンション・ベル・Slack（プロジェクトで有効なとき）で知らせます",
+      "to … 知らせる相手。author（起票者。省くとこちら）か executor（実行者＝APIキーを発行した人）",
+      "notify … ほかに知らせるメンバーの名前の配列（10人まで）。名前はプロジェクトのメンバーの名前（担当者と同じ。GET /api/v1/context で取れます）。同じ名前のメンバーが2人いると見分けられません",
+      "notify だけを送ると、notify の人だけに知らせます（起票者には知らせません）。to も送ると、to の相手と notify の人の両方に知らせます。同じ人は1回だけ知らせます",
+      "メンバーにいない名前は知らせず、コメントは登録して warnings に理由を返します。notify の名前で知らせられる人が1人もいないときは、to の相手（既定は起票者）に知らせます",
+      "応答の notified に、実際に知らせた人の一覧が入ります",
+      "pause: true を付けると、チケットのステータスが「実装中断（コメントあり）」になります（質問して止まるとき）",
     ],
   },
 ];
@@ -1200,6 +1213,91 @@ used = count_rows("${wbs}", "dev", False, "select id from orders where product_i
 print(used)`;
 }
 
+// ── コメントを登録して知らせる（POST /api/v1/ticket-comment。BRU25-001・KAIZEN202612-092・096） ─────
+
+const COMMENT_RULES = [
+  "body … コメントの本文（Markdown）。必須",
+  "to … author（起票者。省くとこちら）／executor（実行者＝APIキーを発行した人）",
+  "notify … ほかに知らせるメンバーの名前の配列（10人まで）。notify だけなら notify の人だけ、to も送れば両方に知らせる",
+  "メンバーにいない名前は知らせず warnings に理由が入る（コメントは登録される）。応答の notified が実際に知らせた人",
+  "pause … true でステータスを「実装中断（コメントあり）」にする（質問して止まるとき）",
+];
+
+function commentCurlSample(c: SampleContext, key: string, wbs: string): string {
+  return `# 権限: すべて（「登録のみ」「読み取りのみ」のキーでは 403）
+#
+${commentLines("#", COMMENT_RULES)}
+curl -X POST ${c.baseUrl}/api/v1/ticket-comment \\
+  -H "Authorization: Bearer ${key}" \\
+  -H "Content-Type: application/json" \\
+  -d '{ "wbs": "${wbs}", "body": "検証環境の準備をお願いします", "notify": ["山田太郎", "佐藤花子"] }'
+
+# 応答の例
+# { "ok": true, "wbs": "${wbs}", "commentId": "CMT-…", "url": "https://…", "to": "author", "notified": ["山田太郎", "佐藤花子"], "status": "進行中", "warnings": [] }`;
+}
+
+function commentJsSample(c: SampleContext, wbs: string): string {
+  return `// 権限: すべて（「登録のみ」「読み取りのみ」のキーでは 403）
+//
+${commentLines("//", COMMENT_RULES)}
+const API_KEY = process.env.DEV_TICKET_API_KEY;
+
+async function postComment(wbs, body, notify) {
+  const res = await fetch("${c.baseUrl}/api/v1/ticket-comment", {
+    method: "POST",
+    headers: {
+      "Authorization": \`Bearer \${API_KEY}\`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ wbs, body, notify }),
+  });
+
+  const json = await res.json();
+  if (!res.ok) throw new Error(\`\${res.status}: \${json.error}\`);
+  if (json.warnings.length) console.warn(json.warnings); // メンバーにいない名前 など
+  return json.notified; // 実際に知らせた人
+}
+
+// ── ここから下が「自分のシステム」で使う部分 ──
+const notified = await postComment("${wbs}", "検証環境の準備をお願いします", ["山田太郎", "佐藤花子"]);
+console.log(notified);`;
+}
+
+function commentPythonSample(c: SampleContext, wbs: string): string {
+  return `# 権限: すべて（「登録のみ」「読み取りのみ」のキーでは 403）
+#
+${commentLines("#", COMMENT_RULES)}
+import os
+import requests
+
+API_KEY = os.environ["DEV_TICKET_API_KEY"]
+BASE_URL = "${c.baseUrl}"
+
+
+def post_comment(wbs, body, notify):
+    res = requests.post(
+        f"{BASE_URL}/api/v1/ticket-comment",
+        headers={
+            "Authorization": f"Bearer {API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={"wbs": wbs, "body": body, "notify": notify},
+        timeout=60,
+    )
+
+    data = res.json()
+    if not res.ok:
+        raise RuntimeError(f"{res.status_code}: {data.get('error')}")
+    if data["warnings"]:
+        print(data["warnings"])  # メンバーにいない名前 など
+    return data["notified"]  # 実際に知らせた人
+
+
+# ── ここから下が「自分のシステム」で使う部分 ──
+notified = post_comment("${wbs}", "検証環境の準備をお願いします", ["山田太郎", "佐藤花子"])
+print(notified)`;
+}
+
 export function buildApiSample(lang: SampleLang, ctx: SampleContext, kind: SampleKind = "create"): string {
   const key = ctx.plainKey ?? KEY_PLACEHOLDER;
   const wbs = ctx.wbs ?? "T-012";
@@ -1226,6 +1324,9 @@ export function buildApiSample(lang: SampleLang, ctx: SampleContext, kind: Sampl
   }
   if (kind === "merge") {
     return lang === "js" ? mergeJsSample(ctx, wbs) : lang === "python" ? mergePythonSample(ctx, wbs) : mergeCurlSample(ctx, key, wbs);
+  }
+  if (kind === "comment") {
+    return lang === "js" ? commentJsSample(ctx, wbs) : lang === "python" ? commentPythonSample(ctx, wbs) : commentCurlSample(ctx, key, wbs);
   }
   if (lang === "js") return jsSample(ctx);
   if (lang === "python") return pythonSample(ctx);

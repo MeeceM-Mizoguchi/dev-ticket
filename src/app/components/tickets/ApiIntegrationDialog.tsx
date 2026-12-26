@@ -876,6 +876,7 @@ export function ApiIntegrationDialog({
         { m: "POST", path: "/api/github/ticket-merge", desc: "チケットに紐づいたPRを bot 名義で Squash マージする。dev・stg などの環境のあるリポジトリではマージコミット（権限: すべて）" },
         { m: "POST", path: "/api/github/ticket-sql-run", desc: "チケットに紐づいたPRのマージ先の環境が今見ている DB に、まだ流していない SQL を流す（権限: すべて）" },
         { m: "POST", path: "/api/github/ticket-sql-count", desc: "入れ先のブランチの環境が今見ている DB の件数（数字）だけを読む。読み取り専用で、行の中身は返さない（権限: すべて）" },
+        { m: "POST", path: "/api/v1/ticket-comment", desc: "チケットにコメントを登録し、起票者・実行者・名前で指定したメンバー（notify）に知らせる（権限: すべて）" },
       ];
     const fields = isBacklog
       ? [

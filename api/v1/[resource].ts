@@ -1956,27 +1956,59 @@ async function handleCreateComment(sb: SupabaseClient, key: ApiKeyRow, body: any
     return res.status(400).json({ error: "to は author（起票者）か executor（実行者＝APIキーを発行した人）で指定してください" });
   }
   const toExecutor = to === "executor";
+  // KAIZEN202612-096 ほかに知らせるメンバーの名前（配列。1人なら文字でもよい）
+  const notifyRaw = body?.notify;
+  if (notifyRaw !== undefined && notifyRaw !== null && typeof notifyRaw !== "string"
+    && !(Array.isArray(notifyRaw) && notifyRaw.every((n: unknown) => typeof n === "string"))) {
+    return res.status(400).json({ error: "notify は、知らせるメンバーの名前の配列で指定してください（例：[\"山田太郎\", \"佐藤花子\"]）" });
+  }
+  const notifyNames = (typeof notifyRaw === "string" ? [notifyRaw] : Array.isArray(notifyRaw) ? notifyRaw as string[] : [])
+    .map(n => n.trim()).filter(Boolean);
+  if (notifyNames.length > MAX_COMMENT_NOTIFY) {
+    return res.status(400).json({ error: `notify は ${MAX_COMMENT_NOTIFY}人までです` });
+  }
 
   const found = await lookupTicket(sb, key, { wbs, id }, "id, wbs, title, status, parent_id, created_by");
   if (!found.ok) return res.status(found.status).json({ error: found.error });
   const row = found.row;
 
+  const preWarnings: string[] = [];
+  const notify: string[] = [];
+  if (notifyNames.length) {
+    // メンバーかどうかは、プロジェクトのメンバーの名前で確かめる（チケット登録の担当者と同じ照合。同じ名前の人は見分けられない）
+    const { data: project } = await sb.from("projects").select("members").eq("id", key.project_id).maybeSingle();
+    const members = Array.isArray(project?.members) ? (project!.members as string[]) : [];
+    for (const n of notifyNames) {
+      const m = matchByName(n, members);
+      if (!m) preWarnings.push(`「${n}」はプロジェクトのメンバーに見つからないため通知していません`);
+      else if (!notify.includes(m)) notify.push(m);
+    }
+  }
+  // notify だけを指定したときは、to の相手（起票者）には知らせない。to も送ったときは、両方に知らせる。
+  // notify の名前がすべてメンバーにいなかったときは、誰にも届かないので、今までどおり to の相手（既定は起票者）に知らせる
+  const toGiven = !!toKey;
+  const skipTo = notify.length > 0 && !toGiven;
+  if (notifyNames.length && !notify.length) preWarnings.push(`notify の名前で知らせられる人がいないため、${toExecutor ? "実行者" : "起票者"}に知らせました`);
+
   // 登録・通知は共通の処理（api/_lib/ticketComment.ts。ticket-sql-run の知らせも使う。KAIZEN202612-086）
   const posted = await postTicketComment(sb, {
-    key, ticket: row, html: mdToHtml(text), plain: text, to,
+    key, ticket: row, html: mdToHtml(text), plain: text, to, notify, skipTo,
     via: toExecutor ? `AIからの止まった知らせ（API連携（${key.name}））` : `AIからの確認（API連携（${key.name}））`,
     notifyTitle: actor => toExecutor ? `${actor}さん（AI）から止まった知らせがあります` : `${actor}さん（AI）から確認の質問があります`,
   });
   if (!posted.ok) return res.status(posted.status).json({ error: posted.error });
-  const warnings = [...posted.warnings];
+  const warnings = [...preWarnings, ...posted.warnings];
   let status = STATUS_LABEL_BY_VALUE[String(row.status)] ?? String(row.status);
   if (pause) {
     const paused = await pauseTicket(sb, String(row.id), key.created_by || "API連携", toExecutor ? "止まった知らせのコメントを入れた" : "確認の質問のコメントを入れた");
     if (paused.changed) status = PAUSED_LABEL;
     else if (paused.warning) warnings.push(paused.warning);
   }
-  return res.status(201).json({ ok: true, wbs: row.wbs, commentId: posted.commentId, url: posted.url, to, status, ...(pause ? { paused: status === PAUSED_LABEL } : {}), warnings });
+  return res.status(201).json({ ok: true, wbs: row.wbs, commentId: posted.commentId, url: posted.url, to, notified: posted.notified, status, ...(pause ? { paused: status === PAUSED_LABEL } : {}), warnings });
 }
+
+/** ticket-comment の notify で指定できる人数の上限（KAIZEN202612-096） */
+const MAX_COMMENT_NOTIFY = 10;
 
 /** ticket-comment の宛先（to）として受け付ける値（KAIZEN202612-092）。日本語の名前でも受ける */
 const COMMENT_RECIPIENTS: Record<string, CommentRecipient> = {
