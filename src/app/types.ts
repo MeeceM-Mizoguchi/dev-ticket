@@ -59,7 +59,8 @@ export interface RoleDefinition {
 export type ProjectStatus = "planning" | "in-progress" | "completed" | "on-hold";
 // implemented … 実装完了（本番でない親のブランチに入ったとき自動で付く。入ったブランチ名は implementedBranch）
 // paused … 実装中断（コメントあり）（AI が質問して止まったときなど）。KAIZEN202612-091
-export type TicketStatus = "todo" | "in-progress" | "implemented" | "paused" | "in-review" | "review-done" | "stg-test" | "uat" | "done" | "closed" | "waiting-release" | "released" | "on-hold" | "withdrawn";
+// verifying … 動作確認待ち（マージは済んだが、受入条件の確認だけが残っている。まだクローズしていない）。KAIZEN202612-093
+export type TicketStatus = "todo" | "in-progress" | "implemented" | "paused" | "in-review" | "review-done" | "stg-test" | "uat" | "verifying" | "done" | "closed" | "waiting-release" | "released" | "on-hold" | "withdrawn";
 export type Priority = "low" | "medium" | "high";
 export type MemberStatus = "active" | "inactive" | "invited";
 export type NotificationType = "mention" | "assign" | "review_request" | "review_withdrawn" | "revision_request" | "review_approved" | "status" | "comment";

@@ -84,7 +84,8 @@ const MAX_COMMENTS_PER_TICKET = 200;
 // ── ステータス／優先度の写像（src/app/lib/mdTickets/parse.ts と同じ内容） ──
 // GET /api/v1/context の「使えるステータス」。KAIZEN202612-091 で「STG完了」を外し、「実装中断（コメントあり）」を足した
 // （「STG完了」は下の STATUS_BY_LABEL で受け付け続ける。前にコピーした手順書が失敗しないようにするため）
-const STATUS_LABELS = ["未着手", "進行中", "実装中断（コメントあり）", "レビュー中", "レビュー完了", "UAT完了", "クローズ"];
+// KAIZEN202612-093 で「動作確認待ち」を足した
+const STATUS_LABELS = ["未着手", "進行中", "実装中断（コメントあり）", "レビュー中", "レビュー完了", "UAT完了", "動作確認待ち", "クローズ"];
 const PRIORITY_LABELS = ["高", "中", "低"];
 
 const STATUS_BY_LABEL: Record<string, string> = {
@@ -96,10 +97,11 @@ const STATUS_BY_LABEL: Record<string, string> = {
   "uat完了": "uat",
   "クローズ": "closed",
   "実装中断コメントあり": "paused", "実装中断": "paused",
+  "動作確認待ち": "verifying",
   // AI が英語で返した場合の受け皿
   todo: "todo", notstarted: "todo", inprogress: "in-progress", inreview: "in-review",
   reviewdone: "review-done", stg: "stg-test", stgtest: "stg-test", uat: "uat",
-  closed: "closed", done: "closed",
+  closed: "closed", done: "closed", verifying: "verifying",
 };
 
 const PRIORITY_BY_LABEL: Record<string, string> = {
@@ -116,6 +118,8 @@ const STATUS_LABEL_BY_VALUE: Record<string, string> = {
   "waiting-release": "リリース待ち", released: "クローズ", "on-hold": "保留中", withdrawn: "取下",
   // KAIZEN202612-091 実装完了は、入ったブランチ名を添えて「実装完了 (dev)」と返す（statusLabelWithBranch）
   implemented: "実装完了", paused: "実装中断（コメントあり）",
+  // KAIZEN202612-093 マージ済みで、受入条件の確認だけが残っている（まだクローズしていない）
+  verifying: "動作確認待ち",
 };
 
 /** 実装完了のときは、入ったブランチ名を添える（KAIZEN202612-091）。ブランチ名が分からなければ「実装完了」だけ */
@@ -145,6 +149,8 @@ const STATUS_PROGRESS: Record<string, number> = {
   "waiting-release": 100, released: 100, "on-hold": 0, withdrawn: 0,
   // KAIZEN202612-091 実装完了は進行中とレビュー中のあいだ、実装中断は進行中と同じ
   implemented: 20, paused: 10,
+  // KAIZEN202612-093 動作確認待ちは UAT完了と同じ
+  verifying: 90,
 };
 
 /** 全角→半角・大文字小文字・記号を落として突き合わせる */
@@ -867,6 +873,8 @@ const STATUS_RANK: Record<string, number> = {
   "on-hold": -1, withdrawn: -2,
   // KAIZEN202612-091 実装完了は進行中とレビュー中のあいだ、実装中断は進行中と同じ扱い
   implemented: 1.5, paused: 1,
+  // KAIZEN202612-093 動作確認待ちは UAT完了とリリース待ちのあいだ（マージ済みで、確認だけが残っている）
+  verifying: 5.5,
 };
 
 /** 子チケットの closed は画面で「対応完了」と呼んでいる（親の「クローズ」とは別の意味） */
@@ -1309,8 +1317,12 @@ async function resolveLinkedFiles(
 //     実装中断のチケットは、AI が「進行中」にすると進行中に戻る（同じ順位でも戻す）。
 //     「実装完了」はマージのあとの処理（api/github の afterFlowMerges）が自動で付けるだけなので、ここでは受け付けない。
 //     「STG完了」は画面の選択肢から外したが、前にコピーした手順書が失敗しないよう受け付け続ける。
+//   ・KAIZEN202612-093「動作確認待ち」は、親チケットだけ。マージは済んだが、受入条件の確認（検証環境・本番・外部の準備が要るもの）
+//     だけが残っているときに、AI が「クローズ」の代わりに付ける。子チケットがすべて対応完了していることを求める。
+//     マイルストーンは動かさない（確認が済んだことにはしない）。あとで「クローズ」を送れば、そこから前へ進む。
+//     本番に入ったチケットはマージの直後に自動で「クローズ」「リリース待ち」になるので、そこからも「動作確認待ち」に戻す（順位では決めない）。
 type StatusTarget =
-  | "in-progress" | "in-review" | "review-done" | "stg-test" | "uat" | "waiting-release" | "released" | "closed" | "paused";
+  | "in-progress" | "in-review" | "review-done" | "stg-test" | "uat" | "verifying" | "waiting-release" | "released" | "closed" | "paused";
 
 const STATUS_TARGET_BY_LABEL: Record<string, StatusTarget> = {
   "進行中": "in-progress", "対応中": "in-progress", inprogress: "in-progress",
@@ -1322,6 +1334,7 @@ const STATUS_TARGET_BY_LABEL: Record<string, StatusTarget> = {
   "クローズ": "released", released: "released",
   "対応完了": "closed", "完了": "closed", closed: "closed", done: "closed",
   "実装中断コメントあり": "paused", "実装中断": "paused", paused: "paused",
+  "動作確認待ち": "verifying", verifying: "verifying",
 };
 
 /** 子チケットに指定できる行き先 */
@@ -1331,11 +1344,13 @@ const CHILD_STATUS_TARGETS: StatusTarget[] = ["in-progress", "closed", "paused"]
 const PAUSE_FROM_STATUSES = ["todo", "in-progress", "implemented"];
 
 const STATUS_TARGET_LIST_TEXT =
-  "進行中 / レビュー中 / レビュー完了 / UAT完了 / リリース待ち / クローズ / 実装中断（コメントあり）（親チケット）、進行中 / 対応完了 / 実装中断（コメントあり）（子チケット）";
+  "進行中 / レビュー中 / レビュー完了 / UAT完了 / 動作確認待ち / リリース待ち / クローズ / 実装中断（コメントあり）（親チケット）、進行中 / 対応完了 / 実装中断（コメントあり）（子チケット）";
 
 /** 親をこのステータスにするとき、子に求める最低ランク（helpers.ts の PARENT_STATUS_MIN_CHILD_RANK と同じ値） */
 const PARENT_STATUS_MIN_CHILD_RANK: Record<string, number> = {
   "in-review": 3, "stg-test": 4, uat: 5, done: 6, closed: 6,
+  // KAIZEN202612-093 動作確認待ちはマージ済みなので、子はすべて対応完了していること
+  verifying: 6,
 };
 
 /**
@@ -1445,9 +1460,13 @@ async function handleUpdateStatus(sb: SupabaseClient, key: ApiKeyRow, body: any,
   const reopening = target === "in-progress" && current === "paused";
   // 未着手・進行中・実装完了から実装中断へは変える（順位では決めない）
   const pausing = target === "paused" && current !== "paused";
+  // KAIZEN202612-093 本番に入ったチケットは、マージの直後に Dev Ticket が自動で「クローズ」（gate なら「リリース待ち」）にする
+  // （api/github の advanceToRelease）。受入条件の確認が残っているときは、AI がそこから「動作確認待ち」に戻せるようにする
+  const reverifying = target === "verifying" && (current === "released" || current === "waiting-release");
+  if (reverifying) warnings.push(`マージのあと自動で「${fromLabel}」になっていたため、「${toLabel}」に戻しました。確認が済んだら「クローズ」にしてください`);
 
   // 後ろへは戻さない。同じステータスへの再送もここで止まる
-  if (!reopening && !pausing && (STATUS_RANK[current] ?? 0) >= STATUS_RANK[target]) {
+  if (!reopening && !pausing && !reverifying && (STATUS_RANK[current] ?? 0) >= STATUS_RANK[target]) {
     // 人が先に進行中にしていたチケットを AI が実装するときも、AI実装中にする
     if (target === "in-progress" && current === "in-progress") await markAiImplementing(sb, [row.id]);
     return res.status(200).json({
@@ -2055,13 +2074,15 @@ const UPDATE_STATUS_BY_LABEL: Record<string, UpdateStatusOp> = {
   "対応完了": { kind: "set", target: "closed" }, "完了": { kind: "set", target: "closed" }, closed: { kind: "set", target: "closed" },
   // KAIZEN202612-091 実装中断（コメントあり）。「実装完了」はマージで自動で付くだけなので受け付けない
   "実装中断コメントあり": { kind: "set", target: "paused" }, "実装中断": { kind: "set", target: "paused" }, paused: { kind: "set", target: "paused" },
+  // KAIZEN202612-093 動作確認待ち（親だけ）
+  "動作確認待ち": { kind: "set", target: "verifying" }, verifying: { kind: "set", target: "verifying" },
   "保留": { kind: "hold" }, "保留中": { kind: "hold" }, "保留する": { kind: "hold" }, onhold: { kind: "hold" },
   "保留解除": { kind: "unhold" }, "保留を解除": { kind: "unhold" },
   "取下": { kind: "withdraw" }, "取下げ": { kind: "withdraw" }, "取り下げ": { kind: "withdraw" }, "取下する": { kind: "withdraw" }, withdrawn: { kind: "withdraw" },
   "取下解除": { kind: "unwithdraw" }, "取下げ解除": { kind: "unwithdraw" }, "取り下げ解除": { kind: "unwithdraw" },
 };
 const UPDATE_STATUS_LIST_TEXT =
-  "未着手 / 進行中 / レビュー中 / レビュー完了 / UAT完了 / リリース待ち / クローズ（親）／ 未着手 / 進行中 / 対応完了（子）／ 実装中断（コメントあり） / 保留 / 保留解除 / 取下 / 取下解除";
+  "未着手 / 進行中 / レビュー中 / レビュー完了 / UAT完了 / 動作確認待ち / リリース待ち / クローズ（親）／ 未着手 / 進行中 / 対応完了（子）／ 実装中断（コメントあり） / 保留 / 保留解除 / 取下 / 取下解除";
 
 /** 保留・取下を解除するとき、残しておいた進捗率から元のステータスを決める（TicketDetailPanel の getStatusFromProgress と同じ） */
 function statusFromProgress(progress: number): string {
@@ -2412,7 +2433,7 @@ export async function handleUpdateTicket(sb: SupabaseClient, key: ApiKeyRow, bod
     if (current !== "todo") {
       const resettable = isChild
         ? current === "in-progress" || current === "paused"
-        : ["in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat", "waiting-release"].includes(current);
+        : ["in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat", "verifying", "waiting-release"].includes(current);
       if (!resettable) {
         return res.status(409).json({
           error: `「${row.wbs}」は${labelOf(current)}のため、未着手に戻せません（未着手に戻せるのは ${isChild ? "進行中" : "進行中〜リリース待ち"} のときだけです）`,

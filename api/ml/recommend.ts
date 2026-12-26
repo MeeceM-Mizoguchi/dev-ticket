@@ -159,10 +159,10 @@ export function buildReasons(
 // ============================================================
 
 const DONE_STATUSES = ["done", "closed", "released", "waiting-release"];
-const IN_PROGRESS_STATUSES = ["in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat"];
+const IN_PROGRESS_STATUSES = ["in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat", "verifying"];
 // 「稼働中」= アサインされて動き出し可能 or 作業途中。クローズ/完了/リリース待ちは除外、未着手(todo)は含める。
 // さらに保留(progress=-1)/取下(progress=-2)は下の集計で除外する。削除は行ごと消えるので自然に対象外。
-const ACTIVE_STATUSES = ["todo", "in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat"];
+const ACTIVE_STATUSES = ["todo", "in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat", "verifying"];
 // 相対キャップ: 有資格者の中で稼働中が最少の人を基準に、+この件数を超える人は推薦対象から外す。
 export const CAP_MARGIN = 5;
 // スキルゲート（規模別）: 必須スキルをこのLv以上で保有していないと候補にしない。

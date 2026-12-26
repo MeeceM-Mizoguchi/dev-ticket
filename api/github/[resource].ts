@@ -7351,8 +7351,11 @@ async function anyDeployGate(sb: SupabaseClient, projectId: string): Promise<boo
   return (data?.length ?? 0) > 0;
 }
 
-/** 終わっているチケット・止めてあるチケット。本番に入っても自動では動かさない（実装中断も。KAIZEN202612-091） */
-const ADVANCE_SKIP = new Set(["released", "waiting-release", "closed", "done", "withdrawn", "on-hold", "paused"]);
+/**
+ * 終わっているチケット・止めてあるチケット。本番に入っても自動では動かさない（実装中断も。KAIZEN202612-091）。
+ * 動作確認待ちも動かさない（KAIZEN202612-093）。受入条件の確認が残っているので、本番に入っただけではクローズにしない
+ */
+const ADVANCE_SKIP = new Set(["released", "waiting-release", "closed", "done", "withdrawn", "on-hold", "paused", "verifying"]);
 
 /** 本番でない親に入ったとき、自動で「実装完了」にしてよいステータス（KAIZEN202612-091） */
 const IMPLEMENTED_FROM = ["in-progress", "implemented"];

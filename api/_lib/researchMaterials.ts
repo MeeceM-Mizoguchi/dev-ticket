@@ -69,7 +69,7 @@ const TICKET_STATUS_LABEL: Record<string, string> = {
   todo: "未着手", "in-progress": "進行中", "in-review": "レビュー中", "review-done": "レビュー完了",
   "stg-test": "STG完了", uat: "UAT完了", done: "対応完了", closed: "クローズ",
   "waiting-release": "リリース待ち", released: "クローズ", "on-hold": "保留中", withdrawn: "取下",
-  implemented: "実装完了", paused: "実装中断（コメントあり）",
+  implemented: "実装完了", paused: "実装中断（コメントあり）", verifying: "動作確認待ち",
 };
 
 const KIND_ORDER = ["minutes", "wiki", "ticket", "backlog", "file"] as const;
