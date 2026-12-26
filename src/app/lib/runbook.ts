@@ -17,6 +17,7 @@
 //   ・「## 手順」以外の名前の手順の節（チケットごとの手順 など）の段階は、題に節の名前を付ける（どの繰り返しの段か分かるように）
 //   ・番号つきの手順が無い手順書は、「## 」の節をそれぞれ1つの段階にする
 //   ・どこにあっても、「APIキー」「接続情報」「今日の日付」の節は前置き、「補足」で始まる節は参照にする
+//   ・「ブラウザ」を含む「# 」の大見出し（ブラウザの AI だけの書き方）から最後までは、まとめて1つの参照にする（ほかの「# 」は見出しとして扱わない）
 
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { postApi } from "@/app/lib/apiKeys";
@@ -29,7 +30,12 @@ export type RunbookKind = "implement" | "ticket" | "create" | "wbs" | "research"
 export interface RunbookPart { name: string; title: string; body: string }
 export interface SplitRunbook { intro: string; steps: RunbookPart[]; refs: RunbookPart[] }
 
-interface Section { title: string; lines: string[] }
+interface Section {
+  title: string;
+  lines: string[];
+  /** 「ブラウザ」を含む「# 」の大見出し（ブラウザの AI だけの書き方）から最後まで。中の見出しは分けず、まとめて参照にする */
+  h1?: boolean;
+}
 
 const NUMBERED_STEP = /^###\s+\d+\.\s*(.*)$/;
 /** どの段階でも使う節（キー・接続先・今日の日付）。どこにあっても前置き（入口の手順）に載せる */
@@ -46,7 +52,11 @@ function sectionsOf(markdown: string): { preamble: string[]; sections: Section[]
   let inFence = false;
   for (const line of markdown.split("\n")) {
     const fenceLine = line.trimStart().startsWith("```");
-    if (!inFence && line.startsWith("## ")) {
+    const current = sections[sections.length - 1];
+    if (!inFence && line.startsWith("# ") && /ブラウザ/.test(line) && !current?.h1) {
+      sections.push({ title: line.slice(2).trim(), lines: [line], h1: true });
+      numbered.push([false]);
+    } else if (!inFence && line.startsWith("## ") && !current?.h1) {
       sections.push({ title: line.slice(3).trim(), lines: [line] });
       numbered.push([false]);
     } else if (sections.length === 0) {
@@ -64,7 +74,7 @@ const text = (lines: string[]) => lines.join("\n").trim();
 
 export function splitRunbook(markdown: string): SplitRunbook {
   const { preamble, sections, numbered } = sectionsOf(markdown.replace(/\r\n/g, "\n"));
-  const isProc = sections.map((_, i) => numbered[i].some(Boolean));
+  const isProc = sections.map((s, i) => !s.h1 && numbered[i].some(Boolean));
   const firstProc = isProc.indexOf(true);
   const lastProc = isProc.lastIndexOf(true);
 
@@ -74,12 +84,14 @@ export function splitRunbook(markdown: string): SplitRunbook {
 
   if (firstProc < 0) {
     sections.forEach(s => {
-      if (GLOBAL_TITLE.test(s.title)) introParts.push(text(s.lines));
+      if (s.h1) refs.push({ title: s.title, body: text(s.lines) });
+      else if (GLOBAL_TITLE.test(s.title)) introParts.push(text(s.lines));
       else if (REF_TITLE.test(s.title)) refs.push({ title: s.title, body: text(s.lines) });
       else steps.push({ title: s.title, body: text(s.lines) });
     });
   } else {
     sections.forEach((s, i) => {
+      if (s.h1) { refs.push({ title: s.title, body: text(s.lines) }); return; }
       if (GLOBAL_TITLE.test(s.title)) { introParts.push(text(s.lines)); return; }
       if (REF_TITLE.test(s.title)) { refs.push({ title: s.title, body: text(s.lines) }); return; }
       if (i < firstProc) {
