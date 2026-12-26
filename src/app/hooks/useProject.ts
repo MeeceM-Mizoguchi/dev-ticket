@@ -30,6 +30,8 @@ const STATUS_TO_MILESTONE: Partial<Record<TicketStatus, MilestoneKey>> = {
   "review-done": "reviewApprovedAt",
   "stg-test": "stgCompletedAt",
   "uat": "uatCompletedAt",
+  // KAIZEN202612-093：動作確認待ち（verifying）は、わざと入れない。マイルストーンを動かさない
+  //   （入れると、UAT完了などから動作確認待ちにしたときに「後戻り」と見なされ、記録した段が消えるため）
   "waiting-release": "releasedAt",
   "released": "releasedAt",
   "done": "releasedAt",

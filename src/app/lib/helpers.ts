@@ -26,7 +26,8 @@ export function computeSprintStatus(sprint: Sprint): SprintStatus {
   const today = new Date().toISOString().split("T")[0];
   const { tickets, endDate } = sprint;
   // 実装完了・実装中断も「動いているチケット」（KAIZEN202612-091）
-  const active: TicketStatus[] = ["in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat", "done", "waiting-release", "released"];
+  // 動作確認待ちも、まだクローズしていない「動いているチケット」（KAIZEN202612-093）
+  const active: TicketStatus[] = ["in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat", "verifying", "done", "waiting-release", "released"];
   const terminal: TicketStatus[] = ["done", "closed", "waiting-release", "released"];
   // 🌟 修正: 全チケットが terminal または 保留/取下（＝動いているものが無い）なら完了
   if (tickets.length > 0 && tickets.every((t: SprintTicket) => terminal.includes(t.status) || t.status === "on-hold" || t.status === "withdrawn")) return "completed";
@@ -99,6 +100,8 @@ export function getStatusMeta(status: ProjectStatus | TicketStatus) {
     "review-done": { label: "レビュー完了", cls: "bg-sky-50 text-sky-700", dot: "bg-sky-500", bar: "bg-sky-500" },
     "stg-test": { label: "STG完了", cls: "bg-teal-50 text-teal-700", dot: "bg-teal-500", bar: "bg-teal-500" },
     uat: { label: "UAT完了", cls: "bg-indigo-50 text-indigo-700", dot: "bg-indigo-500", bar: "bg-indigo-500" },
+    // KAIZEN202612-093 マージは済んで、受入条件の確認だけが残っている
+    verifying: { label: "動作確認待ち", cls: "bg-amber-50 text-amber-700", dot: "bg-amber-500", bar: "bg-amber-500" },
     closed: { label: "クローズ", cls: "bg-stone-200 text-stone-500", dot: "bg-stone-500", bar: "bg-stone-400" },
     "waiting-release": { label: "リリース待ち", cls: "bg-purple-50 text-purple-700", dot: "bg-purple-500", bar: "bg-purple-500" },
     released: { label: "クローズ", cls: "bg-stone-200 text-stone-500", dot: "bg-stone-500", bar: "bg-stone-400" },
@@ -119,6 +122,8 @@ export const TICKET_STATUSES = [
   { value: "review-done", label: "レビュー完了", color: "#0284C7", bg: "#F0F9FF" },
   { value: "stg-test", label: "STG完了", color: "#0D9488", bg: "#F0FDFA" },
   { value: "uat", label: "UAT完了", color: "#4F46E5", bg: "#EEF2FF" },
+  // KAIZEN202612-093 マージは済んで、受入条件の確認だけが残っている（まだクローズしていない）
+  { value: "verifying", label: "動作確認待ち", color: "#B45309", bg: "#FFFBEB" },
   { value: "waiting-release", label: "リリース待ち", color: "#7C3AED", bg: "#F5F3FF" },
   { value: "released", label: "クローズ", color: "#6B7280", bg: "#F3F4F6" },
   { value: "on-hold", label: "保留中", color: "#DC2626", bg: "#FEF2F2" },
@@ -250,6 +255,8 @@ const STATUS_PROGRESS_MAP: Record<string, number> = {
   "review-done": 50,
   "stg-test": 70,
   uat: 90,
+  // KAIZEN202612-093 動作確認待ちは、UAT完了と同じ
+  verifying: 90,
   done: 100,
   closed: 100,
   "waiting-release": 100,
@@ -414,6 +421,8 @@ const PARENT_STATUS_MIN_CHILD_RANK: Partial<Record<TicketStatus, number>> = {
   "in-review": 3, // review-done
   "stg-test": 4, // stg-test
   "uat": 5, // uat
+  // KAIZEN202612-093 動作確認待ちはマージ済みなので、子はすべて対応完了していること
+  "verifying": 6, // done or closed
   "done": 6, // done
   "closed": 6, // done or closed
 };
@@ -421,6 +430,7 @@ const STATUS_VALIDATION_LABEL: Partial<Record<TicketStatus, string>> = {
   "in-review": "レビュー完了",
   "stg-test": "STG完了",
   "uat": "UAT完了",
+  "verifying": "完了",
   "done": "完了",
   "closed": "完了",
 };
@@ -429,6 +439,8 @@ const STATUS_RANK: Record<TicketStatus, number> = {
   "stg-test": 4, uat: 5, done: 6, closed: 7, "waiting-release": 8, released: 9, "on-hold": -1, withdrawn: -2,
   // KAIZEN202612-091 実装完了は進行中とレビュー中のあいだ、実装中断は進行中と同じ扱い
   implemented: 1.5, paused: 1,
+  // KAIZEN202612-093 動作確認待ちは、UAT完了とリリース待ちのあいだ（マージ済みで、確認だけが残っている）
+  verifying: 5.5,
 };
 export function validateParentStatusChange(targetStatus: TicketStatus, childTickets: SprintTicket[]): string | null {
   // 取下(withdrawn)の子は「今後対応しない」ため判定から除外する。

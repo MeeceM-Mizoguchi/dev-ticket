@@ -21,7 +21,7 @@ import { useAlert } from "@/app/contexts/AlertContext";
 import { CreateTicketMenu, useCreateTicketMenu, buildCreateTicketDisabled, type BulkCreateMode } from "@/app/components/sprints/CreateTicketMenu";
 import { needsPrLink, prLinkAlertTitle } from "@/app/lib/prLinkAlert";
 import { PrMissingChip } from "@/app/components/github/PrMissingChip";
-import { OperationCheckChip, needsOperationCheck } from "@/app/components/tickets/OperationCheckChip";
+import { OperationCheckChip, needsOperationCheck, waitsForOperationCheck } from "@/app/components/tickets/OperationCheckChip";
 import { AiImplementingChip, isAiImplementing } from "@/app/components/tickets/AiImplementingChip";
 // 列見出し（並び替え＋値のチェックボックス）はチケット一覧検索と共通
 import { ColumnFilter } from "@/app/components/shared/ColumnFilter";
@@ -578,7 +578,8 @@ export function SprintListView({ sprints, loading, onDeleteSprint, onEditSprint,
       case "notOnHold": return t.status !== "on-hold";
       case "notWithdrawn": return t.status !== "withdrawn";
       case "unacked": return unackedWithChildren(t, tickets) > 0;
-      case "opCheck": return needsOperationCheck(t);
+      // ステータスの「動作確認待ち」も入れる（KAIZEN202612-093）
+      case "opCheck": return waitsForOperationCheck(t);
       case "aiImpl": return isAiImplementing(t);
     }
   };

@@ -13,7 +13,7 @@ import { CreateTicketMenu, useCreateTicketMenu, buildCreateTicketDisabled, type 
 // ステータスごとの進捗率（progress）を定義
 const STATUS_PROGRESS: Record<TicketStatus, number> = {
   todo: 0, "in-progress": 10, implemented: 20, paused: 10, "in-review": 30,
-  "review-done": 50, "stg-test": 70, uat: 90, done: 100, closed: 100,
+  "review-done": 50, "stg-test": 70, uat: 90, verifying: 90, done: 100, closed: 100,
   "waiting-release": 100, released: 100, "on-hold": 0, withdrawn: 0,
 };
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
@@ -38,7 +38,7 @@ const MODAL_LABELS: Partial<Record<TicketStatus, { title: string; placeholder: s
 
 const STATUS_RANK: Record<TicketStatus, number> = {
   "todo": 0, "in-progress": 1, "implemented": 1.5, "paused": 1, "in-review": 2, "review-done": 3,
-  "stg-test": 4, "uat": 5, "done": 6, "closed": 7, "waiting-release": 8, "released": 9,
+  "stg-test": 4, "uat": 5, "verifying": 5.5, "done": 6, "closed": 7, "waiting-release": 8, "released": 9,
   "on-hold": -1, "withdrawn": -2,
 };
 

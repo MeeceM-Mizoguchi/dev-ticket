@@ -12,6 +12,14 @@ export function needsOperationCheck(t: Pick<SprintTicket, "status" | "parentId" 
   return t.status === "released" && !t.parentId && t.operationCheckRequired === true && !t.isOperationVerified;
 }
 
+/**
+ * 「動作確認待ち」の絞り込み（スプリント一覧・チケット検索）に入れるか（KAIZEN202612-093）。
+ * クローズ後の印（needsOperationCheck）に加えて、まだクローズしていないステータス「動作確認待ち」も入れる
+ */
+export function waitsForOperationCheck(t: Pick<SprintTicket, "status" | "parentId" | "operationCheckRequired" | "isOperationVerified">): boolean {
+  return (t.status === "verifying" && !t.parentId) || needsOperationCheck(t);
+}
+
 export const OPERATION_CHECK_TITLE = "クローズ後の動作確認がまだです。確認したら、チケット詳細の「動作確認」を押してください";
 
 export function OperationCheckChip({ compact }: { compact?: boolean }) {

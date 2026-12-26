@@ -79,6 +79,8 @@ const STATUS_PROGRESS: Record<TicketStatus | "pending", number> = {
   "waiting-release": 100, released: 100,
   // KAIZEN202612-091
   implemented: 20, paused: 10,
+  // KAIZEN202612-093
+  verifying: 90,
 };
 
 // 初回ロードのオーバーレイ制御値。
@@ -3290,7 +3292,7 @@ export function TicketDetailPanel({
                 {/* 未着手に戻す（BRU25-003）。親は進行中〜リリース待ち、子は進行中のときだけ。担当者以外でも押せる */}
                 {canEdit && (isChildTicket
                   ? (status === "in-progress" || status === "paused")
-                  : ["in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat", "waiting-release"].includes(status)) && (
+                  : ["in-progress", "implemented", "paused", "in-review", "review-done", "stg-test", "uat", "verifying", "waiting-release"].includes(status)) && (
                   <button onClick={handleResetToTodo}
                     style={{
                       display: "flex", alignItems: "center", gap: 4,
@@ -3551,7 +3553,8 @@ export function TicketDetailPanel({
               {actionBtn.label} →
             </button>
           )}
-          {!ticket.parentId && status === "uat" && isAssignee && !showReReviewForm && (
+          {/* 動作確認待ち（KAIZEN202612-093）も、確認が済んだら UAT完了と同じくここからクローズへ進める */}
+          {!ticket.parentId && (status === "uat" || status === "verifying") && isAssignee && !showReReviewForm && (
             <div style={{ marginTop: 10 }}>
               {/* 日付入力 + ボタン 横並び */}
               <div style={{ display: "flex", alignItems: "stretch", gap: 8 }}>

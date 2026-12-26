@@ -25,7 +25,7 @@ import { findProjectBySlug } from "@/app/lib/projectResolve";
 import { useCanonicalSlugRedirect } from "@/app/hooks/useCanonicalSlugRedirect";
 import { useScrollRestore } from "@/app/hooks/useScrollRestore";
 import { useUnackedCommentCounts } from "@/app/lib/commentAck";
-import { needsOperationCheck } from "@/app/components/tickets/OperationCheckChip";
+import { waitsForOperationCheck } from "@/app/components/tickets/OperationCheckChip";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
 // ENHA2-048 チケット一覧検索。
@@ -206,7 +206,8 @@ export function TicketSearchPage() {
     if (!criteria.unackedOnly && !criteria.operationCheckOnly) return base;
     return base.filter(r =>
       (!criteria.unackedOnly || (unackedWithChildren.get(r.ticket.id) ?? 0) > 0)
-      && (!criteria.operationCheckOnly || needsOperationCheck(r.ticket)));
+      // ステータスの「動作確認待ち」も入れる（KAIZEN202612-093）
+      && (!criteria.operationCheckOnly || waitsForOperationCheck(r.ticket)));
   }, [rows, criteria, unackedWithChildren]);
 
   const visibleRows = useMemo(
