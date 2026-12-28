@@ -21,8 +21,14 @@ export const TAB_BAR_HEIGHT = 40;
 /** iPad・Mac のアプリの上の余白（safe-area）。タブの帯はこの下から始まる */
 export const APP_SAFE_TOP = "var(--app-safe-top, env(safe-area-inset-top))";
 
+/** KAIZEN202612-102 タブの帯の上に出す「前回のタブを引き継ぎますか？」の帯の高さ */
+export const RESTORE_BANNER_HEIGHT = 44;
+
+/** 「前回のタブを引き継ぎますか？」の帯の分のずれ。TabbedShell が --restore-banner-h を置く（帯が無いときは 0） */
+export const RESTORE_BANNER_OFFSET = "var(--restore-banner-h, 0px)";
+
 /** タブの帯の下端（画面の上からの位置）。TabbedShell がタブの中身の枠に --tab-modal-top として置く */
-export const TAB_BAR_BOTTOM = `calc(${APP_SAFE_TOP} + ${TAB_BAR_HEIGHT}px)`;
+export const TAB_BAR_BOTTOM = `calc(${APP_SAFE_TOP} + ${RESTORE_BANNER_OFFSET} + ${TAB_BAR_HEIGHT}px)`;
 
 /** モーダルの幕の上端。タブの外では 0（画面全体を覆う） */
 export const TAB_MODAL_TOP = "var(--tab-modal-top, 0px)";
