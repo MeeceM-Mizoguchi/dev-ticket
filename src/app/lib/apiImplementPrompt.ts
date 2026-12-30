@@ -1171,6 +1171,48 @@ function completionRules(sel: ImplementSelection): string[] {
 }
 
 /**
+ * チケットに書かれたとおりに作る決まり（KAIZEN202612-114）。1件用・まとめて実装用・直す用・続きを進める用（1件用を中に含む）で共用する。
+ * KAIZEN202612-112 で、AI がチケットで決まっていた仕様（main も名前を変えられる・変えられるのはブランチを作れる人）を
+ * 自分の考えで変えて作り、そのうえで決まっていたことを質問のコメントで聞き直したため。
+ * 手順書ごとに書き写すと食い違うので、文はここだけに置く。
+ * part … decide：「実装する対象を決める」（「直す内容を決める」）に足す／check：「実装する」（「直す」）に足す／report：最後の報告の項目
+ * fix … 直す用の手順書か（決まっていることの出どころに「直してほしい内容」が入る）
+ */
+function fidelityRules(part: "decide" | "check" | "report", opts: { sel?: ImplementSelection; fix?: boolean } = {}): string[] {
+  const fix = !!opts.fix;
+  const sources = fix
+    ? "「直してほしい内容」・最新のコメントで頼まれたこと・チケットの期待値（TOBE）・受入条件・本文の「決まったこと」・コメントで決まったこと"
+    : "期待値（TOBE）・受入条件・本文の「決まったこと」・コメントで決まったこと（AI の質問への返信を含む）";
+  if (part === "report") {
+    return [
+      "- 仕様と違う作り（チケットに書かれたことと違う作りにした項目と、その理由。無ければ「なし」）",
+      "- 書かれたとおりに作ったうえで気になった点（あれば、事実として。無ければ「なし」）",
+    ];
+  }
+  if (part === "check") {
+    const sel = opts.sel;
+    const gates = fix
+      ? "コミットと push の前"
+      : sel
+        ? ([sel.commit && "コミット", sel.pr && "プルリクエストの作成", sel.merge && "マージ"].filter(Boolean).join("・") || "報告") + "の前（それぞれの前）"
+        : "コミット・プルリクエストの作成・マージの前（それぞれの前）";
+    return [
+      `- **${gates}に、「${fix ? "直す内容を決める" : "実装する対象を決める"}」で書き出した一覧の各項目を、作ったものと見比べて「書かれたとおり／違う」で確かめる。**「違う」が1つでもあれば、先に進まずに、書かれたとおりに直す。`,
+      "  - 「違う」のまま進めてよいのは、書かれたとおりには作れないと分かって質問し、そのチケットを飛ばしたときだけ（そのときは、違う作りで作らない。作ったものは破棄する）。",
+    ];
+  }
+  return [
+    `- **作る前に、${sources}を、1項目ずつ箇条書きで書き出す。**この一覧が「決まっていること」。そのとおりに${fix ? "直す" : "作る"}。`,
+    "- **AI の考えで仕様を変えない。**決まっていることから、対象を外す・条件や権限を足す・範囲を狭める・範囲を広げる、はしない。「危ない」「別の作りのほうがよい」「流れが崩れそう」と思っても、変えてよい理由にならない（KAIZEN202612-112 で、決まっていた「main も名前を変えられる」を、AI の考えで止める作りに変えた）。",
+    "- 決まっていることを読んで気になる点を見つけたとき：",
+    `  - **書かれたとおりに${fix ? "直せる" : "作れる"}なら、そのとおりに${fix ? "直す" : "作る"}。**気になる点は、最後の報告に事実として書くだけにする（コメントで質問しない）。`,
+    `  - **書かれたとおりには${fix ? "直せない" : "作れない"}ときだけ**（決まっていることどうしの中身が食い違う・技術的に無理・今ある機能がはっきり壊れる）、${fix ? "直す" : "実装に入る"}前に質問して、そのチケットを飛ばす（止める）。違う作りでは${fix ? "直さない" : "作らない"}。`,
+    "- **期待値や「決まったこと」を、質問のコメントに書かない。**「このままでよいか」と聞き直さない。「今のまま（期待値と違う作り）」を、おすすめの案にしない。",
+    "- 「仕様が決まっていない（方針を決められない）ときは、実装の前に質問する」決まりとの違い：質問してよいのは、チケットにまだ書かれていないこと（決まっていないこと）と、書かれたとおりには作れないことだけ。書かれていて、そのとおりに作れることは、決まっていることとして扱い、質問しない。",
+  ];
+}
+
+/**
  * 受入待ち(環境名)の決まり（KAIZEN202612-093 の動作確認待ちを、KAIZEN202612-094 で置き換えた）。
  * MP Core の PAYGENT-010・011・012、HENKOUKASYO-077 で、マージ済みで確認だけが残っているのに「進行中」のままにしていた。
  * final … 最後に進めるステータス（本番に入れるとき）。null は本番でない入れ先（それより先へは進めない）
@@ -1662,6 +1704,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
     "  - ステータスはそれ以上進めずに、そこで止まる。",
     "  - チャットでも、同じ質問と、コメントを登録したこと（応答の " + c("url") + "）を利用者に報告する。",
     ...questionRules(),
+    ...fidelityRules("decide"),
     ...(usesVerifying(sel, acceptTarget) ? [verifyingRerunRule(finalAdvances ? final : null)] : []),
     "- 質問は、なるべくこの段階（実装に入る前）で行う。実装の途中で確認が必要になったときも、同じようにコメントで質問して止まる。",
   );
@@ -1702,6 +1745,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
     verifyRule("single"),
     ...VERIFY_COMMAND_RULES,
     ...completionRules(sel),
+    ...fidelityRules("check", { sel }),
     ...(hasChildren
       ? ["- 子チケットは1件ずつ完結させる（実装 → 検証" + (sel.commit ? " → コミット" : "") + (sel.status ? " → 対応完了" : "") + "）。まとめて実装してから振り分けない。"]
       : []),
@@ -1841,6 +1885,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
     DONE_COMMENT_REPORT_ITEM,
     ...FAILURE_REPORT_ITEMS,
     "- **行っていない作業**（上の表で ❌ のもの）",
+    ...fidelityRules("report"),
     "- 判断に迷った点、本文とコメントの食い違い、確認してほしい点",
     ...(sql ? [SQL_AUTO_REPORT_LAST_ITEM] : sel.merge ? [SQL_REPORT_LAST_ITEM] : []),
   );
@@ -2121,6 +2166,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
     "  - そのチケットのステータスはそれ以上進めない。",
     "  - 最後の報告に、飛ばしたチケットと、コメントで質問したこと（質問の内容と応答の " + c("url") + "）を書く。",
     ...questionRules(),
+    ...fidelityRules("decide"),
     ...(usesVerifying(sel, acceptTarget) ? [verifyingRerunRule(finalAdvances ? final : null)] : []),
     "- この手順書で前に止めた・飛ばしたチケットが終わらないとできないチケットは、着手せずに、「失敗したときの進め方」のとおりにコメントを残して、次のチケットへ進む。",
     "- 質問は、なるべくこの段階（ブランチを作る前・実装に入る前）で行う。実装の途中で確認が必要になったときも同じように飛ばすが、次のチケットへ変更を持ち込まないよう、先に次のことをする。",
@@ -2161,6 +2207,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
     verifyRule("bulk"),
     ...VERIFY_COMMAND_RULES,
     ...completionRules(sel),
+    ...fidelityRules("check", { sel }),
     "- 子チケットを持つ親のときは、子チケットを1件ずつ完結させる（実装 → 検証" + (sel.commit ? " → コミット" : "") + (sel.status ? " → 対応完了" : "") + "）。",
   );
 
@@ -2337,6 +2384,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
     ...FAILURE_REPORT_ITEMS,
     "- 前のチケット待ちで未着手にしたチケットと、どのチケットを待っているか・残したコメントの応答（" + c("url") + "・" + c("warnings") + "）",
     "- **行っていない作業**（上の表で ❌ のもの）",
+    ...fidelityRules("report"),
     "- 判断に迷った点、本文とコメントの食い違い、確認してほしい点",
     ...(sel.merge ? [(sql ? SQL_AUTO_REPORT_LAST_ITEM : SQL_REPORT_LAST_ITEM).replace("（報告の最後に書く）", "（チケットごとの報告のあと、報告全体の最後に1回だけ書く）")] : []),
     "",
@@ -2620,6 +2668,7 @@ export function buildFixPrompt(ctx: FixPromptContext): string {
     "  - 何が分からないのかを、下の「コメント登録の仕様」の " + c("ticket-comment") + " でチケットのコメントとして登録する（起票者へ通知が届く）。手直しではステータスを変えないので、" + c("pause") + " は付けない。",
     "  - そこで止まる。チャットでも、同じ質問と、コメントを登録したこと（応答の " + c("url") + "）を利用者に報告する。",
     ...questionRules(true),
+    ...fidelityRules("decide", { fix: true }),
   );
 
   step("作業する場所を確かめる",
@@ -2642,6 +2691,7 @@ export function buildFixPrompt(ctx: FixPromptContext): string {
     "- **「直してほしい内容」と最新のコメントで頼まれたことは、全部直してから push する。**直さずに残してよいのは、仕様が決まっていない・人の判断や外部の準備が要る、の2つのときだけ（作業量が多い・時間がかかるは理由にならない）。残すときは、項目ごとに理由を、直した内容のコメントの「課題」に書く。",
     verifyRule("fix"),
     ...VERIFY_COMMAND_RULES,
+    ...fidelityRules("check", { fix: true }),
   );
 
   step("コミットする",
@@ -2727,6 +2777,7 @@ export function buildFixPrompt(ctx: FixPromptContext): string {
     "- 残したコメント・質問したコメントの応答（" + c("url") + "・" + c("warnings") + "）",
     ...FAILURE_REPORT_ITEMS,
     "- **行っていない作業**（上の表で ❌ のもの）",
+    ...fidelityRules("report"),
     "- 判断に迷った点、「直してほしい内容」とコメントの食い違い、確認してほしい点",
     ...(ctx.merge ? [SQL_REPORT_LAST_ITEM] : []),
   );
@@ -2793,6 +2844,7 @@ export function buildContinuePrompt(ctx: ImplementPromptContext, from: ContinueF
       ? `3. ブランチは新しく作らない。前回のブランチ ${c(branch)} に切り替えて（手元に無ければ取ってきて）、そこに積む。`
       : "3. ブランチは新しく作らない。前回と同じブランチで続ける。",
     "4. このあとの手順書は、前回コピーしたときと同じ条件です。範囲・ステータス・マージ・SQL の扱いは、この手順書のとおりにする。",
+    "5. 返信の答えも「決まっていること」に入れて、チケットに書かれたとおりに作る（手順書の「実装する対象を決める」の、決まっていることの一覧と、AI の考えで仕様を変えない決まりのとおり）。返信の答えを、AI の考えで変えて作らない。",
     "",
     "---",
     "",
