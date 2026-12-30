@@ -1155,10 +1155,15 @@ export async function readFlow(
     const shas = Array.from(new Set([...(head ? [head] : []), ...merged]));
     const key = `${b.id}#${t.ticket_id}`;
     const top = Math.max(...names.map((p, i) => (walked.has(p) ? i : -1)));
+    // 直接入れた直し（hotfix）は、終わっていても「直しを入れた親より下の親」に入ったかを確かめる。
+    // 下の親への取り込みが「もう入っていた」で終わると、マージの記録が残らないため（KAIZEN202612-117）
+    const direct = b.kind === "hotfix"
+      ? Array.from(walked.values()).map(e => e.via).find(e => e?.source === b.name) ?? null : null;
+    const lower = direct ? lowerParents(topo, direct.target) : [];
     names.forEach((p, i) => {
       if (walked.has(p)) return;
       if (knownInside(b, shas, p)) { extra.set(key, (extra.get(key) ?? new Set()).add(p)); return; }
-      for (const sha of !isDone(t) ? shas : i > top ? merged : []) {
+      for (const sha of !isDone(t) ? shas : i > top ? merged : lower.includes(p) ? shas : []) {
         if (b.contained?.[sha]?.[p] === parents.get(p)) continue;
         const k = `${sha}#${p}`;
         groups.set(k, [...(groups.get(k) ?? []), { b, sha, parent: p, key }]);
