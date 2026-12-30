@@ -693,7 +693,7 @@ function Pane({ title, select, highlight, children, onDragOver, onDragLeave, onD
 /** 親のブランチの幹：上にブランチ名と環境の URL、縦の線に沿って入っているもの */
 function Trunk({ name, prod, url, onEditUrl, loginNote, rename, children }: {
   name: string; prod: boolean; url?: string; children: ReactNode;
-  /** 名前を変えるボタン（KAIZEN202612-112）。本番・main などでは、押すと変えられない理由が出る */
+  /** 名前を変えるボタン（KAIZEN202612-112）。本番のブランチでは、押すと変えられない理由が出る */
   rename?: ReactNode;
   /** 環境の URL の登録・編集。渡さなければ入口を出さない（DB の準備がまだ） */
   onEditUrl?: () => void;
