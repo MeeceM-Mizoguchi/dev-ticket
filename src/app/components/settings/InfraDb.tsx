@@ -1,15 +1,16 @@
 // プロジェクトの設定の「インフラ」の、環境ごとの「データベース」の欄（KAIZEN202612-060）。
 // 動いている場所が何でも、Vercel に接続していなくても出す。SQL を流す DB を選び、どの SQL まで実行済みかを確かめ、
 // 「マージのときに SQL を自動で流す」をオンにする、を上から順に進める。接続文字列は画面に出さない（サーバーが返さない）。
-// 保存している間は、操作した欄の横にぐるぐると「保存しています」を出し、欄を薄くする（KAIZEN202612-064）。
+// 保存している間は、欄を薄くする（KAIZEN202612-064）。保存と読み直しが終わるまで、ローディングのモーダルを出す
+// （KAIZEN202612-109。前は欄の横に「保存しています」を出していた）。
 import { useRef, useState } from "react";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
-import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { Chip, SmallBtn } from "@/app/components/branches/parts";
 import { dayTime } from "@/app/components/branches/SqlDoneDialog";
 import { useToast } from "@/app/contexts/ToastContext";
 import { DB_KIND_LABEL, saveSqlEnv } from "@/app/lib/githubFlow";
 import type { InfraDb, InfraDbTarget } from "@/app/lib/infra";
+import { useInfraBusy } from "./infraBusy";
 import { ErrorNote } from "./parts";
 import { message } from "./VercelConnectForm";
 
@@ -17,7 +18,6 @@ const NONE = "none";
 const label = { display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 6 } as const;
 const note = { fontSize: 11.5, color: "#6B6458", lineHeight: 1.7 } as const;
 const warn = { fontSize: 11.5, color: "#92400E", lineHeight: 1.7 } as const;
-const savingStyle = { fontSize: 12, color: "#6B6458" } as const;
 
 export function InfraDbSection({ projectId, repo, branch, isProd, db, canEdit, onRegister, onManage, onConfirm, onReload }: {
   projectId: string; repo: string; branch: string; isProd: boolean; db: InfraDb; canEdit: boolean;
@@ -42,6 +42,7 @@ export function InfraDbSection({ projectId, repo, branch, isProd, db, canEdit, o
   /** 保存している欄（SQL を流す DB・自動で流す）。保存と読み直しが終わるまで */
   const [saving, setSaving] = useState<"target" | "auto" | null>(null);
   const busy = saving !== null;
+  useInfraBusy(busy, "データベースの設定を保存して、読み直しています");
   const busyRef = useRef(false); // BUG-05
 
   const save = async (patch: { targetId?: string | null; auto?: boolean }, done: string) => {
@@ -97,7 +98,6 @@ export function InfraDbSection({ projectId, repo, branch, isProd, db, canEdit, o
             </div>
             <SmallBtn onClick={onRegister} disabled={busy}>DB を登録する</SmallBtn>
             {db.targets.length > 0 && <SmallBtn onClick={onManage} disabled={busy}>登録した DB を編集</SmallBtn>}
-            {saving === "target" && <span data-infra-db-saving="target" style={savingStyle}><InlineLoading label="保存しています" size={12} /></span>}
           </div>
         ) : (
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
@@ -146,7 +146,6 @@ export function InfraDbSection({ projectId, repo, branch, isProd, db, canEdit, o
                 style={{ width: 15, height: 15, accentColor: "#15803D", cursor: "inherit" }} />
               マージのときに SQL を自動で流す
             </label>
-            {saving === "auto" && <span data-infra-db-saving="auto" style={savingStyle}><InlineLoading label="保存しています" size={12} /></span>}
             </div>
             <p style={{ ...note, marginTop: 2 }}>
               {!target ? "SQL を流す DB を選ぶと、オンにできます。"
