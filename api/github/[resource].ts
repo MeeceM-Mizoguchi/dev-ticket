@@ -1586,10 +1586,12 @@ interface ShaCheckSummary {
   unavailable: string[];
   /** 「ビルドされる前に止められている」疑い（Vercel の blocked など） */
   blocked: boolean;
+  /** GitHub が始めなかったチェックの件数（無料の枠が尽きた・支払い。画面の案内に使う。KAIZEN202612-106） */
+  notStarted: number;
 }
 
 const EMPTY_CHECK_SUMMARY: ShaCheckSummary = {
-  state: "none", summary: "チェックなし", checks: [], unavailable: [], blocked: false,
+  state: "none", summary: "チェックなし", checks: [], unavailable: [], blocked: false, notStarted: 0,
 };
 
 /** blocked / canceled のように「実行されていない」ことを示す言い回し */
@@ -1623,7 +1625,7 @@ function rollUp(checks: ShaCheck[], unavailable: string[]): ShaCheckSummary {
     return {
       state: "none",
       summary: unavailable.length ? "チェックを確認できませんでした" : "チェックなし",
-      checks, unavailable, blocked: false,
+      checks, unavailable, blocked: false, notStarted,
     };
   }
   const failure = checks.filter(c => c.state === "failure").length;
@@ -1631,17 +1633,17 @@ function rollUp(checks: ShaCheck[], unavailable: string[]): ShaCheckSummary {
   if (failure) {
     // 「blocked」は落ちたのではなく止められている。人がやることが違うので言い分ける
     const label = blocked ? `デプロイが止められています（${failure}件）` : `CI ${failure}件失敗`;
-    return { state: "failure", summary: label, checks, unavailable, blocked };
+    return { state: "failure", summary: label, checks, unavailable, blocked, notStarted };
   }
-  if (pending) return { state: "pending", summary: `CI 実行中(${checks.length - pending}/${checks.length})`, checks, unavailable, blocked };
+  if (pending) return { state: "pending", summary: `CI 実行中(${checks.length - pending}/${checks.length})`, checks, unavailable, blocked, notStarted };
   // 始まらなかったものだけのときは、成功でも失敗でもない（none）。画面で理由が分かる文言にする
   if (notStarted && notStarted === checks.length) {
-    return { state: "none", summary: `${NOT_STARTED_LABEL}${notStarted}件`, checks, unavailable, blocked };
+    return { state: "none", summary: `${NOT_STARTED_LABEL}${notStarted}件`, checks, unavailable, blocked, notStarted };
   }
   if (notStarted) {
-    return { state: "success", summary: `CI ${checks.length - notStarted}件成功・${NOT_STARTED_LABEL}${notStarted}件`, checks, unavailable, blocked };
+    return { state: "success", summary: `CI ${checks.length - notStarted}件成功・${NOT_STARTED_LABEL}${notStarted}件`, checks, unavailable, blocked, notStarted };
   }
-  return { state: "success", summary: `CI ${checks.length}件成功`, checks, unavailable, blocked };
+  return { state: "success", summary: `CI ${checks.length}件成功`, checks, unavailable, blocked, notStarted };
 }
 
 async function summarizeSha(
@@ -3862,6 +3864,7 @@ async function handlePulls(sb: SupabaseClient, caller: Caller, req: any, res: an
         mergeableState: detail?.mergeable_state ?? p.mergeableState,
         checkState: c.state, checkSummary: c.summary,
         checkBlocked: c.blocked, checkUnavailable: c.unavailable,
+        checkNotStarted: c.notStarted,
         reviewState: r.state, reviewSummary: r.summary,
       };
     } catch { return p; }
@@ -3907,6 +3910,7 @@ async function handlePull(sb: SupabaseClient, caller: Caller, req: any, res: any
       checkState: c.state, checkSummary: c.summary,
       checks: c.checks.map(x => ({ name: x.name, state: x.state, description: x.description, url: x.url })),
       checkBlocked: c.blocked, checkUnavailable: c.unavailable,
+      checkNotStarted: c.notStarted,
       reviewState: r.state, reviewSummary: r.summary,
     },
     level: ctx.level,

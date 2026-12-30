@@ -43,6 +43,7 @@ import { fetchProjectRepos, mainRepoOf } from "@/app/lib/githubRepos";
 import { MergeConfirmDialog } from "@/app/components/github/MergeConfirmDialog";
 import { BulkMergeDialog } from "@/app/components/github/BulkMergeDialog";
 import { BulkMergePromptDialog } from "@/app/components/github/BulkMergePromptDialog";
+import { CiNotStartedNotice } from "@/app/components/github/CiNotStartedNotice";
 import { MergePrepDialog } from "@/app/components/github/MergePrepDialog";
 import type {
   TicketGithubLink, TicketGithubLinkCandidate, TicketGithubBranch, GithubPull, GithubBranch,
@@ -62,6 +63,8 @@ const MERGE_CI_WAIT_MS = 3 * 60 * 1000;
 const MERGE_CI_POLL_MS = 5000;
 /** CIが通ってから GitHub の判定が clean に変わるまでを待つ回数 */
 const MERGE_CI_SETTLE_POLLS = 3;
+/** CI が始まらなかったかを確かめるオープンなPRの数の上限（KAIZEN202612-106） */
+const CI_NOT_STARTED_PROBE_MAX = 3;
 
 /** 同じリポジトリか。どちらかが空（repo 列が無い・SQL 未適用）なら、今までどおり番号だけで同じとみなす */
 function sameRepo(a: string | null | undefined, b: string | null | undefined): boolean {
@@ -181,6 +184,18 @@ export function TicketPrSection({
   const [bulkTargets, setBulkTargets] = useState<GithubPull[] | null>(null);
 
   const pullLinks = useMemo(() => links.filter(l => l.kind === "pull"), [links]);
+  /**
+   * CI が始まらなかった（GitHub の無料の枠が尽きた）オープンなPRの番号（KAIZEN202612-106）。
+   * 紐付けの行には CI の結果が無いので、オープンなPRだけ詳細を裏で引いて決める。
+   * 読み直しの間は前の値のまま出しておく（帯がちらつかないように。BUG-02）
+   */
+  const [ciNotStarted, setCiNotStarted] = useState<number[]>([]);
+  /** 詳細を引くオープンなPR。GitHub の呼び出しを増やしすぎないよう、先頭の数件だけ */
+  const openPullKey = useMemo(() => pullLinks
+    .filter(l => l.state !== "merged" && l.state !== "closed")
+    .slice(0, CI_NOT_STARTED_PROBE_MAX)
+    .map(l => `${l.repo ?? ""}#${l.number}`)
+    .join(","), [pullLinks]);
   /** メインのリポジトリ。表が無い環境・読めなかったときは、サーバーが返したリポジトリ */
   const mainRepo = mainRepoOf(projectRepos)?.repoFullName || repo;
   const multiRepo = projectRepos.length > 1;
@@ -251,6 +266,7 @@ export function TicketPrSection({
     setLevel("none");
     setTicketBranches([]);
     setProjectRepos([]);
+    setCiNotStarted([]);
     setCreateRepoSel("");
     setAvailable(null);
     setPicking(false);
@@ -269,6 +285,27 @@ export function TicketPrSection({
   currentKeyRef.current = shownKey;
 
   useEffect(() => { void load(); }, [load]);
+
+  // オープンなPRの CI が始まらなかったかを裏で確かめる（KAIZEN202612-106）。
+  // 読めなかったPRは「始まらなかった」に数えない（案内を出さない＝今までと同じ表示）
+  useEffect(() => {
+    if (!openPullKey) { setCiNotStarted([]); return; }
+    const key = currentKeyRef.current;
+    let cancelled = false;
+    const targets = openPullKey.split(",").map(s => {
+      const at = s.lastIndexOf("#");
+      return { repo: s.slice(0, at) || undefined, number: Number(s.slice(at + 1)) };
+    });
+    void Promise.all(targets.map(t =>
+      fetchPull(projectId, t.number, t.repo)
+        .then(r => ((r.pull.checkNotStarted ?? 0) > 0 ? t.number : null))
+        .catch(() => null)))
+      .then(found => {
+        if (cancelled || currentKeyRef.current !== key) return;
+        setCiNotStarted(found.filter((n): n is number => n != null));
+      });
+    return () => { cancelled = true; };
+  }, [openPullKey, projectId]);
 
   // 親へ状態を上げる。オブジェクトを毎回作ると無限ループになるので、値が変わったときだけ通知する
   const onStateChangeRef = useRef(onStateChange);
@@ -771,6 +808,13 @@ export function TicketPrSection({
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      {/* GitHub の無料の枠が尽きて CI が始まらなかったオープンなPRがあるときの案内（KAIZEN202612-106） */}
+      {loaded && ciNotStarted.length > 0 && (
+        <div style={{ marginBottom: 8 }}>
+          <CiNotStartedNotice numbers={ciNotStarted} />
         </div>
       )}
 
