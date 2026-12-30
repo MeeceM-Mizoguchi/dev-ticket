@@ -1,4 +1,5 @@
 // インフラで「Vercel」を選んだ環境の、つなぎ先（接続と Vercel のプロジェクト）。リポジトリごとに1つ（KAIZEN202612-050）。
+// 結びつけ・プロジェクトの一覧・保護の状態を読み書きしている間は、ローディングのモーダルを出す（KAIZEN202612-109。infraBusy.tsx）。
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { BtnPrimary } from "@/app/components/shared/BtnPrimary";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
@@ -11,6 +12,7 @@ import {
   fetchVercelProjects, fetchVercelProtection, linkVercel, setVercelProtection, STANDARD_PROTECTION, VERCEL_STATE_TEXT,
   type VercelConnection, type VercelProject, type VercelProtection,
 } from "@/app/lib/vercel";
+import { useInfraBusy } from "./infraBusy";
 import { Box, day, message } from "./VercelConnectForm";
 import { connectionLabel, expiresSoon, VercelConnectDialog, VercelConnectionsDialog } from "./VercelConnections";
 
@@ -64,6 +66,10 @@ export function VercelLink({ orgId, infra, connections, connectionsError, envs, 
       });
     return () => { alive = false; };
   }, [orgId, stamp]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 結びつけの保存と、そのあとの読み直し（リポジトリのインフラ・Vercel の接続）が終わるまで。プロジェクトの一覧を読んでいる間も
+  useInfraBusy(linking, "Vercel の結びつけを保存して、読み直しています");
+  useInfraBusy(usable && projects?.id !== currentId && !projectsError, "Vercel のプロジェクトを読み込んでいます");
 
   const shared = infra.sharedWith.length > 0 ? `同じリポジトリを使う「${infra.sharedWith.join("」「")}」にも効きます。` : "";
 
@@ -164,7 +170,6 @@ export function VercelLink({ orgId, infra, connections, connectionsError, envs, 
               </div>
             </div>
           )}
-      {linking && <p data-vercel-saving style={{ marginTop: 8, color: "#6B6458" }}><InlineLoading label="保存しています" size={12} /></p>}
       {linkedHere && usable && !gone && !linking && (
         <ProtectionSetting key={`${repo} ${vercel!.projectId} ${stamp}`} orgId={orgId} repo={repo} projectName={vercel!.projectName} shared={shared} />
       )}
@@ -194,7 +199,8 @@ export function VercelLink({ orgId, infra, connections, connectionsError, envs, 
       {dialog === "manage" && <VercelConnectionsDialog orgId={orgId} connections={list} onClose={() => setDialog(null)} onChanged={onReload} />}
       {asking && (
         <ConfirmDialog title={asking.id ? "Vercel の結びつけを変える" : "Vercel の結びつけを外す"} confirmLabel={asking.id ? "変える" : "外す"} hasWarningText={false} zIndex={320}
-          message={askText} onConfirm={() => link(asking.id)} onClose={() => setAsking(null)} />
+          // 確認を閉じてから保存を始める（ローディングのモーダルの裏に、確認を開いたままにしない。KAIZEN202612-109）
+          message={askText} onConfirm={() => { const id = asking.id; setAsking(null); void link(id); }} onClose={() => setAsking(null)} />
       )}
     </div>
   );
@@ -219,6 +225,8 @@ function ProtectionSetting({ orgId, repo, projectName, shared }: { orgId?: strin
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false); // BUG-05
   const [asking, setAsking] = useState(false);
+  // 読んでいる間・変えている間は、ローディングのモーダルを出す（KAIZEN202612-109）
+  useInfraBusy(!state || busy, busy ? "Vercel の設定を変えています" : "Vercel の保護の設定を読み込んでいます");
 
   useEffect(() => {
     let alive = true;
@@ -269,7 +277,6 @@ function ProtectionSetting({ orgId, repo, projectName, shared }: { orgId?: strin
           style={{ width: 15, height: 15, accentColor: "#15803D", cursor: "inherit" }} />
         dev・stg などの URL を、Vercel にログインしなくても誰でも見られるようにする
       </label>
-      {busy && <span data-vercel-protection-saving style={{ fontSize: 12, color: "#6B6458" }}><InlineLoading label="Vercel の設定を変えています" size={12} /></span>}
     </div>
     <p style={{ color: "#6B6458", marginTop: 2 }}>
       {open
@@ -284,7 +291,7 @@ function ProtectionSetting({ orgId, repo, projectName, shared }: { orgId?: strin
     {error && <div style={{ marginTop: 8 }}><Box tone="red" title="保護の設定を変えられませんでした">{error}</Box></div>}
     {asking && (
       <ConfirmDialog title="Vercel の保護を外す" confirmLabel="外す" confirmColor="#D97706" hasWarningText={false} zIndex={320}
-        message={askText} onConfirm={() => change(true)} onClose={() => setAsking(false)} />
+        message={askText} onConfirm={() => { setAsking(false); void change(true); }} onClose={() => setAsking(false)} />
     )}
   </>);
 }

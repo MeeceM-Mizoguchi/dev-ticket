@@ -1574,6 +1574,8 @@ interface ShaCheck {
   source: CheckSource;
   description: string;
   url: string | null;
+  /** GitHub が始めなかったチェック（無料の枠が尽きた・支払いの失敗。KAIZEN202612-104）。失敗に数えない */
+  notStarted?: boolean;
 }
 
 interface ShaCheckSummary {
@@ -1584,10 +1586,12 @@ interface ShaCheckSummary {
   unavailable: string[];
   /** 「ビルドされる前に止められている」疑い（Vercel の blocked など） */
   blocked: boolean;
+  /** GitHub が始めなかったチェックの件数（無料の枠が尽きた・支払い。画面の案内に使う。KAIZEN202612-106） */
+  notStarted: number;
 }
 
 const EMPTY_CHECK_SUMMARY: ShaCheckSummary = {
-  state: "none", summary: "チェックなし", checks: [], unavailable: [], blocked: false,
+  state: "none", summary: "チェックなし", checks: [], unavailable: [], blocked: false, notStarted: 0,
 };
 
 /** blocked / canceled のように「実行されていない」ことを示す言い回し */
@@ -1600,15 +1604,28 @@ function statusState(s: string): ShaCheckState {
   return "none";
 }
 
+// ── GitHub が始めなかったチェック（KAIZEN202612-104） ──
+//
+// 非公開のリポジトリで Actions の無料の枠が尽きる（支払いを登録していない）と、job は始まらずに
+// conclusion=failure で終わり、annotation に「The job was not started because recent account payments
+// have failed or your spending limit needs to be increased…」が入る（MY SHINE の run 52013106225）。
+// 動いて落ちたのではないので失敗に数えず、マージ前の確認（層A）で止めない。
+// 実際に動いて失敗したチェックの扱いは変えない。
+const NOT_STARTED_RE = /^The job was not started because/;
+const NOT_STARTED_LABEL = "CI が始まらなかった（GitHub の無料の枠・支払い）";
+/** annotations を読む check run の数の上限（GitHub の API の呼び出しを増やしすぎない） */
+const NOT_STARTED_PROBE_MAX = 10;
+
 function rollUp(checks: ShaCheck[], unavailable: string[]): ShaCheckSummary {
   // 成功しているものは見ない。名前に "canceled" を含む正常なチェックを
   // 「止められている」と誤判定しないため
-  const blocked = checks.some(c => c.state !== "success" && BLOCKED_RE.test(`${c.name} ${c.description}`));
+  const blocked = checks.some(c => c.state !== "success" && !c.notStarted && BLOCKED_RE.test(`${c.name} ${c.description}`));
+  const notStarted = checks.filter(c => c.notStarted).length;
   if (!checks.length) {
     return {
       state: "none",
       summary: unavailable.length ? "チェックを確認できませんでした" : "チェックなし",
-      checks, unavailable, blocked: false,
+      checks, unavailable, blocked: false, notStarted,
     };
   }
   const failure = checks.filter(c => c.state === "failure").length;
@@ -1616,10 +1633,17 @@ function rollUp(checks: ShaCheck[], unavailable: string[]): ShaCheckSummary {
   if (failure) {
     // 「blocked」は落ちたのではなく止められている。人がやることが違うので言い分ける
     const label = blocked ? `デプロイが止められています（${failure}件）` : `CI ${failure}件失敗`;
-    return { state: "failure", summary: label, checks, unavailable, blocked };
+    return { state: "failure", summary: label, checks, unavailable, blocked, notStarted };
   }
-  if (pending) return { state: "pending", summary: `CI 実行中(${checks.length - pending}/${checks.length})`, checks, unavailable, blocked };
-  return { state: "success", summary: `CI ${checks.length}件成功`, checks, unavailable, blocked };
+  if (pending) return { state: "pending", summary: `CI 実行中(${checks.length - pending}/${checks.length})`, checks, unavailable, blocked, notStarted };
+  // 始まらなかったものだけのときは、成功でも失敗でもない（none）。画面で理由が分かる文言にする
+  if (notStarted && notStarted === checks.length) {
+    return { state: "none", summary: `${NOT_STARTED_LABEL}${notStarted}件`, checks, unavailable, blocked, notStarted };
+  }
+  if (notStarted) {
+    return { state: "success", summary: `CI ${checks.length - notStarted}件成功・${NOT_STARTED_LABEL}${notStarted}件`, checks, unavailable, blocked, notStarted };
+  }
+  return { state: "success", summary: `CI ${checks.length}件成功`, checks, unavailable, blocked, notStarted };
 }
 
 async function summarizeSha(
@@ -1639,13 +1663,27 @@ async function summarizeSha(
   const unavailable: string[] = [];
 
   if (runsRes.ok) {
-    for (const r of ((runsRes.data as any)?.check_runs ?? []) as any[]) {
+    const runs = ((runsRes.data as any)?.check_runs ?? []) as any[];
+    // 失敗で annotation があるものだけ、annotation を読んで「始まらなかった」かを見る（KAIZEN202612-104）
+    const probe = runs
+      .filter(r => r?.status === "completed" && r?.conclusion === "failure" && Number(r?.output?.annotations_count ?? 0) >= 1 && r?.id != null)
+      .slice(0, NOT_STARTED_PROBE_MAX);
+    const notStartedIds = new Set<string>();
+    await Promise.all(probe.map(async r => {
+      const anns = await gh(token, `/repos/${repo}/check-runs/${r.id}/annotations?per_page=10`).catch(() => null);
+      if (Array.isArray(anns) && anns.some((a: any) => NOT_STARTED_RE.test(String(a?.message ?? "").trim()))) {
+        notStartedIds.add(String(r.id));
+      }
+    }));
+    for (const r of runs) {
+      const notStarted = notStartedIds.has(String(r?.id));
       checks.push({
         name: String(r?.name ?? ""),
-        state: r?.status !== "completed" ? "pending" : statusState(String(r?.conclusion ?? "")),
+        state: notStarted ? "none" : r?.status !== "completed" ? "pending" : statusState(String(r?.conclusion ?? "")),
         source: "check",
-        description: String(r?.output?.title ?? r?.output?.summary ?? "").slice(0, 200),
+        description: notStarted ? NOT_STARTED_LABEL : String(r?.output?.title ?? r?.output?.summary ?? "").slice(0, 200),
         url: (r?.html_url as string) ?? null,
+        ...(notStarted ? { notStarted: true } : {}),
       });
     }
   } else {
@@ -2511,6 +2549,7 @@ export default async function handler(req: any, res: any) {
       case "flow-env-db":    return await handleFlowEnvDb(sb, caller, req, res);
       case "flow-env-db-status": return await handleFlowEnvDbStatus(sb, caller, req, res);
       case "flow-env-add": return await handleFlowEnvAdd(sb, caller, req, res);
+      case "flow-rename": return await handleFlowRename(sb, caller, req, res);
       case "flow-reserve": return await handleFlowReserve(sb, caller, req, res);
       case "flow-unreserve": return await handleFlowUnreserve(sb, caller, req, res);
       case "flow-bundle": return await handleFlowBundle(sb, caller, req, res);
@@ -3826,6 +3865,7 @@ async function handlePulls(sb: SupabaseClient, caller: Caller, req: any, res: an
         mergeableState: detail?.mergeable_state ?? p.mergeableState,
         checkState: c.state, checkSummary: c.summary,
         checkBlocked: c.blocked, checkUnavailable: c.unavailable,
+        checkNotStarted: c.notStarted,
         reviewState: r.state, reviewSummary: r.summary,
       };
     } catch { return p; }
@@ -3871,6 +3911,7 @@ async function handlePull(sb: SupabaseClient, caller: Caller, req: any, res: any
       checkState: c.state, checkSummary: c.summary,
       checks: c.checks.map(x => ({ name: x.name, state: x.state, description: x.description, url: x.url })),
       checkBlocked: c.blocked, checkUnavailable: c.unavailable,
+      checkNotStarted: c.notStarted,
       reviewState: r.state, reviewSummary: r.summary,
     },
     level: ctx.level,
@@ -5731,6 +5772,12 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
     })),
     // 本番のブランチに入ったあと、反映を確かめてからクローズにするか（層B）
     layerB: ctx.deployCheckMode === "gate",
+    // ブランチの名前を変えるボタンを出すか（KAIZEN202612-112）。ブランチを作れる人と同じ（環境のブランチ・main・production も同じ）。
+    // 変えられるかの細かい判定（本番・開いた PR・進行中のチケット）は、ボタンを押したときに flow-rename の check で行う
+    rename: {
+      branches: ctx.perms.branch === "write",
+      envs: ctx.perms.branch === "write" && topo.ready,
+    },
     ...flow.view, stopped: flow.stopped, partial: flow.partial,
     changedAt: (mark as any)?.changed_at ?? null,
   });
@@ -7052,6 +7099,194 @@ async function handleFlowEnvAdd(sb: SupabaseClient, caller: Caller, req: any, re
   await saveFlowEnvs(sb, ctx.id, ctx.repo, envs);
   await writeLog(sb, ctx, caller, "update_envs", 0, "ok", `${name} → ${next}（追加）`);
   return res.status(200).json({ ok: true, name, created: !exists, envs });
+}
+
+// ── ブランチの名前を変える（KAIZEN202612-112） ─────────────────────────
+
+/** 名前を変えられない理由。画面はボタンを押したときに、ダイアログを開かずにポップアップで出す */
+type RenameBlock =
+  | { kind: "kind" | "prod" | "permission"; message: string }
+  | { kind: "pulls"; message: string; pulls: { number: number; url: string; title: string }[] }
+  | { kind: "tickets"; message: string; tickets: string[] };
+
+/**
+ * 名前を変えられるか。変えられなければ理由を返す。
+ * 変えられるのは、開発ブランチ・まとめのブランチ・環境のブランチ（main・production も含む）。本番のブランチは変えない。
+ * hotfix/〈番号〉・コンフリクトを直す一時的なブランチは変えない
+ */
+async function renameBlockOf(
+  sb: SupabaseClient, caller: Caller, ctx: ProjectCtx, f: FlowGh, topo: FlowTopo, rows: FlowRows, defaultBranch: string, name: string,
+): Promise<{ block: RenameBlock | null; kind: "dev" | "bundle" | "env" }> {
+  const rec = rows.branches.find(b => b.name === name && !b.deleted_at) ?? null;
+  // 環境のブランチ（main・production を含む親のブランチ）
+  const env = topo.parents.includes(name);
+  const kind = env ? "env" : rec?.kind === "bundle" ? "bundle" : "dev";
+  if (!env && (!rec || rec.kind === "hotfix" || FIX_BRANCH_RE.test(name))) {
+    return { kind, block: { kind: "kind", message: rec?.kind === "hotfix"
+      ? `「${name}」は一時的なブランチ（マージしたら消すもの）なので、名前を変えられません。`
+      : `「${name}」は、名前を変えられるブランチ（開発ブランチ・まとめのブランチ・環境のブランチ）ではありません。画面を読み直してください。` } };
+  }
+  if (ctx.perms.branch !== "write") return { kind, block: { kind: "permission", message: NEED_MESSAGE.branch } };
+  if (!await readHead(f, name)) return { kind, block: { kind: "kind", message: `ブランチ「${name}」が GitHub にありません。画面を読み直してください。` } };
+
+  // 本番のブランチ。分からないときは、今までどおり既定ブランチを本番として扱う
+  const [prod, vprod] = await Promise.all([
+    prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { parents: topo.heads }),
+    vercelProdOf(sb, ctx.id, ctx.repo).catch(() => null),
+  ]);
+  const prodNames = [prod.branch ?? defaultBranch, prod.live, vprod?.branch, vprod?.live].filter(Boolean);
+  if (prodNames.includes(name)) {
+    return { kind, block: { kind: "prod", message: "本番のブランチは名前を変えられません。Vercel の本番に出すブランチの設定が古い名前のまま残り、本番に出なくなるためです。" } };
+  }
+
+  // そのブランチから出ている開いた PR。GitHub は、名前を変えたブランチから出ている開いた PR を閉じる
+  const owner = ctx.repo.split("/")[0];
+  const list = await f(`/pulls?state=open&head=${encodeURIComponent(`${owner}:${name}`)}&per_page=30`);
+  const pulls = (Array.isArray(list) ? list : [])
+    .filter((p: any) => p?.head?.ref === name && String(p.head?.repo?.full_name ?? ctx.repo).toLowerCase() === ctx.repo.toLowerCase())
+    .map((p: any) => ({ number: Number(p.number), url: String(p.html_url ?? `https://github.com/${ctx.repo}/pull/${p.number}`), title: String(p.title ?? "") }))
+    .sort((a, b) => a.number - b.number);
+  if (pulls.length) {
+    return { kind, block: { kind: "pulls", pulls, message: `「${name}」から出ている、まだマージされていないプルリクエスト（${pulls.map(p => `#${p.number}`).join("・")}）があるため、名前を変えられません。GitHub は、名前を変えたブランチから出ているプルリクエストを閉じてしまうためです。マージするか閉じてから、もう一度お試しください。` } };
+  }
+
+  // 入っているチケットに「進行中」のものがあれば止める（AI が手元の古い名前のまま push すると、古い名前のブランチが新しくできるため）。
+  // 環境のブランチは、そこへ入れる開発ブランチ（まだ消えていないもの）のチケットを見る
+  const own = env
+    ? rows.branches.filter(b => !b.deleted_at && b.parent_branch === name && b.kind !== "hotfix").map(b => b.id)
+    : [rec!.id, ...(rec!.kind === "bundle" ? rows.members.filter(m => m.bundle_id === rec!.id).map(m => m.branch_id) : [])];
+  const ids = Array.from(new Set(rows.tickets.filter(t => own.includes(t.branch_id)).map(t => t.ticket_id)));
+  if (ids.length) {
+    const { data, error } = await sb.from("sprint_tickets").select("id, wbs").in("id", ids.slice(0, 500)).eq("status", "in-progress")
+      .order("wbs", { ascending: true }).order("id", { ascending: true });
+    if (error) throw new Error(error.message);
+    const busy = ((data ?? []) as any[]).map(t => String(t.wbs || t.id));
+    if (busy.length) {
+      const shown = busy.slice(0, 10).join("・") + (busy.length > 10 ? ` ほか ${busy.length - 10} 件` : "");
+      return { kind, block: { kind: "tickets", tickets: busy, message: `進行中のチケット（${shown}）があるため、名前を変えられません。` } };
+    }
+  }
+  return { kind, block: null };
+}
+
+/** 新しい名前の誤り。無ければ null（ブランチを新しく作るときと同じ判定に、名前を変えるときだけの判定を足す） */
+async function renameNameError(sb: SupabaseClient, ctx: ProjectCtx, f: FlowGh, topo: FlowTopo, kind: "dev" | "bundle" | "env", from: string, name: string): Promise<string | null> {
+  const bad = branchNameError(name);
+  if (bad) return bad;
+  if (name === from) return "今と同じ名前です。別の名前を入れてください。";
+  if (FIX_BRANCH_RE.test(name)) return `「${name}」は、コンフリクトを直すための一時的なブランチの名前なので使えません。`;
+  if (name.startsWith("hotfix/")) return "hotfix/ で始まる名前は、一時的なブランチの名前なので使えません。";
+  if (isParentName(topo, name)) return `「${name}」は、親のブランチ（環境・main・production）の名前なので使えません。`;
+  if (await readHead(f, name)) return `ブランチ「${name}」は既にあります。別の名前にしてください。`;
+  if (await findFlowBranch(sb, ctx.id, ctx.repo, name)) return `「${name}」は前に使った名前なので使えません。別の名前にしてください。`;
+  // 前に同じ名前の環境があったときの設定が残っていると、書き換えがぶつかる
+  const left = await Promise.all([
+    sb.from("vercel_env_dbs").select("branch").eq("organization_id", ctx.organizationId ?? "").eq("repo", ctx.repo).eq("branch", name).limit(1),
+    sb.from("db_sql_envs").select("branch").eq("organization_id", ctx.organizationId ?? "").eq("repo", ctx.repo).eq("branch", name).limit(1),
+    sb.from("server_targets").select("branch").eq("project_id", ctx.id).eq("repo", ctx.repo).eq("branch", name).limit(1),
+  ]);
+  if (left.some(r => (r.data ?? []).length > 0)) return `「${name}」は、前に同じ名前の環境があったときの設定（つなぐ DB・サーバーへの反映など）が残っているので使えません。別の名前にしてください。`;
+  // main・production（環境の設定に無い親）は、環境の一覧の判定をしない
+  if (kind === "env" && topo.envs.includes(from)) {
+    const renamed = topo.settings.map(e => ({ name: e.name === from ? name : e.name, next: e.next === from ? name : e.next }));
+    return envListError(renamed, topo.base);
+  }
+  return null;
+}
+
+/**
+ * POST /api/github/flow-rename { projectId, repo?, branch, name?, check? }
+ *
+ * GitHub のブランチの名前を変え、Dev Ticket の記録に残っている古い名前を新しい名前に書き換える（KAIZEN202612-112）。
+ *   check: true … 変えられるかだけを確かめる。{ ok: true } か { blocked }（ボタンを押したときに、ダイアログを開く前に呼ぶ）
+ * 書き換えは DB の関数 rename_flow_branch（supabase/add_rename_flow_branch_KAIZEN202612-112.sql）で1回にまとめて行う。
+ * GitHub で名前を変えたあとに記録を書き換えられなかったときは、GitHub の名前を元に戻す
+ */
+async function handleFlowRename(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  const { body, ctx, token, f, defaultBranch } = await flowContext(sb, caller, req, "view");
+  const from = String(body.branch ?? "").trim().replace(/^refs\/heads\//, "");
+  const [topo, rows] = await Promise.all([readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), loadFlowRows(sb, ctx.id, ctx.repo)]);
+  const { block, kind } = await renameBlockOf(sb, caller, ctx, f, topo, rows, defaultBranch, from);
+  if (body.check === true) return res.status(200).json(block ? { ok: false, blocked: block } : { ok: true, kind });
+  if (block) throw new HttpError(block.kind === "permission" ? 403 : 409, block.message, { blocked: block });
+
+  const name = String(body.name ?? "").trim().replace(/^refs\/heads\//, "");
+  const bad = await renameNameError(sb, ctx, f, topo, kind, from, name);
+  if (bad) throw new HttpError(400, bad, { field: "name" });
+
+  // 同じプロジェクトのほかのリポジトリに同じ名前の環境があるときは、リポジトリを持たないチケットの表示（実装完了 (dev) など）を変えない
+  const others = ctx.repos.map(r => r.repo).filter(r => r !== ctx.repo);
+  let sharedEnv = false;
+  if (kind === "env" && others.length) {
+    const { data } = await sb.from("github_flow_repos").select("repo, envs").eq("project_id", ctx.id).in("repo", others);
+    const saved = new Map(((data ?? []) as any[]).map(r => [String(r.repo), r.envs]));
+    sharedEnv = others.some(r => {
+      const envs = saved.get(r);
+      return Array.isArray(envs) ? envs.some((e: any) => e?.name === from) : ["dev", "stg"].includes(from);
+    });
+  }
+  const args = { p_project_id: ctx.id, p_org_id: ctx.organizationId ?? "", p_repo: ctx.repo, p_old: from, p_new: name, p_tickets: !sharedEnv };
+  // 関数が無い（SQL を当てる前）なら、GitHub の名前を変える前に止める
+  const dry = await sb.rpc("rename_flow_branch", { ...args, p_dry: true });
+  if (dry.error) {
+    console.error("[flow-rename] dry", dry.error.message);
+    throw new HttpError(409, "ブランチの名前を変える準備（データベースの更新）がまだ終わっていません。管理者にお問い合わせください。");
+  }
+
+  await assertPermitted(ctx.installationId, "create-branch");
+  const renamePath = (b: string) => `/repos/${ctx.repo}/branches/${b.split("/").map(encodeURIComponent).join("/")}/rename`;
+  try {
+    await gh(token, renamePath(from), { method: "POST", body: { new_name: name } });
+  } catch (e) {
+    await writeLog(sb, ctx, caller, "rename_branch", 0, "error", `${from} → ${name} / ${(e as Error)?.message ?? ""}`);
+    const block2 = await explainForbidden(ctx.installationId, "create-branch", e);
+    if (block2) throw new HttpError(403, block2.message, { permission: block2 });
+    const detail = (e as Error)?.message ? `（GitHub の応答：${(e as Error).message}）` : "";
+    if (e instanceof GithubError && e.status === 403) {
+      throw new HttpError(403, `GitHub が名前の変更を断りました。${from === defaultBranch ? "既定ブランチの名前を変えられるのは、リポジトリの管理者だけです。" : "リポジトリのルールや権限で止められています。"}名前は変わっていません。${detail}`);
+    }
+    if (e instanceof GithubError && (e.status === 422 || e.status === 409)) {
+      throw new HttpError(409, `GitHub で名前を変えられませんでした。名前が使えないか、リポジトリのルールで止められています。名前は変わっていません。${detail}`);
+    }
+    throw e;
+  }
+
+  const { data: done, error } = await sb.rpc("rename_flow_branch", args);
+  if (error) {
+    console.error("[flow-rename] rewrite", error.message);
+    // 記録が古い名前のままなので、GitHub の名前を元に戻す
+    const back = await gh(token, renamePath(name), { method: "POST", body: { new_name: from } }).then(() => true, () => false);
+    await writeLog(sb, ctx, caller, "rename_branch", 0, "error", `${from} → ${name} / 記録を書き換えられませんでした（${error.message}）${back ? " / GitHub は元に戻した" : " / GitHub を元に戻せませんでした"}`);
+    throw new HttpError(500, back
+      ? "Dev Ticket の記録を新しい名前に書き換えられなかったので、GitHub のブランチの名前を元に戻しました。名前は変わっていません。もう一度お試しください。"
+      : `GitHub のブランチの名前は「${name}」に変わりましたが、Dev Ticket の記録は古い名前（${from}）のままです。GitHub のリポジトリの Branches の画面で、名前を「${from}」に戻してください。`);
+  }
+
+  const warnings: string[] = [];
+  if (sharedEnv) warnings.push(`同じプロジェクトのほかのリポジトリにも「${from}」の環境があるので、チケットの「実装完了 (${from})」「受入待ち(${from})」の表示は変えていません。`);
+  // 環境のブランチの「つなぐ DB」は、Vercel の環境変数がブランチ名で結びついているので、新しい名前で設定し直す
+  if (kind === "env") {
+    const link = await loadLink(sb, ctx.organizationId, ctx.repo).catch(() => null);
+    const { data: row } = link
+      ? await sb.from("vercel_env_dbs").select("vercel_project_id, target_id, applied").eq("organization_id", link.organizationId).eq("repo", link.repo).eq("branch", name).maybeSingle()
+      : { data: null };
+    const r = row as any;
+    if (link && r && r.vercel_project_id === link.projectId && (r.target_id || (r.applied ?? []).length)) {
+      try {
+        await releaseEnvDb(sb, link, name);
+        if (r.target_id) {
+          const db = await applyEnvDb(sb, link, caller.name, { branch: name, targetId: String(r.target_id), confirmProduction: true, overwrite: true });
+          if (db?.state === "failed") throw new Error(db.message ?? "");
+        }
+      } catch (e) {
+        warnings.push(`「${name}」のつなぐ DB を、Vercel に新しい名前で設定し直せませんでした（${(e as Error)?.message ?? ""}）。プロジェクトの設定の「インフラ」で、${name} のつなぐ DB を選び直してください。`);
+      }
+    }
+    if (link) warnings.push(`Vercel で「${from}」に割り当てたドメインがあれば、Vercel の画面で「${name}」に割り当て直してください（Dev Ticket からは変えていません）。`);
+  }
+  await writeLog(sb, ctx, caller, "rename_branch", 0, "ok", `${from} → ${name}`);
+  await touchFlow(sb, ctx.id, ctx.repo);
+  return res.status(200).json({ ok: true, from, name, kind, done, warnings });
 }
 
 /**

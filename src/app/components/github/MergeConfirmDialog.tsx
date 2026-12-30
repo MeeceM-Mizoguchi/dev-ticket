@@ -15,6 +15,7 @@ import type { SqlPlan } from "@/app/lib/githubFlow";
 import { MERGE_METHOD_LABELS, loadMergeMethod, saveMergeMethod, GithubApiError, type MergeSqlOpts } from "@/app/lib/github";
 import { MergePrecheckNotice } from "@/app/components/github/MergePrecheckNotice";
 import { CheckGateNotice, REASON_MIN } from "@/app/components/github/CheckGateNotice";
+import { CiNotStartedNotice } from "@/app/components/github/CiNotStartedNotice";
 import { celebrateMerge } from "@/app/components/github/MergeCelebration";
 import type {
   GithubPull, GithubMergeMethod, GithubMergePrecheckResult, GithubMergePrecheckRow,
@@ -255,6 +256,9 @@ export function MergeConfirmDialog({ projectId, pull, repo, actorName, onClose, 
           )}
           <Row label="レビュー" value={pull.reviewSummary || "—"} tone={pull.reviewState === "approved" ? "good" : pull.reviewState === "changes_requested" ? "bad" : "normal"} />
         </div>
+
+        {/* GitHub の無料の枠が尽きて CI が始まらなかったときの案内（KAIZEN202612-106）。マージの判定は変えない */}
+        {(pull.checkNotStarted ?? 0) > 0 && <CiNotStartedNotice />}
 
         {/* 実行が始まったら方式は変えられないので、選択肢と警告は進捗に差し替える */}
         {merging ? (

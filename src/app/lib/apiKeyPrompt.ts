@@ -7,6 +7,7 @@
 // ⚠️ ここに書く仕様は api/v1/[resource].ts の実装と一致していなければならない。
 //    片方だけ変えるとAIが作った JSON が 400 で弾かれる。
 import { MD_STATUS_LABELS, MD_PRIORITY_LABELS } from "@/app/lib/mdTickets/parse";
+import { preRegisterAnalysisSection } from "@/app/lib/preRegisterAnalysis";
 
 export interface ApiSetupContext {
   /** 例: "https://devticket.example.com"。末尾のスラッシュは含めない */
@@ -38,6 +39,9 @@ export interface ApiSetupContext {
 
 const KEY_PLACEHOLDER = "<ここに Dev Ticket のAPIキーを貼る>";
 
+/** 登録の前の分析（KAIZEN202612-110）。「チケットを登録」の手順書で「## リクエストの形」より前に置く */
+const PRE_REGISTER_ANALYSIS = preRegisterAnalysisSection("##", "api");
+
 /** 本文（description）の書き方。MD取り込みのプロンプトと同じ項目構成を使う。 */
 const DESCRIPTION_SPEC = `## 本文（description）の書き方
 
@@ -62,7 +66,7 @@ description は **Markdown 文字列**で渡す。決まった項目構成で書
 | 13 | その他 | 該当時 | 参考リンク、関連チケット、決定事項の補足 |
 
 - 「該当時」の項目は、該当が無ければ**項目ごと省略**する（ラベルだけ置いて「なし」と書かない）。
-- 「必須」の6項目は必ず書く。書けないときは推測せず「（要確認）」と明記する。
+- 「必須」の6項目は必ず書く。書けないときは、推測で埋めず、「（要確認）」とも書かない。書けない項目は、登録の前にチャットで利用者に質問し、答えをもらってから書く。利用者が「決まっていないまま登録して」とはっきり言ったときだけ、「注意点」に「未決定：〜（決める人）」と書いて登録する（KAIZEN202612-110）。
 - ラベルを見出し（\`#\` \`##\`）で書かない。太字の単独行にすること。
 - 使えるのは段落・箇条書き・番号付きリスト・引用・コードブロック・太字・リンク。表や入れ子リストは使わない。
 
@@ -268,6 +272,8 @@ ${buildKeySection(ctx.plainKey)}
 　 コピーしたものであり、登録先はここで確定している。**自分で別のスプリントを選び直さないこと。**
 　 利用者が会話の中で別のスプリントを明示的に指定した場合のみ、そちらに変更する。
 
+${PRE_REGISTER_ANALYSIS}
+
 ## リクエストの形
 
 \`\`\`json
@@ -440,6 +446,8 @@ ${buildKeySection(ctx.plainKey)}
 　 \`parentWbs\` は上の値を**そのまま使い、変えてはならない。**
 　 この手順は利用者が「${parent.wbs}」の詳細画面からコピーしたものであり、親はここで確定している。
 　 **自分で別の親を探したり、新しい親チケットを作ったりしないこと。**
+
+${PRE_REGISTER_ANALYSIS}
 
 ${childCreateSpec(ctx, parent.wbs)}
 

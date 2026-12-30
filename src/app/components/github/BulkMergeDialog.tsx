@@ -33,6 +33,7 @@ import {
 import { PermissionBlockNotice } from "@/app/components/github/PermissionBlockNotice";
 import { MergePrecheckNotice } from "@/app/components/github/MergePrecheckNotice";
 import { CheckGateNotice, REASON_MIN } from "@/app/components/github/CheckGateNotice";
+import { CiNotStartedNotice } from "@/app/components/github/CiNotStartedNotice";
 import { celebrateMerge, pullNumbersLine } from "@/app/components/github/MergeCelebration";
 import type {
   GithubPull, GithubMergeMethod, GithubBulkMergeResult, GithubPermissionBlock, GithubMergePrecheckResult,
@@ -175,6 +176,11 @@ export function BulkMergeDialog({ projectId, pulls, repo, actorName, onClose, on
         };
       });
   }, [precheck, order]);
+
+  /** CI が始まらなかった（GitHub の無料の枠が尽きた）PR の番号。案内の帯に使う（KAIZEN202612-106） */
+  const notStartedNumbers = useMemo(
+    () => order.filter(p => (p.checkNotStarted ?? 0) > 0).map(p => p.number),
+    [order]);
 
   const hardBlocked = gateRows.some(r => r.checkGate?.level === "block");
   const reasonMissing = needsReason && reason.trim().length < REASON_MIN;
@@ -550,6 +556,9 @@ export function BulkMergeDialog({ projectId, pulls, repo, actorName, onClose, on
             );
           })}
         </div>
+
+        {/* GitHub の無料の枠が尽きて CI が始まらなかった PR があるときの案内（KAIZEN202612-106）。マージの判定は変えない */}
+        {notStartedNumbers.length > 0 && <CiNotStartedNotice numbers={notStartedNumbers} />}
 
         {!merging && (<>
         <div>

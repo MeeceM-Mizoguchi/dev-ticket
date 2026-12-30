@@ -9,11 +9,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { CustomSelect } from "@/app/components/shared/CustomSelect";
 import { branchNameError } from "@/app/components/github/CreateBranchDialog";
-import { fetchFlowState, reachesProd, reserveFlowBranch, type FlowState } from "@/app/lib/githubFlow";
+import { fetchFlowState, reachesProd, renameInFlow, reserveFlowBranch, type FlowState } from "@/app/lib/githubFlow";
 import { hotfixBranchOf, type ImplementFlow } from "@/app/lib/apiImplementPrompt";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { HelpPopover } from "@/app/components/shared/HelpPopover";
 import { C, LoadingField, MONO, SmallBtn, radioLabel, useFieldHeight } from "./parts";
+import { BranchRenameButton, type BranchRenamed } from "./BranchRenameButton";
 
 interface Choice { name: string; label: string }
 
@@ -107,9 +108,19 @@ export function useFlowTarget({ projectId, repo, wbsList, initialTarget = "" }: 
     });
   };
 
+  /**
+   * ブランチの名前を変えたあと（KAIZEN202612-112）。読み直さずに、プルダウンとコピーする手順書のブランチ名を新しい名前にし、裏で読み直す
+   */
+  const renamed = (r: BranchRenamed) => {
+    setFlow(prev => prev && renameInFlow(prev, r.from, r.name));
+    setExistingSel(v => (v === r.from || existing === r.from ? r.name : v));
+    setParentSel(v => (v === r.from ? r.name : v));
+    void load();
+  };
+
   return {
     flow, loading, error, load, multi, parents, parent, direct, choices, existing, mode, name, nameError: name.trim() ? nameError : null,
-    setParent: setParentSel, setMode, setName, setExisting: setExistingSel, promptFlow, problem, reserve, wbsList, repo,
+    setParent: setParentSel, setMode, setName, setExisting: setExistingSel, promptFlow, problem, reserve, wbsList, repo, projectId, renamed,
   };
 }
 
@@ -207,14 +218,19 @@ function CompactFlowTargetField({ s }: { s: FlowTargetState }) {
             </label>
           </div>
           {/* 新しく作る／既にある、のどちらでも同じ高さの1行にする（切り替えで下の欄が動かないように） */}
-          <div style={{ marginTop: 6, marginLeft: 102, maxWidth: 300 }}>
+          <div style={{ marginTop: 6, marginLeft: 102, maxWidth: s.mode === "existing" && s.flow?.rename?.branches ? 400 : 300 }}>
             {s.mode === "new" ? (
               <input value={s.name} onChange={e => s.setName(e.target.value)} placeholder="例：feature/mypage-renewal" aria-label="新しい開発ブランチの名前"
                 onKeyDown={submitOnEnter<HTMLInputElement>(() => (document.activeElement as HTMLElement | null)?.blur())}
                 style={{ width: "100%", height: 38, fontSize: 12.5, fontFamily: MONO, padding: "0 10px", borderRadius: 8, border: `1px solid ${s.nameError ? C.red : "rgba(26,23,20,0.15)"}`, background: "#FFFFFF", color: C.text }} />
             ) : (
-              <CustomSelect value={s.existing} onChange={s.setExisting} placeholder="開発ブランチがありません"
-                options={s.choices.map(x => ({ value: x.name, label: x.label }))} />
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <CustomSelect value={s.existing} onChange={s.setExisting} placeholder="開発ブランチがありません"
+                    options={s.choices.map(x => ({ value: x.name, label: x.label }))} />
+                </div>
+                <RenameExisting s={s} />
+              </div>
             )}
             {s.mode === "new" && s.nameError && <p style={{ fontSize: 10.5, color: C.red, marginTop: 3, lineHeight: 1.5 }}>{s.nameError}</p>}
           </div>
@@ -286,9 +302,12 @@ function FullFlowTargetField({ s }: { s: FlowTargetState }) {
             既にある開発ブランチに入れる
           </label>
           {s.mode === "existing" && (
-            <div style={{ margin: "6px 0 0 20px", maxWidth: 380 }}>
-              <CustomSelect value={s.existing} onChange={s.setExisting} placeholder="開発ブランチがありません"
-                options={s.choices.map(x => ({ value: x.name, label: x.label }))} />
+            <div style={{ margin: "6px 0 0 20px", maxWidth: 460, display: "flex", alignItems: "center", gap: 6 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <CustomSelect value={s.existing} onChange={s.setExisting} placeholder="開発ブランチがありません"
+                  options={s.choices.map(x => ({ value: x.name, label: x.label }))} />
+              </div>
+              <RenameExisting s={s} />
             </div>
           )}
           <p style={{ ...hint, marginTop: 8 }}>
@@ -299,6 +318,12 @@ function FullFlowTargetField({ s }: { s: FlowTargetState }) {
       )}
     </div>
   );
+}
+
+/** 「既にあるブランチに入れる」のプルダウンの右の「名前を変える」。ブランチを作れる人にだけ出す（KAIZEN202612-112） */
+function RenameExisting({ s }: { s: FlowTargetState }) {
+  if (!s.flow?.rename?.branches || !s.existing || !s.repo) return null;
+  return <span style={{ flexShrink: 0, display: "inline-flex" }}><BranchRenameButton projectId={s.projectId} repo={s.repo} branch={s.existing} onRenamed={s.renamed} /></span>;
 }
 
 /** 「マージ」の段に出す、どこへ入るかの説明 */

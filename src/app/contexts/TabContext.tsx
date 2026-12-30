@@ -1,9 +1,10 @@
-import { createContext, useContext, useState, useRef, useCallback, useEffect, type ReactNode } from "react";
+import { createContext, useContext, useState, useRef, useCallback, useEffect, useMemo, type ReactNode } from "react";
 import type { Location, NavigationType } from "react-router";
 import { useToast } from "@/app/contexts/ToastContext";
 import { screenKeyForPath, isScreenEntry, PROJECT_SCREENS } from "@/app/lib/tabScreenKey";
 import { escStack } from "@/app/lib/escStack";
 import { tabModalState } from "@/app/components/shared/ModalLayer";
+import { useAuth } from "@/app/contexts/AuthContext";
 
 // アプリ内タブ(Mac/iPad版・PCのブラウザ)の状態管理。
 //
@@ -71,6 +72,17 @@ type TabContextValue = {
   collapsedGroups: ReadonlySet<string>;
   /** KAIZEN202612-008 プロジェクトのまとまりを閉じる／開く */
   toggleGroup: (project: string) => void;
+  /**
+   * KAIZEN202612-102 前回のタブを引き継ぐかを聞く帯（出さないときは null）。
+   * count = 前回開いていたタブの数
+   */
+  restoreOffer: { count: number } | null;
+  /** 前回のタブをすべて開き、前回選んでいたタブを選ぶ（帯を消す） */
+  acceptRestore: () => void;
+  /** 前回のタブの記憶を消し、帯を消す（今のタブはそのまま） */
+  discardRestore: () => void;
+  /** 帯だけを消す。記憶は残し、次に新しいブラウザのタブを開いたときにもう一度出す */
+  dismissRestore: () => void;
 };
 
 const TabContext = createContext<TabContextValue | null>(null);
@@ -207,6 +219,69 @@ function loadStoredTabs(): StoredTabs | null {
   }
 }
 
+/**
+ * KAIZEN202612-102 ブラウザのタブを閉じても消えない、前回開いていたタブの記憶（ログインしている人ごと）。
+ * sessionStorage の保存（再読み込みで戻す）はそのまま残し、こちらは新しいブラウザのタブで
+ * 「前回のタブを引き継ぎますか？」の帯を出すためだけに使う。
+ */
+const LAST_TABS_KEY_PREFIX = "dt_app_tabs_last_v1:";
+type LastTabs = { tabs: { id: string; path: string }[]; activeId: string; userId: string };
+
+/**
+ * 帯を出したまま・「×」で帯を消したブラウザのタブの印（中身はそのときの userId。ブラウザのタブごと）。
+ * 印があるブラウザのタブでは、記憶を書かない（もう一度出したい前回のタブが、今のタブに置き換わるため）
+ */
+const RESTORE_HOLD_KEY = "dt_app_tabs_restore_hold_v1";
+
+function lastTabsKey(userId: string): string {
+  return LAST_TABS_KEY_PREFIX + userId;
+}
+
+/** 前回のタブの記憶を読む。無い・壊れている・別の人の記憶・localStorage が使えないときは null */
+function loadLastTabs(userId: string): LastTabs | null {
+  try {
+    const raw = localStorage.getItem(lastTabsKey(userId));
+    if (!raw) return null;
+    const v = JSON.parse(raw) as LastTabs;
+    if (!Array.isArray(v.tabs) || v.tabs.length === 0 || typeof v.activeId !== "string") return null;
+    if (v.userId !== userId) return null;
+    if (!v.tabs.every(t => t && typeof t.id === "string" && typeof t.path === "string")) return null;
+    if (!v.tabs.some(t => t.id === v.activeId)) return null;
+    return v;
+  } catch {
+    return null;
+  }
+}
+
+function serializeLastTabs(tabs: readonly Tab[], activeId: string, userId: string): string {
+  const v: LastTabs = { tabs: tabs.map(t => ({ id: t.id, path: t.path })), activeId, userId };
+  return JSON.stringify(v);
+}
+
+function isRestoreHeld(userId: string): boolean {
+  try {
+    return sessionStorage.getItem(RESTORE_HOLD_KEY) === userId;
+  } catch {
+    return false;
+  }
+}
+
+function setRestoreHold(userId: string | null): void {
+  try {
+    if (userId) sessionStorage.setItem(RESTORE_HOLD_KEY, userId);
+    else sessionStorage.removeItem(RESTORE_HOLD_KEY);
+  } catch { /* 使えない環境では記憶もしない */ }
+}
+
+/** このブラウザのタブに、再読み込みで戻すためのタブの保存がまだ無いか（＝新しいブラウザのタブ） */
+function isNewBrowserTab(): boolean {
+  try {
+    return sessionStorage.getItem(STORAGE_KEY) === null;
+  } catch {
+    return false;
+  }
+}
+
 function currentUrlPath(): string {
   return window.location.pathname + window.location.search;
 }
@@ -248,7 +323,12 @@ const MAX_DECISIONS = 200;
 
 export function TabProvider({ children }: { children: ReactNode }) {
   const { toast } = useToast();
+  const { userId: authUserId } = useAuth();
   const navRef = useRef<NavFn | null>(null);
+
+  // KAIZEN202612-102 新しいブラウザのタブか（再読み込みではないか）。タブの保存を書く前に1回だけ見る
+  const bootNewTab = useRef<boolean | null>(null);
+  if (bootNewTab.current === null) bootNewTab.current = isNewBrowserTab();
 
   // 最初のタブは今の URL から始める。再読み込みのときは開いていたタブを戻し、
   // 選んでいたタブは今の URL で開く
@@ -613,6 +693,102 @@ export function TabProvider({ children }: { children: ReactNode }) {
     } catch { /* 保存できない環境では戻せないだけ */ }
   }, [tabs, activeId]);
 
+  // KAIZEN202612-102 新しいブラウザのタブで、前回のタブを引き継ぐかを聞く帯
+  const [restoreLast, setRestoreLast] = useState<LastTabs | null>(null);
+  /** 帯を出すかを決めたか。決めるまでは記憶を書かない（再読み込みでは帯を出さないので、決めたことにする） */
+  const restoreDecided = useRef(!bootNewTab.current);
+  /** 帯のボタンを押したか（連打で二重に開かない。BUG-05） */
+  const restoreActed = useRef(false);
+  /**
+   * 最後に記憶へ書いた内容。同じ内容は書き直さない。
+   * 再読み込みのときは、戻したタブを書いたことにする（タブを変えていないのに、ほかのブラウザのタブの記憶を上書きしない）
+   */
+  const lastWritten = useRef<string | null>(
+    bootNewTab.current ? null : serializeLastTabs(initial.current.tabs, initial.current.activeId, currentUserId()),
+  );
+
+  // 誰がログインしているか分かってから、記憶を読んで帯を出すかを決める（KAIZEN202612-009 と同じく、
+  // 新しいブラウザのタブでは、起動の直後に userId がまだ入っていないことがある）。
+  // 記憶を書く effect より先に置く（同じ描画で、決める前の今のタブが記憶に書かれないように）
+  useEffect(() => {
+    if (restoreDecided.current) return;
+    const uid = currentUserId();
+    if (!uid) return;
+    restoreDecided.current = true;
+    const last = loadLastTabs(uid);
+    if (!last) return;
+    const nowPaths = tabsRef.current.map(t => t.path);
+    const lastPaths = last.tabs.slice(0, MAX_TABS).map(t => t.path);
+    // 記憶のタブが今開いているタブと同じ（例：どちらもダッシュだけ）なら出さない
+    if (nowPaths.length === lastPaths.length && nowPaths.every((p, i) => p === lastPaths[i])) return;
+    setRestoreHold(uid);
+    setRestoreLast(last);
+  }, [authUserId]);
+
+  // ブラウザのタブを閉じても残るよう、開いているタブを記憶する（ログインしている人ごと）。
+  // 帯を出している間と「×」で消したあとは書かない。複数のブラウザのタブで書いたら、最後に変えたものが残る
+  useEffect(() => {
+    const uid = currentUserId();
+    if (!uid || !restoreDecided.current || restoreLast || isRestoreHeld(uid)) return;
+    const json = serializeLastTabs(tabs, activeId, uid);
+    if (lastWritten.current === json) return;
+    try {
+      localStorage.setItem(lastTabsKey(uid), json);
+      lastWritten.current = json;
+    } catch { /* localStorage が使えない環境では記憶しない（帯も出ない） */ }
+  }, [tabs, activeId, authUserId, restoreLast]);
+
+  const acceptRestore = useCallback(() => {
+    const last = restoreLast;
+    if (!last || restoreActed.current) return;
+    restoreActed.current = true;
+    const current = tabsRef.current;
+    const used = new Set<string>();
+    const list: Tab[] = [];
+    let showId: string | null = null;
+    for (const t of last.tabs.slice(0, MAX_TABS)) {
+      // 今開いているタブに同じ画面があれば、重ねて開かずにそのタブを前回の並びの場所に置く
+      const key = screenKeyForPath(t.path);
+      const same = current.find(c => !used.has(c.id) && screenKeyForPath(c.path) === key);
+      let tab: Tab;
+      if (same) {
+        used.add(same.id);
+        tab = same;
+      } else {
+        tab = makeTab(t.path);
+      }
+      list.push(tab);
+      if (t.id === last.activeId) showId = tab.id;
+    }
+    // 前回に無かった今のタブは、並びの最後に残す（タブの上限を超える分は開かない）
+    for (const c of current) {
+      if (!used.has(c.id) && list.length < MAX_TABS) list.push(c);
+    }
+    setRestoreHold(null);
+    setRestoreLast(null);
+    setTabs(list);
+    showTab(showId ?? list[0].id);
+  }, [restoreLast, makeTab, setTabs, showTab]);
+
+  const discardRestore = useCallback(() => {
+    if (!restoreLast || restoreActed.current) return;
+    restoreActed.current = true;
+    const uid = currentUserId();
+    try { if (uid) localStorage.removeItem(lastTabsKey(uid)); } catch { /* 使えない環境では何もしない */ }
+    // 押したあとは、開いているタブが変わったときから新しい記憶として書く
+    if (uid) lastWritten.current = serializeLastTabs(tabsRef.current, activeIdRef.current, uid);
+    setRestoreHold(null);
+    setRestoreLast(null);
+  }, [restoreLast]);
+
+  const dismissRestore = useCallback(() => {
+    // 記憶は残し、このブラウザのタブでは書かない（印は残す）。次の新しいブラウザのタブでもう一度出す
+    setRestoreLast(null);
+  }, []);
+
+  const restoreCount = restoreLast ? Math.min(restoreLast.tabs.length, MAX_TABS) : 0;
+  const restoreOffer = useMemo(() => (restoreCount > 0 ? { count: restoreCount } : null), [restoreCount]);
+
   // KAIZEN202612-008 プロジェクトのまとまりの開閉。再読み込みしても残す
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(loadCollapsedGroups);
   const toggleGroup = useCallback((project: string) => {
@@ -677,6 +853,10 @@ export function TabProvider({ children }: { children: ReactNode }) {
     commitLocation,
     collapsedGroups,
     toggleGroup,
+    restoreOffer,
+    acceptRestore,
+    discardRestore,
+    dismissRestore,
   };
 
   return <TabContext.Provider value={value}>{children}</TabContext.Provider>;

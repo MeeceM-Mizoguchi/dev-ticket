@@ -9,7 +9,7 @@
 //   ・親のブランチへのマージに気づいたあと、デプロイが終わって環境の URL が新しくなるまで（最大5分）
 // 裏の取り直しは、失敗しても前の内容を出したままにし、読み直し中の表示も出さない。
 import { useCallback, useEffect, useRef, useState } from "react";
-import { fetchFlowEnvDb, fetchFlowState, type FlowEnvDb, type FlowState, type FlowUrls } from "@/app/lib/githubFlow";
+import { fetchFlowEnvDb, fetchFlowState, renameInFlow, type FlowEnvDb, type FlowState, type FlowUrls } from "@/app/lib/githubFlow";
 import { supabase } from "@/lib/supabase";
 
 /** PR の知らせが届いたかを見る間隔 */
@@ -41,6 +41,8 @@ export interface FlowStateHook {
   applyUrls: (next: FlowUrls) => void;
   /** 環境につなぐ DB を変えたあと、その場で差し替える */
   applyDb: (branch: string, db: FlowEnvDb | null) => void;
+  /** ブランチの名前を変えたあと、読み直さずに新しい名前で出し、裏で読み直す（KAIZEN202612-112） */
+  applyRename: (from: string, to: string) => void;
 }
 
 /** デプロイし直している環境があれば、終わるまで進み具合を読む */
@@ -176,6 +178,17 @@ export function useFlowState(projectId: string, repo: string | null, { auto = fa
     });
   }, [dropQuiet]);
 
+  const applyRename = useCallback((from: string, to: string) => {
+    dropQuiet();
+    setFlow(prev => {
+      const next = prev && renameInFlow(prev, from, to);
+      flowRef.current = next;
+      return next;
+    });
+    // 名前のほかは変わっていないので、出したまま裏で読み直す（GitHub の名前の変更は、裏で少し時間がかかることがある）
+    void load();
+  }, [dropQuiet, load]);
+
   useEnvDbWatch(projectId, repo, flow?.vercel?.dbs, applyDb);
 
   // リポジトリを切り替えたら、前のリポジトリの木を残さない
@@ -224,5 +237,5 @@ export function useFlowState(projectId: string, repo: string | null, { auto = fa
     return () => { alive = false; window.clearInterval(id); };
   }, [ready, seen, projectId, repo, load, refresh]);
 
-  return { flow, status, error, reloading, load, applyUrls, applyDb };
+  return { flow, status, error, reloading, load, applyUrls, applyDb, applyRename };
 }

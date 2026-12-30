@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useNavigationType } from "react-router";
 import { Sidebar } from "./Sidebar";
 import { TabBar } from "./TabBar";
+import { RestoreTabsBanner } from "./RestoreTabsBanner";
 import { TabPane } from "./TabPane";
 import { Topbar } from "./Topbar";
 import { usePushNotifications } from "@/app/hooks/usePushNotifications";
@@ -9,7 +10,7 @@ import { TabProvider, useTabs } from "@/app/contexts/TabContext";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { PageLoader } from "@/app/components/shared/PageLoader";
 import { isNativeTabletApp } from "@/app/lib/platform";
-import { APP_SAFE_TOP, TAB_BAR_BOTTOM, TAB_MODAL_STRIP_Z, activeTabModalDims, subscribeTabModals, type TabModalDim } from "@/app/components/shared/ModalLayer";
+import { APP_SAFE_TOP, RESTORE_BANNER_HEIGHT, TAB_BAR_BOTTOM, TAB_MODAL_STRIP_Z, activeTabModalDims, subscribeTabModals, type TabModalDim } from "@/app/components/shared/ModalLayer";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { SIDEBAR_WIDTH } from "./Sidebar";
@@ -152,11 +153,15 @@ function TabbedShellInner() {
         overflow: "hidden",
         background: "#F5F6F8",
         paddingTop: "var(--app-safe-top, env(safe-area-inset-top))",
-        position: "relative"
+        position: "relative",
+        // KAIZEN202612-102 「前回のタブを引き継ぎますか？」の帯の分だけ、タブの帯の下端（モーダルの幕の上端）を下げる
+        ["--restore-banner-h" as string]: tabs.restoreOffer ? `${RESTORE_BANNER_HEIGHT}px` : "0px",
       }}
     >
       <Sidebar />
       <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden", position: "relative" }}>
+        {/* KAIZEN202612-102 新しいブラウザのタブで、前回のタブを引き継ぐかを聞く帯（タブの並びの上） */}
+        <RestoreTabsBanner />
         <TabBar modalOpen={modalDims.length > 0} />
         {/* ENHA2-059-2 上の帯（検索・通知）はタブの外に1つだけ置く。タブを開くたびに作り直すと
             通知・お知らせを読み込み直し、30秒ごとの通知の読み込みもタブの枚数分走るため */}

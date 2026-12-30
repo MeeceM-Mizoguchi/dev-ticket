@@ -24,6 +24,7 @@ import { ProdUnknownDialog, prodHelpLabel } from "./ProdUnknownDialog";
 import { EnvAddDialog, EnvEditDialog } from "./EnvDialogs";
 import { EnvUrlDialog } from "./EnvUrlDialog";
 import { ProdChangeDialog } from "./ProdChangeDialog";
+import { BranchRenameButton, type BranchRenamed } from "./BranchRenameButton";
 import { useFlowState } from "./useFlowState";
 
 /** 左の「まだ dev・stg に入っていない」（名前は、最初に入れられる環境で変わる） */
@@ -92,7 +93,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   repo: string; repos: ProjectGithubRepo[]; onRepo: (repo: string) => void;
 }) {
   const { toast } = useToast();
-  const { flow, status, error, reloading, load, applyUrls } = useFlowState(projectId, repo, { auto: true });
+  const { flow, status, error, reloading, load, applyUrls, applyRename } = useFlowState(projectId, repo, { auto: true });
   const perms = useGithubAccess(projectSlug).perms;
   const canMerge = perms?.merge === "write" && perms?.pull === "write";
   const canCreateBranch = perms?.branch === "write";
@@ -141,6 +142,17 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   }, [hoverName, flow, left, right, onlyNot]);
 
   const byId = useMemo(() => new Map(tickets.map(t => [t.id, t])), [tickets]);
+
+  /** ブランチの名前を変えたあと。読み直さずに新しい名前で出し、選んでいた親も新しい名前にする（KAIZEN202612-112） */
+  const renamed = (r: BranchRenamed) => {
+    applyRename(r.from, r.name);
+    const swap = (v: string) => (v === r.from ? r.name : v);
+    setLeft(swap); setRight(swap);
+    setUrlOf(u => (u === null ? u : swap(u)));
+    // チケットの「実装完了 (dev)」「受入待ち(dev)」も書き換わっている
+    onUpdated();
+  };
+  const renameBtn = (name: string) => <BranchRenameButton projectId={projectId} repo={repo} branch={name} onRenamed={renamed} />;
 
   const header = (
     <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -382,6 +394,8 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
           </span>
           {conflict && <Chip tone="amber">{conflict.target} へのマージが停止中</Chip>}
           {o.side === "left" && L !== NONE && o.ids.length > 0 && rule.ok && (done ? <Chip tone="gray">{R} に済</Chip> : <Chip tone="amber">{R} に未</Chip>)}
+          {/* KAIZEN202612-112 開発ブランチ・まとめのブランチの名前を変える（hotfix と、親を丸ごと入れた行には出さない） */}
+          {(o.kind === "dev" || o.kind === "bundle") && flow.rename?.branches && <span style={{ flexShrink: 0, display: "inline-flex" }}>{renameBtn(o.name)}</span>}
           {/* KAIZEN202612-074 main にマージ済みなのに main に未のチケットがある … main へのマージのあとに、GitHub で直接積まれた */}
           {o.side === "left" && L !== NONE && o.ids.length > 0 && rule.ok && !done && R === flow.base && o.kind === "dev" && flow.baseMerge?.[o.name]?.state === "merged" && (
             <span style={{ fontSize: 10.5, color: C.amber, flexShrink: 0 }}>{R} へのマージのあとに積まれたコミットがあります</span>
@@ -516,6 +530,7 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const needsLogin = (b: string) => !!flow.vercel?.protected && b !== flow.prod.branch && !!flow.vercel.urls[b] && flow.urls[b] === flow.vercel.urls[b];
   const trunk = (b: string, children: ReactNode) => (
     <Trunk name={b} prod={b === flow.prod.branch} url={flow.urls[b]} onEditUrl={flow.envUrls ? () => setUrlOf(b) : undefined}
+      rename={flow.rename?.envs ? renameBtn(b) : undefined}
       loginNote={needsLogin(b) ? `Vercel のログインが必要${isAdmin ? "（設定の「インフラ」で外せます）" : "（オーナー・管理者が設定で外せます）"}` : undefined}>{children}</Trunk>
   );
 
@@ -676,8 +691,10 @@ function Pane({ title, select, highlight, children, onDragOver, onDragLeave, onD
 
 
 /** 親のブランチの幹：上にブランチ名と環境の URL、縦の線に沿って入っているもの */
-function Trunk({ name, prod, url, onEditUrl, loginNote, children }: {
+function Trunk({ name, prod, url, onEditUrl, loginNote, rename, children }: {
   name: string; prod: boolean; url?: string; children: ReactNode;
+  /** 名前を変えるボタン（KAIZEN202612-112）。本番のブランチでは、押すと変えられない理由が出る */
+  rename?: ReactNode;
   /** 環境の URL の登録・編集。渡さなければ入口を出さない（DB の準備がまだ） */
   onEditUrl?: () => void;
   /** URL を開くと Vercel のログインを求められるときの案内（KAIZEN202612-087） */
@@ -698,6 +715,7 @@ function Trunk({ name, prod, url, onEditUrl, loginNote, children }: {
             <SmallBtn onClick={onEditUrl} title={`${name} の環境の URL を${url ? "編集" : "登録"}します`}>{url ? "編集" : "＋ URL を登録"}</SmallBtn>
           </span>
         )}
+        {rename && <span style={{ flexShrink: 0, display: "inline-flex" }}>{rename}</span>}
       </div>
       <div style={{ marginLeft: 6, borderLeft: `2px solid ${prod ? "#D8C8F8" : "#CFCAC3"}`, paddingTop: 4 }}>{children}</div>
     </div>

@@ -12,12 +12,10 @@ import { inputCls } from "@/app/lib/helpers";
 import { MEMO_MAX, PLACE_LABEL, PLACES, saveEnvPlace, type EnvPlaces, type InfraDbTarget, type InfraState, type Place } from "@/app/lib/infra";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { InfraDbSection } from "./InfraDb";
+import { useInfraBusy } from "./infraBusy";
 import { ErrorNote } from "./parts";
-import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { ServerDeploy } from "./ServerDeploy";
 import { message } from "./VercelConnectForm";
-
-const savingStyle = { fontSize: 12, color: "#6B6458" } as const;
 
 const UNSET = "unset";
 const fieldLabel = { display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 6 } as const;
@@ -39,8 +37,8 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
   const [memo, setMemo] = useState(now.memo);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  /** その場で保存している欄。欄の横にぐるぐると「保存しています」を出す（KAIZEN202612-069） */
-  const [saving, setSaving] = useState<"place" | "sql" | null>(null);
+  // 保存と、そのあとの読み直しが終わるまで、ローディングのモーダルを出す（KAIZEN202612-109。前は欄の横の「保存しています」だった）
+  useInfraBusy(busy, "設定を保存して、読み直しています");
   const busyRef = useRef(false); // BUG-05
   /** 変える先（null は未設定に戻す）。undefined なら確認を出していない */
   const [asking, setAsking] = useState<Place | null | undefined>(undefined);
@@ -62,20 +60,19 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
   const [serverDirty, setServerDirty] = useState(false);
   useEffect(() => { onDirtyChange(changed || serverDirty); }, [changed, serverDirty]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const run = async (fn: () => Promise<void>, field: "place" | "sql" | null = null) => {
+  const run = async (fn: () => Promise<void>) => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
-    setSaving(field);
     setError("");
-    try { await fn(); } catch (e) { setError(message(e)); } finally { busyRef.current = false; setBusy(false); setSaving(null); }
+    try { await fn(); } catch (e) { setError(message(e)); } finally { busyRef.current = false; setBusy(false); }
   };
   const changePlace = (next: Place | null) => run(async () => {
     onPlaces(await saveEnvPlace({ projectId, repo, branch, place: next, memo: now.memo, before: now }));
     toast(next ? `${branch} の動いている場所を「${PLACE_LABEL[next]}」にしました` : `${branch} の動いている場所を、未設定に戻しました`);
     // 本番のブランチ・URL・候補は、場所によって変わる
     await onReload();
-  }, "place");
+  });
   const pick = (v: string) => {
     const next = v === UNSET ? null : v as Place;
     if (next === place) return;
@@ -108,10 +105,12 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
       const r = await saveSqlProdTarget({ projectId, repo, prodTargetId: id === UNSET ? "" : id });
       onSqlProd(r.prodTargetId);
       toast(r.prodTargetId ? "SQLを流す本番DB を保存しました" : "SQLを流す本番DB を、選んでいない状態にしました");
-    }, "sql");
+    });
   };
   const shownUrl = infra.urls[branch] ?? "";
   const auto = infra.vercel?.urls[branch];
+  /** 登録していないときに、Vercel・デプロイの記録から読み取って使っている URL（KAIZEN202612-107） */
+  const readUrl = !savedUrl ? shownUrl : "";
   const id = `infra-${repo}-${branch}`.replace(/[^\w-]/g, "_");
   const askText = asking !== undefined && place ? [
     `${branch} の動いている場所を、「${PLACE_LABEL[place]}」から「${asking ? PLACE_LABEL[asking] : "未設定"}」に変えます。`,
@@ -133,7 +132,6 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
             ? <CustomSelect value={place ?? UNSET} onChange={pick} options={[{ value: UNSET, label: "未設定" }, ...PLACES.map(p => ({ value: p, label: PLACE_LABEL[p] }))]} />
             : <p style={{ fontSize: 13, color: place ? "#1A1714" : "#6B6458" }}>{place ? PLACE_LABEL[place] : "未設定"}</p>}
         </div>
-        {saving === "place" && <span data-infra-saving="place" style={savingStyle}><InlineLoading label="保存しています" size={12} /></span>}
       </div>
 
       {/* GitHub から読み取って自動でセットした環境は、根拠を出す（KAIZEN202612-059） */}
@@ -159,14 +157,28 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
             </div>
           ) : <>
             {infra.envUrls && (
-              <div>
-                <label htmlFor={`${id}-url`} style={fieldLabel}>環境の URL</label>
-                <input id={`${id}-url`} className={inputCls} value={url} placeholder="https://example.com" autoComplete="off" spellCheck={false} disabled={busy}
+              // 読み取った URL は入力欄に入れない（入れて保存すると、登録した URL として固定され、Vercel 側の変更を追いかけなくなる）。
+              // 登録していないときは、欄の上に「今の URL」として目立つ形で出す（KAIZEN202612-107）
+              <div data-infra-url={branch}>
+                {readUrl && (
+                  <div data-infra-current-url={branch} style={{ marginBottom: 10 }}>
+                    <p style={fieldLabel}>今の URL</p>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <a href={readUrl} target="_blank" rel="noreferrer" style={{ fontSize: 14, fontWeight: 600, fontFamily: MONO, color: "#2563EB", wordBreak: "break-all" }}>{readUrl}</a>
+                      <Chip tone="blue">{auto ? "Vercel から読み取り" : "デプロイの記録から読み取り"}</Chip>
+                    </div>
+                  </div>
+                )}
+                <label htmlFor={`${id}-url`} style={fieldLabel}>{readUrl ? "別の URL を使う（任意）" : "環境の URL"}</label>
+                <input id={`${id}-url`} className={inputCls} value={url} placeholder={readUrl ? "空のままなら、上の URL を使います" : "https://example.com"} autoComplete="off" spellCheck={false} disabled={busy}
                   onChange={e => { setUrl(e.target.value); setError(""); }} onKeyDown={submitOnEnter(() => void save(), { enabled: changed })} />
-                {!savedUrl && shownUrl && (
+                {savedUrl && auto && (
                   <p style={{ fontSize: 11, color: "#8A837B", marginTop: 4, lineHeight: 1.6, wordBreak: "break-all" }}>
-                    今は、{auto ? "Vercel から読み取った URL" : "GitHub のデプロイの記録の URL"}（{shownUrl}）を出しています。登録すると、登録した URL を優先します。
+                    空にして保存すると、Vercel から読み取った URL（{auto}）に戻ります。
                   </p>
+                )}
+                {!savedUrl && !shownUrl && (
+                  <p style={{ fontSize: 11, color: "#92400E", marginTop: 4, lineHeight: 1.6 }}>URL がまだ分かりません。登録してください。</p>
                 )}
               </div>
             )}
@@ -194,7 +206,6 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
                     <CustomSelect value={sqlProd.targetId ?? UNSET} onChange={pickSqlProd}
                       options={[{ value: UNSET, label: "選んでいない" }, ...sqlProd.targets.map(t => ({ value: t.id, label: t.name }))]} />
                   </div>
-                  {saving === "sql" && <span data-infra-saving="sql" style={savingStyle}><InlineLoading label="保存しています" size={12} /></span>}
                 </div>
               ) : <p>「本番の DB」の印が付いた接続先が、まだありません。接続先を登録すると、ここで選べます。</p>}
               {canEdit && sqlTarget && !sqlTarget.registered && <p style={{ color: "#92400E" }}>「{sqlTarget.name}」に、SQLを流すための接続文字列がありません。接続先を編集して登録してください。</p>}
@@ -228,7 +239,8 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
 
       {asking !== undefined && askText && (
         <ConfirmDialog title="動いている場所を変える" confirmLabel="変える" hasWarningText={false} zIndex={320} message={askText}
-          onConfirm={() => changePlace(asking)} onClose={() => setAsking(undefined)} />
+          // 確認を閉じてから保存を始める（ローディングのモーダルの裏に、確認を開いたままにしない。KAIZEN202612-109）
+          onConfirm={() => { const next = asking; setAsking(undefined); void changePlace(next); }} onClose={() => setAsking(undefined)} />
       )}
     </div>
   );
