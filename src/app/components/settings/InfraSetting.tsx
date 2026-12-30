@@ -18,12 +18,13 @@ import { useEnvDbWatch, useFlowState } from "@/app/components/branches/useFlowSt
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
 import { supabase } from "@/lib/supabase";
-import { saveSqlEnv, type FlowEnvDb } from "@/app/lib/githubFlow";
+import { saveSqlEnv, type EnvDeployStart, type FlowEnvDb } from "@/app/lib/githubFlow";
 import { fetchProjectRepos } from "@/app/lib/githubRepos";
 import { fetchInfra, saveEnvPlace, type InfraDbTarget, type InfraState } from "@/app/lib/infra";
 import { fetchVercelStatus, type VercelConnection } from "@/app/lib/vercel";
 import { InfraBusyScope, useInfraBusy } from "./infraBusy";
 import { InfraEnvRow } from "./InfraEnvRow";
+import { useEnvDeploys } from "./useEnvDeploys";
 import { ErrorNote, OrgWideNote, PanelHead, ReadOnlyNote } from "./parts";
 import { Box, message } from "./VercelConnectForm";
 import { VercelLink } from "./VercelLink";
@@ -155,6 +156,15 @@ function RepoInfra({ projectId, orgId, repo, canEdit, registerReload, connection
   const [envDialog, setEnvDialog] = useState<"add" | "edit" | null>(null);
   const [prodChange, setProdChange] = useState(false);
   const wbsOf = useTicketWbs(prodChange && flow ? Object.keys(flow.tickets) : null);
+  // 環境の画面を Vercel に作らせたあとの進み具合（KAIZEN202612-119）。URL が取れたら、読み直さずに「Vercel から読み取り」の URL として出す
+  const onDeployedUrl = useCallback((branch: string, url: string) => {
+    setInfra(prev => prev && {
+      ...prev, urls: { ...prev.urls, [branch]: url },
+      vercel: prev.vercel && { ...prev.vercel, urls: { ...prev.vercel.urls, [branch]: url } },
+    });
+    toast(`${branch} の URL ができました`);
+  }, [toast]);
+  const deploys = useEnvDeploys(projectId, repo, onDeployedUrl);
 
   const load = useCallback(async () => {
     const mine = ++turn.current;
@@ -191,8 +201,9 @@ function RepoInfra({ projectId, orgId, repo, canEdit, registerReload, connection
 
   const onVercel = infra?.parents.filter(b => infra.places[b].place === "vercel") ?? [];
   /** 環境を追加・編集した／本番のブランチを変えたあと。インフラの一覧とブランチの流れを、すぐ読み直す */
-  const onFlowChanged = (m: string) => {
+  const onFlowChanged = (m: string, started?: EnvDeployStart) => {
     toast(m);
+    if (started) deploys.started(started);
     void load();
     void loadFlow({ fresh: true });
   };
@@ -232,6 +243,7 @@ function RepoInfra({ projectId, orgId, repo, canEdit, registerReload, connection
             <InfraEnvRow key={b} projectId={projectId} infra={infra} branch={b} canEdit={canEdit} first={i === 0}
               onEditEnv={isEnv(b) ? () => setEnvDialog("edit") : undefined}
               onChangeProd={canChangeProd && b === infra.prod.branch ? () => setProdChange(true) : undefined}
+              deploy={deploys.views[b]} onMakeUrl={canEdit ? () => void deploys.make(b) : undefined}
               onPlaces={places => setInfra(prev => prev && { ...prev, places, inherited: false })} onReload={load}
               onUrls={next => setInfra(prev => prev && { ...prev, urls: next.urls, envUrls: next.envUrls })}
               onChooseDb={() => setDbOf({ branch: b })} onManageDbs={() => setDbOf({ branch: null })}

@@ -65,7 +65,7 @@ import { loadSqlRepo, sqlDiffOf, sqlEnvOf, sqlPlanOf, type SqlEnv, type SqlHead,
 import { claimRun, findSqlTarget, loadRuns, markRuns, saveSqlFolder, saveSqlProdTarget } from "../_lib/sqlRuns.js";
 import { scanSql } from "../_lib/sqlScan.js";
 import { PROJECTS_PATH, projectSettingsPath, withResult } from "../_lib/projectSettingsUrl.js";
-import { changeProdBranch, loadLink, prodPending, reconnectMessage, vercelProd, VercelError, vercelUrls, type VercelLink } from "../_lib/vercel.js";
+import { changeProdBranch, deployBranch, loadLink, prodPending, readDeploy, reconnectMessage, vercelProd, VercelError, vercelUrls, type VercelDeploy, type VercelLink } from "../_lib/vercel.js";
 import { autoLinkVercel } from "../_lib/vercelAutoLink.js";
 
 const GITHUB_API = "https://api.github.com";
@@ -2549,6 +2549,8 @@ export default async function handler(req: any, res: any) {
       case "flow-env-db":    return await handleFlowEnvDb(sb, caller, req, res);
       case "flow-env-db-status": return await handleFlowEnvDbStatus(sb, caller, req, res);
       case "flow-env-add": return await handleFlowEnvAdd(sb, caller, req, res);
+      case "flow-env-deploy": return await handleFlowEnvDeploy(sb, caller, req, res);
+      case "flow-env-deploy-status": return await handleFlowEnvDeployStatus(sb, caller, req, res);
       case "flow-rename": return await handleFlowRename(sb, caller, req, res);
       case "flow-reserve": return await handleFlowReserve(sb, caller, req, res);
       case "flow-unreserve": return await handleFlowUnreserve(sb, caller, req, res);
@@ -7054,10 +7056,12 @@ async function handleFlowEnvs(sb: SupabaseClient, caller: Caller, req: any, res:
  *
  * 環境を1つ追加する（ENHA2-062-3）。from の先頭から GitHub にブランチを作り、環境として登録する。オーナー・管理者だけ。
  * 同じ名前のブランチが既にあれば、何もせずに { exists: true } を返す。adopt を付けると、作らずにそのブランチを登録する。
- * 作れなかったときは登録しない
+ * 作れなかったときは登録しない。
+ * 登録したあと、リポジトリが Vercel に結びついていて、その環境の URL がまだ無ければ、Vercel にその環境の画面を作らせる（KAIZEN202612-119）。
+ * deploy … 作らせた画面（画面はこれで進み具合を読む）／deployError … 作らせられなかった理由。どちらでも、環境の追加は成功のまま返す
  */
 async function handleFlowEnvAdd(sb: SupabaseClient, caller: Caller, req: any, res: any) {
-  const { body, ctx, token, f, topo } = await flowEnvContext(sb, caller, req);
+  const { body, ctx, token, f, topo, defaultBranch } = await flowEnvContext(sb, caller, req);
   const name = String(body.name ?? "").trim().replace(/^refs\/heads\//, "");
   const from = String(body.from ?? "").trim();
   const next = String(body.next ?? "").trim();
@@ -7100,7 +7104,107 @@ async function handleFlowEnvAdd(sb: SupabaseClient, caller: Caller, req: any, re
   if (conflict) throw new HttpError(409, `${conflict}${exists ? "" : `（ブランチ「${name}」は GitHub に作りました。環境としては登録していません）`}`);
   await saveFlowEnvs(sb, ctx.id, ctx.repo, envs);
   await writeLog(sb, ctx, caller, "update_envs", 0, "ok", `${name} → ${next}（追加）`);
-  return res.status(200).json({ ok: true, name, created: !exists, envs });
+
+  let deploy: VercelDeploy | null = null;
+  let deployError: string | null = null;
+  try {
+    const link = await loadLink(sb, ctx.organizationId, ctx.repo);
+    // 結びついていない・URL がもうある・本番のブランチ などのときは、何もしない
+    if (link && !await envDeployBlock(sb, ctx, f, topo, defaultBranch, link, name, false)) deploy = await startEnvDeploy(sb, ctx, caller, link, name);
+  } catch (e) {
+    deployError = (e as Error)?.message || "Vercel が画面を作りませんでした。";
+  }
+  return res.status(200).json({ ok: true, name, created: !exists, envs, deploy, deployError });
+}
+
+// ── 環境の画面を Vercel に作らせる（KAIZEN202612-119） ─────────────────────
+
+/**
+ * branch の画面を Vercel に作らせてよいか。だめなら理由を返す（よければ null）。
+ *   ・Vercel の接続が使える状態
+ *   ・動いている場所：button（［URL を作る］）は「Vercel」のときだけ。環境の追加のときは、Vercel ではない場所にしてあれば作らない
+ *   ・本番のブランチ（Vercel の本番の設定・最後のブランチ）ではない
+ *   ・その環境の URL（登録したもの・Vercel から読み取ったもの・デプロイの記録のもの）が無い
+ */
+async function envDeployBlock(
+  sb: SupabaseClient, ctx: ProjectCtx, f: FlowGh, topo: FlowTopo, defaultBranch: string, link: VercelLink, branch: string, button: boolean,
+): Promise<string | null> {
+  if (link.conn.state !== "ok") return reconnectMessage(link.conn.state);
+  const places = await loadEnvPlaces(sb, ctx.id, ctx.repo);
+  if (button ? !!places && placeOf(places, link, branch).place !== "vercel" : isElsewhere(places, branch)) {
+    return `「${branch}」は、動いている場所が Vercel ではないので、画面を作らせられません。プロジェクトの「設定」の「インフラ」で確かめてください。`;
+  }
+  const [prod, rec] = await Promise.all([
+    vercelProd(sb, link, { fresh: true }),
+    prodBranchFor(sb, f, ctx.id, ctx.repo, defaultBranch, { parents: topo.heads }),
+  ]);
+  if (!prod?.branch) return "Vercel から、本番のブランチを読めませんでした。時間をおいて、もう一度お試しください。";
+  if ([prod.branch, prod.live, rec.branch].includes(branch)) return `「${branch}」は本番のブランチなので、Dev Ticket からは画面を作りません。`;
+  const [envUrls, readUrls] = await Promise.all([loadEnvUrls(sb, ctx.id, ctx.repo), vercelUrls(sb, link, [branch], { fresh: true })]);
+  if (envUrls?.[branch] || readUrls[branch] || rec.urls?.[branch]) return `「${branch}」には、もう URL があります。画面を読み直してください。`;
+  return null;
+}
+
+/** Vercel に画面を作らせ、操作の記録に残す */
+async function startEnvDeploy(sb: SupabaseClient, ctx: ProjectCtx, caller: Caller, link: VercelLink, branch: string): Promise<VercelDeploy> {
+  try {
+    const d = await deployBranch(sb, link, branch);
+    await writeLog(sb, ctx, caller, "env_deploy", 0, d.state === "failed" || d.state === "canceled" ? "error" : "ok",
+      `${branch} の画面を Vercel の「${link.projectName}」に作らせた${d.message ? ` / ${d.message}` : ""}`);
+    return d;
+  } catch (e) {
+    await writeLog(sb, ctx, caller, "env_deploy", 0, "error", `${branch} の画面を Vercel に作らせられなかった / ${(e as Error)?.message ?? ""}`);
+    throw e;
+  }
+}
+
+/**
+ * POST /api/github/flow-env-deploy { projectId, repo?, branch }
+ *
+ * インフラの［URL を作る］（KAIZEN202612-119）。オーナー・管理者だけ。
+ * 動いている場所が Vercel・接続が使える・URL が無い・本番のブランチではない、をここでも確かめてから、Vercel に画面を作らせる。
+ * 同じブランチの画面を作っている最中なら、新しく頼まずにそれを返す
+ */
+async function handleFlowEnvDeploy(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  if (caller.role !== "owner" && caller.role !== "admin") throw new HttpError(403, "環境の URL を作れるのは、オーナーと管理者だけです。");
+  const { body, ctx, f, defaultBranch } = await flowContext(sb, caller, req, "view");
+  const branch = String(body.branch ?? "").trim();
+  const [topo, link] = await Promise.all([readTopo(sb, f, ctx.id, ctx.repo, defaultBranch), requireLink(sb, ctx)]);
+  if (!topo.parents.includes(branch)) throw new HttpError(400, notParent(branch));
+  try {
+    const block = await envDeployBlock(sb, ctx, f, topo, defaultBranch, link, branch, true);
+    if (block) throw new HttpError(409, block);
+    return res.status(200).json({ deploy: await startEnvDeploy(sb, ctx, caller, link, branch) });
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
+}
+
+/**
+ * POST /api/github/flow-env-deploy-status { projectId, repo?, branch, id }
+ *
+ * 作らせた画面の状態と、その環境の URL（KAIZEN202612-119）。URL は控えを使わずに読み直す（できたときだけ）。
+ * 終わったら（URL が取れた・失敗した・取り消された）操作の記録に残し、ブランチ管理にも知らせる。画面は15秒ごとに呼ぶ
+ */
+async function handleFlowEnvDeployStatus(sb: SupabaseClient, caller: Caller, req: any, res: any) {
+  if (req.method !== "POST") throw new HttpError(405, "Method Not Allowed");
+  const body = parseBody(req);
+  const ctx = await projectContext(sb, caller, String(body.projectId ?? ""), "view", { installation: false, repo: body.repo });
+  const branch = String(body.branch ?? "").trim();
+  const id = String(body.id ?? "").trim();
+  if (!branch || !id) throw new HttpError(400, "環境と、作らせた画面の ID を指定してください。");
+  try {
+    const link = await requireLink(sb, ctx);
+    const deploy = await readDeploy(sb, link, id);
+    const url = deploy.state === "ready" ? (await vercelUrls(sb, link, [branch], { fresh: true }))[branch] ?? null : null;
+    if (url || deploy.state === "failed" || deploy.state === "canceled") {
+      await writeLog(sb, ctx, caller, "env_deploy", 0, url ? "ok" : "error", url ? `${branch} の画面ができた / ${url}` : `${branch} の画面ができなかった / ${deploy.message ?? ""}`);
+      if (url) await touchFlow(sb, ctx.id, ctx.repo);
+    }
+    return res.status(200).json({ deploy, url });
+  } catch (e) {
+    throw vercelHttpError(e);
+  }
 }
 
 // ── ブランチの名前を変える（KAIZEN202612-112） ─────────────────────────

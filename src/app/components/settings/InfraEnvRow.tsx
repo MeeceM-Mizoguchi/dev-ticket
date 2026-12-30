@@ -13,6 +13,7 @@ import { MEMO_MAX, PLACE_LABEL, PLACES, saveEnvPlace, type EnvPlaces, type Infra
 import { submitOnEnter } from "@/app/lib/submitKey";
 import { InfraDbSection } from "./InfraDb";
 import { useInfraBusy } from "./infraBusy";
+import type { EnvDeployView } from "./useEnvDeploys";
 import { ErrorNote } from "./parts";
 import { ServerDeploy } from "./ServerDeploy";
 import { message } from "./VercelConnectForm";
@@ -20,12 +21,14 @@ import { message } from "./VercelConnectForm";
 const UNSET = "unset";
 const fieldLabel = { display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 6 } as const;
 
-export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onEditEnv, onChangeProd, onPlaces, onReload, onUrls, onChooseDb, onManageDbs, onSqlProd, onRegisterDb, onConfirmDb, onDirtyChange }: {
+export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onEditEnv, onChangeProd, deploy, onMakeUrl, onPlaces, onReload, onUrls, onChooseDb, onManageDbs, onSqlProd, onRegisterDb, onConfirmDb, onDirtyChange }: {
   projectId: string; infra: InfraState; branch: string; canEdit: boolean; first: boolean;
   /** 環境（main・production 以外）の「編集」。渡したときだけ出す（オーナー・管理者。KAIZEN202612-118） */
   onEditEnv?: () => void;
   /** 本番のブランチの「変更する」。本番の行で、変えられるときだけ渡す（KAIZEN202612-118） */
   onChangeProd?: () => void;
+  /** Vercel にこの環境の画面を作らせている進み具合と、［URL を作る］（オーナー・管理者のときだけ渡す。KAIZEN202612-119） */
+  deploy?: EnvDeployView; onMakeUrl?: () => void;
   onPlaces: (p: EnvPlaces) => void; onReload: () => Promise<void>; onUrls: (n: FlowUrls) => void;
   onChooseDb: () => void; onManageDbs: () => void; onSqlProd: (targetId: string | null) => void;
   /** この環境のための DB を登録する／どの SQL まで実行済みかを確かめる（KAIZEN202612-060） */
@@ -116,6 +119,15 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onEditEn
   /** 登録していないときに、Vercel・デプロイの記録から読み取って使っている URL（KAIZEN202612-107） */
   const readUrl = !savedUrl ? shownUrl : "";
   const id = `infra-${repo}-${branch}`.replace(/[^\w-]/g, "_");
+  // ［URL を作る］を出すのは、動いている場所が Vercel・接続が使える・URL が無い・作っている最中ではない・本番のブランチではない、のすべてのとき（KAIZEN202612-119）
+  const building = deploy?.state === "building";
+  const canMakeUrl = !!onMakeUrl && place === "vercel" && infra.vercel?.state === "ok" && !savedUrl && !shownUrl && !building
+    && branch !== infra.prod.branch && branch !== infra.prod.live;
+  const deployNote = deploy && (deploy.state === "building"
+    ? <p data-infra-deploying={branch} style={{ fontSize: 11.5, color: "#1D4ED8", marginTop: 4, lineHeight: 1.6 }}>{branch} の URL を作っています（Vercel にこの環境の画面を作らせています。数分かかります）</p>
+    : <p data-infra-deploy-failed={branch} role="alert" style={{ fontSize: 11.5, color: "#B91C1C", marginTop: 4, lineHeight: 1.6, wordBreak: "break-word" }}>{branch} の URL を自動で作れませんでした。{deploy.message}</p>);
+  /** URL の欄が出ていないとき（動いている場所を選ぶ前など）にも、進み具合は出す */
+  const urlFieldShown = !!place && canEdit && !!infra.envUrls;
   const askText = asking !== undefined && place ? [
     `${branch} の動いている場所を、「${PLACE_LABEL[place]}」から「${asking ? PLACE_LABEL[asking] : "未設定"}」に変えます。`,
     place === "vercel"
@@ -154,6 +166,7 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onEditEn
         </p>
       )}
 
+      {!urlFieldShown && deployNote}
       {place && (
         <div data-infra-fields={branch} style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 10 }}>
           {!canEdit ? (
@@ -183,9 +196,13 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onEditEn
                     空にして保存すると、Vercel から読み取った URL（{auto}）に戻ります。
                   </p>
                 )}
-                {!savedUrl && !shownUrl && (
-                  <p style={{ fontSize: 11, color: "#92400E", marginTop: 4, lineHeight: 1.6 }}>URL がまだ分かりません。登録してください。</p>
+                {!savedUrl && !shownUrl && !building && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
+                    <p style={{ fontSize: 11, color: "#92400E", lineHeight: 1.6 }}>URL がまだ分かりません。登録してください。</p>
+                    {canMakeUrl && <SmallBtn onClick={onMakeUrl!} title="Vercel にこの環境の画面を作らせて、できた URL を自動でセットします">URL を作る</SmallBtn>}
+                  </div>
                 )}
+                {!shownUrl && deployNote}
               </div>
             )}
             {hasMemo && (
