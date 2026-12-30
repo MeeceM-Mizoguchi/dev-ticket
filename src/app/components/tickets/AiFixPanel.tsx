@@ -11,6 +11,8 @@
 // 入れ先は、そのブランチの前回のPRのマージ先（github_flow_merges）。PRの記録が無ければ、記録の入れ先（parent_branch・base_branch）。
 // main にマージ済み・マージ中か、GitHub にあるかは、fetchFlowState（baseMerge・live）で確かめる。
 // 手順書の中身は src/app/lib/apiImplementPrompt.ts の buildFixPrompt が持つ。
+// 「直してほしい内容」には画像も添付できる（KAIZEN202612-115）。画像は ticket-images の tickets/<チケットのID>/fix/ に置き、
+// 手順書に URL の一覧と「必ず開いて見てから直す」の決まりが入る。モーダルを閉じたら（この画面が消えたら）画像の選択も消える。
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, Terminal, KeyRound, AlertTriangle } from "lucide-react";
 import { isSupabaseEnabled, supabase } from "@/lib/supabase";
@@ -32,6 +34,8 @@ import { BtnSpinner } from "@/app/components/shared/PageLoader";
 import { CopyPromptButton } from "@/app/components/shared/CopyPromptButton";
 import { SplitColumns, PromptFill, PromptViewer } from "@/app/components/tickets/ApiDialogSplit";
 import { AiDialogFooter } from "@/app/components/shared/AiDialogFrame";
+import { ImageAttachments } from "@/app/components/shared/ImageAttachments";
+import { usePlan } from "@/app/contexts/PlanContext";
 
 const GREEN = "#059669";
 const PURPLE = "#7C3AED";
@@ -151,8 +155,13 @@ function branchBlock(b: FixBranch, flow: FlowState | null, target: string): stri
   return null;
 }
 
-export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevision = 0, onKeyIssued, onClose, zIndexBase = 310 }: {
-  ticket: { wbs: string; title: string; parentId?: string | null };
+export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevision = 0, onKeyIssued, onClose, zIndexBase = 310, active = true }: {
+  ticket: { id: string; wbs: string; title: string; parentId?: string | null };
+  /**
+   * このタブが今見えているか。ほかのタブを開いている間も画面に残すので、見えていないときは画像の貼り付け（Ctrl+V）を受けない
+   * （ほかのタブで貼った画像が、手直しの画像に入らないようにする。KAIZEN202612-115）
+   */
+  active?: boolean;
   /** フッターの「閉じる」 */
   onClose: () => void;
   /** 「大きく表示」の枠を重ねる高さ */
@@ -172,6 +181,10 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
   const [branchSel, setBranchSel] = useState(() => (branches[0] ? keyOf(branches[0]) : ""));
   const branch = branches.find(b => keyOf(b) === branchSel) ?? branches[0];
   const [request, setRequest] = useState("");
+  // 「直してほしい内容」に添付した画像（KAIZEN202612-115）。枚数の上限は、ほかの画像の添付と同じプランの上限
+  const { plan } = usePlan();
+  const [images, setImages] = useState<string[]>([]);
+  const [imagesUploading, setImagesUploading] = useState(0);
   const [merge, setMerge] = useState(branch?.lastMerged ?? false);
   // ブランチを選び直したら、マージの既定もそのブランチの前回に合わせる
   useEffect(() => { setMerge(branch?.lastMerged ?? false); }, [branch?.repo, branch?.name, branch?.lastMerged]);
@@ -285,15 +298,16 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
     baseUrl, projectName, wbs: ticket.wbs, title: ticket.title, isChild: !!ticket.parentId,
     repo: branch?.repo ?? "", branch: branch?.name ?? "", target,
     isProd: !!flow && !!target && reachesProd(flow, target), prodBranch: flow?.releaseBranch ?? target,
-    targetIsBase, merge, request, plainKey: revealedKey ?? undefined,
+    targetIsBase, merge, request, images, plainKey: revealedKey ?? undefined,
     // マージ先の環境のデプロイの仕方（KAIZEN202612-082）。ブランチの状態を読めなかったときは null
     deploy: merge ? deployOf(flow, target) : null,
-  }), [baseUrl, projectName, ticket.wbs, ticket.title, ticket.parentId, branch?.repo, branch?.name, target, flow, targetIsBase, merge, request, revealedKey]);
+  }), [baseUrl, projectName, ticket.wbs, ticket.title, ticket.parentId, branch?.repo, branch?.name, target, flow, targetIsBase, merge, request, images, revealedKey]);
   const keyEmbedded = !!revealedKey && !keyProblem;
 
   /** コピーできない理由。null ならコピーできる。キーを1本も見られない人は、キー欄を空にした手順書をコピーできる */
   const blockedReason: string | null =
     blocked ? "このブランチはもう main に入っています（または GitHub にありません）。「AIで実装」で新しいブランチを選んでください。"
+      : imagesUploading > 0 ? "画像をアップロードしています"
       : flowLoading ? "ブランチの状態を確かめています"
         : !target ? "前回のプルリクエストのマージ先が分かりません。「AIで実装」で入れ先とブランチを選んでください。"
           : keysLoading || revealing ? "キーを読み込んでいます"
@@ -301,7 +315,7 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
               : selectedKey && !revealedKey ? (revealError ?? "キーを読み込めませんでした")
                 : null;
   /** 押せない理由が読み込みの待ち（ブランチの状態・キー）か。ボタンにぐるぐるを出す（KAIZEN202612-080） */
-  const copyWaiting = !blocked && (flowLoading || (!!target && (keysLoading || revealing)));
+  const copyWaiting = !blocked && (imagesUploading > 0 || flowLoading || (!!target && (keysLoading || revealing)));
 
   const [promptOpen, setPromptOpen] = useState(false);
   const [manualCopyText, setManualCopyText] = useState<string | null>(null);
@@ -360,18 +374,10 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
 
   const promptText = revealedKey ? prompt.split(revealedKey).join(`${maskedKey(selectedKey?.keyPrefix ?? "")}（コピー時は実際のキーが入ります）`) : prompt;
 
-  // 左に説明・ブランチ・直してほしい内容、右にマージ・キー・貼り付け先・手順の中身、フッターに手順書をコピー（KAIZEN202612-079。枠は shared/AiDialogFrame）
+  // 左にブランチ・直してほしい内容、右にマージ・キー・貼り付け先・手順の中身、フッターに手順書をコピー（KAIZEN202612-079。枠は shared/AiDialogFrame）
+  // 左の列の上の説明文は、入力欄の高さを取るために外した（KAIZEN202612-115 の手直し）
   return (<>
-    <SplitColumns gap={16} left={<>
-      <p style={{ fontSize: 12.5, color: "#4B4640", lineHeight: 1.8 }}>
-        実装済みのチケットを、<strong>元のブランチのまま</strong>AIに直させる手順をコピーします。
-        直してほしい内容を書いてコピーし、AIに貼り付けてください。AIは新しいブランチを作らずに元のブランチへ直しを積み、
-        プルリクエストに入れます（開いているプルリクエストがあれば、そこに入ります）。ステータスは変えません。
-      </p>
-      <p style={{ fontSize: 11, color: "#9E9690", lineHeight: 1.7, marginTop: -10 }}>
-        チケットの項目（期限・本文など）を直すときは「AIで修正」を使ってください。こちらはコードを直します。
-      </p>
-
+    <SplitColumns gap={14} left={<>
       {/* 元のブランチと入れ先 */}
       <div style={{ padding: "12px 14px", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, display: "flex", flexDirection: "column", gap: 9 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -417,8 +423,8 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
         </p>
       )}
 
-      {/* 直してほしい内容 */}
-      <div>
+      {/* 直してほしい内容。左の列にスクロールを出さないよう、入力欄は列の残りの高さに合わせて伸び縮みする（画像を足しても、4行分より小さくしない。KAIZEN202612-115） */}
+      <div style={{ display: "flex", flexDirection: "column", flex: "1 1 auto", minHeight: 0 }}>
         <p style={sectionTitle}>直してほしい内容（手順書にそのまま入ります。⌘/Ctrl+Enter でコピー）</p>
         <textarea
           value={request}
@@ -429,8 +435,15 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
           style={{
             width: "100%", padding: "10px 12px", fontSize: 12.5, lineHeight: 1.7, color: "#1A1714",
             background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.14)", borderRadius: 9, resize: "vertical", fontFamily: "inherit",
+            flex: "1 1 auto", minHeight: 108,
           }}
         />
+        {/* KAIZEN202612-115 画像の添付（ほかの画面と同じ共通の部品） */}
+        <div data-fix-images="" style={{ marginTop: 8, flexShrink: 0 }}>
+          <ImageAttachments images={images} onImagesChange={setImages}
+            uploadPathPrefix={`tickets/${ticket.id}/fix`} maxImages={plan.maxImagesPerItem}
+            readOnly={!active || !ticket.id} onUploadingChange={setImagesUploading} />
+        </div>
       </div>
     </>} right={<>
       {/* マージ */}
@@ -530,7 +543,7 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
     <AiDialogFooter onClose={onClose}
       note={blockedReason && !blocked && !revealError && !keyProblem
         ? <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            {(flowLoading || keysLoading || revealing) && <Loader2 className="animate-spin" style={{ width: 12, height: 12, color: PURPLE }} />}
+            {(imagesUploading > 0 || flowLoading || keysLoading || revealing) && <Loader2 className="animate-spin" style={{ width: 12, height: 12, color: PURPLE }} />}
             {blockedReason}
           </span>
         : null}>

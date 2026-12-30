@@ -1,7 +1,7 @@
 // BRU6-002 一括操作の共通ロジック
 //
 // チケットの複数選択と、それに対する一括アクション（自動アサイン / スプリント移動 /
-// リンクコピー / PRのリンクコピー / PR不要 / AIで実装 / エクスポート / 削除）をまとめたフック。もともと SprintListView にだけ実装されていたが、
+// リンクコピー / PRのリンクコピー / PR不要 / 受入OK / AIで実装 / エクスポート / 削除）をまとめたフック。もともと SprintListView にだけ実装されていたが、
 // スプリント詳細のチケット一覧でも同じ機能を使うため共通化した。
 // 選択状態・確認ダイアログ・進捗モーダルはすべてこのフックが持ち、呼び出し側は
 // 返り値の ui を描画してチェックボックスを置くだけでよい。
@@ -27,6 +27,7 @@ import { AiImplementDialog } from "@/app/components/tickets/AiImplementDialog";
 import { MoveToBacklogDialog } from "@/app/components/tickets/MoveToBacklogDialog";
 import type { BulkImplementTicket } from "@/app/lib/apiImplementPrompt";
 import { useGithubAccess } from "@/app/hooks/useGithubAccess";
+import { acceptOkTicket, insertStatusHistory } from "@/app/lib/releaseAutoClose";
 
 function estimateScale(hours: number): DevScale | null {
   if (!hours || hours <= 0) return null;
@@ -97,6 +98,10 @@ export function useBulkTicketActions({
   // PRのリンクの取得中もバーを押せなくする。二重実行は ref で止める（BUG-05）
   const [copyingPrs, setCopyingPrs] = useState(false);
   const copyingPrsRef = useRef(false);
+  // 受入OK（KAIZEN202612-113）。確認のダイアログで見せる件数は、開いた時点の選択で固定する。二重実行は ref で止める（BUG-05）
+  const [acceptConfirm, setAcceptConfirm] = useState<{ ids: string[]; others: number } | null>(null);
+  const [accepting, setAccepting] = useState(false);
+  const acceptingRef = useRef(false);
 
   // 「PR不要」はチケット詳細のチェックボックスと同じ人だけに出す
   //（リポジトリが紐づいていて、GitHub 権限のマージが「書き込み」）
@@ -206,6 +211,46 @@ export function useBulkTicketActions({
     } finally {
       waivingRef.current = false;
       setWaiving(false);
+    }
+  };
+
+  // KAIZEN202612-113 受入OK。選んだうち受入待ちの親チケットだけを対象にし、受入待ちでないもの・子チケットは変えない
+  const openBulkAcceptOk = () => {
+    const ids = selectedTickets.filter(t => !t.parentId && t.status === "verifying").map(t => t.id);
+    const others = selectedTickets.length - ids.length;
+    if (ids.length === 0) {
+      showAlert("選んだチケットに、受入待ちのチケットがありません。", "お知らせ");
+      return;
+    }
+    setAcceptConfirm({ ids, others });
+  };
+
+  // 1件ずつ、チケット詳細の受入OKと同じ処理（acceptOkTicket）をする。本番に入っていればクローズ、まだならリリース待ち
+  const runBulkAcceptOk = async (ids: string[]) => {
+    if (acceptingRef.current || ids.length === 0 || !isSupabaseEnabled) return;
+    acceptingRef.current = true;
+    setAccepting(true);
+    try {
+      const wbsOf = new Map(tickets.map(t => [t.id, t.wbs]));
+      let released = 0;
+      let waiting = 0;
+      const failed: string[] = [];
+      for (const id of ids) {
+        const r = await acceptOkTicket(id);
+        if (!r.ok) { failed.push(`${wbsOf.get(id) ?? id}：${r.reason}`); continue; }
+        await insertStatusHistory(id, userName, r.html, r.status);
+        if (r.status === "released") released++; else waiting++;
+      }
+      await onUpdated?.();
+      clearSelection();
+      const done = released + waiting;
+      setSuccessMessage(`${done}件を受入OKにしました（クローズ ${released}件・リリース待ち ${waiting}件）。`
+        + (failed.length > 0 ? `\n\n進めなかったチケット（${failed.length}件）：\n${failed.join("\n")}` : ""));
+    } catch (e) {
+      showAlert("受入OKにできませんでした。\n\n" + String(e), "エラー");
+    } finally {
+      acceptingRef.current = false;
+      setAccepting(false);
     }
   };
 
@@ -422,8 +467,8 @@ export function useBulkTicketActions({
 
       <BulkActionBar
         count={selectedIds.size}
-        disabled={!!assignState || exporting || waiving || copyingPrs}
-        working={copyingPrs ? "copyPrs" : waiving ? "waive" : exporting ? "export" : null}
+        disabled={!!assignState || exporting || waiving || copyingPrs || accepting}
+        working={copyingPrs ? "copyPrs" : waiving ? "waive" : accepting ? "accept" : exporting ? "export" : null}
         onAssign={runBulkAssign}
         onMove={async () => { await onBeforeMove?.(); setBulkAction("move"); }}
         onMoveToBacklog={projectId && isSupabaseEnabled
@@ -432,6 +477,8 @@ export function useBulkTicketActions({
         onCopyLinks={runBulkCopyLinks}
         onCopyPrLinks={projectId && isSupabaseEnabled ? (() => void runBulkCopyPrLinks()) : undefined}
         onPrWaive={canWaivePrLink && isSupabaseEnabled ? (waived => void runBulkPrWaive(waived)) : undefined}
+        // 受入OKは「AIで実装」と同じ人（チケットを編集できる人）にだけ出す
+        onAcceptOk={aiImplement && projectId && isSupabaseEnabled ? openBulkAcceptOk : undefined}
         onAiImplement={aiImplement && projectId && isSupabaseEnabled ? openBulkAiImplement : undefined}
         onExport={exportOptions ? runBulkExport : undefined}
         exportEnabled={exportOptions?.enabled ?? true}
@@ -447,6 +494,20 @@ export function useBulkTicketActions({
           confirmLabel="削除する"
           onConfirm={runBulkDelete}
           onClose={() => setBulkAction(null)}
+        />
+      )}
+
+      {acceptConfirm && (
+        <ConfirmDialog
+          title="受入OKの確認"
+          message={`受入待ちの ${acceptConfirm.ids.length}件を受入OKにします。`
+            + (acceptConfirm.others > 0 ? `（受入待ちでない ${acceptConfirm.others}件はそのままにします）` : "")
+            + "\n本番に入っているチケットはクローズ、まだ入っていないチケットはリリース待ちにします。"}
+          confirmLabel="受入OKにする"
+          confirmColor="#059669"
+          hasWarningText={false}
+          onConfirm={() => runBulkAcceptOk(acceptConfirm.ids)}
+          onClose={() => setAcceptConfirm(null)}
         />
       )}
 
@@ -495,7 +556,7 @@ export function useBulkTicketActions({
           size="sm"
           footer={<BtnPrimary onClick={closeSuccess}>OK</BtnPrimary>}
         >
-          <p style={{ fontSize: 13, color: "#1A1714", margin: 0, lineHeight: 1.5 }}>{successMessage}</p>
+          <p style={{ fontSize: 13, color: "#1A1714", margin: 0, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>{successMessage}</p>
         </DialogShell>
       )}
     </>
