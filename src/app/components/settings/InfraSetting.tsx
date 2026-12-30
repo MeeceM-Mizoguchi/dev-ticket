@@ -3,6 +3,7 @@
 // GitHub から読み取った候補が1つに決まる環境は、開いたときにサーバーが自動でセットして保存する（KAIZEN202612-059）。
 // 人が選んだ環境（未設定に戻した場合も含む）は、自動では上書きしない。
 // 環境ごとの「データベース」と、リポジトリごとの SQL のフォルダは、Vercel に接続していなくても出す（KAIZEN202612-060）。
+// 開いたとき・操作したときは、保存と読み直しがすべて終わるまでローディングを出す（KAIZEN202612-109。infraBusy.tsx）。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
@@ -15,6 +16,7 @@ import { saveSqlEnv, type FlowEnvDb } from "@/app/lib/githubFlow";
 import { fetchProjectRepos } from "@/app/lib/githubRepos";
 import { fetchInfra, saveEnvPlace, type InfraDbTarget, type InfraState } from "@/app/lib/infra";
 import { fetchVercelStatus, type VercelConnection } from "@/app/lib/vercel";
+import { InfraBusyScope, useInfraBusy } from "./infraBusy";
 import { InfraEnvRow } from "./InfraEnvRow";
 import { ErrorNote, OrgWideNote, PanelHead, ReadOnlyNote } from "./parts";
 import { Box, message } from "./VercelConnectForm";
@@ -37,8 +39,15 @@ export function InfraSetting({ projectId, orgId, reposVersion, onDirtyChange, on
   const [connections, setConnections] = useState<VercelConnection[] | null>(null);
   const [connectionsError, setConnectionsError] = useState("");
   const [dirtyRepos, setDirtyRepos] = useState<Record<string, boolean>>({});
-  /** 結びつけ・接続が変わるたびに進める（同じ接続を使うほかのリポジトリも読み直す） */
-  const [version, setVersion] = useState(0);
+  /**
+   * リポジトリごとの読み直し。結びつけ・接続が変わったら、同じ接続を使うほかのリポジトリも読み直し、終わるまで待つ（KAIZEN202612-109）。
+   * 前は version を進めるだけで終わり、結びつけの「保存しています」が先に消えてから、読み直しの結果で画面が変わっていた
+   */
+  const reloaders = useRef(new Map<string, () => Promise<void>>());
+  const registerReload = useCallback((repo: string, fn: () => Promise<void>) => {
+    reloaders.current.set(repo, fn);
+    return () => { if (reloaders.current.get(repo) === fn) reloaders.current.delete(repo); };
+  }, []);
 
   const loadRepos = useCallback(async () => {
     try {
@@ -66,7 +75,10 @@ export function InfraSetting({ projectId, orgId, reposVersion, onDirtyChange, on
   useEffect(() => { if (!notReady) onDirtyChange?.(dirty); }, [dirty, notReady]); // eslint-disable-line react-hooks/exhaustive-deps
   const markDirty = useCallback((repo: string, v: boolean) => setDirtyRepos(m => (!!m[repo] === v ? m : { ...m, [repo]: v })), []);
   const onNotReady = useCallback(() => setNotReady(true), []);
-  const onVercelChanged = useCallback(async () => { await loadConnections(); setVersion(v => v + 1); }, [loadConnections]);
+  const onVercelChanged = useCallback(async () => {
+    await loadConnections();
+    await Promise.all([...reloaders.current.values()].map(fn => fn()));
+  }, [loadConnections]);
 
   if (notReady) return <>
     <PanelHead title="インフラ" desc="Vercel で公開しているプロジェクトを、ブランチ管理とつなぎます"
@@ -76,6 +88,8 @@ export function InfraSetting({ projectId, orgId, reposVersion, onDirtyChange, on
   </>;
 
   return <>
+    <InfraBusyScope>
+    <InfraLoads loading={!repos && !reposError} connecting={canEdit && !connections && !connectionsError} />
     <PanelHead title="インフラ" desc="環境（ブランチ）ごとに、動いている場所を GitHub から読み取ってセットします。場所に合う設定が出ます"
       save={canEdit ? "動いている場所は、選び直すとその場で保存します。URL とメモは、［保存する］を押すと保存します" : undefined} />
     <p data-infra-about="" style={{ fontSize: 12.5, color: "#374151", lineHeight: 1.8, background: "#F9F8F6", border: "1px solid rgba(26,23,20,0.08)", borderRadius: 10, padding: "10px 14px", marginBottom: 14 }}>
@@ -93,17 +107,27 @@ export function InfraSetting({ projectId, orgId, reposVersion, onDirtyChange, on
     ) : (
       <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
         {repos.map(repo => (
-          <RepoInfra key={repo} projectId={projectId} orgId={orgId} repo={repo} canEdit={canEdit} version={version}
+          <RepoInfra key={repo} projectId={projectId} orgId={orgId} repo={repo} canEdit={canEdit} registerReload={registerReload}
             connections={canEdit ? connections : undefined} connectionsError={connectionsError}
             onNotReady={onNotReady} onDirtyChange={markDirty} onVercelChanged={onVercelChanged} onOpenGithub={onOpenGithub} />
         ))}
       </div>
     )}
+    </InfraBusyScope>
   </>;
 }
 
-function RepoInfra({ projectId, orgId, repo, canEdit, version, connections, connectionsError, onNotReady, onDirtyChange, onVercelChanged, onOpenGithub }: {
-  projectId: string; orgId?: string | null; repo: string; canEdit: boolean; version: number;
+/** リポジトリの一覧・Vercel の接続を読んでいる間、ローディングを出す（KAIZEN202612-109） */
+function InfraLoads({ loading, connecting }: { loading: boolean; connecting: boolean }) {
+  useInfraBusy(loading, "リポジトリを読み込んでいます");
+  useInfraBusy(connecting, "Vercel の接続を読み込んでいます");
+  return null;
+}
+
+function RepoInfra({ projectId, orgId, repo, canEdit, registerReload, connections, connectionsError, onNotReady, onDirtyChange, onVercelChanged, onOpenGithub }: {
+  projectId: string; orgId?: string | null; repo: string; canEdit: boolean;
+  /** このリポジトリの読み直しを、ほかの操作から呼べるようにする（終わるまで待てるように） */
+  registerReload: (repo: string, fn: () => Promise<void>) => () => void;
   connections: VercelConnection[] | null | undefined; connectionsError: string;
   onNotReady: () => void; onDirtyChange: (repo: string, dirty: boolean) => void; onVercelChanged: () => Promise<void>; onOpenGithub: () => void;
 }) {
@@ -132,7 +156,10 @@ function RepoInfra({ projectId, orgId, repo, canEdit, version, connections, conn
       if (mine === turn.current) setLoading(false);
     }
   }, [projectId, repo, onNotReady]);
-  useEffect(() => { void load(); return () => { turn.current++; }; }, [load, version]);
+  useEffect(() => { void load(); return () => { turn.current++; }; }, [load]);
+  useEffect(() => registerReload(repo, load), [registerReload, repo, load]);
+  // 初めて読むまでと、読み直している間（KAIZEN202612-109）
+  useInfraBusy(loading || (!infra && !error), "GitHub と Vercel から読み直しています");
 
   const applyDb = useCallback((branch: string, db: FlowEnvDb | null) => {
     setInfra(prev => {

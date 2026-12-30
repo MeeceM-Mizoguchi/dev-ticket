@@ -93,6 +93,11 @@ export interface FlowState {
    */
   deploys?: Record<string, { memo: string; workflow: string | null }> | null;
   layerB: boolean;
+  /**
+   * ブランチの名前を変えるボタンを出すか（KAIZEN202612-112）。branches … 開発ブランチ・まとめのブランチ／envs … 環境のブランチ。
+   * 古いサーバーの応答には無い（ボタンを出さない）
+   */
+  rename?: { branches: boolean; envs: boolean };
   /** キーはチケットの id */
   tickets: Record<string, FlowTicketState>;
   trees: Record<string, FlowNode[]>;
@@ -488,4 +493,40 @@ export async function fetchFlowState(
     query: { projectId, repo: repo ?? undefined, light: opts?.light ? "1" : undefined, reload: opts?.reload ? "1" : undefined },
   });
   return r.ready ? r : null;
+}
+
+// ── ブランチの名前を変える（KAIZEN202612-112） ─────────────────────────
+
+/** 名前を変えられない理由。ボタンを押したときに、ダイアログを開かずにポップアップで出す */
+export type FlowRenameBlock =
+  | { kind: "kind" | "prod" | "permission"; message: string }
+  | { kind: "pulls"; message: string; pulls: { number: number; url: string; title: string }[] }
+  | { kind: "tickets"; message: string; tickets: string[] };
+
+/** 名前を変えられるかを確かめる（何も変えない） */
+export function checkFlowRename(p: FlowAt & { branch: string }) {
+  return callGithub<{ ok: true; kind: "dev" | "bundle" | "env" } | { ok: false; blocked: FlowRenameBlock }>("flow-rename", { body: { ...p, check: true } });
+}
+
+/** GitHub のブランチの名前を変え、Dev Ticket の記録の古い名前も書き換える。warnings … 変えたあとに人がすること */
+export function renameFlowBranch(p: FlowAt & { branch: string; name: string }) {
+  return callGithub<{ ok: true; from: string; name: string; kind: "dev" | "bundle" | "env"; warnings: string[] }>("flow-rename", { body: p });
+}
+
+/**
+ * 名前を変えたあと、読み直さずに出せるよう、flow の中の古い名前を新しい名前に置き換える。
+ * 値がちょうど古い名前の文字と、キーがちょうど古い名前のものだけを置き換える（URL などの一部に含まれるものは変えない）。
+ * 種類・状態を表す項目（kind: "dev" など）は、ブランチ名と同じ文字でも置き換えない（環境「dev」の名前を変えたとき）
+ */
+const NOT_BRANCH_KEYS = new Set(["kind", "type", "state", "message", "help", "title", "url"]);
+export function renameInFlow(flow: FlowState, from: string, to: string): FlowState {
+  const walk = (v: unknown): unknown => {
+    if (v === from) return to;
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === "object") {
+      return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k === from ? to : k, NOT_BRANCH_KEYS.has(k) ? x : walk(x)]));
+    }
+    return v;
+  };
+  return walk(flow) as FlowState;
 }
