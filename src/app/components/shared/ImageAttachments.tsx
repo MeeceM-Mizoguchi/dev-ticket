@@ -11,9 +11,11 @@ interface Props {
   uploadPathPrefix: string;
   readOnly?: boolean;
   maxImages?: number | null;
+  /** アップロードしている数が変わったら呼ぶ（KAIZEN202612-115。終わるまで手順書のコピーを押せなくするため）。渡さなければ今までどおり */
+  onUploadingChange?: (count: number) => void;
 }
 
-export function ImageAttachments({ images, onImagesChange, uploadPathPrefix, readOnly, maxImages }: Props) {
+export function ImageAttachments({ images, onImagesChange, uploadPathPrefix, readOnly, maxImages, onUploadingChange }: Props) {
   const [dragOver, setDragOver] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const { lightbox, openLightbox, closeLightbox, setLightboxIndex } = useImageLightbox();
@@ -21,6 +23,9 @@ export function ImageAttachments({ images, onImagesChange, uploadPathPrefix, rea
   /** アップロードしている数。置く場所に「アップロードしています」を出す（KAIZEN202612-069） */
   const [uploading, setUploading] = useState(0);
   imagesRef.current = images;
+  const onUploadingChangeRef = useRef(onUploadingChange);
+  onUploadingChangeRef.current = onUploadingChange;
+  useEffect(() => { onUploadingChangeRef.current?.(uploading); }, [uploading]);
 
   const uploadImage = useCallback(async (file: Blob): Promise<string> => {
     if (!isSupabaseEnabled) return URL.createObjectURL(file);

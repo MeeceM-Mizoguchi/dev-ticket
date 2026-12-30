@@ -320,10 +320,18 @@ function FullFlowTargetField({ s }: { s: FlowTargetState }) {
   );
 }
 
-/** 「既にあるブランチに入れる」のプルダウンの右の「名前を変える」。ブランチを作れる人にだけ出す（KAIZEN202612-112） */
+/**
+ * 「既にあるブランチに入れる」のプルダウンの右の「名前を変える」。ブランチを作れる人にだけ出す（KAIZEN202612-112）。
+ * 次の環境にマージしたあとのブランチは、押せない形で出す（KAIZEN202612-116）
+ */
 function RenameExisting({ s }: { s: FlowTargetState }) {
   if (!s.flow?.rename?.branches || !s.existing || !s.repo) return null;
-  return <span style={{ flexShrink: 0, display: "inline-flex" }}><BranchRenameButton projectId={s.projectId} repo={s.repo} branch={s.existing} onRenamed={s.renamed} /></span>;
+  return (
+    <span style={{ flexShrink: 0, display: "inline-flex" }}>
+      <BranchRenameButton key={s.existing} projectId={s.projectId} repo={s.repo} branch={s.existing}
+        locked={!!s.flow.rename.locked?.includes(s.existing)} onRenamed={s.renamed} />
+    </span>
+  );
 }
 
 /** 「マージ」の段に出す、どこへ入るかの説明 */

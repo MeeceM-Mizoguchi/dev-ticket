@@ -1479,7 +1479,8 @@ export function ApiIntegrationDialog({
         {implementTicket && projectId && fixBranches && fixBranches.length > 0 && (
           <div data-api-fix="" style={{ display: showFix ? "flex" : "none", flexDirection: "column", flex: "1 1 auto", minHeight: 0 }}>
             <AiFixPanel
-              ticket={{ wbs: implementTicket.wbs, title: implementTicket.title, parentId: implementTicket.parentId }}
+              ticket={{ id: implementTicket.id ?? "", wbs: implementTicket.wbs, title: implementTicket.title, parentId: implementTicket.parentId }}
+              active={showFix}
               projectId={projectId}
               projectName={projectName}
               branches={fixBranches}

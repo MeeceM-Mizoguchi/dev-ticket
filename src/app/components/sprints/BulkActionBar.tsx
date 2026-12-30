@@ -5,9 +5,10 @@
 // いるので、メニューは上向きに開く。
 // 「AIで実装」は、選んだチケットをAIに1件ずつ読み取らせて実装させる手順書をコピーする（BRU20-022）。
 // 「PR不要」は、選んだチケットの pr_link_waived をまとめて付け外しする。メニューはエクスポートと同じく上向き（BRU21-003）。
+// 「受入OK」は、選んだうち受入待ちの親チケットを、チケット詳細の受入OKと同じ処理でまとめて進める（KAIZEN202612-113）。
 
 import { useEffect, useRef, useState } from "react";
-import { Trash2, ArrowRightLeft, Sparkles, Link2, Download, X, Bot, GitPullRequest, Check, ClipboardList } from "lucide-react";
+import { Trash2, ArrowRightLeft, Sparkles, Link2, Download, X, Bot, GitPullRequest, Check, ClipboardList, CheckCircle2 } from "lucide-react";
 import { TICKET_EXPORT_LABEL, type TicketExportFormat } from "@/app/lib/ticketExport";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
@@ -21,7 +22,7 @@ const EXPORT_FORMATS: TicketExportFormat[] = ["csv", "docx", "md"];
 export const BULK_ACTION_BAR_CLEARANCE = 96;
 
 export function BulkActionBar({
-  count, onDelete, onMove, onMoveToBacklog, onAssign, onCopyLinks, onCopyPrLinks, onPrWaive, onAiImplement, onExport, exportEnabled = true, onClear, disabled, working = null,
+  count, onDelete, onMove, onMoveToBacklog, onAssign, onCopyLinks, onCopyPrLinks, onPrWaive, onAcceptOk, onAiImplement, onExport, exportEnabled = true, onClear, disabled, working = null,
 }: {
   count: number;
   onDelete: () => void;
@@ -34,6 +35,8 @@ export function BulkActionBar({
   onCopyPrLinks?: () => void;
   /** 選んだチケットを「PR不要」にする（true）／外す（false）。未指定ならボタンを出さない */
   onPrWaive?: (waived: boolean) => void;
+  /** 選んだうち受入待ちの親チケットを受入OKにする（KAIZEN202612-113）。未指定ならボタンを出さない */
+  onAcceptOk?: () => void;
   /** 選んだチケットを「AIで実装」する手順書の画面を開く。未指定ならボタンを出さない */
   onAiImplement?: () => void;
   /** 選択したチケットを書き出す。未指定ならエクスポートボタンを出さない */
@@ -43,7 +46,7 @@ export function BulkActionBar({
   onClear: () => void;
   disabled?: boolean;
   /** 押して待っている操作。そのボタンにぐるぐるを出し、そのボタンだけは薄くしない（KAIZEN202612-069） */
-  working?: "copyPrs" | "waive" | "export" | null;
+  working?: "copyPrs" | "waive" | "accept" | "export" | null;
 }) {
   const [exportOpen, setExportOpen] = useState(false);
   const exportRef = useRef<HTMLDivElement>(null);
@@ -164,6 +167,17 @@ export function BulkActionBar({
             </div>
           )}
         </div>
+      )}
+
+      {onAcceptOk && (
+        <button type="button" disabled={disabled} onClick={onAcceptOk}
+          title="選んだうち受入待ちのチケットを受入OKにする"
+          aria-busy={working === "accept" || undefined}
+          style={{ ...btnBase, background: "rgba(5,150,105,0.20)", color: "#D1FAE5", border: "1px solid rgba(52,211,153,0.40)", ...(working === "accept" ? busyStyle : {}) }}
+          onMouseEnter={e => { if (!disabled) (e.currentTarget as HTMLElement).style.background = "rgba(5,150,105,0.36)"; }}
+          onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "rgba(5,150,105,0.20)"; }}>
+          <CheckCircle2 style={{ width: 14, height: 14 }} />受入OK{working === "accept" && <BtnSpinner size={13} inFlex />}
+        </button>
       )}
 
       {onAiImplement && (

@@ -152,7 +152,8 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
     // チケットの「実装完了 (dev)」「受入待ち(dev)」も書き換わっている
     onUpdated();
   };
-  const renameBtn = (name: string) => <BranchRenameButton projectId={projectId} repo={repo} branch={name} onRenamed={renamed} />;
+  // 次の環境にマージしたあとの開発ブランチ・まとめのブランチは、押せない形で出す（KAIZEN202612-116）
+  const renameBtn = (name: string) => <BranchRenameButton projectId={projectId} repo={repo} branch={name} locked={!!flow?.rename?.locked?.includes(name)} onRenamed={renamed} />;
 
   const header = (
     <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
