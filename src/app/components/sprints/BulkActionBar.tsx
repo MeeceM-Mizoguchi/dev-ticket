@@ -11,10 +11,14 @@
 //   移動 … スプリント移動・バックログへ戻す／コピー … チケットのリンク・PRのリンク／その他 … PR不要・エクスポート
 //   メニューの中身は、今までボタンを出していた条件のまま。中身が1つだけなら、メニューにせずにその操作のボタンを出す。0なら出さない。
 //   メニューは body の直下に出し、ボタンの上に position: fixed で置く（バーの外で切られないように。画面の左右の端にも収める）。
+//
+// 見た目（KAIZEN202612-120 の手直し）：暗い帯の上にボタンごとに色の違う枠を並べていたのをやめ、
+//   画面と同じ白い帯に、枠の無いボタン（アイコン＋文字）を並べる。色で塗るのは主な操作の「一括アサイン」だけ。
+//   受入OK・AIで実装はアイコンだけに色を付け、ゴミ箱は赤いアイコン。メニューも同じ白い見た目にそろえる。
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Trash2, ArrowRightLeft, Sparkles, Link2, Download, X, Bot, GitPullRequest, Check, ClipboardList, CheckCircle2, ChevronDown } from "lucide-react";
+import { Trash2, ArrowRightLeft, Sparkles, Link2, Download, X, Bot, GitPullRequest, Check, ClipboardList, CheckCircle2, ChevronDown, MoreHorizontal } from "lucide-react";
 import { TICKET_EXPORT_LABEL, type TicketExportFormat } from "@/app/lib/ticketExport";
 import { BtnSpinner } from "@/app/components/shared/PageLoader";
 
@@ -33,14 +37,27 @@ const MENU_Z = 260;
 /** 画面の端から空ける幅 */
 const EDGE = 8;
 
+/** バーとメニューの色 */
+const C = {
+  text: "#292524",
+  icon: "#57534E",
+  muted: "#A8A29E",
+  line: "#E7E5E4",
+  hover: "#F5F5F4",
+  active: "#EEECEA",
+  green: "#059669",
+  greenDark: "#047857",
+  purple: "#7C3AED",
+  red: "#DC2626",
+  redBg: "#FEF2F2",
+} as const;
+const SHADOW = "0 16px 40px rgba(28,25,23,0.16), 0 3px 10px rgba(28,25,23,0.08)";
+
 type Icon = ComponentType<{ style?: CSSProperties }>;
 /** メニューの1項目。denied … 押せない理由（マウスを乗せると出す） */
 interface MenuItem { key: string; label: string; Icon: Icon; onSelect: () => void; denied?: string }
 interface MenuGroup { heading?: string; items: MenuItem[] }
 type MenuId = "move" | "copy" | "other";
-
-const DARK = { background: "rgba(255,255,255,0.10)", color: "#F3F4F6", border: "1px solid rgba(255,255,255,0.16)" } as const;
-const DARK_HOVER = "rgba(255,255,255,0.18)";
 
 export function BulkActionBar({
   count, onDelete, onMove, onMoveToBacklog, onAssign, onCopyLinks, onCopyPrLinks, onPrWaive, onAcceptOk, onAiImplement, onExport, exportEnabled = true, onClear, disabled, working = null,
@@ -79,17 +96,8 @@ export function BulkActionBar({
 
   if (count === 0) return null;
 
-  // whiteSpace/flexShrink はラベルの折り返し（BRU14-002）対策。
-  // 幅が足りないときに文字を折り返すのではなく、バー全体を横に伸ばして1行に保つ。
-  const btnBase = {
-    display: "flex", alignItems: "center", gap: 5, padding: "8px 12px",
-    fontSize: 12.5, fontWeight: 700, borderRadius: 10, border: "none",
-    whiteSpace: "nowrap", flexShrink: 0,
-    cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.6 : 1,
-    transition: "all 0.15s",
-  } as const;
-  const busyStyle = { opacity: 1, cursor: "progress" } as const;
-  const divider = <div style={{ width: 1, height: 22, flexShrink: 0, background: "rgba(255,255,255,0.14)" }} />;
+  const divider = <div style={{ width: 1, height: 20, flexShrink: 0, margin: "0 6px", background: C.line }} />;
+  const iconStyle = (color: string): CSSProperties => ({ width: 15, height: 15, flexShrink: 0, color });
 
   const moveGroups: MenuGroup[] = [{ items: [
     { key: "move", label: "スプリント移動", Icon: ArrowRightLeft, onSelect: onMove },
@@ -110,25 +118,24 @@ export function BulkActionBar({
   ];
 
   /** メニュー（中身が1つならその操作のボタン、0なら出さない） */
-  const menu = (id: MenuId, label: string, icon: Icon | null, groups: MenuGroup[], busy: boolean) => {
+  const menu = (id: MenuId, label: string, Lead: Icon, groups: MenuGroup[], busy: boolean) => {
     const items = groups.flatMap(g => g.items);
     if (!items.length) return null;
     if (items.length === 1) {
       const it = items[0];
       return (
-        <DarkButton key={id} base={btnBase} disabled={disabled || !!it.denied} title={it.denied} busy={busy} busyStyle={busyStyle} onClick={it.onSelect}>
-          <it.Icon style={{ width: 14, height: 14 }} />{it.label}{busy && <BtnSpinner size={13} inFlex />}
-        </DarkButton>
+        <ToolButton key={id} disabled={disabled || !!it.denied} title={it.denied} busy={busy} onClick={it.onSelect}>
+          <it.Icon style={iconStyle(C.icon)} />{it.label}{busy && <BtnSpinner size={13} inFlex />}
+        </ToolButton>
       );
     }
-    const Lead = icon;
     return (
       <BarMenu key={id} open={open === id && !disabled} onToggle={() => setOpen(o => (o === id ? null : id))} onClose={close} groups={groups}>
         {(ref, toggle, isOpen) => (
-          <DarkButton refEl={ref} base={btnBase} disabled={disabled} busy={busy} busyStyle={busyStyle} onClick={toggle} expanded={isOpen}>
-            {Lead && <Lead style={{ width: 14, height: 14 }} />}{label}
-            {busy ? <BtnSpinner size={13} inFlex /> : <ChevronDown style={{ width: 13, height: 13, opacity: 0.8 }} />}
-          </DarkButton>
+          <ToolButton refEl={ref} disabled={disabled} busy={busy} onClick={toggle} expanded={isOpen}>
+            <Lead style={iconStyle(C.icon)} />{label}
+            {busy ? <BtnSpinner size={13} inFlex /> : <ChevronDown style={{ width: 13, height: 13, color: C.muted, transition: "transform 0.15s", transform: isOpen ? "rotate(180deg)" : "none" }} />}
+          </ToolButton>
         )}
       </BarMenu>
     );
@@ -138,79 +145,91 @@ export function BulkActionBar({
   // 「画面右半分」しか取れず、収まらないと min-content（＝各ボタンが折り返した幅）まで
   // 縮んでしまう。max-content を明示して、中身がそのまま1行で並ぶ幅にする。
   return (
-    <div style={{ position: "fixed", left: "50%", bottom: 24, transform: "translateX(-50%)", zIndex: 250, display: "flex", alignItems: "center", gap: 8, padding: "10px 12px", width: "max-content", background: "#1A1714", borderRadius: 14, boxShadow: "0 12px 40px rgba(0,0,0,0.28), 0 2px 8px rgba(0,0,0,0.16)" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0, paddingLeft: 4, paddingRight: 2 }}>
-        <span style={{ display: "flex", alignItems: "center", justifyContent: "center", minWidth: 22, height: 22, padding: "0 6px", borderRadius: 999, background: "#059669", color: "#fff", fontSize: 12, fontWeight: 800 }}>{count}</span>
-        <span style={{ fontSize: 12.5, fontWeight: 600, color: "#F3F4F6", whiteSpace: "nowrap" }}>件選択中</span>
+    <div role="toolbar" aria-label="選んだチケットの一括操作"
+      style={{ position: "fixed", left: "50%", bottom: 24, transform: "translateX(-50%)", zIndex: 250, display: "flex", alignItems: "center", gap: 2, padding: 6, width: "max-content", background: "#FFFFFF", border: `1px solid ${C.line}`, borderRadius: 16, boxShadow: SHADOW }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0, padding: "0 6px 0 4px" }}>
+        <span style={{ display: "flex", alignItems: "center", justifyContent: "center", minWidth: 22, height: 22, padding: "0 6px", borderRadius: 999, background: C.green, color: "#fff", fontSize: 12, fontWeight: 800 }}>{count}</span>
+        <span style={{ fontSize: 12.5, fontWeight: 600, color: C.text, whiteSpace: "nowrap" }}>件選択中</span>
       </div>
 
       {divider}
 
-      <button type="button" disabled={disabled} onClick={onAssign}
-        style={{ ...btnBase, background: "#059669", color: "#fff" }}
-        onMouseEnter={e => { if (!disabled) (e.currentTarget as HTMLElement).style.background = "#047857"; }}
-        onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "#059669"; }}>
-        <Sparkles style={{ width: 14, height: 14 }} />一括アサイン
-      </button>
+      <ToolButton primary disabled={disabled} busy={false} onClick={onAssign}>
+        <Sparkles style={iconStyle("#fff")} />一括アサイン
+      </ToolButton>
 
       {onAcceptOk && (
-        <button type="button" disabled={disabled} onClick={onAcceptOk}
-          title="選んだうち受入待ちのチケットを受入OKにする"
-          aria-busy={working === "accept" || undefined}
-          style={{ ...btnBase, background: "rgba(5,150,105,0.20)", color: "#D1FAE5", border: "1px solid rgba(52,211,153,0.40)", ...(working === "accept" ? busyStyle : {}) }}
-          onMouseEnter={e => { if (!disabled) (e.currentTarget as HTMLElement).style.background = "rgba(5,150,105,0.36)"; }}
-          onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "rgba(5,150,105,0.20)"; }}>
-          <CheckCircle2 style={{ width: 14, height: 14 }} />受入OK{working === "accept" && <BtnSpinner size={13} inFlex />}
-        </button>
+        <ToolButton disabled={disabled} busy={working === "accept"} onClick={onAcceptOk} title="選んだうち受入待ちのチケットを受入OKにする">
+          <CheckCircle2 style={iconStyle(C.green)} />受入OK{working === "accept" && <BtnSpinner size={13} inFlex />}
+        </ToolButton>
       )}
 
       {onAiImplement && (
-        <button type="button" disabled={disabled} onClick={onAiImplement}
-          title="選んだチケットをAIに読み取らせて実装させる手順をコピー"
-          style={{ ...btnBase, background: "rgba(124,58,237,0.22)", color: "#EDE9FE", border: "1px solid rgba(167,139,250,0.40)" }}
-          onMouseEnter={e => { if (!disabled) (e.currentTarget as HTMLElement).style.background = "rgba(124,58,237,0.38)"; }}
-          onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "rgba(124,58,237,0.22)"; }}>
-          <Bot style={{ width: 14, height: 14 }} />AIで実装
-        </button>
+        <ToolButton disabled={disabled} busy={false} onClick={onAiImplement} title="選んだチケットをAIに読み取らせて実装させる手順をコピー">
+          <Bot style={iconStyle(C.purple)} />AIで実装
+        </ToolButton>
       )}
 
       {divider}
 
       {menu("move", "移動", ArrowRightLeft, moveGroups, false)}
       {menu("copy", "コピー", Link2, copyGroups, working === "copyPrs")}
-      {menu("other", "その他", null, otherGroups, working === "waive" || working === "export")}
+      {menu("other", "その他", MoreHorizontal, otherGroups, working === "waive" || working === "export")}
 
       {divider}
 
-      <button type="button" disabled={disabled} onClick={onDelete} title="削除" aria-label="削除"
-        style={{ ...btnBase, justifyContent: "center", width: 34, height: 34, padding: 0, background: "rgba(220,38,38,0.16)", color: "#FCA5A5", border: "1px solid rgba(220,38,38,0.35)" }}
-        onMouseEnter={e => { if (!disabled) { (e.currentTarget as HTMLElement).style.background = "#DC2626"; (e.currentTarget as HTMLElement).style.color = "#fff"; } }}
-        onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "rgba(220,38,38,0.16)"; (e.currentTarget as HTMLElement).style.color = "#FCA5A5"; }}>
-        <Trash2 style={{ width: 15, height: 15 }} />
-      </button>
+      <IconButton label="削除" disabled={disabled} color={C.red} hoverBg={C.redBg} hoverColor={C.red} onClick={onDelete}>
+        <Trash2 style={{ width: 16, height: 16 }} />
+      </IconButton>
 
-      <button type="button" onClick={() => { setOpen(null); onClear(); }} title="選択を解除"
-        style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 30, height: 30, flexShrink: 0, borderRadius: 9, border: "none", background: "transparent", color: "#B0A9A4", cursor: "pointer" }}
-        onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = "rgba(255,255,255,0.10)"; (e.currentTarget as HTMLElement).style.color = "#fff"; }}
-        onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; (e.currentTarget as HTMLElement).style.color = "#B0A9A4"; }}>
+      <IconButton label="選択を解除" color={C.muted} hoverBg={C.hover} hoverColor={C.text} onClick={() => { setOpen(null); onClear(); }}>
         <X style={{ width: 16, height: 16 }} />
-      </button>
+      </IconButton>
     </div>
   );
 }
 
-/** バーの暗いボタン（移動・コピー・その他・中身が1つのときの操作） */
-function DarkButton({ base, disabled, title, busy, busyStyle, onClick, expanded, refEl, children }: {
-  base: CSSProperties; disabled?: boolean; title?: string; busy: boolean; busyStyle: CSSProperties;
+/**
+ * バーのボタン。枠を付けず、マウスを乗せたときと、メニューを開いているときだけ薄い背景を付ける。
+ * primary … 主な操作（一括アサイン）。緑で塗る
+ */
+function ToolButton({ primary, disabled, title, busy, onClick, expanded, refEl, children }: {
+  primary?: boolean; disabled?: boolean; title?: string; busy: boolean;
   onClick: () => void; expanded?: boolean; refEl?: (el: HTMLButtonElement | null) => void; children: ReactNode;
 }) {
   const off = !!disabled;
+  const rest = primary ? C.green : expanded ? C.active : "transparent";
+  const hover = primary ? C.greenDark : C.hover;
+  // whiteSpace/flexShrink はラベルの折り返し（BRU14-002）対策。
+  // 幅が足りないときに文字を折り返すのではなく、バー全体を横に伸ばして1行に保つ。
   return (
     <button ref={refEl} type="button" disabled={off} title={title} onClick={onClick}
       aria-busy={busy || undefined} aria-haspopup={expanded !== undefined ? "menu" : undefined} aria-expanded={expanded}
-      style={{ ...base, ...DARK, ...(expanded ? { background: DARK_HOVER } : {}), ...(off ? { cursor: "not-allowed", opacity: 0.6 } : {}), ...(busy ? busyStyle : {}) }}
-      onMouseEnter={e => { if (!off) (e.currentTarget as HTMLElement).style.background = DARK_HOVER; }}
-      onMouseLeave={e => { if (!expanded) (e.currentTarget as HTMLElement).style.background = DARK.background; }}>
+      style={{
+        display: "flex", alignItems: "center", gap: 6, height: 34, padding: primary ? "0 14px" : "0 11px",
+        fontSize: 12.5, fontWeight: primary ? 700 : 600, color: primary ? "#fff" : C.text,
+        background: rest, border: "none", borderRadius: 10, whiteSpace: "nowrap", flexShrink: 0,
+        cursor: off ? "not-allowed" : "pointer", opacity: off && !busy ? 0.5 : 1, transition: "background 0.15s",
+        ...(primary ? { boxShadow: "0 1px 2px rgba(5,150,105,0.35)" } : {}),
+        ...(busy ? { opacity: 1, cursor: "progress" } : {}),
+      }}
+      onMouseEnter={e => { if (!off) (e.currentTarget as HTMLElement).style.background = hover; }}
+      onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = rest; }}>
+      {children}
+    </button>
+  );
+}
+
+/** 文字の無い四角いボタン（削除・選択を解除）。マウスを乗せると label を出す */
+function IconButton({ label, disabled, color, hoverBg, hoverColor, onClick, children }: {
+  label: string; disabled?: boolean; color: string; hoverBg: string; hoverColor: string; onClick: () => void; children: ReactNode;
+}) {
+  const off = !!disabled;
+  return (
+    <button type="button" disabled={off} onClick={onClick} title={label} aria-label={label}
+      style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 34, height: 34, flexShrink: 0, padding: 0, borderRadius: 10, border: "none", background: "transparent", color, cursor: off ? "not-allowed" : "pointer", opacity: off ? 0.5 : 1, transition: "background 0.15s, color 0.15s" }}
+      onMouseEnter={e => { if (!off) { (e.currentTarget as HTMLElement).style.background = hoverBg; (e.currentTarget as HTMLElement).style.color = hoverColor; } }}
+      onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; (e.currentTarget as HTMLElement).style.color = color; }}>
       {children}
     </button>
   );
@@ -235,7 +254,8 @@ function BarMenu({ open, onToggle, onClose, groups, children }: {
     if (!b || !m) return;
     const w = m.offsetWidth;
     const left = Math.min(Math.max(EDGE, b.left + b.width / 2 - w / 2), Math.max(EDGE, window.innerWidth - w - EDGE));
-    setPos({ left, bottom: window.innerHeight - b.top + 8 });
+    // バーの白い枠（下の padding 6）の外に出るよう、ボタンの上端から 14px 空ける
+    setPos({ left, bottom: window.innerHeight - b.top + 14 });
   }, []);
 
   useLayoutEffect(() => {
@@ -266,17 +286,17 @@ function BarMenu({ open, onToggle, onClose, groups, children }: {
     {children(setBtn, onToggle, open)}
     {open && createPortal(
       <div ref={menuRef} role="menu"
-        style={{ position: "fixed", left: pos?.left ?? 0, bottom: pos?.bottom ?? 0, visibility: pos ? "visible" : "hidden", zIndex: MENU_Z, minWidth: 168, padding: 5, background: "#241F1B", border: "1px solid rgba(255,255,255,0.14)", borderRadius: 10, boxShadow: "0 10px 30px rgba(0,0,0,0.35)", display: "flex", flexDirection: "column", gap: 2 }}>
+        style={{ position: "fixed", left: pos?.left ?? 0, bottom: pos?.bottom ?? 0, visibility: pos ? "visible" : "hidden", zIndex: MENU_Z, minWidth: 196, padding: 6, background: "#FFFFFF", border: `1px solid ${C.line}`, borderRadius: 12, boxShadow: SHADOW, display: "flex", flexDirection: "column", gap: 1 }}>
         {groups.map((g, gi) => (
-          <div key={g.heading ?? gi} style={{ display: "flex", flexDirection: "column", gap: 2, ...(gi > 0 ? { borderTop: "1px solid rgba(255,255,255,0.10)", marginTop: 3, paddingTop: 5 } : {}) }}>
-            {g.heading && <p style={{ padding: "4px 10px 2px", fontSize: 11, fontWeight: 700, color: "#9C948C", whiteSpace: "nowrap" }}>{g.heading}</p>}
+          <div key={g.heading ?? gi} style={{ display: "flex", flexDirection: "column", gap: 1, ...(gi > 0 ? { borderTop: `1px solid ${C.line}`, marginTop: 4, paddingTop: 5 } : {}) }}>
+            {g.heading && <p style={{ margin: 0, padding: "4px 10px 3px", fontSize: 11, fontWeight: 700, color: C.muted, whiteSpace: "nowrap" }}>{g.heading}</p>}
             {g.items.map(it => (
               <button key={it.key} type="button" role="menuitem" title={it.denied} aria-disabled={!!it.denied || undefined}
                 onClick={() => { if (it.denied) return; onClose(); it.onSelect(); }}
-                style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 10px", fontSize: 12, fontWeight: 600, color: "#F3F4F6", background: "transparent", border: "none", borderRadius: 7, cursor: it.denied ? "not-allowed" : "pointer", opacity: it.denied ? 0.45 : 1, whiteSpace: "nowrap", textAlign: "left" }}
-                onMouseEnter={e => { if (!it.denied) (e.currentTarget as HTMLElement).style.background = "rgba(255,255,255,0.10)"; }}
+                style={{ display: "flex", alignItems: "center", gap: 9, padding: "8px 10px", fontSize: 12.5, fontWeight: 600, color: C.text, background: "transparent", border: "none", borderRadius: 8, cursor: it.denied ? "not-allowed" : "pointer", opacity: it.denied ? 0.45 : 1, whiteSpace: "nowrap", textAlign: "left" }}
+                onMouseEnter={e => { if (!it.denied) (e.currentTarget as HTMLElement).style.background = C.hover; }}
                 onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}>
-                <it.Icon style={{ width: 13, height: 13, opacity: 0.75 }} />{it.label}
+                <it.Icon style={{ width: 14, height: 14, flexShrink: 0, color: C.icon }} />{it.label}
               </button>
             ))}
           </div>
