@@ -5772,11 +5772,11 @@ async function handleFlowState(sb: SupabaseClient, caller: Caller, req: any, res
     })),
     // 本番のブランチに入ったあと、反映を確かめてからクローズにするか（層B）
     layerB: ctx.deployCheckMode === "gate",
-    // ブランチの名前を変えるボタンを出すか（KAIZEN202612-112）。ブランチを作れる人と同じ。環境のブランチは、環境を追加・編集できる人（オーナー・管理者）だけ。
+    // ブランチの名前を変えるボタンを出すか（KAIZEN202612-112）。ブランチを作れる人と同じ（環境のブランチ・main・production も同じ）。
     // 変えられるかの細かい判定（本番・開いた PR・進行中のチケット）は、ボタンを押したときに flow-rename の check で行う
     rename: {
       branches: ctx.perms.branch === "write",
-      envs: ctx.perms.branch === "write" && topo.ready && (caller.role === "owner" || caller.role === "admin"),
+      envs: ctx.perms.branch === "write" && topo.ready,
     },
     ...flow.view, stopped: flow.stopped, partial: flow.partial,
     changedAt: (mark as any)?.changed_at ?? null,
@@ -7111,26 +7111,22 @@ type RenameBlock =
 
 /**
  * 名前を変えられるか。変えられなければ理由を返す。
- * 変えられるのは、開発ブランチ・まとめのブランチ・環境のブランチ。
- * hotfix/〈番号〉・コンフリクトを直す一時的なブランチ・main・production（環境の先の親）は、Dev Ticket が名前で見分けているので変えない
+ * 変えられるのは、開発ブランチ・まとめのブランチ・環境のブランチ（main・production も含む）。本番のブランチは変えない。
+ * hotfix/〈番号〉・コンフリクトを直す一時的なブランチは変えない
  */
 async function renameBlockOf(
   sb: SupabaseClient, caller: Caller, ctx: ProjectCtx, f: FlowGh, topo: FlowTopo, rows: FlowRows, defaultBranch: string, name: string,
 ): Promise<{ block: RenameBlock | null; kind: "dev" | "bundle" | "env" }> {
   const rec = rows.branches.find(b => b.name === name && !b.deleted_at) ?? null;
-  const env = topo.envs.includes(name);
+  // 環境のブランチ（main・production を含む親のブランチ）
+  const env = topo.parents.includes(name);
   const kind = env ? "env" : rec?.kind === "bundle" ? "bundle" : "dev";
   if (!env && (!rec || rec.kind === "hotfix" || FIX_BRANCH_RE.test(name))) {
-    const fixed = topo.parents.includes(name);
-    return { kind, block: { kind: "kind", message: fixed
-      ? `「${name}」は、Dev Ticket がブランチの流れ（どこからどこへ進むか）を名前で決めているブランチなので、名前を変えられません。`
-      : rec?.kind === "hotfix" ? `「${name}」は一時的なブランチ（マージしたら消すもの）なので、名前を変えられません。`
-        : `「${name}」は、名前を変えられるブランチ（開発ブランチ・まとめのブランチ・環境のブランチ）ではありません。画面を読み直してください。` } };
+    return { kind, block: { kind: "kind", message: rec?.kind === "hotfix"
+      ? `「${name}」は一時的なブランチ（マージしたら消すもの）なので、名前を変えられません。`
+      : `「${name}」は、名前を変えられるブランチ（開発ブランチ・まとめのブランチ・環境のブランチ）ではありません。画面を読み直してください。` } };
   }
   if (ctx.perms.branch !== "write") return { kind, block: { kind: "permission", message: NEED_MESSAGE.branch } };
-  if (env && caller.role !== "owner" && caller.role !== "admin") {
-    return { kind, block: { kind: "permission", message: "環境のブランチの名前を変えられるのは、環境を追加・編集できるオーナーと管理者だけです。" } };
-  }
   if (!await readHead(f, name)) return { kind, block: { kind: "kind", message: `ブランチ「${name}」が GitHub にありません。画面を読み直してください。` } };
 
   // 本番のブランチ。分からないときは、今までどおり既定ブランチを本番として扱う
@@ -7190,7 +7186,8 @@ async function renameNameError(sb: SupabaseClient, ctx: ProjectCtx, f: FlowGh, t
     sb.from("server_targets").select("branch").eq("project_id", ctx.id).eq("repo", ctx.repo).eq("branch", name).limit(1),
   ]);
   if (left.some(r => (r.data ?? []).length > 0)) return `「${name}」は、前に同じ名前の環境があったときの設定（つなぐ DB・サーバーへの反映など）が残っているので使えません。別の名前にしてください。`;
-  if (kind === "env") {
+  // main・production（環境の設定に無い親）は、環境の一覧の判定をしない
+  if (kind === "env" && topo.envs.includes(from)) {
     const renamed = topo.settings.map(e => ({ name: e.name === from ? name : e.name, next: e.next === from ? name : e.next }));
     return envListError(renamed, topo.base);
   }
