@@ -41,6 +41,8 @@
 // マージの前に GitHub の CI（gh pr checks --watch）を待たず、AI が手元で検証（ビルド・テスト・リンタ）を流して確かめてから進む（KAIZEN202612-104）。
 // 非公開のリポジトリの Actions の無料の枠が尽きると CI が始まらず、手順が CI 待ちで進めなくなったため（2026/12/26）。
 // 流すのは、実装を終えたあと（コミットの前）と、マージ・SQL を流す直前（push 済みのブランチの最新）の2回。
+// マージのあとは、GitHub の自動処理が無料の枠が無いために始まらなかったかを gh で確かめ、DB に変更を当てる処理なら、
+// 支払いについて質問せずに、AI が手元で SQL を作って ticket-manual-sql でチケットに残す（KAIZEN202612-105。autoRunCheckRules）。
 // 止めるのは人の判断が要るものだけで、複数件用はそのチケットを飛ばして次へ進む。続けると危ないもの（リポジトリが違う・
 // コミットしていない変更がある・APIキーが無効 など）だけ全体を止める。止まった知らせは ticket-comment の to: "executor" で実行者宛てに送る。
 //
@@ -500,6 +502,83 @@ function deployRules(deploy: ImplementDeploy | null, base: string, when: string)
 /** 「マージ」を選んだときだけ、報告に足す項目 */
 const DEPLOY_REPORT_ITEM = "- デプロイの結果（デプロイした＝メモの手順を実行した／待って確かめた＝成功・失敗／止めた理由）。確かめたコミット・環境の URL・失敗したときはログの場所";
 
+/**
+ * マージのあとに、GitHub の自動処理が動いたかを確かめる手順（KAIZEN202612-105）。3つの手順書で共用する。
+ * 2026/12/26 から GitHub の無料の枠が尽き、MY SHINE の「main に入ったら検証の DB にマイグレーションを当てる」処理が始まらなかった。
+ * AI は「支払いを誰が直すか」を質問のコメントにし、何をすればよいのかが伝わらなかった。支払いは登録しない見込みなので、
+ * 始まらなかったのが DB に変更を当てる処理なら、AI が手元で SQL を作って ticket-manual-sql に送り、人がチケットの画面からコピーして流せるようにする。
+ * ticket-sql-run（Dev Ticket のサーバーが流す SQL）は GitHub の枠を使わないので、ここでは扱わない。
+ */
+const NOT_STARTED_TEXT = "The job was not started because";
+const autoRunCheckRules = (shaNote: string, when: string): string[] => [
+  `- ${when}`,
+  `- ${c("gh run list --commit <マージのコミットのSHA> --json databaseId,name,workflowName,status,conclusion,url")} で、${shaNote}で動いた GitHub の自動処理（GitHub Actions）を一覧にする。まだ1つも出ていないときは、1分ほど待って数回見直す。1つも出なければ、このリポジトリにはマージで動く自動処理が無いので、この手順は終わり。`,
+  `- ${c("conclusion")} が ${c("failure")} のものは、${c("gh run view <databaseId>")} の ANNOTATIONS を見る。「${NOT_STARTED_TEXT}」で始まる文があり、job の手順（steps）が0件なら、**動いて失敗したのではなく、GitHub の無料の枠が無い（支払いを登録していない）ために始まらなかった**ものとする。`,
+  "- **支払い（GitHub の Billing & plans）については質問しない。**誰が支払いを直すかも聞かない（支払いは登録しない運用のため）。",
+  `- 始まらなかったもののうち、**DB に変更を当てる処理**を見分ける。${c(".github/workflows/")} のそのワークフローを読み、マイグレーションの命令（${c("alembic upgrade")}・${c("manage.py migrate")}・${c("prisma migrate deploy")}・${c("supabase db push")}・${c("psql -f")} など）を流しているもの。流す先は、そのジョブの ${c("environment")}（GitHub の Environment の名前。例：${c("staging")}）と、マージしたブランチ（例：${c("main")}）で決める。`,
+  "- テスト・ビルドの処理が始まらなかったときは、ここでは何もしない（手元の検証で確かめてある）。デプロイの処理は「デプロイする」の手順のとおりに扱う。",
+  "- DB に変更を当てる処理が始まらなかったときは、**手元で、その処理が当てるはずだった変更の SQL を作る。**DB にはつながない（接続先の URL・パスワードを SQL にも送る値にも入れない）。",
+  `  - Alembic：${c("alembic upgrade <今の版>:<新しい版> --sql")}（今の版は、このマージで足したいちばん古いマイグレーションの ${c("down_revision")}。新しい版は、いちばん新しいマイグレーションの ${c("revision")}）`,
+  `  - Django：${c("python manage.py sqlmigrate <アプリ> <番号>")}（足したマイグレーションごと）`,
+  `  - SQL のファイルを流す処理：そのファイル（このマージで足したものだけ）`,
+  "  - **作った SQL を、マイグレーションのコードと1文ずつ見比べる。**値の一覧をまとめて渡して流す文（Alembic の " + c("bind.execute(sa.text(...), [{...}, ...])") + " など）は、" + c("--sql") + " では値が " + c("NULL") + " の1行になるなど、正しく出ないことがある。そのときは、マイグレーションのコードにある値から、その文を手で書き起こす（書き起こせないときは、SQL を作れないものとして扱う）。",
+  "- SQL は、そのまま1回貼って流せる形にする（人が手で流す SQL なので、Dev Ticket が流す SQL の「" + c("raise exception") + " で止めない」の決まりには当たらない）：",
+  "  - 全体を1つのトランザクション（" + c("begin;") + "〜" + c("commit;") + "）で包む。",
+  `  - 最初に DB の今の版を確かめ、違えば例外を出して何も変えずに止まる（Alembic の例：${c("do $$ begin if (select version_num from alembic_version) is distinct from '<今の版>' then raise exception '版が <今の版> ではありません。何も変えていません'; end if; end $$;")}）。`,
+  `  - 最後に版を新しい値にする文を入れる（Alembic の例：${c("update alembic_version set version_num = '<新しい版>' where version_num = '<今の版>';")}）。${c("--sql")} の出力に同じ文があるときは、2回書かない。`,
+  "  - 流したあとに確かめる " + c("select") + " と、何と出れば成功かを決める（Alembic の例：" + c("select version_num from alembic_version;") + " → " + c("<新しい版>") + "）。",
+  "  - 手元に Postgres を立てられるときは、今の版の DB と、違う版の DB で流してみて、今の版なら新しい版になり、違う版なら何も変わらずにエラーで止まることを確かめる。確かめられなかったときは、報告に書く。",
+  "- 作った SQL を、下の「手で流す SQL の仕様」の " + c("ticket-manual-sql") + " で、そのマイグレーションを足したチケットに送る。DB の名前（Supabase のどのプロジェクトか など）は、リポジトリの資料で分かるときだけ " + c("environment") + " に書き足し、分からないときは GitHub の Environment の名前だけにする。",
+  "- 送ったら、そのチケットに、下の「コメント登録の仕様」の " + c("ticket-comment") + " で、実行者宛て（" + c('"to": "executor"') + "。" + c("pause") + " は付けない）に短く知らせる。「コメントの書き方」の5つの見出しで書き、何が起きたか（GitHub の無料の枠が無くなり、〇〇の DB に変更を当てる自動処理が動かなかった）・チケットの画面の「手で流す SQL」の［SQL をコピー］でコピーして、どの DB で流せばよいか・流したあとに何を確かめるかを書く。",
+  "- SQL を作れないとき（オフラインでは SQL にできないマイグレーションなど）は、" + c("ticket-manual-sql") + " は送らない。作れなかった理由と、誰が何をすれば DB に変更が当たるかを、同じ宛先のコメントで知らせる。",
+];
+
+/** 「マージ」を選んだときだけ、報告に足す項目（KAIZEN202612-105） */
+const AUTO_RUN_REPORT_ITEM = "- マージのあとの GitHub の自動処理：始まらなかったもの（名前・URL）と、送った手で流す SQL（" + c("ticket-manual-sql") + " の応答の " + c("url") + "・流す先・版）。作れなかったときはその理由。始まらなかったものが無ければ「なし」";
+
+/** 「手で流す SQL の仕様」（KAIZEN202612-105）。3つの手順書で共用する */
+function manualSqlApiSpec(ctx: { baseUrl: string }, exWbs: string): string[] {
+  return [
+    "## 手で流す SQL の仕様",
+    "",
+    "GitHub の自動処理（DB のマイグレーション）が、GitHub の無料の枠が無いために始まらなかったとき、AI が手元で作った SQL をチケットに残す。チケットの詳細に「手で流す SQL」の欄が出て、人が［SQL をコピー］で全文をコピーし、流す先の DB で流す。**Dev Ticket はこの SQL を流さない。**",
+    "",
+    FENCE,
+    `POST ${ctx.baseUrl}/api/v1/ticket-manual-sql`,
+    "Authorization: Bearer <APIキー>",
+    "Content-Type: application/json",
+    "",
+    `{ "wbs": "${exWbs}", "environment": "staging（検証）", "branch": "main", "sql": "begin;\\n…\\ncommit;", "versionFrom": "0075", "versionTo": "0076", "verifySql": "select version_num from alembic_version;", "verifyExpect": "0076", "runUrl": "https://github.com/<owner>/<repo>/actions/runs/<ID>" }`,
+    FENCE,
+    "",
+    "- " + c("wbs") + " … そのマイグレーションを足したチケット。",
+    "- " + c("environment") + " … 流す先。GitHub の Environment の名前（必須・100文字まで）。DB の名前が資料で分かるときは書き足してよい。",
+    "- " + c("branch") + " … マージしたブランチ（必須）。",
+    "- " + c("sql") + " … そのまま1回貼って流せる SQL の全文（必須・1MB まで）。接続先の URL（ユーザー名・パスワードを含むもの）が入っていると 400 になる。",
+    "- " + c("versionFrom") + "・" + c("versionTo") + " … 流す前の版と、流したあとの版（無ければ省く）。",
+    "- " + c("verifySql") + "・" + c("verifyExpect") + " … 流したあとに確かめる " + c("select") + " と、何と出れば成功か。",
+    "- " + c("runUrl") + " … 始まらなかった GitHub の自動処理の URL（" + c("https://github.com/") + " で始まるもの）。",
+    "- 同じチケットに何回送ってもよい。画面では新しいものが上に並ぶ。",
+    "",
+    "応答:",
+    "",
+    FENCE + "json",
+    `{ "ok": true, "wbs": "${exWbs}", "id": "…", "createdAt": "…", "url": "https://…（チケットのURL）", "warnings": [] }`,
+    FENCE,
+    "",
+    "| status | 意味 |",
+    "|---|---|",
+    "| 400 | 入力の誤り（必須の項目が無い・長すぎる・接続先の URL が入っている・" + c("runUrl") + " が GitHub の URL でない など） |",
+    "| 401 | APIキーが無効 |",
+    "| 403 | APIキーの権限が「すべて」でない |",
+    "| 404 | チケットが無い |",
+    "| 500 | 保存できなかった（Dev Ticket の DB に表がまだ無い など） |",
+    "",
+    "- エラーが返ったら、" + c("error") + " を読んで、送った値の誤りなら直して送り直す。直せないときは、SQL をファイルに保存して、最後の報告にファイルの場所とエラー文を書く。",
+    "",
+  ];
+}
+
 /** 応答の見本（JSON の例）に足す、本文・コメントに貼られたファイルボックスのファイル（KAIZEN202612-010） */
 const LINKED_FILES_JSON_LINES = [
   '  "linkedFiles": [ { "id": "…", "fileName": "仕様書.pdf", "folder": "設計 / 画面", "url": "https://…（ファイルボックスの画面のURL）", "google": false } ],',
@@ -827,6 +906,7 @@ function failureRules(kind: PromptKind, sel: ImplementSelection, flow: Implement
     ...(sel.merge ? [
       "  - デプロイの失敗：ログ（デプロイの記録の " + c("log_url") + "・" + c("target_url") + "、GitHub Actions の実行の " + c("url") + "）で原因を調べる。今回の変更が原因なら、同じブランチで直して push し、PR を作るところからやり直す（マージ済みの PR には入らないので、新しい PR になる" + (flow?.hotfix ? "。一時的なブランチはマージのあと消えているので、このときは人の判断が要るものとして止める" : "") + "）。一時的な失敗で、GitHub Actions の実行なら、" + c("gh run rerun <実行の ID> --failed") + " でやり直す。自分でやり直す手段が無いとき（Vercel のデプロイなど）は、人の判断が要るものとして止める。",
     ] : []),
+    ...(sel.merge ? ["  - マージのあとの GitHub の自動処理が、GitHub の無料の枠が無い（支払いを登録していない）ために始まらなかった（ANNOTATIONS に「" + NOT_STARTED_TEXT + "」）：**支払いについて質問しない。**DB に変更を当てる処理なら、「GitHub の自動処理が動いたかを確かめる」の手順のとおり、手で流す SQL を作って " + c("ticket-manual-sql") + " で送る。テスト・ビルドの処理なら、手元の検証で確かめてあるので進む。"] : []),
     "  - **" + c("gh pr create") + "・" + c("gh pr merge") + " には切り替えない。**直すのは、自分の変更と、送る値だけ。",
     "- **チケットに書かれていない場所のコードは直さない。**失敗の原因が、チケットと関係ない場所の不具合だったときは、そのPRでは直さない。やり直して通れば先へ進み、見つけた不具合は、そのチケットのコメントで実行者宛て（" + c('"to": "executor"') + "）に「別のチケットにしてほしい」と知らせる（このときは止めないので、" + c("pause") + " は付けない）。やり直しても通らないときは、人の判断が要るものとして扱う。",
     "- **止めるのは、人の判断が要るものだけ**（仕様が決まっていない・データの扱いを決める必要がある・必須のレビュー承認や理由の入力が要る・" + (sel.merge && flow ? "コンフリクトしている・" : "") + "関係ない場所の不具合でやり直しても通らない・直す手段が手元に無い など）。",
@@ -1693,6 +1773,8 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
       ...syncLocalRules(base, baseName, "今回マージしたコミット（" + c("ticket-merge") + " の応答の " + c("sha") + "）"),
     );
     step("デプロイする", ...deployRules(ctx.deploy ?? null, base, "マージして、ローカルを最新にできたときだけ行う。それより前で"));
+    // KAIZEN202612-105 マージで動くはずの GitHub の自動処理（マイグレーション）が、無料の枠が無いために始まらなかったか
+    step("GitHub の自動処理が動いたかを確かめる", ...autoRunCheckRules("そのコミット", "マージできたときだけ行う。マージの前に止まったときは行わない。マージのコミットは " + c("ticket-merge") + " の応答の " + c("sha") + "。"));
   }
 
   // KAIZEN202612-093 作業を終えたら、今の状態と「誰が・何をすればクローズできるか」をコメントに残す（デプロイの結果も書けるよう、デプロイのあと）
@@ -1721,7 +1803,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
     ] : []),
     ...(sel.merge ? ["- マージの結果（マージした／止めた理由）", ...deployStateLines()] : []),
     ...(sel.status ? ["- 変更したステータス（どのチケットを、何から何へ）と、応答の " + c("warnings")] : []),
-    ...(sel.merge ? [SYNC_LOCAL_REPORT_ITEM, DEPLOY_REPORT_ITEM] : []),
+    ...(sel.merge ? [SYNC_LOCAL_REPORT_ITEM, DEPLOY_REPORT_ITEM, AUTO_RUN_REPORT_ITEM] : []),
     "- コメントで質問したときは、その質問と、登録したコメントの応答（" + c("url") + "・" + c("warnings") + "）",
     DONE_COMMENT_REPORT_ITEM,
     ...FAILURE_REPORT_ITEMS,
@@ -1744,6 +1826,9 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
 
   // ── コメント登録の仕様（BRU25-001） ──
   add(...commentApiSpec(ctx, ctx.wbs));
+
+  // ── 手で流す SQL の仕様（KAIZEN202612-105） ──
+  if (sel.merge) add(...manualSqlApiSpec(ctx, ctx.wbs));
 
   // ── ステータス更新の仕様 ──
   if (sel.status) {
@@ -2179,6 +2264,11 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
       ...(shared ? [] : ["- チケットごとには行わない。最後にマージしたあとの1回だけ確かめる（そのコミットに、前にマージしたチケットの分も入っている）。"]),
       ...deployRules(ctx.deploy ?? null, base, "前の手順でローカルを最新にできたときだけ行う。途中で"),
       "",
+      // KAIZEN202612-105 マージで動くはずの GitHub の自動処理（マイグレーション）が、無料の枠が無いために始まらなかったか
+      "## すべてのチケットを終えたら1回だけ：GitHub の自動処理が動いたかを確かめる",
+      "",
+      ...autoRunCheckRules(shared ? "そのコミット" : "そのコミット（マージしたコミットごとに）", "1件以上マージしたときだけ行う。マージのコミットは、送った " + c("ticket-merge") + " の応答の " + c("sha") + (shared ? "。" : "（マージしたPRごと）。")),
+      "",
     );
   }
 
@@ -2207,7 +2297,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
     ] : []),
     ...(sel.merge ? ["- マージの結果（マージした／止めた理由）", ...deployStateLines()] : []),
     ...(sel.status ? ["- 変更したステータス（どのチケットを、何から何へ）と、応答の " + c("warnings")] : []),
-    ...(sel.merge ? [SYNC_LOCAL_REPORT_ITEM + "（チケットごとではなく、報告全体で1回だけ書く）", DEPLOY_REPORT_ITEM + "（チケットごとではなく、報告全体で1回だけ書く）"] : []),
+    ...(sel.merge ? [SYNC_LOCAL_REPORT_ITEM + "（チケットごとではなく、報告全体で1回だけ書く）", DEPLOY_REPORT_ITEM + "（チケットごとではなく、報告全体で1回だけ書く）", AUTO_RUN_REPORT_ITEM + "（報告全体で1回だけ書く）"] : []),
     "- コメントで質問して飛ばしたチケットと、その質問・登録したコメントの応答（" + c("url") + "・" + c("warnings") + "）",
     DONE_COMMENT_REPORT_ITEM,
     ...FAILURE_REPORT_ITEMS,
@@ -2233,6 +2323,9 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
 
   // ── コメント登録の仕様（BRU25-001） ──
   add(...commentApiSpec(ctx, first));
+
+  // ── 手で流す SQL の仕様（KAIZEN202612-105） ──
+  if (sel.merge) add(...manualSqlApiSpec(ctx, first));
 
   // ── ステータス更新の仕様 ──
   if (sel.status) {
@@ -2564,6 +2657,8 @@ export function buildFixPrompt(ctx: FixPromptContext): string {
       ...syncLocalRules(base, baseName, "今回マージしたコミット（" + c("ticket-merge") + " の応答の " + c("sha") + "）"),
     );
     step("デプロイする", ...deployRules(ctx.deploy ?? null, base, "マージして、ローカルを最新にできたときだけ行う。それより前で"));
+    // KAIZEN202612-105 マージで動くはずの GitHub の自動処理（マイグレーション）が、無料の枠が無いために始まらなかったか
+    step("GitHub の自動処理が動いたかを確かめる", ...autoRunCheckRules("そのコミット", "マージできたときだけ行う。マージの前に止まったときは行わない。マージのコミットは " + c("ticket-merge") + " の応答の " + c("sha") + "。"));
   } else {
     add("> **マージしない。**プルリクエストに入れたところで止める（" + c("gh pr merge") + " も使わない）。", "");
   }
@@ -2593,7 +2688,7 @@ export function buildFixPrompt(ctx: FixPromptContext): string {
     "- 衝突する未マージのPR（番号）と、衝突するファイル（無ければ「他の未マージのPRとの衝突なし」）",
     "- プルリクエストの URL と、開いていたPRに入れたのか、新しく作ったのか（応答の " + c("reused") + "）",
     "- プルリクエストのチケットへの紐づけの結果（紐づけた／できなかった場合はその旨とエラー文）",
-    ...(ctx.merge ? ["- マージの結果（マージした／止めた理由）", SYNC_LOCAL_REPORT_ITEM, DEPLOY_REPORT_ITEM] : []),
+    ...(ctx.merge ? ["- マージの結果（マージした／止めた理由）", SYNC_LOCAL_REPORT_ITEM, DEPLOY_REPORT_ITEM, AUTO_RUN_REPORT_ITEM] : []),
     "- 残したコメント・質問したコメントの応答（" + c("url") + "・" + c("warnings") + "）",
     ...FAILURE_REPORT_ITEMS,
     "- **行っていない作業**（上の表で ❌ のもの）",
@@ -2609,6 +2704,9 @@ export function buildFixPrompt(ctx: FixPromptContext): string {
   }));
   add(...branchStateApiSpec({ baseUrl: ctx.baseUrl, repo: ctx.repo }, ctx.wbs, name));
   add(...commentApiSpec(ctx, ctx.wbs, true));
+
+  // ── 手で流す SQL の仕様（KAIZEN202612-105） ──
+  if (ctx.merge) add(...manualSqlApiSpec(ctx, ctx.wbs));
   add(
     "- 直した内容をコメントで残すときも、同じ API を使う。「次のアクション」に質問が無ければ、質問の決まり（番号・選択肢・返信の例）は使わない。「コメントの書き方」の5つの見出しと、送る前の読み返しは同じように使う。",
     "",

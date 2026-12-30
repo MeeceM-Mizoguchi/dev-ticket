@@ -57,6 +57,7 @@ import { ProjectMonitor } from "@/app/components/projects/ProjectMonitor";
 import { CompletionOverlay } from "@/app/components/tickets/CompletionOverlay";
 import { TicketPrSection, type TicketPrState } from "@/app/components/github/TicketPrSection";
 import { TicketBranchSection } from "@/app/components/branches/TicketBranchSection";
+import { TicketManualSqlSection } from "@/app/components/tickets/TicketManualSqlSection";
 import { PrLinkLeaveDialog } from "@/app/components/github/PrLinkLeaveDialog";
 import { recordMilestoneFromTicketStatus, fetchMilestones } from "@/app/hooks/useProject";
 import { closeAsReleased, isWaivedReleaseDue, todayJst, waivedReleaseHistoryHtml, type WaivedReleaseTarget } from "@/app/lib/releaseAutoClose";
@@ -4251,6 +4252,9 @@ export function TicketDetailPanel({
             {projectId && ticket.id && (
               <TicketBranchSection projectId={projectId} projectSlug={projectSlug} ticketId={ticket.id} parentId={ticket.parentId} status={status} />
             )}
+
+            {/* ── 手で流す SQL（GitHub の自動処理が動かなかったときに AI が送ったもの。無ければ自前で消える。KAIZEN202612-105） ── */}
+            {ticket.id && <TicketManualSqlSection ticketId={ticket.id} />}
 
             {/* ── 関連PR（GitHub連携。権限とリポジトリ紐付けが無ければ自前で消える） ── */}
             {projectId && ticket.id && (

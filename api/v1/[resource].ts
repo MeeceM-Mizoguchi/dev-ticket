@@ -10,6 +10,7 @@
 //   POST /api/v1/ticket-pull    … 外部で作ったプルリクエストをチケットへ紐づける
 //   POST /api/v1/ticket-comment … AIの確認の質問をコメントとして登録し、起票者へ知らせる（BRU25-001）。
 //                                 to: "executor" で、止まった知らせを実行者（キーを発行した人）へ送る（KAIZEN202612-092）
+//   POST /api/v1/ticket-manual-sql … GitHub の自動処理（DB のマイグレーション）が動かなかったときに、人が手で流す SQL をチケットに残す（KAIZEN202612-105）
 //   GET  /api/v1/backlog        … バックログ項目の一覧（重複登録の防止用。BRU24-002）
 //   POST /api/v1/backlog        … バックログ項目の登録（親子1段まで／フォルダ指定可。BRU24-002）
 //   POST /api/v1/research-start / research-result / research-fail
@@ -30,7 +31,7 @@
 // 下の3つは「AIがチケットを読み取って実装する」ためのもの。キーの権限（scope）で使える範囲が変わる:
 //   write … 登録のみ（context / tickets / backlog の POST）    ← これまでに発行されたキーはすべてこれ
 //   read  … 読み取りのみ（context / tickets の GET / ticket / backlog の GET / wbs-sheets / wbs）
-//   full  … すべて（ticket-status / ticket-update / ticket-pull / ticket-comment / wbs-update はこの権限のみ）
+//   full  … すべて（ticket-status / ticket-update / ticket-pull / ticket-comment / ticket-manual-sql / wbs-update はこの権限のみ）
 //   ※ 例外として、高度検索の research-start / research-result / research-fail は read でも full でも POST できる
 //     （画面で一般メンバーが発行する読み取りのキーで、調査の記録だけを書けるようにするため。ENHA2-055-1）
 //
@@ -2008,6 +2009,91 @@ async function handleCreateComment(sb: SupabaseClient, key: ApiKeyRow, body: any
   return res.status(201).json({ ok: true, wbs: row.wbs, commentId: posted.commentId, url: posted.url, to, notified: posted.notified, status, ...(pause ? { paused: status === PAUSED_LABEL } : {}), warnings });
 }
 
+// ── POST /api/v1/ticket-manual-sql（KAIZEN202612-105） ────────
+//
+// GitHub の無料の枠が尽きて、DB に変更を当てる GitHub の自動処理（マイグレーション）が始まらなかったとき、
+// AI が手元で作った「人が手で流す SQL」を、チケットに残す。チケットの詳細の「手で流す SQL」の欄に出て、
+// ワンボタンで全文をコピーできる。Dev Ticket はこの SQL を流さない（人が流す先の DB の画面で流す）。
+// 同じチケットに何回送ってもよい（1回ごとに1行。画面では新しいものを上に並べる）。
+/** sql の上限（バイト。1MB） */
+const MAX_MANUAL_SQL_BYTES = 1024 * 1024;
+/** 接続先の URL（ユーザー名やパスワードを含む形）。SQL に書かせない */
+const CONNECTION_URL_RE = /\bpostgres(?:ql)?:\/\/[^\s'"]*@/i;
+
+async function handleManualSql(sb: SupabaseClient, key: ApiKeyRow, body: any, res: any) {
+  const wbs = typeof body?.wbs === "string" ? body.wbs.trim() : "";
+  const id = typeof body?.id === "string" ? body.id.trim() : "";
+  /** 任意の文字の項目。型が違うときは 400、空なら null */
+  const optText = (name: string, max: number): { ok: true; value: string | null } | { ok: false; error: string } => {
+    const v = body?.[name];
+    if (v === undefined || v === null) return { ok: true, value: null };
+    if (typeof v !== "string") return { ok: false, error: `${name} は文字で指定してください` };
+    const t = v.trim();
+    if (t.length > max) return { ok: false, error: `${name} が長すぎます（${max}文字まで）` };
+    return { ok: true, value: t || null };
+  };
+  const environment = optText("environment", 100);
+  const branch = optText("branch", 200);
+  const versionFrom = optText("versionFrom", 200);
+  const versionTo = optText("versionTo", 200);
+  const verifySql = optText("verifySql", 20_000);
+  const verifyExpect = optText("verifyExpect", 2_000);
+  const runUrl = optText("runUrl", 500);
+  for (const f of [environment, branch, versionFrom, versionTo, verifySql, verifyExpect, runUrl]) {
+    if (!f.ok) return res.status(400).json({ error: f.error });
+  }
+  const env = (environment as { value: string | null }).value;
+  const br = (branch as { value: string | null }).value;
+  if (!env) return res.status(400).json({ error: "environment（流す先。GitHub の Environment の名前。例：staging）は必須です" });
+  if (!br) return res.status(400).json({ error: "branch（マージしたブランチ。例：main）は必須です" });
+
+  const sqlText = typeof body?.sql === "string" ? body.sql : "";
+  if (!sqlText.trim()) return res.status(400).json({ error: "sql（手で流す SQL の全文）は必須です" });
+  if (Buffer.byteLength(sqlText, "utf8") > MAX_MANUAL_SQL_BYTES) {
+    return res.status(400).json({ error: "sql が長すぎます（1MB まで）" });
+  }
+  if (CONNECTION_URL_RE.test(sqlText)) {
+    return res.status(400).json({ error: "sql に接続先の URL（ユーザー名・パスワードを含むもの）が入っています。接続先は書かずに送ってください" });
+  }
+  const run = (runUrl as { value: string | null }).value;
+  if (run && !/^https:\/\/github\.com\//.test(run)) {
+    return res.status(400).json({ error: "runUrl は GitHub の自動処理の URL（https://github.com/… で始まるもの）で指定してください" });
+  }
+
+  const found = await lookupTicket(sb, key, { wbs, id }, "id, wbs");
+  if (!found.ok) return res.status(found.status).json({ error: found.error });
+  const row = found.row;
+
+  const { data: inserted, error } = await sb.from("ticket_manual_sqls").insert({
+    ticket_id: row.id,
+    project_id: key.project_id,
+    environment: env,
+    branch: br,
+    sql: sqlText,
+    version_from: (versionFrom as { value: string | null }).value,
+    version_to: (versionTo as { value: string | null }).value,
+    verify_sql: (verifySql as { value: string | null }).value,
+    verify_expect: (verifyExpect as { value: string | null }).value,
+    run_url: run,
+    created_by: key.created_by ?? null,
+  }).select("id, created_at").single();
+  if (error || !inserted) {
+    // 表がまだ無い（add_ticket_manual_sqls_KAIZEN202612-105.sql を流していない）ときは、そう伝える
+    const missing = /ticket_manual_sqls/.test(String(error?.message ?? "")) && /(does not exist|schema cache|Could not find)/i.test(String(error?.message ?? ""));
+    return res.status(500).json({
+      error: missing
+        ? "手で流す SQL を保存する表がまだありません（Dev Ticket の DB に add_ticket_manual_sqls_KAIZEN202612-105.sql が流れていません）"
+        : `保存に失敗しました: ${error?.message ?? "不明なエラー"}`,
+    });
+  }
+
+  const { data: project } = await sb.from("projects").select("slug").eq("id", key.project_id).maybeSingle();
+  const origin = appPublicOrigin();
+  const slug = String(project?.slug ?? "");
+  const url = origin && slug ? `${origin}/${encodeURIComponent(slug)}/${encodeURIComponent(String(row.wbs))}` : null;
+  return res.status(201).json({ ok: true, wbs: row.wbs, id: inserted.id, createdAt: inserted.created_at, url, warnings: [] });
+}
+
 /** ticket-comment の notify で指定できる人数の上限（KAIZEN202612-096） */
 const MAX_COMMENT_NOTIFY = 10;
 
@@ -3598,7 +3684,7 @@ async function handleRunbook(sb: SupabaseClient, key: ApiKeyRow, req: any, res: 
 }
 
 const KNOWN_RESOURCES = [
-  "tickets", "context", "runbook", "ticket", "ticket-status", "ticket-update", "ticket-pull", "ticket-comment", "backlog",
+  "tickets", "context", "runbook", "ticket", "ticket-status", "ticket-update", "ticket-pull", "ticket-comment", "ticket-manual-sql", "backlog",
   "wbs-sheets", "wbs", "wbs-update", "wbs-proposal", "doc-import",
   ...Object.keys(RESEARCH_HANDLERS), ...Object.keys(DOC_HANDLERS),
 ];
@@ -3714,6 +3800,23 @@ export default async function handler(req: any, res: any) {
     }
     try {
       return await handleCreateComment(sb, auth.key, commentBody, res);
+    } catch (e: any) {
+      return res.status(500).json({ error: `処理中にエラーが発生しました: ${e?.message ?? String(e)}` });
+    }
+  }
+
+  // KAIZEN202612-105 GitHub の自動処理（マイグレーション）が動かなかったときの、人が手で流す SQL
+  if (resource === "ticket-manual-sql") {
+    if (req.method !== "POST") return res.status(405).json({ error: "POST を使ってください" });
+    if (scope !== "full") return denied("手で流す SQL を登録", "権限が「すべて」");
+    let manualBody: any;
+    try {
+      manualBody = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body ?? {});
+    } catch {
+      return res.status(400).json({ error: "リクエストボディが JSON として読めません" });
+    }
+    try {
+      return await handleManualSql(sb, auth.key, manualBody, res);
     } catch (e: any) {
       return res.status(500).json({ error: `処理中にエラーが発生しました: ${e?.message ?? String(e)}` });
     }
