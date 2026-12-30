@@ -20,8 +20,12 @@ import { message } from "./VercelConnectForm";
 const UNSET = "unset";
 const fieldLabel = { display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 6 } as const;
 
-export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces, onReload, onUrls, onChooseDb, onManageDbs, onSqlProd, onRegisterDb, onConfirmDb, onDirtyChange }: {
+export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onEditEnv, onChangeProd, onPlaces, onReload, onUrls, onChooseDb, onManageDbs, onSqlProd, onRegisterDb, onConfirmDb, onDirtyChange }: {
   projectId: string; infra: InfraState; branch: string; canEdit: boolean; first: boolean;
+  /** 環境（main・production 以外）の「編集」。渡したときだけ出す（オーナー・管理者。KAIZEN202612-118） */
+  onEditEnv?: () => void;
+  /** 本番のブランチの「変更する」。本番の行で、変えられるときだけ渡す（KAIZEN202612-118） */
+  onChangeProd?: () => void;
   onPlaces: (p: EnvPlaces) => void; onReload: () => Promise<void>; onUrls: (n: FlowUrls) => void;
   onChooseDb: () => void; onManageDbs: () => void; onSqlProd: (targetId: string | null) => void;
   /** この環境のための DB を登録する／どの SQL まで実行済みかを確かめる（KAIZEN202612-060） */
@@ -126,6 +130,8 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
         <div style={{ flex: "1 1 160px", minWidth: 0, display: "flex", alignItems: "center", gap: 8 }}>
           <span style={{ fontSize: 13.5, fontWeight: 700, fontFamily: MONO, color: "#1A1714", wordBreak: "break-all" }}>{branch}</span>
           {isProd && <Chip tone="prod">本番</Chip>}
+          {onChangeProd && <SmallBtn onClick={onChangeProd} title="本番に出すブランチを選びます（Vercel の設定を変えます）">変更する</SmallBtn>}
+          {onEditEnv && <SmallBtn onClick={onEditEnv} title="環境の「次に進む先」を変えます・一覧から外します">編集</SmallBtn>}
         </div>
         <div data-infra-place={branch} style={{ flex: "0 1 240px", minWidth: 180, pointerEvents: busy ? "none" : undefined, opacity: busy ? 0.5 : 1 }}>
           {canEdit
