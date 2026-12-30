@@ -4,20 +4,27 @@
 // 人が選んだ環境（未設定に戻した場合も含む）は、自動では上書きしない。
 // 環境ごとの「データベース」と、リポジトリごとの SQL のフォルダは、Vercel に接続していなくても出す（KAIZEN202612-060）。
 // 開いたとき・操作したときは、保存と読み直しがすべて終わるまでローディングを出す（KAIZEN202612-109。infraBusy.tsx）。
+// 環境（dev・stg など）の追加・編集と、本番のブランチの変更も、ここで行う（KAIZEN202612-118。前はブランチ管理にあった）。
+// 出すのはオーナー・管理者だけ。ダイアログは、ブランチ管理で使っていたもの（EnvAddDialog・EnvEditDialog・ProdChangeDialog）をそのまま使う。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { InlineLoading } from "@/app/components/shared/PageLoader";
 import { EnvDbDialog, SqlFolderRow } from "@/app/components/branches/EnvDbDialog";
+import { EnvAddDialog, EnvEditDialog } from "@/app/components/branches/EnvDialogs";
 import { Code, SmallBtn } from "@/app/components/branches/parts";
+import { ProdChangeDialog } from "@/app/components/branches/ProdChangeDialog";
 import { SqlDoneDialog } from "@/app/components/branches/SqlDoneDialog";
-import { useEnvDbWatch } from "@/app/components/branches/useFlowState";
+import { useEnvDbWatch, useFlowState } from "@/app/components/branches/useFlowState";
 import { useAuth } from "@/app/contexts/AuthContext";
-import { saveSqlEnv, type FlowEnvDb } from "@/app/lib/githubFlow";
+import { useToast } from "@/app/contexts/ToastContext";
+import { supabase } from "@/lib/supabase";
+import { saveSqlEnv, type EnvDeployStart, type FlowEnvDb } from "@/app/lib/githubFlow";
 import { fetchProjectRepos } from "@/app/lib/githubRepos";
 import { fetchInfra, saveEnvPlace, type InfraDbTarget, type InfraState } from "@/app/lib/infra";
 import { fetchVercelStatus, type VercelConnection } from "@/app/lib/vercel";
 import { InfraBusyScope, useInfraBusy } from "./infraBusy";
 import { InfraEnvRow } from "./InfraEnvRow";
+import { useEnvDeploys } from "./useEnvDeploys";
 import { ErrorNote, OrgWideNote, PanelHead, ReadOnlyNote } from "./parts";
 import { Box, message } from "./VercelConnectForm";
 import { VercelLink } from "./VercelLink";
@@ -140,6 +147,24 @@ function RepoInfra({ projectId, orgId, repo, canEdit, registerReload, connection
   /** どの SQL まで実行済みかを確かめている接続先（KAIZEN202612-060） */
   const [sqlOf, setSqlOf] = useState<InfraDbTarget | null>(null);
   const [dirtyEnvs, setDirtyEnvs] = useState<Record<string, boolean>>({});
+  // 環境の追加・編集と本番のブランチの変更（KAIZEN202612-118）。ブランチの流れは、オーナー・管理者のときだけ読む
+  const { toast } = useToast();
+  const { flow, load: loadFlow } = useFlowState(projectId, canEdit ? repo : null);
+  /** DB の準備がまだ（envSettings が null）なら、環境の入口を出さない（ブランチ管理と同じ） */
+  const canEditEnvs = canEdit && !!flow?.envSettings;
+  const canChangeProd = canEdit && !!flow?.vercel?.canChangeProd;
+  const [envDialog, setEnvDialog] = useState<"add" | "edit" | null>(null);
+  const [prodChange, setProdChange] = useState(false);
+  const wbsOf = useTicketWbs(prodChange && flow ? Object.keys(flow.tickets) : null);
+  // 環境の画面を Vercel に作らせたあとの進み具合（KAIZEN202612-119）。URL が取れたら、読み直さずに「Vercel から読み取り」の URL として出す
+  const onDeployedUrl = useCallback((branch: string, url: string) => {
+    setInfra(prev => prev && {
+      ...prev, urls: { ...prev.urls, [branch]: url },
+      vercel: prev.vercel && { ...prev.vercel, urls: { ...prev.vercel.urls, [branch]: url } },
+    });
+    toast(`${branch} の URL ができました`);
+  }, [toast]);
+  const deploys = useEnvDeploys(projectId, repo, onDeployedUrl);
 
   const load = useCallback(async () => {
     const mine = ++turn.current;
@@ -175,6 +200,16 @@ function RepoInfra({ projectId, orgId, repo, canEdit, registerReload, connection
   useEffect(() => () => onDirtyChange(repo, false), [repo, onDirtyChange]);
 
   const onVercel = infra?.parents.filter(b => infra.places[b].place === "vercel") ?? [];
+  /** 環境を追加・編集した／本番のブランチを変えたあと。インフラの一覧とブランチの流れを、すぐ読み直す */
+  const onFlowChanged = (m: string, started?: EnvDeployStart) => {
+    toast(m);
+    if (started) deploys.started(started);
+    void load();
+    void loadFlow({ fresh: true });
+  };
+  /** 「編集」を出す環境（main・production 以外で、環境として登録してあるもの） */
+  const isEnv = (b: string) => canEditEnvs && !!flow?.envSettings?.some(e => e.name === b);
+  const prodRowShown = !!infra && !!infra.prod.branch && infra.parents.includes(infra.prod.branch);
 
   return (
     <div data-infra-repo={repo} style={{ border: "1px solid rgba(26,23,20,0.12)", borderRadius: 12, background: "#FFF" }}>
@@ -183,6 +218,7 @@ function RepoInfra({ projectId, orgId, repo, canEdit, registerReload, connection
         <SmallBtn onClick={() => void load()} disabled={loading} title="GitHub と Vercel から読み直します">
           <RefreshCw className={loading ? "animate-spin" : undefined} style={{ width: 11, height: 11 }} />読み直す
         </SmallBtn>
+        {canEditEnvs && <SmallBtn onClick={() => setEnvDialog("add")} title="dev・stg などの環境を追加します（GitHub にブランチを作ります）">＋ 環境を追加</SmallBtn>}
       </div>
       <div style={{ padding: "0 14px 6px" }}>
         {error && (
@@ -197,8 +233,17 @@ function RepoInfra({ projectId, orgId, repo, canEdit, registerReload, connection
               GitHub の権限（Deployments: Read）が無いので、デプロイの記録から動いている場所を読み取れません。動いている場所は、手で選べます。
             </p>
           )}
+          {canChangeProd && !prodRowShown && (
+            <div data-infra-prod-line="" style={{ display: "flex", alignItems: "center", gap: 8, paddingTop: 12, fontSize: 12.5, color: "#1A1714" }}>
+              本番のブランチ：{infra.prod.branch ? <Code>{infra.prod.branch}</Code> : <span style={{ color: "#B91C1C" }}>分かりません</span>}
+              <SmallBtn onClick={() => setProdChange(true)} title="本番に出すブランチを選びます（Vercel の設定を変えます）">変更する</SmallBtn>
+            </div>
+          )}
           {infra.parents.map((b, i) => (
             <InfraEnvRow key={b} projectId={projectId} infra={infra} branch={b} canEdit={canEdit} first={i === 0}
+              onEditEnv={isEnv(b) ? () => setEnvDialog("edit") : undefined}
+              onChangeProd={canChangeProd && b === infra.prod.branch ? () => setProdChange(true) : undefined}
+              deploy={deploys.views[b]} onMakeUrl={canEdit ? () => void deploys.make(b) : undefined}
               onPlaces={places => setInfra(prev => prev && { ...prev, places, inherited: false })} onReload={load}
               onUrls={next => setInfra(prev => prev && { ...prev, urls: next.urls, envUrls: next.envUrls })}
               onChooseDb={() => setDbOf({ branch: b })} onManageDbs={() => setDbOf({ branch: null })}
@@ -236,6 +281,38 @@ function RepoInfra({ projectId, orgId, repo, canEdit, registerReload, connection
         <SqlDoneDialog projectId={projectId} repo={repo} targetId={sqlOf.id} name={sqlOf.name}
           onClose={() => setSqlOf(null)} onSaved={() => { setSqlOf(null); void load(); }} />
       )}
+      {/* 設定のモーダル（重なり 300）の上に出る（ダイアログは 320） */}
+      {envDialog && canEditEnvs && flow && (() => {
+        const Dialog = envDialog === "add" ? EnvAddDialog : EnvEditDialog;
+        return <Dialog projectId={projectId} repo={repo} flow={flow} onClose={() => setEnvDialog(null)} onSaved={onFlowChanged} />;
+      })()}
+      {prodChange && canChangeProd && flow && (
+        <ProdChangeDialog projectId={projectId} repo={repo} flow={flow} wbsOf={wbsOf} onClose={() => setProdChange(false)} onChanged={onFlowChanged} />
+      )}
     </div>
   );
+}
+
+/**
+ * チケットの id から WBS を引く（本番のブランチを変えるダイアログの「新しく本番に入る」チケットの番号用。KAIZEN202612-118）。
+ * ブランチ管理はスプリントのチケットを持っているが、設定の画面は持っていないので、開いたときに読む
+ */
+function useTicketWbs(ids: string[] | null) {
+  const [map, setMap] = useState<Record<string, string>>({});
+  const key = ids?.join(",") ?? "";
+  useEffect(() => {
+    if (!key || !supabase) return;
+    let alive = true;
+    void (async () => {
+      const list = key.split(",");
+      const out: Record<string, string> = {};
+      for (let i = 0; i < list.length; i += 200) {
+        const { data } = await supabase!.from("sprint_tickets").select("id, wbs").in("id", list.slice(i, i + 200));
+        for (const r of data ?? []) if (r.wbs) out[String(r.id)] = String(r.wbs);
+      }
+      if (alive) setMap(out);
+    })();
+    return () => { alive = false; };
+  }, [key]);
+  return useCallback((list: string[]) => list.map(id => map[id]).filter((w): w is string => !!w), [map]);
 }
