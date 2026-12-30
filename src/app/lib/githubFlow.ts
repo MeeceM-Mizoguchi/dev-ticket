@@ -95,9 +95,10 @@ export interface FlowState {
   layerB: boolean;
   /**
    * ブランチの名前を変えるボタンを出すか（KAIZEN202612-112）。branches … 開発ブランチ・まとめのブランチ／envs … 環境のブランチ。
+   * locked … 次の環境にマージしたあとで、名前を変えられない開発ブランチ・まとめのブランチ。ボタンを押せない形で出す（KAIZEN202612-116）。
    * 古いサーバーの応答には無い（ボタンを出さない）
    */
-  rename?: { branches: boolean; envs: boolean };
+  rename?: { branches: boolean; envs: boolean; locked?: string[] };
   /** キーはチケットの id */
   tickets: Record<string, FlowTicketState>;
   trees: Record<string, FlowNode[]>;
@@ -499,18 +500,24 @@ export async function fetchFlowState(
 
 /** 名前を変えられない理由。ボタンを押したときに、ダイアログを開かずにポップアップで出す */
 export type FlowRenameBlock =
-  | { kind: "kind" | "prod" | "permission"; message: string }
+  | { kind: "kind" | "prod" | "permission" | "merged"; message: string }
   | { kind: "pulls"; message: string; pulls: { number: number; url: string; title: string }[] }
   | { kind: "tickets"; message: string; tickets: string[] };
 
-/** 名前を変えられるかを確かめる（何も変えない） */
+/** 名前を変えると閉じられるので、新しい名前で作り直す、まだマージしていないプルリクエスト（KAIZEN202612-116） */
+export interface FlowRenamePull { number: number; url: string; title: string }
+
+/** 名前を変えられるかを確かめる（何も変えない）。recreate … 作り直すプルリクエスト（古いサーバーの応答には無い） */
 export function checkFlowRename(p: FlowAt & { branch: string }) {
-  return callGithub<{ ok: true; kind: "dev" | "bundle" | "env" } | { ok: false; blocked: FlowRenameBlock }>("flow-rename", { body: { ...p, check: true } });
+  return callGithub<{ ok: true; kind: "dev" | "bundle" | "env"; recreate?: FlowRenamePull[] } | { ok: false; blocked: FlowRenameBlock }>("flow-rename", { body: { ...p, check: true } });
 }
 
-/** GitHub のブランチの名前を変え、Dev Ticket の記録の古い名前も書き換える。warnings … 変えたあとに人がすること */
+/**
+ * GitHub のブランチの名前を変え、Dev Ticket の記録の古い名前も書き換える。warnings … 変えたあとに人がすること。
+ * recreated … 作り直したプルリクエスト（前の番号 → 新しい番号）
+ */
 export function renameFlowBranch(p: FlowAt & { branch: string; name: string }) {
-  return callGithub<{ ok: true; from: string; name: string; kind: "dev" | "bundle" | "env"; warnings: string[] }>("flow-rename", { body: p });
+  return callGithub<{ ok: true; from: string; name: string; kind: "dev" | "bundle" | "env"; warnings: string[]; recreated?: { from: number; to: number; url: string }[] }>("flow-rename", { body: p });
 }
 
 /**

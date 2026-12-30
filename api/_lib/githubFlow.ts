@@ -758,6 +758,45 @@ export function edgesOf(rows: FlowRows, repo: string): FlowEdge[] {
     .sort((a, b) => ms(a.at) - ms(b.at) || a.number - b.number);
 }
 
+/**
+ * 名前を変えられない開発ブランチ・まとめのブランチ（KAIZEN202612-116）。
+ * 最初に入れた親（dev など）の次の親（stg。stg が無ければ main …。環境の設定の「次に進む先」で決まる）にマージしたあとは、名前を変えない。
+ * 名前を変えても、GitHub のマージ済みの PR とコミットのメッセージには古い名前が残るため。
+ * まとめのブランチに入っている開発ブランチは、まとめのブランチが次の親に入ったあとも変えない。
+ * マージの記録（github_flow_merges の merged）だけで決める（GitHub は呼ばない）
+ */
+export function renameLockedBranches(rows: FlowRows, topo: FlowTopo): string[] {
+  const edges = edgesOf(rows, "");
+  // 取り込んだブランチは、記録を作った日時より前にマージされていることがあるので、いちばん古いところからたどる
+  const since = new Date(0).toISOString();
+  const pastNext = (name: string): boolean => {
+    const entries = walkEntries(name, since, edges);
+    let first: { name: string; at: string } | null = null;
+    for (const p of topo.parents) {
+      const at = entries.get(p)?.at;
+      if (at && (!first || ms(at) < ms(first.at))) first = { name: p, at };
+    }
+    if (!first) return false;
+    const seen = new Set([first.name]);
+    for (let n = topo.next[first.name]; n && !seen.has(n); n = topo.next[n]) {
+      if (entries.has(n)) return true;
+      seen.add(n);
+    }
+    return false;
+  };
+  const locked = new Set<string>();
+  for (const b of rows.branches) {
+    if (b.deleted_at || (b.kind !== "dev" && b.kind !== "bundle") || topo.parents.includes(b.name)) continue;
+    if (pastNext(b.name)) locked.add(b.name);
+  }
+  const byId = new Map(rows.branches.map(b => [b.id, b]));
+  for (const m of rows.members) {
+    const bundle = byId.get(m.bundle_id), member = byId.get(m.branch_id);
+    if (bundle && member && !member.deleted_at && member.kind === "dev" && locked.has(bundle.name)) locked.add(member.name);
+  }
+  return Array.from(locked).sort();
+}
+
 /** そのPRのマージで、はじめて target に入ったチケット（前から入っていたものは含めない） */
 export function ticketsEnteredBy(rows: FlowRows, view: FlowView, edges: FlowEdge[], number: number, target: string): string[] {
   const byId = new Map(rows.branches.map(b => [b.id, b]));
