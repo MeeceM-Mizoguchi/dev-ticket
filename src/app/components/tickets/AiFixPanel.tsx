@@ -374,18 +374,10 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
 
   const promptText = revealedKey ? prompt.split(revealedKey).join(`${maskedKey(selectedKey?.keyPrefix ?? "")}（コピー時は実際のキーが入ります）`) : prompt;
 
-  // 左に説明・ブランチ・直してほしい内容、右にマージ・キー・貼り付け先・手順の中身、フッターに手順書をコピー（KAIZEN202612-079。枠は shared/AiDialogFrame）
+  // 左にブランチ・直してほしい内容、右にマージ・キー・貼り付け先・手順の中身、フッターに手順書をコピー（KAIZEN202612-079。枠は shared/AiDialogFrame）
+  // 左の列の上の説明文は、入力欄の高さを取るために外した（KAIZEN202612-115 の手直し）
   return (<>
     <SplitColumns gap={14} left={<>
-      <p style={{ fontSize: 12.5, color: "#4B4640", lineHeight: 1.8 }}>
-        実装済みのチケットを、<strong>元のブランチのまま</strong>AIに直させる手順をコピーします。
-        直してほしい内容を書いてコピーし、AIに貼り付けてください。AIは新しいブランチを作らずに元のブランチへ直しを積み、
-        プルリクエストに入れます（開いているプルリクエストがあれば、そこに入ります）。ステータスは変えません。
-      </p>
-      <p style={{ fontSize: 11, color: "#9E9690", lineHeight: 1.7, marginTop: -10 }}>
-        チケットの項目（期限・本文など）を直すときは「AIで修正」を使ってください。こちらはコードを直します。
-      </p>
-
       {/* 元のブランチと入れ先 */}
       <div style={{ padding: "12px 14px", background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.10)", borderRadius: 11, display: "flex", flexDirection: "column", gap: 9 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -431,7 +423,7 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
         </p>
       )}
 
-      {/* 直してほしい内容。左の列にスクロールを出さないよう、入力欄は列の残りの高さに合わせて伸び縮みする（画像を足すと、2行分まで縮む。KAIZEN202612-115） */}
+      {/* 直してほしい内容。左の列にスクロールを出さないよう、入力欄は列の残りの高さに合わせて伸び縮みする（画像を足しても、4行分より小さくしない。KAIZEN202612-115） */}
       <div style={{ display: "flex", flexDirection: "column", flex: "1 1 auto", minHeight: 0 }}>
         <p style={sectionTitle}>直してほしい内容（手順書にそのまま入ります。⌘/Ctrl+Enter でコピー）</p>
         <textarea
@@ -443,7 +435,7 @@ export function AiFixPanel({ ticket, projectId, projectName, branches, keysRevis
           style={{
             width: "100%", padding: "10px 12px", fontSize: 12.5, lineHeight: 1.7, color: "#1A1714",
             background: "#FFFFFF", border: "1px solid rgba(26,23,20,0.14)", borderRadius: 9, resize: "vertical", fontFamily: "inherit",
-            flex: "1 1 auto", minHeight: 65,
+            flex: "1 1 auto", minHeight: 108,
           }}
         />
         {/* KAIZEN202612-115 画像の添付（ほかの画面と同じ共通の部品） */}
