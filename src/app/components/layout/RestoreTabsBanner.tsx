@@ -34,8 +34,8 @@ export function RestoreTabsBanner() {
         前回開いていたタブ（{offer.count}件）を引き継ぎますか？
       </span>
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-        <BtnPrimary onClick={tabs.acceptRestore}>引き継ぐ</BtnPrimary>
-        <BtnSecondary onClick={tabs.discardRestore}>閉じる</BtnSecondary>
+        <BtnPrimary size="sm" onClick={tabs.acceptRestore}>引き継ぐ</BtnPrimary>
+        <BtnSecondary size="sm" onClick={tabs.discardRestore}>閉じる</BtnSecondary>
       </div>
       <button
         type="button"
