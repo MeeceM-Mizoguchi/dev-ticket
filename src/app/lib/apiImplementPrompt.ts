@@ -38,6 +38,9 @@
 // 1件用は質問して止まる。複数件用は質問したチケットを飛ばして次へ進む。
 //
 // 失敗したとき（検証・CI・PR やマージのエラー・SQL・デプロイ）は、AI が原因を調べ、直せる・やり直せるものは聞かずに対処して進む（KAIZEN202612-092。failureRules）。
+// マージの前に GitHub の CI（gh pr checks --watch）を待たず、AI が手元で検証（ビルド・テスト・リンタ）を流して確かめてから進む（KAIZEN202612-104）。
+// 非公開のリポジトリの Actions の無料の枠が尽きると CI が始まらず、手順が CI 待ちで進めなくなったため（2026/12/26）。
+// 流すのは、実装を終えたあと（コミットの前）と、マージ・SQL を流す直前（push 済みのブランチの最新）の2回。
 // 止めるのは人の判断が要るものだけで、複数件用はそのチケットを飛ばして次へ進む。続けると危ないもの（リポジトリが違う・
 // コミットしていない変更がある・APIキーが無効 など）だけ全体を止める。止まった知らせは ticket-comment の to: "executor" で実行者宛てに送る。
 //
@@ -141,7 +144,7 @@ export const IMPLEMENT_STEPS: { id: ImplementStep; label: string; description: s
   { id: "branch", label: "ブランチ作成", description: "ベースブランチを最新にして、チケット番号入りのブランチを作る", requires: ["implement"] },
   { id: "commit", label: "コミット", description: "チケット1件ごとにコミットする（push はしない）", requires: ["implement"] },
   { id: "pr", label: "PR作成", description: "ブランチを push して、プルリクエストを作る", requires: ["branch", "commit"] },
-  { id: "merge", label: "マージ", description: "CIが通ったことを確かめてから、プルリクエストをマージし、手元のマージ先のブランチを最新にする", requires: ["pr"] },
+  { id: "merge", label: "マージ", description: "手元で検証を流して通ったことを確かめてから、プルリクエストをマージし、手元のマージ先のブランチを最新にする", requires: ["pr"] },
 ];
 
 const stepLabel = (id: ImplementStep) => IMPLEMENT_STEPS.find(s => s.id === id)?.label ?? id;
@@ -565,7 +568,7 @@ const sqlAutoPrBodyRule = (flow: ImplementFlow | null) => "- " + c("supabase/") 
 /** 「SQL を流す」の手順の中身。本番の DB ではマージの前、それ以外ではマージのあとに置く */
 const sqlRunStep = (sql: ImplementSql, rest: string): string[] => [
   ...(sql.productionDb
-    ? ["- " + c("gh pr checks <PRの番号> --watch") + " で、**CI のチェックがすべて終わるまで待つ。**チェックが失敗したら、SQL を流さず、マージもせずに、「失敗したときの進め方」のとおりに原因を調べて対処する" + rest + "。"]
+    ? [preMergeVerifyRule("SQL の実行") + "SQL を流していないあいだは、マージもしない" + rest + "。"]
     : ["- マージできたときだけ行う。"]),
   `- 下の「PRの作成・マージの仕様」の ${c("ticket-sql-run")} を呼ぶ。SQL を追加していないときも呼ぶ（前に追加された、まだ流していない SQL も流れる）。`,
   "- 応答の " + c("complete") + " が " + c("false") + " のときは、まだ続きがあるので、" + c("true") + " になるまで同じ内容でくり返し呼ぶ。",
@@ -771,7 +774,7 @@ function stopGuideLines(sel: ImplementSelection, flow: ImplementFlow | null, sql
       `- **コンフリクトで止まったとき（${c("ticket-merge")}${sql?.productionDb ? "・" + c("ticket-sql-run") : ""} の 409）**：「Dev Ticket のスプリント画面の『ブランチ管理』の［AI で直す］で直してください。」`,
     ] : []),
     ...(sel.merge ? [
-      `- **CI のチェックの失敗を AI で直せず、人の判断が要って止めたとき**：失敗したチェックの名前と URL（${c("gh pr checks <PRの番号>")} の出力）と、調べた原因・試したことを伝え、「直し方を決めて、『続けて』と言ってください」と伝える。`,
+      `- **手元の検証の失敗、または CI（GitHub の自動テスト）が実際に動いて失敗したことを AI で直せず、人の判断が要って止めたとき**：失敗したコマンドとその出力（CI のときは、${c("ticket-merge")} の応答の ${c("error")} に出たチェックの名前）と、調べた原因・試したことを伝え、「直し方を決めて、『続けて』と言ってください」と伝える。`,
     ] : []),
     ...(existing ? [
       `- **開発ブランチ（${c(flow!.branch ?? "")}）が main にマージ済み・マージ中で止まったとき（${c("ticket-branch-state")} の ${c("merged")}／${c("merging")}${sel.pr ? "、" + c("ticket-pull-create") + " の 409" : ""}）**：応答の ${c("message")} に続けて、「『AIで実装』をもう一度開き、新しい開発ブランチを選んで手順書をコピーし直してください。」と伝える。コミットが手元にだけあるときは、そのことも伝える。`,
@@ -797,7 +800,7 @@ type PromptKind = "single" | "bulk" | "fix";
  * 失敗したら AI が原因を調べ、直せる・やり直せるものは聞かずに対処して進む。やり直しの回数に上限は付けない（依頼どおり）。
  * 止めるのは人の判断が要るものだけにし、まとめて実装ではそのチケットを飛ばして次へ進む。
  * 続けると危ないもの（リポジトリが違う・コミットしていない変更がある・APIキーが無効 など）は、今までどおり全体を止める。
- * shared … 1本の開発ブランチに全部のチケットを積む形（CI はまとめた PR に1回だけ流れるので、1件だけを外せない）
+ * shared … 1本の開発ブランチに全部のチケットを積む形（マージの直前の検証はまとめたブランチで1回流すので、1件だけを外せない）
  */
 function failureRules(kind: PromptKind, sel: ImplementSelection, flow: ImplementFlow | null, sql: ImplementSql | null, base: string, shared: boolean): string[] {
   const bulk = kind === "bulk";
@@ -808,17 +811,17 @@ function failureRules(kind: PromptKind, sel: ImplementSelection, flow: Implement
   return [
     "## 失敗したときの進め方",
     "",
-    "- 失敗したとき（検証が通らない・CI のチェックが失敗した・PR の作成" + (sel.merge ? "やマージ" : "") + "がエラーになった" + (sql ? "・SQL が流れなかった" : "") + (sel.merge ? "・デプロイが失敗した" : "") + "）は、すぐには止まらない。**まず原因を調べる**（エラー文・CI のログ（" + c("gh run view <実行の ID> --log-failed") + "）・差分・API の応答の " + c("error") + "）。",
+    "- 失敗したとき（手元の検証が通らない・PR の作成" + (sel.merge ? "やマージ" : "") + "がエラーになった" + (sql ? "・SQL が流れなかった" : "") + (sel.merge ? "・デプロイが失敗した" : "") + "）は、すぐには止まらない。**まず原因を調べる**（エラー文・検証コマンドの出力・差分・API の応答の " + c("error") + "）。",
     "- 調べた結果、AI が直せる・やり直せると判断できれば、**利用者に聞かずに対処して、先に進む。**やり直しの回数に上限は付けない。",
-    "  - 自分の変更が原因の失敗：同じブランチで直してコミットし、push して、CI を待つところからやり直す。",
-    "  - 今回の変更と関係ないテストが、タイミングによって落ちた（やり直すと通る種類の失敗）：コードは直さずに、" + c("gh run rerun <実行の ID> --failed") + " で CI をやり直す。",
-    ...(shared ? ["  - 1本の開発ブランチに積む形では、CI はまとめた PR に1回だけ流れるので、1件だけを外して進めることはできない。この形でも、AI が直して進める。"] : []),
+    "  - 自分の変更が原因の失敗：同じブランチで直してコミットし、push して、手元の検証を流し直すところからやり直す。",
+    "  - 今回の変更と関係ないテストが、タイミングによって落ちた（やり直すと通る種類の失敗）：コードは直さずに、手元の検証を流し直す。",
+    ...(shared ? ["  - 1本の開発ブランチに積む形では、マージの直前の検証はまとめたブランチで1回流すので、1件だけを外して進めることはできない。この形でも、AI が直して進める。"] : []),
     ...(sql ? [
-      "  - SQL の誤り（" + c("ticket-sql-run") + " の 409 で " + c("sqlFault") + " が " + c("true") + "）：応答の " + c("ran") + "・" + c("remaining") + "・" + c("error") + " で、どこまで流れたかを確かめてから、失敗した " + c(".sql") + " を直して同じブランチに push し、CI を待って " + c("ticket-sql-run") + " を呼び直す。トランザクションで包まずに流れて、途中の文まで DB に残ったときは、残った文をもう一度流しても壊れない書き方（" + c("if not exists") + " など）に直す。流し終わった " + c(".sql") + " はもう流れないので書き換えない（直すことがあれば、新しい " + c(".sql") + " を足す）。Dev Ticket の API 以外で SQL を流さない決まりは変わらない。",
+      "  - SQL の誤り（" + c("ticket-sql-run") + " の 409 で " + c("sqlFault") + " が " + c("true") + "）：応答の " + c("ran") + "・" + c("remaining") + "・" + c("error") + " で、どこまで流れたかを確かめてから、失敗した " + c(".sql") + " を直して同じブランチに push し、手元の検証を流し直してから " + c("ticket-sql-run") + " を呼び直す。トランザクションで包まずに流れて、途中の文まで DB に残ったときは、残った文をもう一度流しても壊れない書き方（" + c("if not exists") + " など）に直す。流し終わった " + c(".sql") + " はもう流れないので書き換えない（直すことがあれば、新しい " + c(".sql") + " を足す）。Dev Ticket の API 以外で SQL を流さない決まりは変わらない。",
       "  - DB が混んでいて流せなかった（" + c("sqlFault") + " が " + c("false") + "）：1分ほど待ってから、同じ内容で呼び直す。",
     ] : []),
     ...(sel.merge ? ["  - マージの「判定中」「CIが実行中」の 409：1分ほど待ってから、同じ内容で送り直す。"] : []),
-    ...(sel.merge && !flow ? ["  - コンフリクト：このブランチへ " + base + " を取り込んでコンフリクトを解消し、検証を通してから push して、CI を待つところからやり直す。"] : []),
+    ...(sel.merge && !flow ? ["  - コンフリクト：このブランチへ " + base + " を取り込んでコンフリクトを解消し、手元の検証を通してから push して、やり直す。"] : []),
     "  - API の応答が届かなかった・500 番台のエラー：1分ほど待ってから、同じ内容で送り直す。",
     "  - API が入力の誤り（400）を返した：送った値（WBS・PR の番号・ブランチ名など）を写し間違えていたら、直して送り直す。手順書が決めた値（" + c("base") + "・" + c("repo") + (sql ? "・" + c("productionDb") : "") + "）は変えない。",
     ...(sel.merge ? [
@@ -849,21 +852,43 @@ function failureRules(kind: PromptKind, sel: ImplementSelection, flow: Implement
 
 /** 「実装する」「直す」の手順の、検証の一文（KAIZEN202612-092）。通らないときは止まらずに原因を調べて直させる */
 const verifyRule = (kind: PromptKind) =>
-  "- リポジトリの検証コマンド（ビルド・テスト・リンタ）を実行し、通ることを確かめる。**通らないまま次の手順へ進まない。**通らないときは、原因を調べて直す（「失敗したときの進め方」）。チケットに書かれていない場所が原因で通らないときや、直し方を人が決める必要があるときは、人の判断が要るものとして止める"
+  "- リポジトリの検証コマンド（ビルド・テスト・リンタ）を" + (kind === "fix" ? "、直したあと（コミットの前）に" : "、実装を終えたあと（コミットの前）に") + "手元で実行し、通ることを確かめる。**通らないまま次の手順へ進まない。**通らないときは、原因を調べて直す（「失敗したときの進め方」）。チケットに書かれていない場所が原因で通らないときや、直し方を人が決める必要があるときは、人の判断が要るものとして止める"
   + (kind === "bulk" ? "（そのチケットを飛ばして、次のチケットへ進む）。" : "。");
 
-/** 「マージする」の手順の、CI を待つ一文（KAIZEN202612-092） */
-const CI_WAIT_RULE = "- " + c("gh pr checks <PRの番号> --watch") + " で、**CI のチェックがすべて終わるまで待つ。**チェックが失敗したら、マージせずに、「失敗したときの進め方」のとおりに原因を調べて対処する（自分の変更が原因なら直して push し、関係ないテストがタイミングで落ちたなら CI をやり直して、また待つ）。";
+/**
+ * 検証のコマンドの決め方と、結果の残し方（KAIZEN202612-104）。verifyRule のすぐあとに置く。
+ * GitHub の CI に頼らず、AI が手元で流した検証で進めるため、何を流したかを PR の本文と報告に残させる
+ */
+const VERIFY_COMMAND_RULES = [
+  "  - 流すコマンドは、リポジトリの " + c("CLAUDE.md") + "・" + c("README") + "・" + c("package.json") + " の " + c("scripts") + "（" + c("build") + "・" + c("test") + "・" + c("lint") + " など）・言語ごとの設定ファイル（" + c("pyproject.toml") + "・" + c("go.mod") + "・" + c("Cargo.toml") + " など）から決める。",
+  "  - 流したコマンドとその結果を控え、プルリクエストを作るときは本文に、最後の報告にも書く。検証の仕組み（ビルド・テスト・リンタ）が無いリポジトリでは、無いことを本文と報告に書いて進める。",
+  "  - 秘密の値（本番の DB の URL など）が要るテストは流さない。流さなかったテストと理由を、本文と報告に書く。",
+  "  - GitHub の CI（自動テスト）の結果は待たない。CI が無い・止めてあるリポジトリでも、手元の検証が通れば進む。",
+];
+
+/**
+ * マージ（または SQL を流す）直前に、手元で検証を流し直す一文（KAIZEN202612-104。前の CI_WAIT_RULE の代わり）。
+ * GitHub の CI（gh pr checks --watch）は、無料の枠が尽きると始まらずに終わり、待っても通らないため待たない
+ */
+const preMergeVerifyRule = (what: string) =>
+  "- " + what + "の直前に、push 済みのブランチの最新の状態（" + c("git fetch origin") + " のあと、" + c("git status") + " で手元のブランチが GitHub のブランチと同じ）で、**手元でリポジトリの検証（ビルド・テスト・リンタ）をもう一度流す。**すべて通ったら進む。"
+  + "GitHub の CI（自動テスト）が終わるのは待たない（" + c("gh pr checks") + " で待たない）。"
+  + "通らないときは、" + what + "をせずに、「失敗したときの進め方」のとおりに原因を調べて直し、push してから流し直す。流したコマンドと結果は、最後の報告に書く。";
+
+/** 「マージする」の手順の、手元で検証を流す一文。SQL を先に流したときは、その前に流しているので、中身が変わっていなければ流し直さない */
+const mergeVerifyRule = (sql: ImplementSql | null) => (sql?.productionDb
+  ? "- SQL を流す前に手元で検証を流して通っていれば、そのあとブランチの中身が変わっていない限り、流し直さなくてよい。直して push し直したときは、マージの直前にもう一度流す。GitHub の CI（自動テスト）が終わるのは待たない（" + c("gh pr checks") + " で待たない）。"
+  : preMergeVerifyRule("マージ"));
 
 /** 「マージする」の手順の、409 の一文（KAIZEN202612-092） */
 const merge409Rule = (flow: ImplementFlow | null) =>
   "- 409（コンフリクトしている／CIが失敗している／必須のチェックやレビュー承認が足りない／理由の入力が必要）が返ったら、マージせずに、応答の " + c("error") + " で理由を確かめて、「失敗したときの進め方」のとおりに対処する。"
-  + "CI の失敗は直す・やり直す。「判定中」「CIが実行中」は待って送り直す。"
+  + "CI（GitHub の自動テスト）が実際に動いて失敗しているときは、応答の " + c("error") + " で失敗したチェックを確かめ、手元の検証で同じ失敗が出るかを見る。出れば直して push し、手元の検証を流し直してから送り直す。手元で同じ失敗が出ず、直す手段が無いときは、人の判断が要るものとして止める。（GitHub の無料の枠が尽きて始まらなかったチェックは、Dev Ticket が失敗に数えないので、この 409 にはならない。）「判定中」「CIが実行中」は待って送り直す。"
   + (flow ? "コンフリクト・" : "コンフリクトは、ベースブランチを取り込んで解消する。") + "必須のレビュー承認・理由の入力が要るときは、人の判断が要るものとして止める。";
 
 /** 報告に足す、失敗したときの項目（KAIZEN202612-092）。3つの手順書で共用する */
 const FAILURE_REPORT_ITEMS = [
-  "- 直して進めた失敗：何が失敗したか・調べた原因・どう対処したか（直した／CI をやり直した／待って送り直した）・やり直した回数",
+  "- 直して進めた失敗：何が失敗したか・調べた原因・どう対処したか（直した／手元の検証を流し直した／待って送り直した）・やり直した回数",
   "- 人の判断が要って止めたチケットと、止めた理由・「誰が・何をすれば進むか」・残したコメントの応答（" + c("url") + "・" + c("warnings") + "）",
   "- 見つけた、チケットと関係ない場所の不具合と、実行者宛てに知らせたコメントの応答（" + c("url") + "）",
 ];
@@ -1177,7 +1202,7 @@ const COMMENT_GOOD_EXAMPLE = [
   "",
   "**背景**：SQL の中に「update（データを書き換える命令）」という文字があったので、Dev Ticket が念のため止めました。SQL に誤りがあったのではありません。「update」は、あとで使う処理の中身として書かれているだけなので、流しても今あるデータは書き換わりません。AI は決まりでこの SQL を流せないので、マージもしていません。",
   "",
-  "**内容**：変更をプルリクエスト（PR #670）に入れました。受入条件はすべて作りました。自動の確認（CI）も通っています。",
+  "**内容**：変更をプルリクエスト（PR #670）に入れました。受入条件はすべて作りました。手元での確認（ビルド・テスト）も通っています。",
   "",
   "**課題**：SQL を流していないので、マージが済んでいません。",
   "",
@@ -1563,6 +1588,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
     "- チケットの「期待値（TOBE）」「受入条件」を満たすようにコードを変更する。受入条件は1つずつ満たしたかを確かめる。",
     "- 既存コードの書き方（命名・構成・コメントの量）に合わせる。チケットに無い改修やリファクタリングは混ぜない。",
     verifyRule("single"),
+    ...VERIFY_COMMAND_RULES,
     ...completionRules(sel),
     ...(hasChildren
       ? ["- 子チケットは1件ずつ完結させる（実装 → 検証" + (sel.commit ? " → コミット" : "") + (sel.status ? " → 対応完了" : "") + "）。まとめて実装してから振り分けない。"]
@@ -1620,7 +1646,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
   if (sel.merge) {
     step("マージする",
       ...sqlMergeRule(sql),
-      CI_WAIT_RULE,
+      mergeVerifyRule(sql),
       `- **マージは、下の「PRの作成・マージの仕様」の ${c("ticket-merge")} で行う。${c("gh pr merge")} は使わない。**${mergeMethodNote(flow)}`,
       "- マージは取り消せない。送る番号が、今回 " + c("ticket-pull-create") + " で作ったプルリクエストの番号であることを確かめてから送る。",
       merge409Rule(flow),
@@ -1663,7 +1689,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
 
   if (sel.merge) {
     step("ローカルを最新にする",
-      "- マージできたときだけ行う。マージの前に止まったとき（CIの失敗・409 など）は行わず、いまのブランチのまま報告する。",
+      "- マージできたときだけ行う。マージの前に止まったとき（手元の検証の失敗・409 など）は行わず、いまのブランチのまま報告する。",
       ...syncLocalRules(base, baseName, "今回マージしたコミット（" + c("ticket-merge") + " の応答の " + c("sha") + "）"),
     );
     step("デプロイする", ...deployRules(ctx.deploy ?? null, base, "マージして、ローカルを最新にできたときだけ行う。それより前で"));
@@ -1684,7 +1710,7 @@ export function buildImplementPrompt(ctx: ImplementPromptContext): string {
     "- 実装したチケット（WBS とタイトル）と、飛ばしたチケット・その理由",
     "- 受入条件ごとの「作った／作っていない（理由）」の一覧",
     "- 変更したファイルと、変更の要点",
-    "- 実行した検証コマンドと結果",
+    "- 実行した検証コマンドと結果（コミットの前と、マージするときはマージの直前。流さなかったテストと理由、検証の仕組みが無いリポジトリではそのこと）",
     LINKED_FILES_REPORT_ITEM,
     ...(sel.branch ? ["- 作ったブランチ名"] : []),
     ...(sel.commit ? ["- 作ったコミット"] : []),
@@ -2015,6 +2041,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
     "- チケットの「期待値（TOBE）」「受入条件」を満たすようにコードを変更する。受入条件は1つずつ満たしたかを確かめる。",
     "- 既存コードの書き方（命名・構成・コメントの量）に合わせる。チケットに無い改修やリファクタリングは混ぜない。",
     verifyRule("bulk"),
+    ...VERIFY_COMMAND_RULES,
     ...completionRules(sel),
     "- 子チケットを持つ親のときは、子チケットを1件ずつ完結させる（実装 → 検証" + (sel.commit ? " → コミット" : "") + (sel.status ? " → 対応完了" : "") + "）。",
   );
@@ -2087,7 +2114,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
   if (sel.merge) {
     step("マージする",
       ...sqlMergeRule(sql),
-      CI_WAIT_RULE,
+      mergeVerifyRule(sql),
       `- **マージは、下の「PRの作成・マージの仕様」の ${c("ticket-merge")} で行う。${c("gh pr merge")} は使わない。**${mergeMethodNote(flow)}`,
       "- マージは取り消せない。送る番号が、いま " + c("ticket-pull-create") + " で作ったプルリクエストの番号であることを確かめてから送る。",
       merge409Rule(flow),
@@ -2169,7 +2196,7 @@ export function buildBulkImplementPrompt(ctx: BulkImplementPromptContext): strin
     "- 実装したチケット（WBS とタイトル）と、飛ばしたチケット・その理由。途中で止まったときは、どのチケットのどの手順で止まったか",
     "- 受入条件ごとの「作った／作っていない（理由）」の一覧",
     "- 変更したファイルと、変更の要点",
-    "- 実行した検証コマンドと結果",
+    "- 実行した検証コマンドと結果（コミットの前と、マージするときはマージの直前。流さなかったテストと理由、検証の仕組みが無いリポジトリではそのこと）",
     LINKED_FILES_REPORT_ITEM,
     ...(sel.branch ? ["- 作ったブランチ名"] : []),
     ...(sel.commit ? ["- 作ったコミット"] : []),
@@ -2487,6 +2514,7 @@ export function buildFixPrompt(ctx: FixPromptContext): string {
     // KAIZEN202612-093 作り切ってから進む
     "- **「直してほしい内容」と最新のコメントで頼まれたことは、全部直してから push する。**直さずに残してよいのは、仕様が決まっていない・人の判断や外部の準備が要る、の2つのときだけ（作業量が多い・時間がかかるは理由にならない）。残すときは、項目ごとに理由を、直した内容のコメントの「課題」に書く。",
     verifyRule("fix"),
+    ...VERIFY_COMMAND_RULES,
   );
 
   step("コミットする",
@@ -2522,7 +2550,7 @@ export function buildFixPrompt(ctx: FixPromptContext): string {
 
   if (ctx.merge) {
     step("マージする",
-      CI_WAIT_RULE,
+      preMergeVerifyRule("マージ"),
       `- **マージは、下の「PRの作成・マージの仕様」の ${c("ticket-merge")} で行う。${c("gh pr merge")} は使わない。**${mergeMethodNote(flow)}`,
       "- マージは取り消せない。送る番号が、前の手順で控えたプルリクエストの番号であることを確かめてから送る。",
       merge409Rule(flow),
@@ -2532,7 +2560,7 @@ export function buildFixPrompt(ctx: FixPromptContext): string {
       "- **マージしたあとも、ステータスは変更しない。**",
     );
     step("ローカルを最新にする",
-      "- マージできたときだけ行う。マージの前に止まったとき（CIの失敗・409 など）は行わず、いまのブランチのまま報告する。",
+      "- マージできたときだけ行う。マージの前に止まったとき（手元の検証の失敗・409 など）は行わず、いまのブランチのまま報告する。",
       ...syncLocalRules(base, baseName, "今回マージしたコミット（" + c("ticket-merge") + " の応答の " + c("sha") + "）"),
     );
     step("デプロイする", ...deployRules(ctx.deploy ?? null, base, "マージして、ローカルを最新にできたときだけ行う。それより前で"));
@@ -2559,7 +2587,7 @@ export function buildFixPrompt(ctx: FixPromptContext): string {
     ...(ctx.merge ? [SQL_REPORT_ITEM] : []),
     "- 直したチケット（WBS とタイトル）と、直した内容",
     "- 変更したファイルと、変更の要点",
-    "- 実行した検証コマンドと結果",
+    "- 実行した検証コマンドと結果（コミットの前と、マージするときはマージの直前。流さなかったテストと理由、検証の仕組みが無いリポジトリではそのこと）",
     LINKED_FILES_REPORT_ITEM,
     `- push したブランチ（${c(name)}）と、作ったコミット`,
     "- 衝突する未マージのPR（番号）と、衝突するファイル（無ければ「他の未マージのPRとの衝突なし」）",

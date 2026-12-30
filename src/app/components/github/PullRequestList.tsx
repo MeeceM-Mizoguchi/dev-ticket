@@ -305,8 +305,9 @@ function PullRow({ projectId, projectSlug, repo, repos, pull, level, linked, che
                   <p style={{ fontSize: 10, fontWeight: 700, color: "#8A837B", letterSpacing: "0.06em", marginBottom: 5 }}>チェック</p>
                   <div style={{ display: "flex", flexWrap: "wrap" as const, gap: 5 }}>
                     {detail.checks.map(c => (
-                      <span key={c.name} style={{ fontSize: 10, fontWeight: 600, padding: "2px 8px", borderRadius: 10, background: c.state === "success" ? "#ECFDF5" : c.state === "failure" ? "#FEF2F2" : "#FFFBEB", color: c.state === "success" ? "#059669" : c.state === "failure" ? "#DC2626" : "#D97706" }}>
-                        {c.state === "success" ? "✔" : c.state === "failure" ? "✕" : <BtnSpinner size={9} inFlex />} {c.name}
+                      // state が none（GitHub が始めなかったチェックなど。KAIZEN202612-104）は、実行中のくるくるにしない
+                      <span key={c.name} title={c.description || undefined} style={{ fontSize: 10, fontWeight: 600, padding: "2px 8px", borderRadius: 10, background: c.state === "success" ? "#ECFDF5" : c.state === "failure" ? "#FEF2F2" : c.state === "none" ? "#F3F4F6" : "#FFFBEB", color: c.state === "success" ? "#059669" : c.state === "failure" ? "#DC2626" : c.state === "none" ? "#6B7280" : "#D97706" }}>
+                        {c.state === "success" ? "✔" : c.state === "failure" ? "✕" : c.state === "none" ? "—" : <BtnSpinner size={9} inFlex />} {c.name}
                       </span>
                     ))}
                   </div>

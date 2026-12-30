@@ -1574,6 +1574,8 @@ interface ShaCheck {
   source: CheckSource;
   description: string;
   url: string | null;
+  /** GitHub が始めなかったチェック（無料の枠が尽きた・支払いの失敗。KAIZEN202612-104）。失敗に数えない */
+  notStarted?: boolean;
 }
 
 interface ShaCheckSummary {
@@ -1600,10 +1602,23 @@ function statusState(s: string): ShaCheckState {
   return "none";
 }
 
+// ── GitHub が始めなかったチェック（KAIZEN202612-104） ──
+//
+// 非公開のリポジトリで Actions の無料の枠が尽きる（支払いを登録していない）と、job は始まらずに
+// conclusion=failure で終わり、annotation に「The job was not started because recent account payments
+// have failed or your spending limit needs to be increased…」が入る（MY SHINE の run 52013106225）。
+// 動いて落ちたのではないので失敗に数えず、マージ前の確認（層A）で止めない。
+// 実際に動いて失敗したチェックの扱いは変えない。
+const NOT_STARTED_RE = /^The job was not started because/;
+const NOT_STARTED_LABEL = "CI が始まらなかった（GitHub の無料の枠・支払い）";
+/** annotations を読む check run の数の上限（GitHub の API の呼び出しを増やしすぎない） */
+const NOT_STARTED_PROBE_MAX = 10;
+
 function rollUp(checks: ShaCheck[], unavailable: string[]): ShaCheckSummary {
   // 成功しているものは見ない。名前に "canceled" を含む正常なチェックを
   // 「止められている」と誤判定しないため
-  const blocked = checks.some(c => c.state !== "success" && BLOCKED_RE.test(`${c.name} ${c.description}`));
+  const blocked = checks.some(c => c.state !== "success" && !c.notStarted && BLOCKED_RE.test(`${c.name} ${c.description}`));
+  const notStarted = checks.filter(c => c.notStarted).length;
   if (!checks.length) {
     return {
       state: "none",
@@ -1619,6 +1634,13 @@ function rollUp(checks: ShaCheck[], unavailable: string[]): ShaCheckSummary {
     return { state: "failure", summary: label, checks, unavailable, blocked };
   }
   if (pending) return { state: "pending", summary: `CI 実行中(${checks.length - pending}/${checks.length})`, checks, unavailable, blocked };
+  // 始まらなかったものだけのときは、成功でも失敗でもない（none）。画面で理由が分かる文言にする
+  if (notStarted && notStarted === checks.length) {
+    return { state: "none", summary: `${NOT_STARTED_LABEL}${notStarted}件`, checks, unavailable, blocked };
+  }
+  if (notStarted) {
+    return { state: "success", summary: `CI ${checks.length - notStarted}件成功・${NOT_STARTED_LABEL}${notStarted}件`, checks, unavailable, blocked };
+  }
   return { state: "success", summary: `CI ${checks.length}件成功`, checks, unavailable, blocked };
 }
 
@@ -1639,13 +1661,27 @@ async function summarizeSha(
   const unavailable: string[] = [];
 
   if (runsRes.ok) {
-    for (const r of ((runsRes.data as any)?.check_runs ?? []) as any[]) {
+    const runs = ((runsRes.data as any)?.check_runs ?? []) as any[];
+    // 失敗で annotation があるものだけ、annotation を読んで「始まらなかった」かを見る（KAIZEN202612-104）
+    const probe = runs
+      .filter(r => r?.status === "completed" && r?.conclusion === "failure" && Number(r?.output?.annotations_count ?? 0) >= 1 && r?.id != null)
+      .slice(0, NOT_STARTED_PROBE_MAX);
+    const notStartedIds = new Set<string>();
+    await Promise.all(probe.map(async r => {
+      const anns = await gh(token, `/repos/${repo}/check-runs/${r.id}/annotations?per_page=10`).catch(() => null);
+      if (Array.isArray(anns) && anns.some((a: any) => NOT_STARTED_RE.test(String(a?.message ?? "").trim()))) {
+        notStartedIds.add(String(r.id));
+      }
+    }));
+    for (const r of runs) {
+      const notStarted = notStartedIds.has(String(r?.id));
       checks.push({
         name: String(r?.name ?? ""),
-        state: r?.status !== "completed" ? "pending" : statusState(String(r?.conclusion ?? "")),
+        state: notStarted ? "none" : r?.status !== "completed" ? "pending" : statusState(String(r?.conclusion ?? "")),
         source: "check",
-        description: String(r?.output?.title ?? r?.output?.summary ?? "").slice(0, 200),
+        description: notStarted ? NOT_STARTED_LABEL : String(r?.output?.title ?? r?.output?.summary ?? "").slice(0, 200),
         url: (r?.html_url as string) ?? null,
+        ...(notStarted ? { notStarted: true } : {}),
       });
     }
   } else {
