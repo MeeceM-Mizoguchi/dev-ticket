@@ -913,6 +913,11 @@ export interface GithubPull {
    * 空でなければ「チェックなし＝問題なし」と読ませてはいけない。
    */
   checkUnavailable?: string[];
+  /**
+   * GitHub が始めなかったチェックの件数（無料の枠が尽きた・支払い。KAIZEN202612-104 の見分け方）。
+   * 1以上なら、CI の結果を出す画面に案内の帯を出す（KAIZEN202612-106）。一覧の軽い取得では入らない
+   */
+  checkNotStarted?: number;
   reviewState: GithubReviewState;
   reviewSummary: string;
   body?: string;
