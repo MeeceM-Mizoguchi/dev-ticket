@@ -60,7 +60,7 @@ import { TicketBranchSection } from "@/app/components/branches/TicketBranchSecti
 import { TicketManualSqlSection } from "@/app/components/tickets/TicketManualSqlSection";
 import { PrLinkLeaveDialog } from "@/app/components/github/PrLinkLeaveDialog";
 import { recordMilestoneFromTicketStatus, fetchMilestones } from "@/app/hooks/useProject";
-import { closeAsReleased, isWaivedReleaseDue, todayJst, waivedReleaseHistoryHtml, type WaivedReleaseTarget } from "@/app/lib/releaseAutoClose";
+import { acceptOkTicket, closeAsReleased, isWaivedReleaseDue, waivedReleaseHistoryHtml, type WaivedReleaseTarget } from "@/app/lib/releaseAutoClose";
 import { fireSlackNotify, slackTicketLink } from "@/app/utils/slackNotify";
 import { escStack } from "@/app/lib/escStack";
 import { submitOnEnter } from "@/app/lib/submitKey";
@@ -1621,33 +1621,27 @@ export function TicketDetailPanel({
   };
 
   /**
-   * 受入待ちの OK ボタン（KAIZEN202612-095）。押したらクローズにする。
+   * 受入待ちの OK ボタン（KAIZEN202612-095）。
+   * KAIZEN202612-113 本番（最後のブランチ）にマージ済み（last_merged_at あり）ならクローズ、まだならリリース待ちにする。
+   * 処理は一覧の一括の受入OKと同じ（releaseAutoClose.ts の acceptOkTicket）。
    * リリース日は、最後のブランチにマージしたときに入った日のまま変えない。空のときだけ今日（日本時間）を入れる（今までのクローズと同じ）。
-   * 二重に押しても、ref と「受入待ちのときだけ更新する」条件で、クローズは1回だけになる
+   * 二重に押しても、ref と「受入待ちのときだけ更新する」条件で、進めるのは1回だけになる
    */
   const handleAcceptOk = async () => {
     if (!ticket || ticket.parentId || !isSupabaseEnabled) return;
     if (acceptOkBusyRef.current) return;
-    const validErr = validateParentStatusChange("released", childTickets);
-    if (validErr) { showAlert(validErr, "変更できません"); return; }
     acceptOkBusyRef.current = true;
     setAcceptOkBusy(true);
     try {
-      const label = acceptOkLabel(closeCondition);
-      const today = todayJst();
-      const keepDate = !!releaseDate && !isReleaseDateUndecided;
-      const r = await closeAsReleased(ticket.id, {
-        expectStatus: "verifying",
-        extra: keepDate ? {} : { release_date: today, is_release_date_undecided: false },
-      });
+      const r = await acceptOkTicket(ticket.id);
       if (!r.ok) {
-        showAlert(r.error ?? "ステータスが受入待ちではなくなっていたため、クローズにしませんでした。画面を読み直してください", "変更できません");
+        showAlert(`${r.reason}。画面を読み直してください`, "変更できません");
         return;
       }
-      setStatus("released");
+      setStatus(r.status);
       setProgress(100);
-      if (!keepDate) { setReleaseDate(today); setIsReleaseDateUndecided(false); }
-      await addComment(`<p>${label}：ステータスを「${acceptStatusLabel(acceptEnv)}」から「クローズ」に変更しました${keepDate ? "" : `、リリース日を ${today.slice(5).replace("-", "/")} にしました`}</p>`, "status_change", [], "released");
+      if (r.releaseDate) { setReleaseDate(r.releaseDate); setIsReleaseDateUndecided(false); }
+      await addComment(r.html, "status_change", [], r.status);
       onUpdated?.();
       syncSprint();
     } finally {
@@ -3702,8 +3696,14 @@ export function TicketDetailPanel({
             <div data-accept-ok="" style={{ marginTop: 10 }}>
               <button onClick={() => { void handleAcceptOk(); }} disabled={acceptOkBusy}
                 style={{ width: "100%", padding: "8px 0", fontSize: 12, fontWeight: 700, borderRadius: 9, border: "1.5px solid rgba(5,150,105,0.33)", cursor: acceptOkBusy ? "wait" : "pointer", background: acceptOkBusy ? "#F4F5F6" : "#ECFDF5", color: acceptOkBusy ? "#B0A9A4" : "#059669" }}>
-                {acceptOkBusy ? <InlineLoading label="クローズにしています" size={12} /> : `${acceptOkLabel(closeCondition)}（クローズにする） →`}
+                {acceptOkBusy
+                  ? <InlineLoading label={ticket.lastMergedAt ? "クローズにしています" : "リリース待ちにしています"} size={12} />
+                  : `${acceptOkLabel(closeCondition)}（${ticket.lastMergedAt ? "クローズにする" : "リリース待ちにする"}） →`}
               </button>
+              {/* KAIZEN202612-113 本番（最後のブランチ）にまだマージしていないときは、クローズではなくリリース待ちにする */}
+              {!ticket.lastMergedAt && (
+                <p style={{ fontSize: 11, color: "#B45309", marginTop: 6, lineHeight: 1.6 }}>本番に入っていないため、リリース待ちにします</p>
+              )}
               <p style={{ fontSize: 11, color: "#6B7280", marginTop: 6, lineHeight: 1.6, whiteSpace: "pre-wrap" as const }}>
                 {closeCondition.trim() ? `クローズの条件：${closeCondition.trim()}` : "クローズの条件は書かれていません（下の「クローズの条件」の欄に書けます）"}
               </p>

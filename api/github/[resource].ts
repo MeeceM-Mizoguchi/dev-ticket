@@ -7689,9 +7689,11 @@ async function anyDeployGate(sb: SupabaseClient, projectId: string): Promise<boo
 
 /**
  * 終わっているチケット・止めてあるチケット。本番に入っても自動では動かさない（実装中断も。KAIZEN202612-091）。
- * 動作確認待ちも動かさない（KAIZEN202612-093）。受入条件の確認が残っているので、本番に入っただけではクローズにしない
+ * 受入待ち（verifying）は、本番に入ったら進める（KAIZEN202612-113。KAIZEN202612-093 の「進めない」を変えた）。
+ * リリース待ち（waiting-release）は、本番反映の確認が gate でないプロジェクトの親チケットだけ進める（KAIZEN202612-113。
+ * 受入OKを本番の前に押したものを、本番に入ったときにクローズにする）。gate のプロジェクトでは、本番反映の確認がクローズにする
  */
-const ADVANCE_SKIP = new Set(["released", "waiting-release", "closed", "done", "withdrawn", "on-hold", "paused", "verifying"]);
+const ADVANCE_SKIP = new Set(["released", "waiting-release", "closed", "done", "withdrawn", "on-hold", "paused"]);
 
 /** 本番でない親に入ったとき、自動で「実装完了」にしてよいステータス（KAIZEN202612-091） */
 const IMPLEMENTED_FROM = ["in-progress", "implemented"];
@@ -7748,10 +7750,13 @@ async function advanceToRelease(
     .select(`id, wbs, title, status, parent_id, release_date, ${WAIVED_MILESTONE_COLUMNS.join(", ")}`)
     .in("id", ids).order("created_at", { ascending: true }).order("id", { ascending: true });
   if (error) throw new Error(error.message);
-  const rows = ((data ?? []) as any[]).filter(t => !ADVANCE_SKIP.has(String(t.status)));
+  const all = (data ?? []) as any[];
+  if (!all.length) return [];
+  const gate = await anyDeployGate(sb, project.id);
+  const rows = all.filter(t => !ADVANCE_SKIP.has(String(t.status))
+    || (!gate && !t.parent_id && String(t.status) === "waiting-release"));
   if (!rows.length) return [];
   const busy = await unfinishedElsewhere(sb, token, project, repo, number, rows.map(t => String(t.id)));
-  const gate = await anyDeployGate(sb, project.id);
 
   const out: FlowAdvanced[] = [];
   const comments: Record<string, unknown>[] = [];
