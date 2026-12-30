@@ -112,6 +112,8 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
   };
   const shownUrl = infra.urls[branch] ?? "";
   const auto = infra.vercel?.urls[branch];
+  /** 登録していないときに、Vercel・デプロイの記録から読み取って使っている URL（KAIZEN202612-107） */
+  const readUrl = !savedUrl ? shownUrl : "";
   const id = `infra-${repo}-${branch}`.replace(/[^\w-]/g, "_");
   const askText = asking !== undefined && place ? [
     `${branch} の動いている場所を、「${PLACE_LABEL[place]}」から「${asking ? PLACE_LABEL[asking] : "未設定"}」に変えます。`,
@@ -159,14 +161,28 @@ export function InfraEnvRow({ projectId, infra, branch, canEdit, first, onPlaces
             </div>
           ) : <>
             {infra.envUrls && (
-              <div>
-                <label htmlFor={`${id}-url`} style={fieldLabel}>環境の URL</label>
-                <input id={`${id}-url`} className={inputCls} value={url} placeholder="https://example.com" autoComplete="off" spellCheck={false} disabled={busy}
+              // 読み取った URL は入力欄に入れない（入れて保存すると、登録した URL として固定され、Vercel 側の変更を追いかけなくなる）。
+              // 登録していないときは、欄の上に「今の URL」として目立つ形で出す（KAIZEN202612-107）
+              <div data-infra-url={branch}>
+                {readUrl && (
+                  <div data-infra-current-url={branch} style={{ marginBottom: 10 }}>
+                    <p style={fieldLabel}>今の URL</p>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <a href={readUrl} target="_blank" rel="noreferrer" style={{ fontSize: 14, fontWeight: 600, fontFamily: MONO, color: "#2563EB", wordBreak: "break-all" }}>{readUrl}</a>
+                      <Chip tone="blue">{auto ? "Vercel から読み取り" : "デプロイの記録から読み取り"}</Chip>
+                    </div>
+                  </div>
+                )}
+                <label htmlFor={`${id}-url`} style={fieldLabel}>{readUrl ? "別の URL を使う（任意）" : "環境の URL"}</label>
+                <input id={`${id}-url`} className={inputCls} value={url} placeholder={readUrl ? "空のままなら、上の URL を使います" : "https://example.com"} autoComplete="off" spellCheck={false} disabled={busy}
                   onChange={e => { setUrl(e.target.value); setError(""); }} onKeyDown={submitOnEnter(() => void save(), { enabled: changed })} />
-                {!savedUrl && shownUrl && (
+                {savedUrl && auto && (
                   <p style={{ fontSize: 11, color: "#8A837B", marginTop: 4, lineHeight: 1.6, wordBreak: "break-all" }}>
-                    今は、{auto ? "Vercel から読み取った URL" : "GitHub のデプロイの記録の URL"}（{shownUrl}）を出しています。登録すると、登録した URL を優先します。
+                    空にして保存すると、Vercel から読み取った URL（{auto}）に戻ります。
                   </p>
+                )}
+                {!savedUrl && !shownUrl && (
+                  <p style={{ fontSize: 11, color: "#92400E", marginTop: 4, lineHeight: 1.6 }}>URL がまだ分かりません。登録してください。</p>
                 )}
               </div>
             )}
