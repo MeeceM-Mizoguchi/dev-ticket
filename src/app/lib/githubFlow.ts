@@ -173,7 +173,24 @@ export type FlowUrls = { urls: Record<string, string>; envUrls: Record<string, s
  * 同じ名前のブランチが既にあれば exists が返る（何も変えない）。adopt を付けると、作らずにそのブランチを登録する
  */
 export function addFlowEnv(p: FlowAt & { name: string; from: string; next: string; adopt?: boolean }) {
-  return callGithub<{ ok: true; exists?: boolean; name?: string; created?: boolean }>("flow-env-add", { body: p });
+  return callGithub<{ ok: true; exists?: boolean; name?: string; created?: boolean; deploy?: EnvDeploy | null; deployError?: string | null }>("flow-env-add", { body: p });
+}
+
+/**
+ * Vercel に作らせた環境の画面（KAIZEN202612-119）。building … 作っている／ready … できた／failed … 失敗した／canceled … 取り消された。
+ * message … 失敗・取り消しの理由（Vercel の応答から）
+ */
+export interface EnvDeploy { id: string; state: "building" | "ready" | "failed" | "canceled"; message: string | null }
+/** 環境を追加したとき、Vercel に画面を作らせた結果。deploy … 作り始めた／deployError … 作らせられなかった理由 */
+export type EnvDeployStart = { branch: string; deploy: EnvDeploy | null; deployError: string | null };
+
+/** ［URL を作る］。Vercel にその環境の画面を作らせる（オーナー・管理者だけ） */
+export function startEnvDeploy(p: FlowAt & { branch: string }) {
+  return callGithub<{ deploy: EnvDeploy }>("flow-env-deploy", { body: p });
+}
+/** 作らせた画面の状態と、その環境の URL（できたときだけ。控えを使わずに読み直す） */
+export function readEnvDeploy(p: FlowAt & { branch: string; id: string }) {
+  return callGithub<{ deploy: EnvDeploy; url: string | null }>("flow-env-deploy-status", { body: p });
 }
 
 /** 本番のブランチを変える前に出す、今の設定と中身の差。ahead … 新しく入るコミット／behind … 無くなるコミット */

@@ -11,7 +11,7 @@ import { DialogShell } from "@/app/components/shared/DialogShell";
 import { branchNameError } from "@/app/components/github/CreateBranchDialog";
 import { PermissionBlockNotice } from "@/app/components/github/PermissionBlockNotice";
 import { GithubApiError } from "@/app/lib/github";
-import { addFlowEnv, flowLines, saveFlowEnvs, type FlowEnv, type FlowState } from "@/app/lib/githubFlow";
+import { addFlowEnv, flowLines, saveFlowEnvs, type EnvDeployStart, type FlowEnv, type FlowState } from "@/app/lib/githubFlow";
 import { inputCls } from "@/app/lib/helpers";
 import { submitOnEnter } from "@/app/lib/submitKey";
 import type { GithubPermissionBlock } from "@/app/types";
@@ -20,8 +20,11 @@ import { C, Code, MONO, Notice, SmallBtn } from "./parts";
 interface EnvDialogProps {
   projectId: string; repo: string; flow: FlowState;
   onClose: () => void;
-  /** 保存できたとき。画面を読み直し、message を出す */
-  onSaved: (message: string) => void;
+  /**
+   * 保存できたとき。画面を読み直し、message を出す。
+   * started … 環境を追加したとき、Vercel にその環境の画面を作らせた結果（KAIZEN202612-119）。呼び出し側が進み具合を出す
+   */
+  onSaved: (message: string, started?: EnvDeployStart) => void;
 }
 
 /** 失敗の理由。GitHub App の権限が足りないときは、直しに行く画面も出す */
@@ -78,7 +81,7 @@ export function EnvAddDialog({ projectId, repo, flow, onClose, onSaved }: EnvDia
     try {
       const r = await addFlowEnv({ projectId, repo, name: branch, from, next, adopt });
       if (r.exists) { setExisting(branch); return; }
-      onSaved(`環境「${branch}」を追加しました`);
+      onSaved(`環境「${branch}」を追加しました`, { branch, deploy: r.deploy ?? null, deployError: r.deployError ?? null });
       onClose();
     } catch (e) {
       fail(e, "環境を追加できませんでした。時間をおいて、もう一度お試しください。");

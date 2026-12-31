@@ -21,9 +21,7 @@ import { FlowMergeDialog, type FlowMergeRequest } from "./FlowMergeDialog";
 import { MANY_MAX, type ManyPart } from "./flowMergeMany";
 import { C, Chip, LinkBtn, MONO, Notice, PrimaryBtn, SmallBtn, radioLabel } from "./parts";
 import { ProdUnknownDialog, prodHelpLabel } from "./ProdUnknownDialog";
-import { EnvAddDialog, EnvEditDialog } from "./EnvDialogs";
 import { EnvUrlDialog } from "./EnvUrlDialog";
-import { ProdChangeDialog } from "./ProdChangeDialog";
 import { BranchRenameButton, type BranchRenamed } from "./BranchRenameButton";
 import { useFlowState } from "./useFlowState";
 
@@ -97,10 +95,9 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const perms = useGithubAccess(projectSlug).perms;
   const canMerge = perms?.merge === "write" && perms?.pull === "write";
   const canCreateBranch = perms?.branch === "write";
-  // 環境を追加・編集できるのは、オーナー・管理者だけ（サーバーでも確かめる）。DB の準備がまだなら入口を出さない
+  // 環境の追加・編集と本番のブランチの変更は、プロジェクトの設定の「インフラ」に移した（KAIZEN202612-118）
   const { userRole } = useAuth();
   const isAdmin = userRole === "owner" || userRole === "admin";
-  const canEditEnvs = isAdmin && !!flow?.envSettings;
 
   const [left, setLeft] = useState("");
   const [right, setRight] = useState("");
@@ -117,8 +114,6 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
   const [peek, setPeek] = useState(false);
   /** 環境の URL を登録・編集しているブランチ */
   const [urlOf, setUrlOf] = useState<string | null>(null);
-  const [prodChange, setProdChange] = useState(false);
-  const [envDialog, setEnvDialog] = useState<"add" | "edit" | null>(null);
   const boardRef = useRef<HTMLDivElement>(null);
 
   // 左右の同じブランチの行を曲線でつなぐ（スクロール・大きさの変更で引き直す）
@@ -173,8 +168,9 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
       <SmallBtn onClick={() => void load({ fresh: true })} disabled={reloading} title="GitHub の今の状態を読み直します">
         <RefreshCw className={reloading ? "animate-spin" : undefined} style={{ width: 11, height: 11 }} />{reloading ? "読み直しています" : "読み直す"}
       </SmallBtn>
-      {canEditEnvs && <SmallBtn onClick={() => setEnvDialog("add")} title="dev2・qa などの環境を追加します">＋ 環境を追加</SmallBtn>}
-      {canEditEnvs && flow.envSettings!.length > 0 && <SmallBtn onClick={() => setEnvDialog("edit")} title="環境の「次に進む先」を変えます・一覧から外します">環境を編集</SmallBtn>}
+      <span data-infra-link="" style={{ fontSize: 11.5 }}>
+        <LinkBtn onClick={() => onOpenSettings("infra")}>環境と本番のブランチは、プロジェクトの設定の『インフラ』で設定します</LinkBtn>
+      </span>
       <span style={{ flex: 1 }} />
       {flow && (
         <span style={{ fontSize: 12, color: C.text }}>
@@ -184,7 +180,6 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
             ? <code style={{ fontFamily: MONO, color: C.prod }}>{flow.prod.branch}</code>
             : <span style={{ color: C.red }}>分かりません</span>}
           <span style={{ fontSize: 11, color: C.sub }}>（{flow.layerB ? "反映の確認あり" : "反映の確認なし"}）</span>
-          {isAdmin && flow.vercel?.canChangeProd && <span style={{ marginLeft: 4 }}><SmallBtn onClick={() => setProdChange(true)} title="本番に出すブランチを選びます（Vercel の設定を変えます）">変更する</SmallBtn></span>}
         </span>
       )}
     </div>
@@ -649,18 +644,10 @@ function RepoBoard({ projectId, projectSlug, tickets, onOpenTicket, onAiImplemen
           </div>
         </DialogShell>
       )}
-      {prodChange && (
-        <ProdChangeDialog projectId={projectId} repo={repo} flow={flow} wbsOf={wbsOf} onClose={() => setProdChange(false)}
-          onChanged={m => { toast(m); void load({ fresh: true }); }} />
-      )}
       {urlOf && flow.envUrls && (
         <EnvUrlDialog projectId={projectId} repo={repo} branch={urlOf} saved={flow.envUrls[urlOf] ?? ""} shown={flow.urls[urlOf] ?? ""} auto={flow.vercel?.urls[urlOf] ?? ""}
           onClose={() => setUrlOf(null)} onSaved={applyUrls} />
       )}
-      {envDialog && canEditEnvs && (() => {
-        const Dialog = envDialog === "add" ? EnvAddDialog : EnvEditDialog;
-        return <Dialog projectId={projectId} repo={repo} flow={flow} onClose={() => setEnvDialog(null)} onSaved={m => { toast(m); void load({ fresh: true }); }} />;
-      })()}
       {prodHelp && flow.prod.help && (
         <ProdUnknownDialog repo={repo} help={flow.prod.help} releaseBranch={flow.releaseBranch} reloading={reloading}
           onReload={() => void load({ fresh: true })} onClose={() => setProdHelp(false)} />

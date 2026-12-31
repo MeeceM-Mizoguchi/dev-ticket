@@ -460,6 +460,60 @@ export async function vercelUrls(sb: SupabaseClient, link: VercelLink, branches:
   return Object.fromEntries(Object.entries(info?.urls ?? {}).filter(([b]) => branches.includes(b)));
 }
 
+// ── 環境の画面を作らせる（KAIZEN202612-119） ───────────────────
+//
+// 環境（dev など）を追加しても、Vercel がその環境の画面を作らないと URL ができない。
+// Vercel の「デプロイを作る」API（POST /v13/deployments。GitHub のブランチを gitSource で指定する形）で作らせる。
+// GitHub にコミットは足さない。作らせるのは、Dev Ticket に結びつけたプロジェクトだけ。
+
+/** 作らせた画面の状態。building … 作っている／ready … できた／failed … 失敗した／canceled … 取り消された */
+export interface VercelDeploy { id: string; state: "building" | "ready" | "failed" | "canceled"; message: string | null }
+
+const BUSY_STATES = new Set(["QUEUED", "INITIALIZING", "BUILDING"]);
+/** Vercel が返した文を、画面に出せる長さにする */
+const short = (s: unknown) => { const t = String(s ?? "").replace(/\s+/g, " ").trim(); return t ? t.slice(0, 300) : ""; };
+
+export function toDeploy(d: any): VercelDeploy {
+  const raw = String(d?.readyState ?? d?.state ?? d?.status ?? "").toUpperCase();
+  const state = raw === "READY" ? "ready" : raw === "ERROR" ? "failed" : raw === "CANCELED" ? "canceled" : "building";
+  const reason = short(d?.errorMessage) || short(d?.readyStateReason) || short(d?.errorCode);
+  const message = state === "failed"
+    ? `Vercel で画面を作るのに失敗しました${reason ? `（Vercel の応答：${reason}）` : ""}。`
+    : state === "canceled" ? `Vercel が画面を作りませんでした（取り消されました${reason ? `。Vercel の応答：${reason}` : ""}）。` : null;
+  return { id: String(d?.id ?? d?.uid ?? ""), state, message };
+}
+
+/**
+ * branch の画面を Vercel に作らせる。同じブランチの画面をもう作っている最中なら、新しく作らずにそれを返す（二重に頼まない）。
+ * 失敗は VercelError（理由の文は画面に出せる形）
+ */
+export async function deployBranch(sb: SupabaseClient, link: VercelLink, branch: string): Promise<VercelDeploy> {
+  const call = (path: string, init?: { method?: string; body?: unknown; timeoutMs?: number }) => callSaved(sb, link.conn, path, init);
+  const recent = await call(`/v6/deployments?projectId=${encodeURIComponent(link.projectId)}&branch=${encodeURIComponent(branch)}&limit=5`).catch(() => null);
+  const busy = ((recent?.deployments ?? []) as any[]).find(d => BUSY_STATES.has(String(d?.readyState ?? d?.state ?? "").toUpperCase()));
+  if (busy) return { ...toDeploy(busy), state: "building", message: null };
+  const project = await call(projectPath(link));
+  const git = project?.link;
+  if (git?.type !== "github" || !(git.repoId || (git.org && git.repo))) {
+    throw new VercelError("input", "Vercel のプロジェクトが GitHub のリポジトリにつながっていないので、画面を作らせられません。");
+  }
+  const gitSource = git.repoId ? { type: "github", repoId: git.repoId, ref: branch } : { type: "github", org: git.org, repo: git.repo, ref: branch };
+  try {
+    const d = await call("/v13/deployments", { method: "POST", body: { name: link.projectName, project: link.projectId, gitSource }, timeoutMs: 20_000 });
+    return toDeploy(d);
+  } catch (e) {
+    if (e instanceof VercelError && e.kind === "input") {
+      throw new VercelError("input", `Vercel に画面を作るのを断られました${e.code ? `（Vercel の応答：${e.code}）` : ""}。`, e.code);
+    }
+    throw e;
+  }
+}
+
+/** 作らせた画面の今の状態（控えは使わない） */
+export async function readDeploy(sb: SupabaseClient, link: VercelLink, id: string): Promise<VercelDeploy> {
+  return toDeploy(await callSaved(sb, link.conn, `/v13/deployments/${encodeURIComponent(id)}`, { timeoutMs: READ_TIMEOUT_MS }));
+}
+
 // ── キーの確認とプロジェクトの一覧 ────────────────────────────
 
 export interface VercelProject { id: string; name: string; repo: string | null; productionBranch: string | null }
