@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { Archive, ArchiveRestore, Building2, Calendar, CheckCircle2, Circle, Download, GanttChartSquare, Globe, MoreHorizontal, Pencil, Tags, Trash2, Zap } from "lucide-react";
 import type { Project } from "@/app/types";
 import { calcProgress, formatDate, getStatusMeta } from "@/app/lib/helpers";
@@ -46,6 +47,8 @@ export function ProjectCard({
 
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  // KAIZEN202612-121 body の直下に出したメニュー（外を押したら閉じる判定に入れる）
+  const menuPopRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   // BRU25-012 アーカイブ済みのカードはグレーにし、押してもプロジェクトの中に入らない
   const archived = !!project.archivedAt;
@@ -60,7 +63,9 @@ export function ProjectCard({
   useEffect(() => {
     if (!menuOpen) return;
     const h = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
+      const t = e.target as Node;
+      if (menuRef.current?.contains(t) || menuPopRef.current?.contains(t)) return;
+      setMenuOpen(false);
     };
     document.addEventListener("mousedown", h);
     return () => document.removeEventListener("mousedown", h);
@@ -138,7 +143,7 @@ export function ProjectCard({
 
             {menuOpen && archived && (
               // BRU25-012 アーカイブ済みは「アーカイブから戻す」と「削除」だけ（どちらも「削除」と同じ人だけ）
-              <div style={{ position: "absolute", top: "calc(100% + 4px)", right: 0, zIndex: 9999, background: "#FFF", borderRadius: 10, boxShadow: "0 8px 24px rgba(0,0,0,0.12), 0 2px 6px rgba(0,0,0,0.06)", border: "1px solid rgba(26,23,20,0.09)", padding: "4px", minWidth: 170 }}>
+              <CardMenu anchorRef={menuRef} popRef={menuPopRef}>
                 {onUnarchive && (
                   <MenuItem icon={<ArchiveRestore style={{ width: 12, height: 12 }} />} label="アーカイブから戻す" onClick={() => { setMenuOpen(false); onUnarchive(); }} color="#1A1714" />
                 )}
@@ -148,10 +153,10 @@ export function ProjectCard({
                 {!onUnarchive && !onDelete && (
                   <div style={{ padding: "8px 10px", fontSize: 12, color: "#B0A9A4" }}>操作なし</div>
                 )}
-              </div>
+              </CardMenu>
             )}
             {menuOpen && !archived && (
-              <div style={{ position: "absolute", top: "calc(100% + 4px)", right: 0, zIndex: 9999, background: "#FFF", borderRadius: 10, boxShadow: "0 8px 24px rgba(0,0,0,0.12), 0 2px 6px rgba(0,0,0,0.06)", border: "1px solid rgba(26,23,20,0.09)", padding: "4px", minWidth: 170 }}>
+              <CardMenu anchorRef={menuRef} popRef={menuPopRef}>
                 {onEdit && (
                   <MenuItem icon={<Pencil style={{ width: 12, height: 12 }} />} label="編集" onClick={() => { setMenuOpen(false); onEdit(); }} color="#1A1714" />
                 )}
@@ -190,7 +195,7 @@ export function ProjectCard({
                 {!onEdit && !onDelete && !onArchive && !onCategorySettings && !onDownload && !onEditTags && !onEnvMemo && !onTimeline && (
                   <div style={{ padding: "8px 10px", fontSize: 12, color: "#B0A9A4" }}>操作なし</div>
                 )}
-              </div>
+              </CardMenu>
             )}
           </div>
         </div>
@@ -263,6 +268,69 @@ export function ProjectCard({
         </div>
       </div>
     </div>
+  );
+}
+
+// KAIZEN202612-121 「…」のメニューの枠。
+// カードの中に position: absolute で置くと、いちばん下のカードではページの下にはみ出してスクロールが出る。
+// カードはホバーで transform（translateY）が付き、その中では position: fixed が画面基準にならないので、
+// body の直下に出して「…」の位置から置く。下に入らなければ上に開く。置き場所の決め方は requests/AnchoredMenu と同じ。
+// AnchoredMenu は幅が固定で overflow: hidden（CSVダウンロードの吹き出しが切れる）のため、見た目は今のメニューのままにする。
+// 重なりは、モーダルより上、トースト（9999）より下。
+const MENU_GAP = 4;
+const MENU_MARGIN = 8;
+const MENU_Z = 9000;
+
+function CardMenu({ anchorRef, popRef, children }: {
+  anchorRef: RefObject<HTMLDivElement | null>;
+  popRef: RefObject<HTMLDivElement | null>;
+  children: ReactNode;
+}) {
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+
+  const placeRef = useRef(() => {});
+  placeRef.current = () => {
+    const anchor = anchorRef.current, menu = popRef.current;
+    if (!anchor || !menu) return;
+    const r = anchor.getBoundingClientRect();
+    const h = menu.offsetHeight, w = menu.offsetWidth;
+    const below = window.innerHeight - r.bottom - MENU_GAP - MENU_MARGIN;
+    const above = r.top - MENU_GAP - MENU_MARGIN;
+    const down = h <= below || below >= above;
+    const top = down ? r.bottom + MENU_GAP : Math.max(MENU_MARGIN, r.top - MENU_GAP - h);
+    // 右端は「…」の右端にそろえる
+    const left = Math.max(MENU_MARGIN, Math.min(r.right - w, window.innerWidth - w - MENU_MARGIN));
+    setPos(cur => cur && cur.top === top && cur.left === left ? cur : { top, left });
+  };
+  // 項目の数が変わる・カードが浮く（ホバー）などで「…」が動くので、描くたびに置き直す
+  useLayoutEffect(() => { placeRef.current(); });
+
+  useEffect(() => {
+    const place = () => placeRef.current();
+    window.addEventListener("scroll", place, true);
+    window.addEventListener("resize", place);
+    // カードがホバーで浮く動き（transition）の途中で置くと、動き終わったあとに「…」から離れるので置き直す
+    window.addEventListener("transitionend", place, true);
+    return () => {
+      window.removeEventListener("scroll", place, true);
+      window.removeEventListener("resize", place);
+      window.removeEventListener("transitionend", place, true);
+    };
+  }, []);
+
+  // React のイベントはポータル越しでもカードへ伝わる。項目を押してもプロジェクトの中に入らないよう止める
+  const stop = (e: { stopPropagation: () => void }) => e.stopPropagation();
+  return createPortal(
+    <div ref={popRef}
+      onClick={stop} onMouseDown={stop} onPointerDown={stop} onAuxClick={stop} onContextMenu={stop}
+      onTouchStart={stop} onTouchEnd={stop} onTouchMove={stop}
+      style={{
+        position: "fixed", top: pos?.top ?? 0, left: pos?.left ?? 0, visibility: pos ? "visible" : "hidden", zIndex: MENU_Z,
+        background: "#FFF", borderRadius: 10, boxShadow: "0 8px 24px rgba(0,0,0,0.12), 0 2px 6px rgba(0,0,0,0.06)", border: "1px solid rgba(26,23,20,0.09)", padding: "4px", minWidth: 170,
+      }}>
+      {children}
+    </div>,
+    document.body,
   );
 }
 
