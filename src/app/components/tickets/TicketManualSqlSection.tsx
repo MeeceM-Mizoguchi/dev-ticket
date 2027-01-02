@@ -3,9 +3,10 @@
 // AI が手元で作って送った SQL を出し、［SQL をコピー］で全文を1回でコピーできるようにする。
 // 送られたものが無いチケット・表がまだ無い DB では、欄ごと出さない。
 // BUG-02／03 定期の読み直しの間も、一度出した中身をスピナーで隠さない（読み直しは裏で行う）。
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { Check, Copy, Database, ExternalLink } from "lucide-react";
 import { useToast } from "@/app/contexts/ToastContext";
+import { useTabRefresh } from "@/app/hooks/useTabRefresh";
 import { listTicketManualSqls, type TicketManualSql } from "@/app/lib/ticketManualSql";
 
 /** 裏で読み直す間隔。AI が送ったあと、開いたままの画面にも出るように */
@@ -24,14 +25,22 @@ const targetLabel = (r: TicketManualSql) => `${r.branch} → ${r.environment}`;
 export function TicketManualSqlSection({ ticketId }: { ticketId: string }) {
   const [rows, setRows] = useState<TicketManualSql[] | null>(null);
 
-  useEffect(() => {
-    let alive = true;
-    setRows(null);
-    const load = () => { void listTicketManualSqls(ticketId).then(r => { if (alive && r) setRows(r); }); };
-    load();
-    const timer = window.setInterval(load, RELOAD_MS);
-    return () => { alive = false; window.clearInterval(timer); };
+  /** いま出しているチケット。切り替える前のチケットの結果が、あとから入らないようにする */
+  const shownIdRef = useRef<string | null>(null);
+  /** 最後に読んだ時刻（KAIZEN2701-001 裏のタブから戻ったときに、読み直すかを決める） */
+  const lastReadRef = useRef(0);
+  const load = useCallback(() => {
+    lastReadRef.current = Date.now();
+    void listTicketManualSqls(ticketId).then(r => { if (shownIdRef.current === ticketId && r) setRows(r); });
   }, [ticketId]);
+
+  useEffect(() => {
+    shownIdRef.current = ticketId;
+    setRows(null);
+    load();
+    return () => { shownIdRef.current = null; };
+  }, [ticketId, load]);
+  useTabRefresh(load, { intervalMs: RELOAD_MS, lastReadRef });
 
   if (!rows || rows.length === 0) return null;
 

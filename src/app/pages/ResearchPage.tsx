@@ -33,6 +33,7 @@ import { runbookEntryOrFull } from "@/app/lib/runbook";
 import { CurlAllowHint } from "@/app/components/shared/CurlAllowHint";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
+import { useTabRefresh } from "@/app/hooks/useTabRefresh";
 import { mapProject } from "@/app/lib/mappers";
 import type { AccessLevel, Project, UserPermissions } from "@/app/types";
 import { ProjectSubNav } from "@/app/components/layout/ProjectSubNav";
@@ -217,8 +218,11 @@ export function ResearchPage() {
   // ── 調査の一覧 ────────────────────────────────────────────────
   /** 前回読んだときの状態。待機中・処理中だったものが終わったら、その結果を開く */
   const prevStatusRef = useRef<Map<string, ResearchJob["status"]>>(new Map());
+  /** 最後に読んだ時刻（KAIZEN2701-001 裏のタブから戻ったときに、読み直すかを決める） */
+  const lastReadRef = useRef(0);
   const loadJobs = useCallback(async () => {
     if (!projectId || !userId) return;
+    lastReadRef.current = Date.now();
     const r = await listResearchJobs(projectId, userId);
     if (!r.ok) { setJobsError(r.error); jobsLoadedRef.current = true; setJobsLoaded(true); return; }
     setJobsError(null);
@@ -239,12 +243,8 @@ export function ResearchPage() {
 
   // ブラウザの AI の調査は AI から状態が届かない（画面で取り込む）ので、確かめる対象にしない
   const hasActive = jobs.some(j => isActiveResearch(j) && j.mode !== "browser");
-  // 開いている間、待機中・処理中の調査があれば数秒ごとに確かめる
-  useEffect(() => {
-    if (!hasActive) return;
-    const id = window.setInterval(() => { void loadJobs(); }, POLL_MS);
-    return () => window.clearInterval(id);
-  }, [hasActive, loadJobs]);
+  // 表のタブにある間、待機中・処理中の調査があれば数秒ごとに確かめる（裏にいた間に終わった調査は、戻ったときに読む）
+  useTabRefresh(() => { void loadJobs(); }, { enabled: hasActive, intervalMs: POLL_MS, lastReadRef });
 
   const runningJob = jobs.find(j => j.status === "running" && j.mode !== "browser") ?? null;
   // 処理中のモーダルの経過時間

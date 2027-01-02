@@ -11,6 +11,7 @@ import { useSearchParams } from "react-router";
 import { Check, Inbox, Plus, Send, Users } from "lucide-react";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
+import { useTabRefresh } from "@/app/hooks/useTabRefresh";
 import { DialogShell } from "@/app/components/shared/DialogShell";
 import { BtnSecondary } from "@/app/components/shared/BtnSecondary";
 import { BtnSpinner, PageLoader } from "@/app/components/shared/PageLoader";
@@ -55,7 +56,6 @@ export function RequestsPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   /** 一度でも読めたら、読み直しの間も一覧をスピナーで隠さない */
   const initializedRef = useRef(false);
-  const rootRef = useRef<HTMLDivElement>(null);
 
   const [tab, setTab] = useState<Tab>("assigned");
   const [showFinished, setShowFinished] = useState(false);
@@ -85,8 +85,11 @@ export function RequestsPage() {
   }, []);
 
   const loadRunRef = useRef(0);
+  /** 最後に読んだ時刻（KAIZEN2701-001 裏のタブから戻ったときに、読み直すかを決める） */
+  const lastReadRef = useRef(0);
   /** 一覧を読み直す。操作のあとはこれだけを待つ */
   const load = useCallback(async () => {
+    lastReadRef.current = Date.now();
     const run = ++loadRunRef.current;
     const [list] = await Promise.allSettled([loadRequests()]);
     if (run !== loadRunRef.current) return null;
@@ -104,19 +107,8 @@ export function RequestsPage() {
   // 一覧と候補は同時に読み始める
   useEffect(() => { load(); void refreshOptions(); }, [load, refreshOptions]);
 
-  // 戻ってきたとき（別のアプリ・タブから）と、開いている間の一定間隔で読み直す
-  useEffect(() => {
-    const visible = () => document.visibilityState === "visible" && rootRef.current?.offsetParent !== null;
-    const onBack = () => { if (visible()) { load(); void refreshOptions(); } };
-    const timer = window.setInterval(onBack, RELOAD_INTERVAL_MS);
-    document.addEventListener("visibilitychange", onBack);
-    window.addEventListener("focus", onBack);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onBack);
-      window.removeEventListener("focus", onBack);
-    };
-  }, [load, refreshOptions]);
+  // 戻ってきたとき（別のアプリ・タブから）と、表のタブにある間の一定間隔で読み直す
+  useTabRefresh(() => { load(); void refreshOptions(); }, { intervalMs: RELOAD_INTERVAL_MS, onBrowserReturn: true, lastReadRef });
 
   const projectName = useCallback((id: string | null) => {
     if (!id) return OTHER_PROJECT_LABEL;
@@ -204,7 +196,7 @@ export function RequestsPage() {
   if ((loading || !optionsTried) && !initializedRef.current) return <PageLoader label="依頼リストを読み込み中" />;
 
   return (
-    <div ref={rootRef} data-requests-page="" style={{ padding: "24px 24px 40px" }}>
+    <div data-requests-page="" style={{ padding: "24px 24px 40px" }}>
       <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, marginBottom: 14 }}>
         <div>
           <h1 style={{ fontSize: 20, fontWeight: 800, color: "#1A1714", display: "flex", alignItems: "center", gap: 8, margin: "0 0 4px" }}>

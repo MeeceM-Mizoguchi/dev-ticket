@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
+import { useTabRefresh } from "@/app/hooks/useTabRefresh";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { usePlan } from "@/app/contexts/PlanContext";
 import { mapProject, mapSprint, mapTicketCategory } from "@/app/lib/mappers";
@@ -102,7 +103,10 @@ export function TicketSearchPage() {
   }, []);
 
   // ── データ取得 ──────────────────────────────────────────────
+  /** 最後に読んだ時刻（KAIZEN2701-001 裏のタブから戻ったときに、読み直すかを決める） */
+  const lastReadRef = useRef(0);
   const load = useCallback(async () => {
+    lastReadRef.current = Date.now();
     if (!isSupabaseEnabled) {
       // Supabase 無しの開発時。スプリント一覧と同じモックを見せる
       const mock = PROJECTS.find(p => p.slug === projectSlug?.toUpperCase());
@@ -147,11 +151,8 @@ export function TicketSearchPage() {
   useCanonicalSlugRedirect(projectSlug, aliasCanonicalSlug);
 
   // 他の人の更新を拾う。スプリント一覧と同じ間隔。条件は画面側の状態なので消えない。
-  useEffect(() => {
-    if (!isSupabaseEnabled || !project?.id) return;
-    const id = setInterval(() => { load().catch(() => { }); }, 60000);
-    return () => clearInterval(id);
-  }, [project?.id, load]);
+  // 裏のタブでは読まず、表に出たときに古ければ1回だけ読む
+  useTabRefresh(() => { load().catch(() => { }); }, { enabled: isSupabaseEnabled && !!project?.id, intervalMs: 60_000, lastReadRef });
 
   // 詳細パネルはURLだけ差し替えて開く（スプリント一覧と同じ作り）。
   // ブラウザの戻る／進むでもパネルの開閉が合うようにしておく。

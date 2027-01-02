@@ -8,6 +8,7 @@ import {
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
+import { useTabRefresh } from "@/app/hooks/useTabRefresh";
 import { useUploads, isPendingUpload, MAX_UPLOAD_FILE_SIZE } from "@/app/contexts/UploadContext";
 import { mapProject, mapProjectFile } from "@/app/lib/mappers";
 import type { Project, ProjectFile, AccessLevel, UserPermissions, FileShareMember } from "@/app/types";
@@ -450,12 +451,15 @@ export function FileBoxPage() {
     }
   }, [toast]);
 
+  /** 最後に読んだ時刻（KAIZEN2701-001 裏のタブから戻ったときに、読み直すかを決める） */
+  const lastReadRef = useRef(0);
   /**
    * @param forceDriveSync Drive 側の変更の取り込みを間引かずに行う。
    *   画面遷移・リロードのときは true。タブ復帰のときは false（短時間の往復で叩かない）。
    */
   const load = useCallback(async (forceDriveSync = false) => {
     if (!isSupabaseEnabled || !projectSlug) { setLoading(false); return; }
+    lastReadRef.current = Date.now();
     // 404画面はリダイレクトせずその場に留まるので、別PJへ移ったときに前回の判定を
     // 引きずらないよう毎回クリアしてから引き直す。
     setNotFound(false);
@@ -526,15 +530,8 @@ export function FileBoxPage() {
 
   // アプリ側(Excel/Word)での保存はブラウザの外で起きるため、この画面は気づけない。
   // タブに戻ってきたタイミングで一覧を取り直し、新しいバージョンを反映する。
-  useEffect(() => {
-    const refresh = () => { if (!document.hidden) load(); };
-    window.addEventListener("focus", refresh);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      window.removeEventListener("focus", refresh);
-      document.removeEventListener("visibilitychange", refresh);
-    };
-  }, [load]);
+  // 画面のタブの裏にある間は読まず、表に出たときに古ければ1回だけ読む。
+  useTabRefresh(() => { void load(); }, { onBrowserReturn: true, lastReadRef });
 
   // 共有リンク(?file=...)で開かれたら、そのファイルのプレビューを直接開く。
   // URLに残った版が古くても、同名の最新版に読み替える。
