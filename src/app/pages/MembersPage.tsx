@@ -6,6 +6,7 @@ import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
 import { usePlan } from "@/app/contexts/PlanContext";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
+import { useTabRefresh } from "@/app/hooks/useTabRefresh";
 import { MEMBERS, GROUPS } from "@/app/data/mock";
 import { mapMember } from "@/app/lib/mappers";
 import type { Member, Organization, Skill, MemberSkill, SkillLayer } from "@/app/types";
@@ -79,8 +80,11 @@ export function MembersPage() {
     }
   }, [isOwner, paramOrgId, navigate]);
 
+  /** 最後に読んだ時刻（KAIZEN2701-001 裏のタブから戻ったときに、読み直すかを決める） */
+  const lastReadRef = useRef(0);
   const refreshMembers = (orgId: string | null = effectiveOrgId) => {
     if (!isSupabaseEnabled) return;
+    lastReadRef.current = Date.now();
     (orgId
       ? supabase!.from("profiles").select("*").eq("organization_id", orgId).order("name")
       : supabase!.from("profiles").select("*").order("name")
@@ -91,6 +95,7 @@ export function MembersPage() {
     if (!isSupabaseEnabled) { setLoading(false); return; }
 
     const fetchData = async () => {
+      lastReadRef.current = Date.now();
       try {
         let orgId = paramOrgId;
 
@@ -122,12 +127,8 @@ export function MembersPage() {
     fetchData();
   }, [userId, paramOrgId]);
 
-  // 10秒ポーリング
-  useEffect(() => {
-    if (!isSupabaseEnabled) return;
-    const id = setInterval(() => refreshMembers(), 10000);
-    return () => clearInterval(id);
-  }, [effectiveOrgId]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 10秒ポーリング（表のタブにある間だけ）
+  useTabRefresh(() => refreshMembers(), { enabled: isSupabaseEnabled, intervalMs: 10_000, lastReadRef });
 
   // ── ENHA2-034 スキルの読み込み ──
   const refreshSkills = async (orgId: string | null = effectiveOrgId) => {

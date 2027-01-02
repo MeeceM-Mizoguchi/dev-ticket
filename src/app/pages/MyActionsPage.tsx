@@ -11,6 +11,7 @@ import { TicketDetailPanel } from "@/app/components/tickets/TicketDetailPanel";
 import { RichEditor } from "@/app/components/shared/RichEditor";
 import { TruncatedText } from "@/app/components/shared/TruncatedText";
 import { useLinkSuggestions } from "@/app/hooks/useLinkSuggestions";
+import { useTabRefresh } from "@/app/hooks/useTabRefresh";
 import { usePreviewPanel } from "@/app/contexts/PreviewPanelContext";
 import { TICKET_STATUSES } from "@/app/lib/helpers";
 import type { SprintTicket, ActionMemo, ActionMemoCategory, TicketStatus } from "@/app/types";
@@ -1158,11 +1159,15 @@ export function MyActionsPage() {
   const memosInitializedRef = useRef(false);
 
   // ─── チケット一覧ロード ───────────────────────────────────
-  const load = useCallback(async (showSpinner = true) => {
+  /** 最後に読んだ時刻（KAIZEN2701-001 裏のタブから戻ったときに、読み直すかを決める） */
+  const lastReadRef = useRef(0);
+  /** includeClosed … クローズ済みも読む。定期の読み直しでは読まず、前に読んだクローズ済みの一覧を残す */
+  const load = useCallback(async (showSpinner = true, includeClosed = true) => {
     if (!isSupabaseEnabled || !userName) {
       if (showSpinner) setLoading(false);
       return;
     }
+    lastReadRef.current = Date.now();
     if (showSpinner) setLoading(true);
     try {
       // archived_at（BRU25-012）は後から足した列なので名指しせず * で読む（列が無い環境でも動くように）
@@ -1237,19 +1242,7 @@ export function MyActionsPage() {
         });
       };
 
-      const [a1Res, a2Res, rRes, ac1Res, ac2Res, rcRes] = await Promise.all([
-        supabase!.from("sprint_tickets").select("*")
-          .eq("assignee", userName)
-          .not("status", "in", '("done","closed")')
-          .order("created_at", { ascending: true }).order("id", { ascending: true }),
-        supabase!.from("sprint_tickets").select("*")
-          .contains("assignees", [userName])
-          .not("status", "in", '("done","closed")')
-          .order("created_at", { ascending: true }).order("id", { ascending: true }),
-        supabase!.from("sprint_tickets").select("*")
-          .eq("reviewer_name", userName)
-          .not("status", "in", '("done","closed")')
-          .order("created_at", { ascending: true }).order("id", { ascending: true }),
+      const closedPromise = includeClosed ? Promise.all([
         supabase!.from("sprint_tickets").select("*")
           .eq("assignee", userName)
           .eq("status", "closed")
@@ -1262,12 +1255,29 @@ export function MyActionsPage() {
           .eq("reviewer_name", userName)
           .eq("status", "closed")
           .order("created_at", { ascending: true }).order("id", { ascending: true }),
-      ]);
+      ]) : null;
+      const [[a1Res, a2Res, rRes], closedRes] = await Promise.all([Promise.all([
+        supabase!.from("sprint_tickets").select("*")
+          .eq("assignee", userName)
+          .not("status", "in", '("done","closed")')
+          .order("created_at", { ascending: true }).order("id", { ascending: true }),
+        supabase!.from("sprint_tickets").select("*")
+          .contains("assignees", [userName])
+          .not("status", "in", '("done","closed")')
+          .order("created_at", { ascending: true }).order("id", { ascending: true }),
+        supabase!.from("sprint_tickets").select("*")
+          .eq("reviewer_name", userName)
+          .not("status", "in", '("done","closed")')
+          .order("created_at", { ascending: true }).order("id", { ascending: true }),
+      ]), closedPromise]);
 
       setAllAssigned(filterByOrg(mergeById(a1Res.data ?? [], a2Res.data ?? [])).map(toAction));
       setAllReview(filterByOrg(rRes.data ?? []).map(toAction));
-      setClosedAssigned(filterByOrg(mergeById(ac1Res.data ?? [], ac2Res.data ?? [])).map(toAction));
-      setClosedReview(filterByOrg(rcRes.data ?? []).map(toAction));
+      if (closedRes) {
+        const [ac1Res, ac2Res, rcRes] = closedRes;
+        setClosedAssigned(filterByOrg(mergeById(ac1Res.data ?? [], ac2Res.data ?? [])).map(toAction));
+        setClosedReview(filterByOrg(rcRes.data ?? []).map(toAction));
+      }
     } catch (err) {
       console.error("[MyActionsPage] load failed:", err);
     } finally {
@@ -1335,14 +1345,12 @@ export function MyActionsPage() {
     loadMemos(true);
   }, [load, loadMemos]);
 
-  // 🌟 修正: 10秒ごとにバックグラウンドで最新情報を更新する
-  useEffect(() => {
-    const timer = setInterval(() => {
-      load(false);
-      loadMemos(false);
-    }, 10000);
-    return () => clearInterval(timer);
-  }, [load, loadMemos]);
+  // 🌟 修正: 60秒ごとにバックグラウンドで最新情報を更新する（表のタブにある間だけ）。
+  //    定期の読み直しではクローズ済みを読まず、裏から戻ったときの読み直しでは読む（KAIZEN2701-001）
+  useTabRefresh(reason => {
+    load(false, reason === "return");
+    loadMemos(false);
+  }, { intervalMs: 60_000, lastReadRef });
 
   // ─── フィルター ───────────────────────────────────────────
   const filter = (tickets: ActionTicket[]) =>
@@ -1698,8 +1706,9 @@ export function MyActionsPage() {
           sprintId={memoPanel.sprintId}
           projectSlug={memoPanel.projectSlug}
           onClose={() => setMemoPanel(null)}
-          onUpdated={() => loadMemos()}
-          onDeleted={() => { setMemoPanel(null); loadMemos(); }}
+          // 担当・レビューの一覧も読み直す（クローズ済みは定期の読み直しでは読まないため。KAIZEN2701-001）
+          onUpdated={() => { load(false); loadMemos(); }}
+          onDeleted={() => { setMemoPanel(null); load(false); loadMemos(); }}
           onSelectTicket={child => setMemoPanel(prev => prev ? { ...prev, ticket: child } : prev)}
         />
       )}

@@ -3,6 +3,7 @@ import { UNSAFE_LocationContext, UNSAFE_RouteContext, parsePath } from "react-ro
 import { ProtectedRoutes } from "./AppRoutes";
 import { useTabs, type Tab } from "@/app/contexts/TabContext";
 import { useRefresh } from "@/app/contexts/RefreshContext";
+import { TabActivityContext, createTabActivity } from "@/app/hooks/useTabRefresh";
 import { PageLoader } from "@/app/components/shared/PageLoader";
 import { TabScopeContext, markTabModalsEdited } from "@/app/components/shared/ModalLayer";
 
@@ -53,6 +54,9 @@ const TabContent = memo(function TabContent({ locationCtx, routeCtx, refreshNonc
 // ほかのタブは固定パスで描画する。表のタブでも、別の画面へ移る移動を見分けている間は
 // live にならず元の URL のまま描く（いったん移り先を描くと、元のタブの画面が消えてしまう）。
 // 親(TabbedShell)は position:relative のコンテナを用意する前提。
+// KAIZEN2701-001 裏のタブは、表示の計算（見た目・配置）もすべて止める（content-visibility）。中身は作り直さない。
+// 直前に見ていたタブの計算だけ残す形も測ったが、表・裏が替わるたびに中身すべての見た目を計算し直すため、
+// 止めたほうが切り替えも速かった（スプリント一覧で約0.9秒 → 約0.2秒）。
 export function TabPane({ tab, active, live }: { tab: Tab; active: boolean; live: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const { refreshNonce } = useRefresh();
@@ -82,6 +86,10 @@ export function TabPane({ tab, active, live }: { tab: Tab; active: boolean; live
   // main の外に置き、画面の中の重なりの単位（transform・z-index）の影響を受けないようにする
   const [portalEl, setPortalEl] = useState<HTMLDivElement | null>(null);
   const scope = useMemo(() => ({ tabId: tab.id, portal: portalEl }), [tab.id, portalEl]);
+
+  // KAIZEN2701-001 中の画面の読み直し（useTabRefresh）に、表・裏が変わったことを知らせる
+  const [activity] = useState(() => createTabActivity(active));
+  useEffect(() => { activity.set(active); }, [active, activity]);
 
   // はじめて表に出たときに組み立てる（再読み込みで戻したタブ・新しく開いたタブ）。
   // 先に読み込み中の表示を1度描いてから（requestAnimationFrame を2回待って）画面を組み立て、
@@ -137,12 +145,14 @@ export function TabPane({ tab, active, live }: { tab: Tab; active: boolean; live
         overflow: "hidden",
         visibility: active ? "visible" : "hidden",
         pointerEvents: active ? "auto" : "none",
+        contentVisibility: active ? undefined : "hidden",
         // ENHA2-059-5 zIndex は付けない。付けると枠が重なりの単位になり、中のモーダル（300以上）も
         // 枠ごと上の帯（Topbar の 250）より下に描かれて、上の帯だけ暗くならない。
         // 裏のタブは visibility:hidden と inert で隠しているので、重なり順は要らない
       }}
     >
       {/* scrollbarGutter については AppShell の <main> と同じ（位置ずれ防止） */}
+      <TabActivityContext.Provider value={activity}>
       <TabScopeContext.Provider value={scope}>
         <main style={{ flex: 1, overflow: "auto", scrollbarGutter: "stable" }}>
           {mounted
@@ -150,6 +160,7 @@ export function TabPane({ tab, active, live }: { tab: Tab; active: boolean; live
             : <PageLoader />}
         </main>
       </TabScopeContext.Provider>
+      </TabActivityContext.Provider>
       {/* KAIZEN202612-075 モーダルの出し先（中身は position: fixed なので、大きさを持たない） */}
       <div ref={setPortalEl} data-tab-modal-root="" />
     </div>

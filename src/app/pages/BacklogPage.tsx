@@ -6,6 +6,7 @@ import { useAuth } from "@/app/contexts/AuthContext";
 import { usePreviewPanel } from "@/app/contexts/PreviewPanelContext";
 import { usePlan } from "@/app/contexts/PlanContext";
 import { useToast } from "@/app/contexts/ToastContext";
+import { useTabRefresh } from "@/app/hooks/useTabRefresh";
 import { mapProject, mapBacklogItem, mapTicketCategory, mapSprintTicket } from "@/app/lib/mappers";
 import { getDefaultProgressForStatus } from "@/app/lib/helpers";
 import type { Project, BacklogItem, BacklogAttachment, BacklogStatus, Priority, Sprint, TicketCategory, AccessLevel, UserPermissions, SprintTicket } from "@/app/types";
@@ -421,8 +422,11 @@ export function BacklogPage() {
   // 別タブでの作成・改題に追随して再取得される。(BRU5-032)
   const suggest = useLinkSuggestions(project?.id);
 
+  /** 最後に読んだ時刻（KAIZEN2701-001 裏のタブから戻ったときに、読み直すかを決める） */
+  const lastReadRef = useRef(0);
   const load = useCallback(async () => {
     if (!isSupabaseEnabled || !projectSlug) { setLoading(false); return; }
+    lastReadRef.current = Date.now();
     // 404画面はリダイレクトせずその場に留まるので、別PJへ移ったときに前回の判定を
     // 引きずらないよう毎回クリアしてから引き直す。
     setNotFound(false);
@@ -463,23 +467,8 @@ export function BacklogPage() {
 
   // 別のタブ・ウィンドウから戻ってきたら読み直す（外部APIから登録された項目を出すため。BRU24-002）。
   // load は loading を true に戻さないので、表示済みの一覧がスピナーに差し替わることはない（BUG-02/03）。
-  // focus と visibilitychange は同時に来ることがあるので、続けて来たものは1回にまとめる。
-  const lastRevalidateRef = useRef(0);
-  useEffect(() => {
-    const revalidate = () => {
-      if (document.visibilityState !== "visible") return;
-      const now = Date.now();
-      if (now - lastRevalidateRef.current < 1500) return;
-      lastRevalidateRef.current = now;
-      void load();
-    };
-    window.addEventListener("focus", revalidate);
-    document.addEventListener("visibilitychange", revalidate);
-    return () => {
-      window.removeEventListener("focus", revalidate);
-      document.removeEventListener("visibilitychange", revalidate);
-    };
-  }, [load]);
+  // 裏のタブでは読まず、表に出たときに古ければ1回だけ読む。
+  useTabRefresh(() => { void load(); }, { onBrowserReturn: true, lastReadRef });
 
   // 旧識別子で来たURLを現行のものへ置き換える（配布済みリンクの受け皿）
   useCanonicalSlugRedirect(projectSlug, aliasCanonicalSlug);

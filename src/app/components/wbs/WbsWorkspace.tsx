@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Trash2, Settings, Download, Upload, FilterX, Maximize2, Minimize2, FolderInput, MessageSquare } from "lucide-react";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useToast } from "@/app/contexts/ToastContext";
+import { useTabRefresh } from "@/app/hooks/useTabRefresh";
 import { ConfirmDialog } from "@/app/components/shared/ConfirmDialog";
 import { BtnSpinner, PageLoader } from "@/app/components/shared/PageLoader";
 import { computeSortOrder } from "@/app/lib/sortOrder";
@@ -119,6 +120,8 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
   const initializedRef = useRef(false);
   // KAIZEN2611-013 最後に読んだときの版の番号（画面に戻ったときに比べる）。バックアップの仕組みが無い環境では null
   const loadedVersionRef = useRef<number | null>(null);
+  /** 最後に読んだ（版を確かめた）時刻（KAIZEN2701-001 裏のタブから戻ったときに、確かめるかを決める） */
+  const lastReadRef = useRef(0);
 
   // チェックを付けた行。行を選ぶ手段は、表の左端のチェックボックスだけ
   const [checkedIds, setCheckedIds] = useState<ReadonlySet<string>>(new Set());
@@ -208,6 +211,7 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
       setLoading(false);
       return;
     }
+    lastReadRef.current = Date.now();
     // 版の番号は中身より先に読む（読んでいる間に変わったら、次に画面へ戻ったときに読み直される）
     const version = sheet.backupEnabled ? await loadWbsEditVersion(sheet.id) : null;
     const [its, sts, hols, lks, lcs] = await Promise.all([
@@ -235,31 +239,23 @@ export function WbsWorkspace({ sheet, project, canEdit, tickets, onOpenTicket, h
   // セルを編集している間は読み直さない（打ちかけの値を消さないため）。
   const editingRef = useRef<WbsEditing | null>(null);
   editingRef.current = editing;
-  useEffect(() => {
-    if (snapshot || !sheet.backupEnabled) return;
-    let checking = false;
-    let disposed = false;
-    const check = async () => {
-      if (checking || document.visibilityState !== "visible" || editingRef.current) return;
-      checking = true;
-      try {
-        const version = await loadWbsEditVersion(sheet.id);
-        if (disposed || version === null || loadedVersionRef.current === null || version === loadedVersionRef.current) return;
-        await load();
-        if (!disposed) onExternalChange?.();
-      } catch { /* 読み直せなくても、今の表示のまま使える */ } finally {
-        checking = false;
-      }
-    };
-    const onVisible = () => { if (document.visibilityState === "visible") void check(); };
-    window.addEventListener("focus", check);
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      disposed = true;
-      window.removeEventListener("focus", check);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [snapshot, sheet.backupEnabled, sheet.id, load, onExternalChange]);
+  // KAIZEN2701-001 画面のタブの裏にある間は確かめず、表に出たときに60秒以上たっていれば1回だけ確かめる。
+  const checkingRef = useRef(false);
+  const disposedRef = useRef(false);
+  useEffect(() => { disposedRef.current = false; return () => { disposedRef.current = true; }; }, []);
+  const checkVersion = async () => {
+    if (checkingRef.current || editingRef.current) return;
+    checkingRef.current = true;
+    try {
+      const version = await loadWbsEditVersion(sheet.id);
+      if (disposedRef.current || version === null || loadedVersionRef.current === null || version === loadedVersionRef.current) return;
+      await load();
+      if (!disposedRef.current) onExternalChange?.();
+    } catch { /* 読み直せなくても、今の表示のまま使える */ } finally {
+      checkingRef.current = false;
+    }
+  };
+  useTabRefresh(() => { void checkVersion(); }, { enabled: !snapshot && !!sheet.backupEnabled, onBrowserReturn: true, lastReadRef });
 
   const today = todayStr();
   const rows = useMemo(() => buildWbsRows(items, sheet.levels, today, statuses), [items, sheet.levels, today, statuses]);

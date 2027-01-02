@@ -26,6 +26,7 @@ import { usePreviewPanel } from "@/app/contexts/PreviewPanelContext";
 import { navigateInActiveTab } from "@/app/contexts/TabContext";
 import { subscribeTicket, emitTicketUpdate } from "@/app/lib/ticketSync";
 import { useLinkSuggestions } from "@/app/hooks/useLinkSuggestions";
+import { useTabRefresh } from "@/app/hooks/useTabRefresh";
 import { emitLinkItemsChanged } from "@/app/lib/linkSuggestSync";
 import { Avatar } from "@/app/components/shared/Avatar";
 import { RichEditor, clipboardHasTable } from "@/app/components/shared/RichEditor";
@@ -740,8 +741,11 @@ export function TicketDetailPanel({
     setChildTicketsLoaded(true);
   }, []);
 
+  /** コメントを最後に読んだ時刻（KAIZEN2701-001 裏のタブから戻ったときに、読み直すかを決める） */
+  const commentsReadRef = useRef(0);
   const loadCommentFiles = useCallback(async (ticketId: string) => {
     if (!isSupabaseEnabled) return;
+    commentsReadRef.current = Date.now();
     const [{ data: cData }, { data: fData }, aData] = await Promise.all([
       supabase!.from("ticket_comments").select("*").eq("ticket_id", ticketId).order("created_at"),
       supabase!.from("ticket_source_files").select("*").eq("ticket_id", ticketId).order("created_at"),
@@ -1223,11 +1227,9 @@ export function TicketDetailPanel({
 
   useEffect(() => { memberNamesRef.current = memberNames; }, [memberNames]);
 
-  useEffect(() => {
-    if (!ticket?.id || !isSupabaseEnabled) return;
-    const id = setInterval(() => loadCommentFiles(ticket.id), 10000);
-    return () => clearInterval(id);
-  }, [ticket?.id, loadCommentFiles]);
+  // コメントの定期の読み直し（表のタブにある間だけ）
+  useTabRefresh(() => { if (ticket?.id) void loadCommentFiles(ticket.id); },
+    { enabled: isSupabaseEnabled && !!ticket?.id, intervalMs: 10_000, lastReadRef: commentsReadRef });
 
   useEffect(() => {
     if (!reviewerOpen) return;

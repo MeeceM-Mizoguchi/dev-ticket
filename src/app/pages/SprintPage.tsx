@@ -5,6 +5,7 @@ import { useToast } from "@/app/contexts/ToastContext";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { usePlan } from "@/app/contexts/PlanContext";
 import { supabase, isSupabaseEnabled } from "@/lib/supabase";
+import { useTabRefresh } from "@/app/hooks/useTabRefresh";
 import { PROJECTS, SPRINTS } from "@/app/data/mock";
 import { mapProject, mapSprint } from "@/app/lib/mappers";
 import type { Project, Sprint, SprintTicket, SprintView, AccessLevel } from "@/app/types";
@@ -189,8 +190,11 @@ export function SprintPage() {
     }
   }, [selectedTicketWbs, isParentNav]);
 
+  /** 最後に読んだ時刻（KAIZEN2701-001 裏のタブから戻ったときに、読み直すかを決める） */
+  const lastReadRef = useRef(0);
   const refreshSprints = async () => {
     if (!isSupabaseEnabled || !projectId) return;
+    lastReadRef.current = Date.now();
     const [{ data: p }, { data }, order] = await Promise.all([
       supabase!.from("projects").select("*").eq("id", projectId).single(),
       supabase!.from("sprints").select("*, sprint_tickets(*)").eq("project_id", projectId).order("start_date").order("created_at", { referencedTable: "sprint_tickets" }).order("id", { referencedTable: "sprint_tickets" }),
@@ -262,6 +266,7 @@ export function SprintPage() {
       // 404画面はリダイレクトせずその場に留まるので、別PJへ移ったときに前回の判定を
       // 引きずらないよう毎回クリアしてから引き直す。
       setNotFound(false);
+      lastReadRef.current = Date.now();
       const found = await findProjectBySlug(projectSlug);
       if (!found) { setNotFound(true); setLoading(false); return; }
       const p = found.row;
@@ -284,11 +289,8 @@ export function SprintPage() {
   // 旧識別子で来たURLを現行のものへ置き換える（配布済みリンクの受け皿）
   useCanonicalSlugRedirect(projectSlug, aliasCanonicalSlug);
 
-  useEffect(() => {
-    if (!isSupabaseEnabled || !projectId) return;
-    const id = setInterval(refreshSprints, 60000);
-    return () => clearInterval(id);
-  }, [projectId]);
+  // 他の人の更新を拾う。裏のタブでは読まず、表に出たときに古ければ1回だけ読む
+  useTabRefresh(refreshSprints, { enabled: isSupabaseEnabled && !!projectId, intervalMs: 60_000, lastReadRef });
 
   useEffect(() => {
     const onPop = () => {
